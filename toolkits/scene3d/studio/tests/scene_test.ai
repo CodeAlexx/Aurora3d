@@ -1,0 +1,1595 @@
+// The studio against other ways of getting the same picture: a slow path tracer on the processor, the block renderer,
+// itself with more samples. And the promises: refusals, the same bytes for the same seed, memory that stays.
+// scene_test PART [FOLDER]: box, less, lines, shapes, pictures, blur, promises, many, long, film, clean,
+// flicker or settle (these three with the kitchen and its look). Exit 0: passed.
+module toolkit.scene3d.studio.tests.scene_test
+import std.draw as draw
+import std.files as files
+import std.float as fl
+import std.math as math
+import std.gpu as agpu
+import std.image as image
+import std.system as system
+import "../../frame.ai" as frame
+import "../../render.ai" as block
+import "../../shapes.ai" as shapes
+import "../../space.ai" as space
+import "../../file.ai" as file
+import "../../gltf/library.ai" as library
+import "../../scene.ai" as scene
+import "../../sample.ai" as sample
+import "../studio.ai" as studio
+import "../look.ai" as look
+import "../film.ai" as film
+import "bench.ai" as b
+
+const PI: f64 = 3.141592653589793
+
+// ---- The box ------------------------------------------------------------------------------------------------------------
+
+// A closed room of 2 x 2 x 2 m with an open front, one red and one green wall, two blocks and a lamp in the ceiling.
+type Slab = struct { x: f64, y: f64, z: f64, w: f64, h: f64, d: f64, yaw: f64, id: u32 }
+fn slabs() -> array<Slab> effects {alloc} {
+  [Slab { x: 0.0, y: -0.05, z: 0.0, w: 2.2, h: 0.1, d: 2.2, yaw: 0.0, id: 1 }, Slab { x: 0.0, y: 2.05, z: 0.0, w: 2.2, h: 0.1, d: 2.2, yaw: 0.0, id: 1 },
+    Slab { x: 0.0, y: 1.0, z: -1.05, w: 2.0, h: 2.0, d: 0.1, yaw: 0.0, id: 1 }, Slab { x: -1.05, y: 1.0, z: 0.0, w: 0.1, h: 2.0, d: 2.2, yaw: 0.0, id: 2 },
+    Slab { x: 1.05, y: 1.0, z: 0.0, w: 0.1, h: 2.0, d: 2.2, yaw: 0.0, id: 3 }, Slab { x: -0.35, y: 0.6, z: -0.35, w: 0.6, h: 1.2, d: 0.6, yaw: 17.0, id: 1 },
+    Slab { x: 0.4, y: 0.3, z: 0.3, w: 0.6, h: 0.6, d: 0.6, yaw: -20.0, id: 1 }]
+}
+fn box_scene() -> frame.Frame effects {alloc} {
+  let list: array<Slab> = slabs()
+  var meshes: array<frame.Mesh> = array.new()
+  var things: array<frame.Instance> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { break }
+    let s: Slab = array.get(list, i)
+    array.push(meshes, shapes.box(space.vec(s.w, s.h, s.d)))
+    array.push(things, b.thing(cast.wrap(i), space.matrix(space.place(space.yaw(s.yaw), space.vec(s.x, s.y, s.z))), s.id))
+    i = i + 1
+  }
+  b.scene(meshes, things, b.camera(space.vec(0.0, 1.0, 4.6), space.vec(0.0, 1.0, 0.0), 32.0, 0.0))
+}
+const BOX: str = """{"sky": {"kind": "none"}, "sun": {"strength": 0}, "camera": {"exposure": "10"},
+  "panels": [{"x": 0, "y": 1.99, "z": 0, "width": 0.5, "height": 0.4, "lumens": 6283.185307179586, "warmth": 0}],
+  "materials": [{"name": "white", "base": "chalk", "colour": "#dddddd"}, {"name": "red", "base": "chalk", "colour": "#cc3322"},
+    {"name": "green", "base": "chalk", "colour": "#33aa44"}],
+  "objects": [{"id": 1, "material": "white"}, {"id": 2, "material": "red"}, {"id": 3, "material": "green"}]}"""
+
+// The processor's own tracer, as simple as can be: rays against boxes, no rays toward lights, no tables, f64.
+type Dice = struct { at: u64 }
+fn roll(d: ref<Dice>) -> f64 effects {} {
+  var s: u64 = d.at
+  s = s ^ shl.wrap(s, 13)
+  s = s ^ (s >> 7)
+  s = s ^ shl.wrap(s, 17)
+  d.at = s
+  let top: f64 = cast.float(s >> 11)
+  top / 9007199254740992.0
+}
+type Hit = struct { t: f64, n: space.Vec, id: u32 }
+fn hit_slab(s: Slab, o: space.Vec, d: space.Vec, best: Hit) -> Hit effects {} {
+  let turn: space.Quat = space.yaw(-s.yaw)
+  let p: space.Vec = space.turned(turn, space.minus(o, space.vec(s.x, s.y, s.z)))
+  let e: space.Vec = space.turned(turn, d)
+  var near: f64 = -1.0e30
+  var far: f64 = 1.0e30
+  var axis: u64 = 0
+  var last: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i == 3 { break }
+    let from: f64 = if i == 0 { p.x } else if i == 1 { p.y } else { p.z }
+    let way: f64 = if i == 0 { e.x } else if i == 1 { e.y } else { e.z }
+    let half: f64 = 0.5 * (if i == 0 { s.w } else if i == 1 { s.h } else { s.d })
+    if fl.abs(way) < 0.000000000001 {
+      if fl.abs(from) > half { return best }
+    } else {
+      let a: f64 = (-half - from) / way
+      let c: f64 = (half - from) / way
+      let low: f64 = if a < c { a } else { c }
+      let high: f64 = if a < c { c } else { a }
+      if low > near {
+        near = low
+        axis = i
+      }
+      if high < far {
+        far = high
+        last = i
+      }
+    }
+    i = i + 1
+  }
+  if near > far or near < 0.0000001 or near >= best.t { return best }
+  let sign: f64 = if (if axis == 0 { e.x } else if axis == 1 { e.y } else { e.z }) > 0.0 { -1.0 } else { 1.0 }
+  let n: space.Vec = if axis == 0 { space.vec(sign, 0.0, 0.0) } else if axis == 1 { space.vec(0.0, sign, 0.0) } else { space.vec(0.0, 0.0, sign) }
+  Hit { t: near, n: space.turned(space.yaw(s.yaw), n), id: s.id }
+}
+fn follow(list: ref<array<Slab>>, eye: space.Vec, way: space.Vec, d: ref<Dice>, colours: ref<array<f64>>, out: ref<array<f64>>) -> unit effects {} {
+  var o: space.Vec = eye
+  var w: space.Vec = way
+  var r: f64 = 1.0
+  var g: f64 = 1.0
+  var u: f64 = 1.0
+  var bounce: u64 = 0
+  loop {
+    if bounce == 9 { break }
+    var best: Hit = Hit { t: 1.0e30, n: space.zero(), id: 0 }
+    var i: u64 = 0
+    loop {
+      if i == array.len(list) { break }
+      best = hit_slab(array.get(list, i), o, w, best)
+      i = i + 1
+    }
+    // The lamp, 0.5 x 0.4 m at 1.99 m, shines down; from above it swallows light.
+    if w.y != 0.0 {
+      let t: f64 = (1.99 - o.y) / w.y
+      if t > 0.0000001 and t < best.t and fl.abs(o.x + w.x * t) <= 0.25 and fl.abs(o.z + w.z * t) <= 0.2 {
+        if w.y > 0.0 {
+          // 6283.185 lumens over pi and 0.2 square metres.
+          array.set(out, 0, array.get(out, 0) + r * 10000.0)
+          array.set(out, 1, array.get(out, 1) + g * 10000.0)
+          array.set(out, 2, array.get(out, 2) + u * 10000.0)
+        }
+        break
+      }
+    }
+    if best.id == 0 { break }
+    let c: u64 = cast.wrap(best.id - 1)
+    r = r * array.get(colours, c * 3)
+    g = g * array.get(colours, c * 3 + 1)
+    u = u * array.get(colours, c * 3 + 2)
+    o = space.plus(space.plus(o, space.times(w, best.t)), space.times(best.n, 0.000001))
+    // Cosine-weighted: a point on the unit ball around the normal's tip.
+    let z: f64 = 1.0 - 2.0 * roll(d)
+    let turn: f64 = 2.0 * PI * roll(d)
+    let flat: f64 = fl.sqrt(1.0 - z * z)
+    w = space.unit_or(space.plus(best.n, space.vec(flat * fl.cos(turn), z, flat * fl.sin(turn))), best.n)
+    bounce = bounce + 1
+  }
+  ()
+}
+
+const SMALL: u64 = 24
+fn strip(first: u64, seed: u64, samples: u64) -> array<f64> effects {alloc} {
+  // Three rows of the picture.
+  var list: array<Slab> = slabs()
+  var colours: array<f64> = array.new()
+  let hex: view<u64> = [221, 221, 221, 204, 51, 34, 51, 170, 68]
+  var i: u64 = 0
+  loop {
+    if i == 9 { break }
+    let level: f64 = cast.float(view.get(hex, i))
+    array.push(colours, look.to_linear(level / 255.0))
+    i = i + 1
+  }
+  var d: Dice = Dice { at: seed }
+  var out: array<f64> = array.new()
+  let half: f64 = fl.tan(space.radians(16.0))
+  var p: u64 = 0
+  loop {
+    if p == SMALL * 3 { break }
+    var sum: array<f64> = [0.0, 0.0, 0.0]
+    let column: f64 = cast.float(p % SMALL)
+    let row: f64 = cast.float(first + p / SMALL)
+    let size: f64 = cast.float(SMALL)
+    var n: u64 = 0
+    loop {
+      if n == samples { break }
+      // The studio's tent with half width 0.9.
+      let x: f64 = (column + 0.5 + 0.9 * (roll(d) + roll(d) - 1.0)) / size * 2.0 - 1.0
+      let y: f64 = 1.0 - (row + 0.5 + 0.9 * (roll(d) + roll(d) - 1.0)) / size * 2.0
+      follow(list, space.vec(0.0, 1.0, 4.6), space.unit_or(space.vec(x * half, y * half, -1.0), space.zero()), d, colours, sum)
+      n = n + 1
+    }
+    let all: f64 = cast.float(samples)
+    array.push(out, array.get(sum, 0) / all)
+    array.push(out, array.get(sum, 1) / all)
+    array.push(out, array.get(sum, 2) / all)
+    p = p + 1
+  }
+  out
+}
+
+fn boxes(t: ref<b.Tally>, context: ref<GpuContext>, s: ref<studio.Studio>) -> unit effects {alloc, fs.read, gpu, io.write, thread, time} {
+  let began: u64 = time.monotonic_ns()
+  var slow: array<f64> = array.new()
+  task.scope {
+    var handles: array<task<array<f64>>> = array.new()
+    var i: u64 = 0
+    loop {
+      if i == SMALL / 3 { break }
+      array.push(handles, task.spawn(i * 3, 88172645463325252 + i * 1234567, 60000, fn=strip))
+      i = i + 1
+    }
+    var parts: array<array<f64>> = array.new()
+    loop {
+      match array.pop(handles) { some(one) => { array.push(parts, task.join(one)) }, none => { break }, }
+    }
+    loop {
+      match array.pop(parts) { some(one) => {
+        var k: u64 = 0
+        loop {
+          if k == array.len(one) { break }
+          array.push(slow, array.get(one, k))
+          k = k + 1
+        }
+      }, none => { break }, }
+    }
+  }
+  b.say("     the processor's picture took ms ")
+  b.count((time.monotonic_ns() - began) / 1000000)
+  b.say("\n")
+  var picture: frame.Frame = box_scene()
+  var wanted: studio.Settings = b.settings(cast.wrap(SMALL), cast.wrap(SMALL))
+  wanted.bounces = 8
+  var fast: array<f32> = b.shot(context, s, picture, BOX, wanted, 16384)
+  var c: u64 = 0
+  loop {
+    if c == 3 { break }
+    var sum: f64 = 0.0
+    var square: f64 = 0.0
+    var worst: f64 = 0.0
+    var i: u64 = 0
+    loop {
+      if i == SMALL * SMALL { break }
+      let a: f64 = array.get(slow, i * 3 + c)
+      let e: f64 = cast.float(array.get(fast, i * 4 + c))
+      sum = sum + a
+      square = square + (a - e) * (a - e)
+      let miss: f64 = fl.abs(a - e)
+      if miss > worst { worst = miss }
+      i = i + 1
+    }
+    let n: f64 = cast.float(SMALL * SMALL)
+    let mean: f64 = sum / n
+    b.near(t, b.mean(fast, SMALL, 0, 0, SMALL, SMALL, c), mean, 0.004, if c == 0 { "the box scene, mean red, against the processor" } else if c == 1 { "    green" } else { "    blue" })
+    b.near(t, fl.sqrt(square / n) / mean, 0.0, 0.04, "    pixels differ by (root mean square, as a share of the mean)")
+    c = c + 1
+  }
+}
+
+// ---- Less noise with more samples ----------------------------------------------------------------------------------------------
+
+fn less(t: ref<b.Tally>, context: ref<GpuContext>, s: ref<studio.Studio>) -> unit effects {alloc, fs.read, gpu, io.write, thread, time} {
+  var picture: frame.Frame = box_scene()
+  var wanted: studio.Settings = b.settings(96, 96)
+  wanted.seed = 99
+  var truth: array<f32> = b.shot(context, s, picture, BOX, wanted, 32768)
+  wanted.seed = 5
+  var l: look.Look = b.a_look(BOX)
+  let none: array<u64> = []
+  b.must(studio.start(context, s, picture, picture, l, array.view(none), wanted))
+  var samples: u32 = 1
+  var first: f64 = 0.0
+  var last: f64 = 0.0
+  var worse: u64 = 0
+  var helps: bool = false
+  loop {
+    if samples > 4096 { break }
+    b.must(studio.add_samples(context, s, samples - s.samples))
+    b.must(studio.develop(context, s, false))
+    let plain: f64 = apart(b.light(context, s), truth)
+    b.say("     samples ")
+    b.count(cast.wrap(samples))
+    b.say(" error ")
+    b.number(plain)
+    if samples >= 4 {
+      b.must(studio.develop(context, s, true))
+      let cleaned: f64 = apart(b.light(context, s), truth)
+      b.say(", cleaned ")
+      b.number(cleaned)
+      let used: studio.Cleaner = s.cleaner
+      s.cleaner = studio.Cleaner { doubt: 0.0 }
+      b.must(studio.develop(context, s, true))
+      b.say(", with doubt 0 ")
+      b.number(apart(b.light(context, s), truth))
+      s.cleaner = used
+      if cleaned > plain { worse = worse + 1 }
+      if samples == 64 { helps = cleaned < 0.8 * plain }
+    }
+    b.say("\n")
+    if samples == 4 { first = plain }
+    if samples == 1024 { last = plain }
+    samples = samples * 4
+  }
+  // From 4 to 1024 samples: chance alone gives 256^0.5 = 16 times less.
+  b.check(t, first / last >= 15.0, "noise falls at least as fast as the square root of the samples")
+  b.check(t, worse == 0, "    the cleaned picture is never farther from the truth than the raw one, at 4 to 4096 samples")
+  b.check(t, helps, "    and at 64 it is nearer by a fifth or more")
+}
+// Root mean square difference as a share of the mean. The lamp itself, eighty times as bright as the room, counts as 1000.
+fn cut(x: f32) -> f64 effects {} {
+  let v: f64 = cast.float(x)
+  if v > 1000.0 { 1000.0 } else { v }
+}
+fn apart(a: array<f32>, c: ref<array<f32>>) -> f64 effects {} {
+  var sum: f64 = 0.0
+  var square: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i >= array.len(a) { break }
+    if i % 4 != 3 {
+      let x: f64 = cut(array.get(a, i))
+      let y: f64 = cut(array.get(c, i))
+      sum = sum + y
+      square = square + (x - y) * (x - y)
+    }
+    i = i + 1
+  }
+  let n: f64 = cast.float(array.len(a) / 4 * 3)
+  fl.sqrt(square / n) / (sum / n)
+}
+
+// ---- The block renderer's lines ---------------------------------------------------------------------------------------------------
+
+type Compared = struct { other: u64, far: u64, deep: u64 }
+fn same_lines(ours: ref<array<u32>>, theirs: ref<array<u32>>, a: ref<array<f32>>, c: ref<array<f32>>, width: u64, height: u64) -> Compared effects {} {
+  var r: Compared = Compared { other: 0, far: 0, deep: 0 }
+  var i: u64 = 0
+  loop {
+    if i == width * height { break }
+    let id: u32 = array.get(ours, i)
+    if id != array.get(theirs, i) {
+      r.other = r.other + 1
+      // Is that object within one pixel in the other picture, and the other way round?
+      var found: bool = false
+      var back: bool = false
+      var k: u64 = 0
+      loop {
+        if k == 9 { break }
+        let x: u64 = i % width + k % 3
+        let y: u64 = i / width + k / 3
+        if x >= 1 and y >= 1 and x <= width and y <= height {
+          let at: u64 = (y - 1) * width + x - 1
+          if array.get(theirs, at) == id { found = true }
+          if array.get(ours, at) == array.get(theirs, i) { back = true }
+        }
+        k = k + 1
+      }
+      if not (found and back) { r.far = r.far + 1 }
+    } else {
+      let x: f64 = cast.float(array.get(a, i))
+      let y: f64 = cast.float(array.get(c, i))
+      if fl.abs(x - y) > 0.0001 * (x + 0.01) { r.deep = r.deep + 1 }
+    }
+    i = i + 1
+  }
+  r
+}
+fn against(t: ref<b.Tally>, context: ref<GpuContext>, s: ref<studio.Studio>, r: ref<block.Renderer>, picture: ref<frame.Frame>, width: u32, height: u32,
+    name: str) -> unit effects {alloc, fs.read, gpu, io.write, thread, time} {
+  var l: look.Look = b.a_look("{\"camera\": {\"exposure\": \"10\"}}")
+  let none: array<u64> = []
+  b.must(studio.start(context, s, picture, picture, l, array.view(none), b.settings(width, height)))
+  b.must(block.draw(context, r, picture, width, height, 1))
+  var ours: array<u32> = match studio.object_ids(context, s) { ok(v) => v, err(_) => { panic "ids" }, }
+  var theirs: array<u32> = match block.object_ids(context, r) { ok(v) => v, err(_) => { panic "ids" }, }
+  var a: array<f32> = match studio.distances(context, s) { ok(v) => v, err(_) => { panic "distances" }, }
+  var c: array<f32> = match block.distances(context, r) { ok(v) => v, err(_) => { panic "distances" }, }
+  let got: Compared = same_lines(ours, theirs, a, c, cast.wrap(width), cast.wrap(height))
+  b.say("     pixels that show another object: ")
+  b.count(got.other)
+  b.say(", of them farther than one pixel off: ")
+  b.count(got.far)
+  b.say("; other distances: ")
+  b.count(got.deep)
+  b.say("\n")
+  let pixels: u64 = cast.wrap(width * height)
+  b.check(t, got.far == 0 and got.other * 1000 <= pixels and got.deep * 5000 <= pixels, name)
+}
+fn lines(t: ref<b.Tally>, context: ref<GpuContext>, s: ref<studio.Studio>, example: str) -> unit effects {alloc, fs.meta, fs.read, gpu, io.write, thread, time} {
+  var r: block.Renderer = match block.open(context) { ok(v) => v, err(_) => { panic "the block renderer" }, }
+  var world: scene.Scene = match file.load(example) { ok(v) => v, err(_) => { panic "the example scene does not load" }, }
+  var shot: u64 = 0
+  loop {
+    if shot == 2 { break }
+    let number: u64 = 0 + shot * 60
+    var picture: frame.Frame = match sample.build(world, shot, number, true) { ok(v) => v, err(_) => { panic "the shot" }, }
+    against(t, context, s, r, picture, 864, 480, "outlines and distances match the block renderer's")
+    picture.camera.flat_height = 3.0
+    against(t, context, s, r, picture, 640, 480, "    and in a parallel view")
+    shot = shot + 1
+  }
+  // A lens so long, and a room so far away, that f32 has little left.
+  var far: frame.Frame = match sample.build(world, 0, 0, true) { ok(v) => v, err(_) => { panic "the shot" }, }
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(far, field=instances)) { break }
+    let m: ref<array<f32>> = struct.borrow(array.borrow(struct.borrow(far, field=instances), i), field=model)
+    array.set(m, 3, array.get(m, 3) + 65536.0)
+    i = i + 1
+  }
+  let view_: ref<array<f32>> = struct.borrow(struct.borrow(far, field=camera), field=view)
+  var row: u64 = 0
+  loop {
+    if row == 3 { break }
+    array.set(view_, row * 4 + 3, array.get(view_, row * 4 + 3) - array.get(view_, row * 4) * 65536.0)
+    row = row + 1
+  }
+  against(t, context, s, r, far, 864, 480, "    and 65 km from the origin")
+}
+
+// ---- No light through closed walls -------------------------------------------------------------------------------------------------
+
+fn shapes_closed(t: ref<b.Tally>, context: ref<GpuContext>, s: ref<studio.Studio>) -> unit effects {alloc, fs.read, gpu, io.write, thread, time} {
+  // From inside every closed shape, plain and with round edges, turned and squeezed, a blinding sky must stay unseen.
+  let words: str = "{\"sky\": {\"kind\": \"plain\", \"brightness\": 1000000}, \"sun\": {\"strength\": 1}, \"camera\": {\"exposure\": \"10\"}, \"materials\": [{\"name\": \"matte\", \"colour\": \"#ffffff\"}]"
+  var i: u64 = 0
+  loop {
+    if i == 10 { break }
+    let kind: str = if i % 5 == 0 { "box" } else if i % 5 == 1 { "sphere" } else if i % 5 == 2 { "cylinder" } else if i % 5 == 3 { "capsule" } else { "box" }
+    var meshes: array<frame.Mesh> = array.new()
+    array.push(meshes, option.unwrap(shapes.build(kind, space.vec(2.0, 2.5, 1.7))))
+    var things: array<frame.Instance> = array.new()
+    let turn: space.Quat = space.then_by(space.yaw(33.0), space.about(space.vec(0.6, 0.0, 0.8), 0.7))
+    var place: space.Place = space.place(turn, space.vec(100.3, 20.2, -50.1))
+    if i % 5 == 4 { place = space.scaled(place, space.vec(0.7, 1.9, -1.3)) }
+    array.push(things, b.thing(0, space.matrix(place), 1))
+    var picture: frame.Frame = b.scene(meshes, things, b.camera(space.vec(100.3, 20.2, -50.1), space.vec(100.4, 20.3, -50.0), 120.0, 0.0))
+    var held: string = string.copy(words)
+    string.append(held, if i >= 5 { ", \"finish\": {\"smooth_shapes\": true, \"edge\": 0.05}}" } else { "}" })
+    var wanted: studio.Settings = b.settings(256, 256)
+    wanted.bounces = 60
+    var got: array<f32> = b.shot(context, s, picture, str.view(held), wanted, 256)
+    let leaked: f64 = b.mean(got, 256, 0, 0, 256, 256, 1)
+    if leaked != 0.0 {
+      // How much, and the first pixels that saw it.
+      b.say("     mean light as a share of the sky's: ")
+      b.number(leaked)
+      b.say(" millionths; pixels")
+      var k: u64 = 0
+      var told: u64 = 0
+      loop {
+        if k == 65536 or told == 6 { break }
+        if array.get(got, k * 4 + 1) > 0.0 {
+          b.say(" ")
+          b.count(k % 256)
+          b.say(",")
+          b.count(k / 256)
+          told = told + 1
+        }
+        k = k + 1
+      }
+      b.say("\n")
+    }
+    b.check(t, leaked == 0.0, if i % 5 == 0 { "no light gets into a closed box" } else if i % 5 == 1 { "    ball" } else if i % 5 == 2 { "    cylinder" }
+      else if i % 5 == 3 { "    capsule" } else { "    stretched and mirrored box" })
+    i = i + 1
+  }
+}
+
+// ---- Pictures on surfaces ---------------------------------------------------------------------------------------------------------------
+
+fn paint(out: ref<array<byte>>, r: u8, g: u8, blue: u8) -> unit effects {alloc} {
+  array.push(out, cast.bits(r))
+  array.push(out, cast.bits(g))
+  array.push(out, cast.bits(blue))
+  array.push(out, 255)
+}
+fn write_picture(path: str, s: ref<draw.Surface>) -> unit effects {alloc, fs.write} {
+  let data: bytes = image.encode_png(s)
+  match files.write_bytes(path, bytes.view(data)) { ok(_) => {}, err(_) => { panic "cannot write a test picture" }, }
+}
+fn slashed(path: str) -> string effects {alloc} {
+  var out: string = string.new()
+  var k: u64 = 0
+  loop {
+    if k == str.len(path) { break }
+    if str.slice(path, k, k + 1) == "\\" { string.append(out, "/") } else { string.append(out, str.slice(path, k, k + 1)) }
+    k = k + 1
+  }
+  out
+}
+fn pictures(t: ref<b.Tally>, context: ref<GpuContext>, s: ref<studio.Studio>, folder: str) -> unit effects {alloc, fs.read, fs.write, gpu, io.write, thread, time} {
+  // Four quarters: red upper left, green upper right, blue lower left, grey lower right.
+  var quarters: draw.Surface = draw.Surface { width: 64, height: 64, pixels: array.new() }
+  var fine_: draw.Surface = draw.Surface { width: 64, height: 64, pixels: array.new() }
+  var i: u64 = 0
+  loop {
+    if i == 4096 { break }
+    let left: bool = i % 64 < 32
+    let top: bool = i / 64 < 32
+    paint(struct.borrow(quarters, field=pixels), if left and top { 255 } else if not left and not top { 128 } else { 0 },
+      if not left and top { 255 } else if not left and not top { 128 } else { 0 }, if left and not top { 255 } else if not left and not top { 128 } else { 0 })
+    // Black and white in turn: from far away half the light, which as a screen byte is 188 and not 128.
+    let on: u8 = if (i % 64 + i / 64) % 2 == 0 { 255 } else { 0 }
+    paint(struct.borrow(fine_, field=pixels), on, on, on)
+    i = i + 1
+  }
+  let one: string = slashed(str.view(b.joined(folder, "studio-quarters.png")))
+  let two: string = slashed(str.view(b.joined(folder, "studio-fine.png")))
+  write_picture(str.view(one), quarters)
+  write_picture(str.view(two), fine_)
+  var meshes: array<frame.Mesh> = array.new()
+  array.push(meshes, shapes.box(space.vec(2.0, 2.0, 2.0)))
+  var things: array<frame.Instance> = array.new()
+  array.push(things, b.thing(0, b.at(0.0, 0.0, 0.0), 1))
+  let head: str = "{\"sky\": {\"kind\": \"plain\"}, \"sun\": {\"strength\": 0}, \"camera\": {\"exposure\": \"0\"}, \"objects\": [{\"id\": 1, \"material\": \"it\"}], \"materials\": [{\"name\": \"it\", \"base\": \"chalk\", \"colour\": \"#ffffff\", \"picture\": \""
+  var words: string = string.copy(head)
+  string.append(words, str.view(one))
+  string.append(words, "\"}]}")
+  // Each side from straight in front of it, and the top with the far side up.
+  var side: u64 = 0
+  loop {
+    if side == 6 { break }
+    let from: space.Vec = if side == 0 { space.vec(0.0, 0.0, 5.0) } else if side == 1 { space.vec(5.0, 0.0, 0.0) } else if side == 2 { space.vec(0.0, 0.0, -5.0) }
+      else if side == 3 { space.vec(-5.0, 0.0, 0.0) } else if side == 4 { space.vec(0.0, 5.0, 0.001) } else { space.vec(0.0, -5.0, 0.001) }
+    var picture: frame.Frame = b.scene(array.new(), array.new(), b.camera(from, space.zero(), 30.0, 2.0))
+    array.push(struct.borrow(picture, field=meshes), shapes.box(space.vec(2.0, 2.0, 2.0)))
+    array.push(struct.borrow(picture, field=instances), b.thing(0, b.at(0.0, 0.0, 0.0), 1))
+    var got: array<f32> = b.shot(context, s, picture, str.view(words), b.settings(64, 64), 16)
+    let red: f64 = b.mean(got, 64, 4, 4, 28, 28, 0)
+    let green: f64 = b.mean(got, 64, 36, 4, 60, 28, 1)
+    let blue: f64 = b.mean(got, 64, 4, 36, 28, 60, 2)
+    let grey: f64 = b.mean(got, 64, 36, 36, 60, 60, 0)
+    let right: bool = fl.abs(red - 1.0) < 0.003 and fl.abs(green - 1.0) < 0.003 and fl.abs(blue - 1.0) < 0.003 and fl.abs(grey - 0.215861) < 0.002
+    b.check(t, right, if side == 0 { "a picture stands upright and unmirrored, with true colours, in front" } else if side == 1 { "    on the right" } else if side == 2 { "    behind" }
+      else if side == 3 { "    on the left" } else if side == 4 { "    on top" } else { "    below" })
+    if not right {
+      b.number(red)
+      b.say(" ")
+      b.number(green)
+      b.say(" ")
+      b.number(blue)
+      b.say(" ")
+      b.number(grey)
+      b.say("\n")
+    }
+    side = side + 1
+  }
+  // Seen from so far that 25 texels fall into a pixel: the mean of the light.
+  words = string.copy(head)
+  string.append(words, str.view(two))
+  string.append(words, "\", \"picture_size\": 0.05}]}")
+  var small: frame.Frame = b.scene(array.new(), array.new(), b.camera(space.vec(0.0, 0.0, 5.0), space.zero(), 30.0, 2.0))
+  array.push(struct.borrow(small, field=meshes), shapes.box(space.vec(2.0, 2.0, 2.0)))
+  array.push(struct.borrow(small, field=instances), b.thing(0, b.at(0.0, 0.0, 0.0), 1))
+  // Only the light paths run into: then one sample of a matte thing under an even sky has no noise of its own.
+  var alone: studio.Settings = b.settings(64, 64)
+  alone.plan = 1
+  var got: array<f32> = b.shot(context, s, small, str.view(words), alone, 1)
+  b.near(t, b.mean(got, 64, 8, 8, 56, 56, 1), 0.5, 0.01, "a fine pattern far away keeps its mean light")
+  var worst: f64 = 0.0
+  i = 0
+  loop {
+    if i == 1024 { break }
+    let v: f64 = fl.abs(b.mean(got, 64, 16 + i % 32, 16 + i / 32, 17 + i % 32, 17 + i / 32, 1) - 0.5)
+    if v > worst { worst = v }
+    i = i + 1
+  }
+  b.near(t, worst, 0.0, 0.02, "    and does not glitter: the largest miss of a pixel with one sample")
+  let _ = files.remove(str.view(one))
+  let _ = files.remove(str.view(two))
+}
+
+// ---- Lens and motion --------------------------------------------------------------------------------------------------------------------
+
+// How far, in pixels, the edge of a glowing panel spreads: the width between 10 and 90 percent of its light in row 32.
+fn spread_of(got: ref<array<f32>>, width: u64, row0: u64, row1: u64) -> f64 effects {} {
+  let full: f64 = b.mean(got, width, width - 8, row0, width - 2, row1, 1)
+  var low: f64 = 0.0
+  var high: f64 = 0.0
+  var x: u64 = 1
+  loop {
+    if x == width { break }
+    let a: f64 = b.mean(got, width, x - 1, row0, x, row1, 1) / full
+    let c: f64 = b.mean(got, width, x, row0, x + 1, row1, 1) / full
+    let at: f64 = cast.float(x)
+    if a < 0.1 and c >= 0.1 { low = at + (0.1 - a) / (c - a) }
+    if a < 0.9 and c >= 0.9 { high = at + (0.9 - a) / (c - a) }
+    x = x + 1
+  }
+  high - low
+}
+fn blur(t: ref<b.Tally>, context: ref<GpuContext>, s: ref<studio.Studio>) -> unit effects {alloc, fs.read, gpu, io.write, thread, time} {
+  // The edge of a wall 4 m away. fov 40: at 4 m the picture is 2.9118 m high. The lens is given as a focal length by the
+  // toolkit's own rule, so its opening is known; a point out of focus becomes a disc of width opening * |1 / focus - 1 / far|.
+  let sky_: str = "\"sky\": {\"kind\": \"plain\"}, \"sun\": {\"strength\": 0}, \"objects\": [{\"id\": 1, \"material\": \"chalk\"}]"
+  var picture: frame.Frame = b.scene(array.new(), array.new(), b.camera(space.vec(0.0, 0.0, 4.0), space.zero(), 40.0, 0.0))
+  array.push(struct.borrow(picture, field=meshes), shapes.box(space.vec(20.0, 20.0, 0.01)))
+  array.push(struct.borrow(picture, field=instances), b.thing(0, b.at(10.0, 0.0, -0.005), 1))
+  struct.set(array.borrow(struct.borrow(picture, field=instances), 0), 255, field=r)
+  let tall: f64 = 2.0 * fl.tan(space.radians(20.0))
+  let focal: f64 = space.angle_lens(space.radians(40.0), 240.0, 240.0) * 0.001
+  var words: string = string.copy("{\"camera\": {\"exposure\": \"0\", \"f_stop\": 0.5, \"focus\": 2}, ")
+  string.append(words, "\"sky\": {\"kind\": \"none\"}, \"sun\": {\"strength\": 0}, \"materials\": [{\"name\": \"it\", \"colour\": \"#000000\", \"glow\": 1}], \"objects\": [{\"id\": 1, \"material\": \"it\"}]}")
+  var wanted: studio.Settings = b.settings(240, 240)
+  wanted.filter = 0.0
+  var got: array<f32> = b.shot(context, s, picture, str.view(words), wanted, 1024)
+  // A disc's edge goes from 10 to 90 percent over 0.6870 of its width (the area of a circle's segment).
+  let disc: f64 = focal / 0.5 * fl.abs(1.0 / 2.0 - 1.0 / 4.0) / tall * 240.0
+  b.near(t, spread_of(got, 240, 100, 140), disc * 0.687, 0.03, "a lens spreads an edge out of focus by the thin lens rule, in pixels")
+  words = string.copy("{\"camera\": {\"exposure\": \"0\", \"f_stop\": 0.5, \"focus\": 4}, ")
+  string.append(words, "\"sky\": {\"kind\": \"none\"}, \"sun\": {\"strength\": 0}, \"materials\": [{\"name\": \"it\", \"colour\": \"#000000\", \"glow\": 1}], \"objects\": [{\"id\": 1, \"material\": \"it\"}]}")
+  got = b.shot(context, s, picture, str.view(words), wanted, 1024)
+  b.check(t, spread_of(got, 240, 100, 140) < 1.01, "    and keeps one in focus sharp")
+  // The wall moves 0.3 m sideways while the shutter is open: its edge becomes a ramp of that width.
+  var later: frame.Frame = b.scene(array.new(), array.new(), b.camera(space.vec(0.0, 0.0, 4.0), space.zero(), 40.0, 0.0))
+  array.push(struct.borrow(later, field=meshes), shapes.box(space.vec(20.0, 20.0, 0.01)))
+  array.push(struct.borrow(later, field=instances), b.thing(0, b.at(10.3, 0.0, -0.005), 1))
+  words = string.copy("{\"camera\": {\"exposure\": \"0\"}, \"sky\": {\"kind\": \"none\"}, \"sun\": {\"strength\": 0}, \"materials\": [{\"name\": \"it\", \"colour\": \"#000000\", \"glow\": 1}], \"objects\": [{\"id\": 1, \"material\": \"it\"}]}")
+  var l: look.Look = b.a_look(str.view(words))
+  let none: array<u64> = []
+  b.must(studio.start(context, s, picture, later, l, array.view(none), wanted))
+  b.must(studio.add_samples(context, s, 1024))
+  b.must(studio.develop(context, s, false))
+  got = b.light(context, s)
+  b.near(t, spread_of(got, 240, 100, 140), 0.8 * 0.3 / 4.0 / tall * 240.0, 0.03, "a thing that moves is spread along its way, in pixels")
+  // The camera moves the same way instead: the same ramp.
+  var moved: frame.Frame = b.scene(array.new(), array.new(), b.camera(space.vec(-0.3, 0.0, 4.0), space.vec(-0.3, 0.0, 0.0), 40.0, 0.0))
+  array.push(struct.borrow(moved, field=meshes), shapes.box(space.vec(20.0, 20.0, 0.01)))
+  array.push(struct.borrow(moved, field=instances), b.thing(0, b.at(10.0, 0.0, -0.005), 1))
+  b.must(studio.start(context, s, picture, moved, l, array.view(none), wanted))
+  b.must(studio.add_samples(context, s, 1024))
+  b.must(studio.develop(context, s, false))
+  got = b.light(context, s)
+  b.near(t, spread_of(got, 240, 100, 140), 0.8 * 0.3 / 4.0 / tall * 240.0, 0.03, "    and so is everything when the camera moves")
+}
+
+// ---- Promises ----------------------------------------------------------------------------------------------------------------------------
+
+fn refused(context: ref<GpuContext>, s: ref<studio.Studio>, picture: ref<frame.Frame>, wanted: studio.Settings) -> bool effects {alloc, fs.read, gpu, io.write, thread, time} {
+  var l: look.Look = look.plain()
+  let none: array<u64> = []
+  match studio.start(context, s, picture, picture, l, array.view(none), wanted) {
+    ok(_) => false,
+    err(why) => {
+      b.say("     ")
+      b.say(str.view(why))
+      b.say("\n")
+      true
+    },
+  }
+}
+fn broken(kind: u64) -> frame.Frame effects {alloc} {
+  var f: frame.Frame = box_scene()
+  let zero: f32 = 0.0
+  let nan: f32 = zero / zero
+  let mesh: ref<frame.Mesh> = array.borrow(struct.borrow(f, field=meshes), 2)
+  let thing: ref<frame.Instance> = array.borrow(struct.borrow(f, field=instances), 2)
+  if kind == 0 { array.set(struct.borrow(mesh, field=positions), 4, nan) }
+  if kind == 1 { array.set(struct.borrow(mesh, field=positions), 4, 1.0 / zero) }
+  if kind == 2 { array.set(struct.borrow(mesh, field=normals), 4, nan) }
+  if kind == 3 { array.set(struct.borrow(mesh, field=indices), 4, 24) }
+  if kind == 4 { array.set(struct.borrow(thing, field=model), 5, nan) }
+  if kind == 5 { thing.mesh = 7 }
+  if kind == 6 { array.set(struct.borrow(struct.borrow(f, field=camera), field=view), 3, nan) }
+  if kind == 7 { array.set(struct.borrow(struct.borrow(f, field=camera), field=view), 0, 2.0) }
+  if kind == 8 { f.camera.fov_y = nan }
+  if kind == 9 { f.camera.near = 0.0 }
+  if kind == 10 { f.light = frame.Light { x: nan, y: 0.0, z: 0.0, ambient: 0.5 } }
+  if kind == 11 { f.camera.flat_height = nan }
+  if kind == 12 {
+    let m: ref<array<f32>> = struct.borrow(thing, field=model)
+    array.set(m, 0, 0.0)
+    array.set(m, 4, 0.0)
+    array.set(m, 8, 0.0)
+  }
+  f
+}
+fn same_bytes(a: ref<draw.Surface>, c: ref<draw.Surface>) -> bool effects {} {
+  let x: view<byte> = array.view(struct.borrow(a, field=pixels))
+  let y: view<byte> = array.view(struct.borrow(c, field=pixels))
+  if view.len(x) != view.len(y) { return false }
+  var i: u64 = 0
+  loop {
+    if i == view.len(x) { break }
+    if view.get(x, i) != view.get(y, i) { return false }
+    i = i + 1
+  }
+  true
+}
+fn same_light(a: ref<array<f32>>, c: ref<array<f32>>) -> bool effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(a) { break }
+    let x: u32 = cast.bits(array.get(a, i))
+    let y: u32 = cast.bits(array.get(c, i))
+    if x != y { return false }
+    i = i + 1
+  }
+  array.len(a) == array.len(c)
+}
+fn taken(context: ref<GpuContext>, s: ref<studio.Studio>, picture: ref<frame.Frame>, seed: u32, first: u32, rest: u32) -> array<f32> effects {alloc, fs.read, gpu, io.write, thread, time} {
+  taken_at(context, s, picture, seed, first, rest, 320, 240)
+}
+fn taken_at(context: ref<GpuContext>, s: ref<studio.Studio>, picture: ref<frame.Frame>, seed: u32, first: u32, rest: u32, width: u32, height: u32) -> array<f32> effects {alloc, fs.read, gpu, io.write, thread, time} {
+  var l: look.Look = b.a_look(BOX)
+  let none: array<u64> = []
+  var wanted: studio.Settings = b.settings(width, height)
+  wanted.seed = seed
+  b.must(studio.start(context, s, picture, picture, l, array.view(none), wanted))
+  b.must(studio.add_samples(context, s, first))
+  if rest > 0 {
+    // Looking at it in between must not matter.
+    b.must(studio.develop(context, s, true))
+    b.must(studio.add_samples(context, s, rest))
+  }
+  match studio.sums_of(context, s) { ok(v) => v, err(_) => { panic "sums" }, }
+}
+fn in_slices(context: ref<GpuContext>, s: ref<studio.Studio>, good: ref<frame.Frame>) -> u64 effects {alloc, fs.read, gpu, io.write, thread, time} {
+  var slices: u64 = 0
+  var l: look.Look = b.a_look(BOX)
+  let none: array<u64> = []
+  var wanted: studio.Settings = b.settings(960, 720)
+  wanted.seed = 7
+  b.must(studio.start(context, s, good, good, l, array.view(none), wanted))
+  loop {
+    match studio.work(context, s, 1, 8) { ok(done) => { if done == 8 { break } }, err(_) => { panic "a slice of work" }, }
+    slices = slices + 1
+    if slices == 11 { b.must(studio.develop(context, s, true)) }
+  }
+  slices
+}
+fn promises(t: ref<b.Tally>, context: ref<GpuContext>, s: ref<studio.Studio>) -> unit effects {alloc, fs.read, gpu, io.write, thread, time} {
+  var kind: u64 = 0
+  var all: bool = true
+  loop {
+    if kind == 13 { break }
+    var bad: frame.Frame = broken(kind)
+    if not refused(context, s, bad, b.settings(64, 64)) {
+      all = false
+      b.say("     this one was not refused: ")
+      b.count(kind)
+      b.say("\n")
+    }
+    kind = kind + 1
+  }
+  var good: frame.Frame = box_scene()
+  if not refused(context, s, good, b.settings(0, 64)) { all = false }
+  b.check(t, all, "numbers that are not finite, broken meshes and impossible cameras are refused with a reason")
+  var a: array<f32> = taken(context, s, good, 7, 8, 0)
+  var c: array<f32> = taken(context, s, good, 7, 8, 0)
+  b.check(t, same_light(a, c), "the same seed gives the same sums, bit for bit")
+  c = taken(context, s, good, 7, 3, 5)
+  b.check(t, same_light(a, c), "    also when stopped, looked at and continued")
+  // In slices of a millisecond, developed in the middle of a sample; large enough that a fast card needs many.
+  a = taken_at(context, s, good, 7, 8, 0, 960, 720)
+  let slices: u64 = in_slices(context, s, good)
+  c = match studio.sums_of(context, s) { ok(v) => v, err(_) => { panic "sums" }, }
+  b.say("     slices: ")
+  b.count(slices)
+  b.say("\n")
+  b.check(t, same_light(a, c) and slices > 11, "    also when worked on in small slices")
+  a = taken(context, s, good, 7, 8, 0)
+  c = taken(context, s, good, 8, 8, 0)
+  b.check(t, not same_light(a, c), "    and another seed gives others")
+  // Cleaning in slices, with more work done in between, is the cleaning of the moment it began; and until it is done the last
+  // finished picture stays.
+  c = taken(context, s, good, 7, 8, 0)
+  b.must(studio.develop(context, s, false))
+  var before: draw.Surface = match studio.surface(context, s) { ok(v) => v, err(_) => { panic "a picture" }, }
+  b.must(studio.develop(context, s, true))
+  var whole: draw.Surface = match studio.surface(context, s) { ok(v) => v, err(_) => { panic "a picture" }, }
+  b.must(studio.develop(context, s, false))
+  var parts: u64 = 0
+  var stayed: bool = true
+  loop {
+    let ready: bool = match studio.develop_work(context, s, true, 0) { ok(v) => v, err(_) => { panic "a slice of cleaning" }, }
+    if ready { break }
+    parts = parts + 1
+    if parts == 3 {
+      match studio.work(context, s, 0, 9) { ok(_) => {}, err(_) => { panic "a slice of work" }, }
+      var seen: draw.Surface = match studio.surface(context, s) { ok(v) => v, err(_) => { panic "a picture" }, }
+      stayed = same_bytes(seen, before)
+    }
+  }
+  var sliced: draw.Surface = match studio.surface(context, s) { ok(v) => v, err(_) => { panic "a picture" }, }
+  b.check(t, same_bytes(sliced, whole) and stayed and parts >= 8, "cleaning in slices gives the same picture, and shows the last one until it is ready")
+  // Two pictures in work at once with one set of kernels.
+  var other: studio.Studio = match studio.open_beside(context) { ok(v) => v, err(_) => { panic "a second studio" }, }
+  b.check(t, refused(context, other, good, b.settings(64, 64)), "a second studio without kernels says so")
+  a = taken(context, s, good, 7, 4, 0)
+  b.must(studio.lend(s, other))
+  var beside: array<f32> = taken(context, other, good, 9, 8, 0)
+  b.must(studio.lend(other, s))
+  b.must(studio.add_samples(context, s, 4))
+  a = match studio.sums_of(context, s) { ok(v) => v, err(_) => { panic "sums" }, }
+  let first_right: bool = same_light(a, c)
+  a = taken(context, s, good, 9, 8, 0)
+  b.check(t, first_right and same_light(a, beside), "    and two that lend them to each other do not mix their pictures")
+  let _ = studio.close(other)
+  // An empty scene is only sky.
+  var empty: frame.Frame = b.scene(array.new(), array.new(), b.camera(space.zero(), space.vec(0.0, 0.3, -1.0), 40.0, 0.0))
+  var got: array<f32> = b.shot(context, s, empty, "{}", b.settings(32, 32), 4)
+  b.check(t, b.mean(got, 32, 0, 0, 32, 32, 2) > 100.0, "a frame with nothing in it shows the sky")
+}
+
+// ---- Large ---------------------------------------------------------------------------------------------------------------------------------
+
+fn hills(cells: u64) -> frame.Mesh effects {alloc} {
+  var m: frame.Mesh = frame.mesh(array.new(), array.new(), array.new())
+  let side: u64 = cells + 1
+  array.reserve(struct.borrow(m, field=positions), side * side * 3)
+  array.reserve(struct.borrow(m, field=normals), side * side * 3)
+  array.reserve(struct.borrow(m, field=indices), cells * cells * 6)
+  let size: f64 = cast.float(cells)
+  var i: u64 = 0
+  loop {
+    if i == side * side { break }
+    let c: f64 = cast.float(i % side)
+    let r: f64 = cast.float(i / side)
+    let x: f64 = c / size * 20.0 - 10.0
+    let z: f64 = r / size * 20.0 - 10.0
+    array.push(struct.borrow(m, field=positions), cast.float(x))
+    array.push(struct.borrow(m, field=positions), cast.float(0.6 * fl.sin(x * 1.7) * fl.cos(z * 1.3) + 0.03 * fl.sin(x * 41.0) * fl.sin(z * 37.0)))
+    array.push(struct.borrow(m, field=positions), cast.float(z))
+    let nx: f64 = -(1.02 * fl.cos(x * 1.7) * fl.cos(z * 1.3) + 1.23 * fl.cos(x * 41.0) * fl.sin(z * 37.0))
+    let nz: f64 = 0.78 * fl.sin(x * 1.7) * fl.sin(z * 1.3) - 1.11 * fl.sin(x * 41.0) * fl.cos(z * 37.0)
+    let n: space.Vec = space.unit_or(space.vec(nx, 1.0, nz), space.zero())
+    array.push(struct.borrow(m, field=normals), cast.float(n.x))
+    array.push(struct.borrow(m, field=normals), cast.float(n.y))
+    array.push(struct.borrow(m, field=normals), cast.float(n.z))
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == cells * cells { break }
+    let a: u64 = i / cells * side + i % cells
+    array.push(struct.borrow(m, field=indices), cast.wrap(a))
+    array.push(struct.borrow(m, field=indices), cast.wrap(a + side))
+    array.push(struct.borrow(m, field=indices), cast.wrap(a + side + 1))
+    array.push(struct.borrow(m, field=indices), cast.wrap(a))
+    array.push(struct.borrow(m, field=indices), cast.wrap(a + side + 1))
+    array.push(struct.borrow(m, field=indices), cast.wrap(a + 1))
+    i = i + 1
+  }
+  m
+}
+fn many(t: ref<b.Tally>, context: ref<GpuContext>, s: ref<studio.Studio>) -> unit effects {alloc, fs.read, gpu, io.write, thread, time} {
+  var r: block.Renderer = match block.open(context) { ok(v) => v, err(_) => { panic "the block renderer" }, }
+  var picture: frame.Frame = b.scene(array.new(), array.new(), b.camera(space.vec(0.0, 3.0, 9.0), space.zero(), 40.0, 0.0))
+  picture.light = frame.Light { x: 0.5, y: 0.6, z: 0.6, ambient: 0.3 }
+  array.push(struct.borrow(picture, field=meshes), hills(1582))
+  array.push(struct.borrow(picture, field=instances), b.thing(0, b.at(0.0, 0.0, 0.0), 1))
+  b.say("     triangles ")
+  b.count(1582 * 1582 * 2)
+  b.say("\n")
+  let began: u64 = time.monotonic_ns()
+  against(t, context, s, r, picture, 864, 480, "five million triangles, the same outline as the block renderer's")
+  b.say("     made ready in ms ")
+  b.count(s.stats.built_ms)
+  b.say("\n")
+  let start: u64 = time.monotonic_ns()
+  b.must(studio.add_samples(context, s, 32))
+  b.say("     ms per sample at 864 x 480: ")
+  let spent: f64 = cast.float(time.monotonic_ns() - start)
+  b.number(spent / 32000000.0)
+  b.say("\n")
+  // Many copies of one small thing: the tree over copies.
+  var crowd: frame.Frame = b.scene(array.new(), array.new(), b.camera(space.vec(0.0, 12.0, 30.0), space.zero(), 40.0, 0.0))
+  array.push(struct.borrow(crowd, field=meshes), shapes.sphere(0.2, 24))
+  var i: u64 = 0
+  loop {
+    if i == 20000 { break }
+    let x: f64 = cast.float(i % 200)
+    let z: f64 = cast.float(i / 200)
+    array.push(struct.borrow(crowd, field=instances), b.thing(0, b.at(x * 0.25 - 25.0, fl.sin(x * 0.3) + fl.cos(z * 0.4), z * 0.25 - 12.0), cast.wrap(i + 1)))
+    i = i + 1
+  }
+  against(t, context, s, r, crowd, 864, 480, "twenty thousand copies, the same outlines")
+}
+
+fn long_run(t: ref<b.Tally>, context: ref<GpuContext>, s: ref<studio.Studio>, example: str) -> unit effects {alloc, fs.meta, fs.read, gpu, io.write, thread, time} {
+  var world: scene.Scene = match file.load(example) { ok(v) => v, err(_) => { panic "the example scene does not load" }, }
+  var l: look.Look = look.plain()
+  let none: array<u64> = []
+  var i: u64 = 0
+  var before: u64 = 0
+  var free: u64 = 0
+  loop {
+    if i == 320 { break }
+    let number: u64 = i % 120
+    var picture: frame.Frame = match sample.build(world, 0, number, true) { ok(v) => v, err(_) => { panic "the shot" }, }
+    var later: frame.Frame = match sample.build(world, 0, number + 1, true) { ok(v) => v, err(_) => { panic "the shot" }, }
+    b.must(studio.start(context, s, picture, later, l, array.view(none), b.settings(432, 240)))
+    b.must(studio.add_samples(context, s, 4))
+    b.must(studio.develop(context, s, true))
+    // Not before: drivers take some memory of their own once, tens of MB, at some time in the first pictures (seen on an RTX 5080). What
+    // grows from picture to picture shows in the 200 after it just as well.
+    if i == 120 {
+      before = match system.process_resident_bytes() { ok(v) => v, err(_) => 0 }
+      free = agpu.properties(context).free_memory
+    }
+    i = i + 1
+  }
+  let after: u64 = match system.process_resident_bytes() { ok(v) => v, err(_) => 0 }
+  let left: u64 = agpu.properties(context).free_memory
+  b.say("     memory after 120 pictures, KB: ")
+  b.count(before / 1024)
+  b.say(", after 320: ")
+  b.count(after / 1024)
+  b.say("; free on the card, KB: ")
+  b.count(free / 1024)
+  b.say(" and ")
+  b.count(left / 1024)
+  b.say("\n")
+  b.check(t, before > 0 and after < before + 8388608 and left + 8388608 >= free, "two hundred more moving pictures take no more memory")
+}
+
+// ---- Files ----------------------------------------------------------------------------------------------------------------------------------
+
+type Stop = struct { after: u64, asked: u64 }
+fn until_told(w: ref<Stop>, p: film.Progress) -> bool effects {alloc, fs.meta, fs.read, io.write, sync, thread, time} {
+  w.asked = w.asked + 1
+  w.asked <= w.after
+}
+fn left_in(folder: str) -> u64 effects {alloc, fs.meta} {
+  var n: u64 = 0
+  match files.list_dir(folder) {
+    ok(found) => {
+      var names: array<string> = found
+      var i: u64 = 0
+      loop {
+        if i == array.len(names) { break }
+        if option.is_some(str.find(str.view(array.borrow(names, i)), "studio-film-test")) { n = n + 1 }
+        i = i + 1
+      }
+    },
+    err(_) => { panic "the folder cannot be listed" },
+  }
+  n
+}
+fn is(made: result<bool, string> own, want: bool) -> bool effects {io.write} {
+  match made {
+    ok(v) => v == want,
+    err(why) => {
+      b.say("     ")
+      b.say(str.view(why))
+      b.say("\n")
+      false
+    },
+  }
+}
+fn dressed() -> film.Dressed effects {alloc} { film.Dressed { look: look.plain(), windows: array.new() } }
+fn filming(t: ref<b.Tally>, context: ref<GpuContext>, s: ref<studio.Studio>, example: str, folder: str) -> unit
+    effects {alloc, env, fs.meta, fs.read, fs.write, gpu, io.write, process, sync, thread, time} {
+  var world: scene.Scene = match file.load(example) { ok(v) => v, err(_) => { panic "the example scene does not load" }, }
+  var lib: library.Library = library.empty()
+  var q: look.Quality = option.unwrap(look.quality("Preview"))
+  q.samples = 8
+  let want: film.Wanted = film.wanted(q, 144, 256)
+  let still: string = b.joined(folder, "studio-film-test.png")
+  let layers: string = b.joined(folder, "studio-film-test.exr")
+  let moving: string = b.joined(folder, "studio-film-test.mp4")
+  // What an earlier run left behind when it was stopped.
+  let _ = files.remove(str.view(still))
+  let _ = files.remove(str.view(layers))
+  let _ = files.remove(str.view(moving))
+  let before: u64 = left_in(folder)
+  // The cancelled ones have more to do than any card finishes in a few steps; with 8 samples they were done before being stopped.
+  var endless: film.Wanted = want
+  endless.samples = 10000000
+  var w: Stop = Stop { after: 1, asked: 0 }
+  let one: bool = is(film.still(context, s, world, lib, 0, 0, dressed(), endless, str.view(still), w, until_told), false)
+  w = Stop { after: 3, asked: 0 }
+  let two: bool = is(film.clip(context, s, world, lib, 0, dressed(), endless, 0, 6, str.view(moving), w, until_told), false)
+  b.check(t, one and two and before == 0 and left_in(folder) == 0, "a cancelled still and a cancelled clip leave no file behind")
+  w = Stop { after: 1000, asked: 0 }
+  let three: bool = is(film.still(context, s, world, lib, 0, 0, dressed(), want, str.view(still), w, until_told), true)
+  let four: bool = is(film.still(context, s, world, lib, 0, 0, dressed(), want, str.view(layers), w, until_told), true)
+  // clip.ai opens the finished file and counts its frames before it gives it its name.
+  let five: bool = is(film.clip(context, s, world, lib, 0, dressed(), want, 0, 4, str.view(moving), w, until_told), true)
+  b.check(t, three and four and five and left_in(folder) == 3, "a still, a picture with layers and a clip are made, and nothing else")
+  let six: bool = is(film.still(context, s, world, lib, 0, 0, dressed(), want, str.view(still), w, until_told), true)
+  let seven: bool = is(film.clip(context, s, world, lib, 0, dressed(), want, 0, 4, str.view(moving), w, until_told), true)
+  b.check(t, not six and not seven and left_in(folder) == 3, "    and an existing file is never replaced")
+  let _ = files.remove(str.view(still))
+  let _ = files.remove(str.view(layers))
+  let _ = files.remove(str.view(moving))
+}
+
+// ---- How clean ------------------------------------------------------------------------------------------------------------------------------
+
+type Kitchen = struct { world: scene.Scene, look: look.Look, windows: array<u64> }
+fn kitchen(example: str, its_look: str) -> Kitchen effects {alloc, fs.meta, fs.read} {
+  var world: scene.Scene = match file.load(example) { ok(v) => v, err(_) => { panic "the kitchen does not load" }, }
+  var l: look.Look = match look.load(its_look) { ok(v) => v, err(_) => { panic "the kitchen's look does not load" }, }
+  let windows: array<u64> = match film.fit(world, l) { ok(v) => v, err(_) => { panic "the kitchen's look does not fit" }, }
+  // One exposure for every picture compared.
+  l.camera.exposure = string.copy("10.6")
+  Kitchen { world: world, look: l, windows: windows }
+}
+const WIDE: u64 = 432
+const HIGH: u64 = 240
+fn begin(context: ref<GpuContext>, s: ref<studio.Studio>, k: ref<Kitchen>, number: u64, seed: u32, follow: bool) -> unit
+    effects {alloc, fs.read, gpu, io.write, thread, time} {
+  let at: f64 = scene.shot_time(array.borrow(struct.borrow(struct.borrow(k, field=world), field=shots), 2), number)
+  var picture: frame.Frame = sample.at_time(struct.borrow(k, field=world), 2, at, true, false)
+  var later: frame.Frame = sample.at_time(struct.borrow(k, field=world), 2, at + 0.5 / 24.0, true, false)
+  let wanted: studio.Settings = studio.Settings { width: cast.wrap(WIDE), height: cast.wrap(HIGH), seed: seed, bounces: 16, clamp: 50.0, follow: follow }
+  b.must(studio.start(context, s, picture, later, struct.borrow(k, field=look), array.view(struct.borrow(k, field=windows)), wanted))
+}
+fn shown(context: ref<GpuContext>, s: ref<studio.Studio>, cleaned: bool) -> draw.Surface effects {alloc, gpu, io.write} {
+  b.must(studio.develop(context, s, cleaned))
+  var all: array<f32> = b.light(context, s)
+  var i: u64 = 0
+  loop {
+    if i == array.len(all) { break }
+    if not fl.is_finite(array.get(all, i)) { panic "the finished picture has numbers that are not finite" }
+    i = i + 1
+  }
+  match studio.surface(context, s) { ok(v) => v, err(_) => { panic "the picture cannot be read" }, }
+}
+fn grey(p: ref<draw.Surface>, at: u64) -> f64 effects {} {
+  let r: u8 = cast.bits(array.get(p.pixels, at * 4))
+  let g: u8 = cast.bits(array.get(p.pixels, at * 4 + 1))
+  let c: u8 = cast.bits(array.get(p.pixels, at * 4 + 2))
+  let x: f64 = cast.float(r)
+  let y: f64 = cast.float(g)
+  let z: f64 = cast.float(c)
+  0.2126 * x + 0.7152 * y + 0.0722 * z
+}
+// How far a picture is from the true one in steps of a screen's 0 to 255: pixel by pixel, and in means of 12 x 12 pixels, which
+// is what slow blotches on a wall are; `light` is how much brighter or darker it is as a whole.
+type Off = struct { fine: f64, slow: f64, light: f64 }
+fn off(a: ref<draw.Surface>, truth: ref<draw.Surface>) -> Off effects {} {
+  var fine_: f64 = 0.0
+  var slow: f64 = 0.0
+  var light: f64 = 0.0
+  var block: u64 = 0
+  loop {
+    if block == WIDE / 12 * (HIGH / 12) { break }
+    var sum: f64 = 0.0
+    var i: u64 = 0
+    loop {
+      if i == 144 { break }
+      let at: u64 = (block / (WIDE / 12) * 12 + i / 12) * WIDE + block % (WIDE / 12) * 12 + i % 12
+      let d: f64 = grey(a, at) - grey(truth, at)
+      sum = sum + d
+      fine_ = fine_ + d * d
+      i = i + 1
+    }
+    slow = slow + sum / 144.0 * (sum / 144.0)
+    light = light + sum
+    block = block + 1
+  }
+  let blocks: f64 = cast.float(WIDE / 12 * (HIGH / 12))
+  Off { fine: fl.sqrt(fine_ / blocks / 144.0), slow: fl.sqrt(slow / blocks), light: light / blocks / 144.0 }
+}
+fn say_off(name: str, o: Off) -> unit effects {alloc, io.write} {
+  b.say(name)
+  b.say(" pixels ")
+  b.number(o.fine)
+  b.say(", blotches ")
+  b.number(o.slow)
+  b.say(", light ")
+  b.number(o.light)
+}
+fn cleaning(t: ref<b.Tally>, context: ref<GpuContext>, s: ref<studio.Studio>, k: ref<Kitchen>) -> unit effects {alloc, fs.read, gpu, io.write, thread, time} {
+  begin(context, s, k, 20, 900, false)
+  b.must(studio.add_samples(context, s, 8192))
+  var truth: draw.Surface = shown(context, s, false)
+  begin(context, s, k, 20, 5, false)
+  var samples: u32 = 64
+  loop {
+    if samples > 1024 { break }
+    b.must(studio.add_samples(context, s, samples - s.samples))
+    var plain: draw.Surface = shown(context, s, false)
+    var clean: draw.Surface = shown(context, s, true)
+    let raw: Off = off(plain, truth)
+    let done: Off = off(clean, truth)
+    b.say("     ")
+    b.count(cast.wrap(samples))
+    say_off(" samples, steps of 255: as it is,", raw)
+    say_off("; cleaned,", done)
+    b.say("\n")
+    if samples == 64 { b.check(t, done.fine < raw.fine * 0.3, "with 64 samples cleaning takes away more than 70 percent of the noise") }
+    if samples == 256 {
+      // Other strengths, to see that these are the best of them.
+      let used: studio.Cleaner = s.cleaner
+      var v: u64 = 0
+      loop {
+        if v == 7 { break }
+        s.cleaner = if v == 0 { studio.Cleaner { doubt: 0.0 } } else if v == 1 { studio.Cleaner { mend: 0.0 } } else if v == 2 { studio.Cleaner { doubt: 2.0 } }
+          else if v == 3 { studio.Cleaner { dots: 3.0 } } else if v == 4 { studio.Cleaner { dots: 1000.0 } } else if v == 5 { studio.Cleaner { near: 0.6, middle: 0.6, far: 0.01 } } else { studio.Cleaner { near: 0.6, middle: 0.01, far: 0.01 } }
+        var other: draw.Surface = shown(context, s, true)
+        b.say("       strengths ")
+        b.count(v)
+        say_off(":", off(other, truth))
+        b.say("\n")
+        v = v + 1
+      }
+      s.cleaner = used
+      b.check(t, done.fine < raw.fine * 0.4, "at Good, cleaning takes away more than 60 percent of the noise")
+      b.check(t, done.slow < 1.3, "    and leaves blotches of about one step of 255 (less than 1.3)")
+    }
+    if samples == 1024 { b.check(t, done.slow < 1.0, "    and at Final of less than one") }
+    samples = samples * 4
+  }
+}
+
+// Stopping where the picture is good enough must leave it as bright. Whether it is worth it is only printed: in the kitchen it is NOT.
+// With 60 percent of the rays the noise is 8.7 steps, and 8.1 when the same rays are spread evenly (2026-12-22). So it is off
+// in every preset, and there is no check that says otherwise.
+fn settling(t: ref<b.Tally>, context: ref<GpuContext>, s: ref<studio.Studio>, k: ref<Kitchen>) -> unit effects {alloc, fs.read, gpu, io.write, thread, time} {
+  begin(context, s, k, 20, 900, false)
+  b.must(studio.add_samples(context, s, 8192))
+  var truth: draw.Surface = shown(context, s, false)
+  var bright: array<f32> = b.light(context, s)
+  var fine_: array<f64> = array.new()
+  var i: u64 = 0
+  var fraction: f64 = 1.0
+  loop {
+    if i == 6 { break }
+    // All samples everywhere; four limits; and, for a fair comparison, as many samples everywhere as the last limit took rays.
+    let limit: f64 = if i == 1 { 0.008 } else if i == 2 { 0.012 } else if i == 3 { 0.018 } else if i == 4 { 0.027 } else { 0.0 }
+    let samples: u32 = if i == 5 { cast.sat(1024.0 * fraction) } else { 1024 }
+    let at: f64 = scene.shot_time(array.borrow(struct.borrow(struct.borrow(k, field=world), field=shots), 2), 20)
+    var picture: frame.Frame = sample.at_time(struct.borrow(k, field=world), 2, at, true, false)
+    var later: frame.Frame = sample.at_time(struct.borrow(k, field=world), 2, at + 0.5 / 24.0, true, false)
+    let wanted: studio.Settings = studio.Settings { width: cast.wrap(WIDE), height: cast.wrap(HIGH), seed: 5, bounces: 16, clamp: 50.0, settle: limit }
+    b.must(studio.start(context, s, picture, later, struct.borrow(k, field=look), array.view(struct.borrow(k, field=windows)), wanted))
+    b.must(studio.add_samples(context, s, samples))
+    let rays: f64 = cast.float(s.stats.rays)
+    if i == 0 { array.push(fine_, rays) }
+    let part: f64 = rays / array.get(fine_, 0)
+    if i == 4 { fraction = part }
+    var plain: draw.Surface = shown(context, s, false)
+    var now: array<f32> = b.light(context, s)
+    let raw: Off = off(plain, truth)
+    var clean: draw.Surface = shown(context, s, true)
+    let done: Off = off(clean, truth)
+    array.push(fine_, raw.fine)
+    let level: f64 = b.mean(now, WIDE, 0, 0, WIDE, HIGH, 1) / b.mean(bright, WIDE, 0, 0, WIDE, HIGH, 1)
+    b.say("     limit ")
+    b.number(limit)
+    b.say(", rays ")
+    b.number(part)
+    say_off("; as it is,", raw)
+    say_off("; cleaned,", done)
+    b.say("; light ")
+    b.number(level)
+    b.say("\n")
+    if i == 4 { b.near(t, level, 1.0, 0.01, "stopping where it is good enough leaves the picture as bright") }
+    i = i + 1
+  }
+  b.say("     noise when stopping early, over that of the same rays spread evenly (below 1 would be a gain): ")
+  b.number(array.get(fine_, 5) / array.get(fine_, 6))
+  b.say("\n")
+}
+
+// What changes from one picture to the next at the same spot of the same surface, in steps of 255. Real changes of light are
+// in it too, so the same pictures with many samples say how small it can be.
+type Turn = struct { fine: f64, slow: f64, ghost: Off }
+fn film_strip(context: ref<GpuContext>, s: ref<studio.Studio>, k: ref<Kitchen>, samples: u32, follow: bool, longest: f64, truth: ref<draw.Surface>) -> Turn
+    effects {alloc, fs.read, gpu, io.write, thread, time} {
+  s.longest = longest
+  var last: draw.Surface = draw.Surface { width: 0, height: 0, pixels: array.new() }
+  var fine_: f64 = 0.0
+  var slow: f64 = 0.0
+  var fines: f64 = 0.0
+  var slows: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == 10 { break }
+    // `follow` finds the motion in either case; longest 1 keeps the past out.
+    begin(context, s, k, 14 + i, cast.wrap(1000 + i), i > 0)
+    b.must(studio.add_samples(context, s, samples))
+    var now: draw.Surface = shown(context, s, true)
+    if i > 3 {
+      let motion: array<f32> = match studio.motion_of(context, s) { ok(v) => v, err(_) => { panic "the motion cannot be read" }, }
+      var ids: array<u32> = match studio.object_ids(context, s) { ok(v) => v, err(_) => { panic "the ids cannot be read" }, }
+      // Blocks of 8 x 8, each moved as a whole.
+      var block: u64 = 0
+      loop {
+        if block == WIDE / 8 * (HIGH / 8) { break }
+        let x0: u64 = block % (WIDE / 8) * 8
+        let y0: u64 = block / (WIDE / 8) * 8
+        block = block + 1
+        var one: bool = true
+        var sum: f64 = 0.0
+        var squares: f64 = 0.0
+        var j: u64 = 0
+        loop {
+          if j == 64 { break }
+          let at: u64 = (y0 + j / 8) * WIDE + x0 + j % 8
+          let mx: f64 = cast.float(array.get(motion, at * 4))
+          let my: f64 = cast.float(array.get(motion, at * 4 + 1))
+          if array.get(ids, at) != array.get(ids, y0 * WIDE + x0) or array.get(motion, at * 4 + 3) == 0.0 or not (mx > 1.0 and my > 1.0 and mx < 430.0 and my < 238.0) {
+            one = false
+            break
+          }
+          let px: u64 = cast.trunc(mx - 0.5)
+          let py: u64 = cast.trunc(my - 0.5)
+          let bx: f64 = cast.float(px)
+          let by: f64 = cast.float(py)
+          let fx: f64 = mx - 0.5 - bx
+          let fy: f64 = my - 0.5 - by
+          let old: f64 = (grey(last, py * WIDE + px) * (1.0 - fx) + grey(last, py * WIDE + px + 1) * fx) * (1.0 - fy) +
+            (grey(last, (py + 1) * WIDE + px) * (1.0 - fx) + grey(last, (py + 1) * WIDE + px + 1) * fx) * fy
+          let d: f64 = grey(now, at) - old
+          sum = sum + d
+          squares = squares + d * d
+          j = j + 1
+        }
+        if one {
+          fine_ = fine_ + squares
+          fines = fines + 64.0
+          slow = slow + sum / 64.0 * (sum / 64.0)
+          slows = slows + 1.0
+        }
+      }
+    }
+    last = now
+    i = i + 1
+  }
+  s.longest = 8.0
+  let ghost: Off = off(last, truth)
+  Turn { fine: fl.sqrt(fine_ / fines), slow: fl.sqrt(slow / slows), ghost: ghost }
+}
+fn say_turn(name: str, v: Turn) -> unit effects {alloc, io.write} {
+  b.say("     ")
+  b.say(name)
+  b.say(" flicker of pixels ")
+  b.number(v.fine)
+  b.say(", of 8 x 8 blocks ")
+  b.number(v.slow)
+  say_off("; the last picture's miss:", v.ghost)
+  b.say("\n")
+}
+fn flicker(t: ref<b.Tally>, context: ref<GpuContext>, s: ref<studio.Studio>, k: ref<Kitchen>) -> unit effects {alloc, fs.read, gpu, io.write, thread, time} {
+  begin(context, s, k, 23, 901, false)
+  b.must(studio.add_samples(context, s, 8192))
+  var truth: draw.Surface = shown(context, s, false)
+  let least: Turn = film_strip(context, s, k, 1024, false, 1.0, truth)
+  say_turn("1024 samples, each picture alone:", least)
+  let alone: Turn = film_strip(context, s, k, 256, false, 1.0, truth)
+  say_turn("256 samples, each picture alone:", alone)
+  let with_past: Turn = film_strip(context, s, k, 256, true, 8.0, truth)
+  say_turn("256 samples, following the last:", with_past)
+  b.check(t, with_past.slow < alone.slow * 0.5 and with_past.fine < alone.fine * 0.8, "following the last picture takes away more than half of the slow flicker, and a fifth of that of single pixels")
+  b.check(t, with_past.ghost.slow <= alone.ghost.slow and with_past.ghost.fine <= alone.ghost.fine * 1.1, "    nothing is dragged along: blotches are nearer to the truth, and single pixels at most a tenth farther")
+}
+
+// ---- Fine things under the cleaner -------------------------------------------------------------------------------------------------------------
+
+// Pile: thin bent strands of three sides, close together, `count` to each side of a patch 0.3 m wide.
+fn pile(count: u64) -> frame.Mesh effects {alloc} {
+  var places: array<f32> = array.new()
+  var normals: array<f32> = array.new()
+  var order: array<u32> = array.new()
+  var seed: u64 = 1234567
+  var i: u64 = 0
+  loop {
+    if i == count * count { break }
+    var r: array<f64> = array.new()
+    var k: u64 = 0
+    loop {
+      if k == 5 { break }
+      seed = mul.wrap(seed ^ (seed >> 29), 0x9E3779B97F4A7C15) + 1
+      array.push(r, cast.float((seed >> 20) % 100000) / 100000.0)
+      k = k + 1
+    }
+    let side: f64 = 0.3 / cast.float(count)
+    let x: f64 = (cast.float(i % count) + array.get(r, 0)) * side - 0.15
+    let z: f64 = (cast.float(i / count) + array.get(r, 1)) * side - 0.15
+    let turn: f64 = array.get(r, 2) * 6.283185307
+    let lean: f64 = 0.004 + 0.018 * array.get(r, 3)
+    let tall: f64 = 0.018 + 0.014 * array.get(r, 4)
+    let first: u32 = cast.wrap(array.len(places) / 3)
+    var ring: u64 = 0
+    loop {
+      if ring == 5 { break }
+      let t: f64 = cast.float(ring) / 4.0
+      let wide: f64 = 0.0011 * (1.0 - 0.75 * t)
+      k = 0
+      loop {
+        if k == 3 { break }
+        let a: f64 = cast.float(k) * 2.0943951
+        array.push(places, cast.float(x + fl.cos(turn) * lean * t * t + wide * fl.cos(a)))
+        array.push(places, cast.float(tall * t))
+        array.push(places, cast.float(z + fl.sin(turn) * lean * t * t + wide * fl.sin(a)))
+        array.push(normals, cast.float(fl.cos(a)))
+        array.push(normals, 0.0)
+        array.push(normals, cast.float(fl.sin(a)))
+        k = k + 1
+      }
+      if ring > 0 {
+        let up: u32 = first + cast.wrap(ring * 3)
+        k = 0
+        loop {
+          if k == 3 { break }
+          let one: u32 = cast.wrap(k)
+          let two: u32 = cast.wrap((k + 1) % 3)
+          array.push(order, up - 3 + one)
+          array.push(order, up + one)
+          array.push(order, up + two)
+          array.push(order, up - 3 + one)
+          array.push(order, up + two)
+          array.push(order, up - 3 + two)
+          k = k + 1
+        }
+      }
+      ring = ring + 1
+    }
+    i = i + 1
+  }
+  frame.mesh(places, normals, order)
+}
+// How much of the truth's fine detail a picture holds: 1 all of it, 0 none. What a pixel stands out from its neighbours, compared with
+// what it stands out in the truth. Noise has no part in it on average.
+fn detail(a: ref<array<f32>>, truth: ref<array<f32>>, width: u64, height: u64) -> f64 effects {} {
+  var both: f64 = 0.0
+  var all: f64 = 0.0
+  var y: u64 = 1
+  loop {
+    if y + 1 == height { break }
+    var x: u64 = 1
+    loop {
+      if x + 1 == width { break }
+      let t: f64 = stands_out(truth, width, x, y)
+      both = both + t * stands_out(a, width, x, y)
+      all = all + t * t
+      x = x + 1
+    }
+    y = y + 1
+  }
+  if all > 0.0 { both / all } else { 0.0 }
+}
+fn dim(a: ref<array<f32>>, scale: f64) -> unit effects {} {
+  let by: f32 = cast.float(scale)
+  var i: u64 = 0
+  loop {
+    if i == array.len(a) { break }
+    array.set(a, i, array.get(a, i) * by)
+    i = i + 1
+  }
+  ()
+}
+fn roughly(a: ref<array<f32>>, width: u64, height: u64) -> f64 effects {} {
+  var sum: f64 = 0.0
+  var y: u64 = 1
+  loop {
+    if y + 1 == height { break }
+    var x: u64 = 1
+    loop {
+      if x + 1 == width { break }
+      let t: f64 = stands_out(a, width, x, y)
+      sum = sum + t * t
+      x = x + 1
+    }
+    y = y + 1
+  }
+  fl.sqrt(sum / cast.float((width - 2) * (height - 2)))
+}
+fn stands_out(a: ref<array<f32>>, width: u64, x: u64, y: u64) -> f64 effects {} {
+  let at: u64 = (y * width + x) * 4 + 1
+  let here: f64 = cut(array.get(a, at))
+  here - 0.25 * (cut(array.get(a, at - 4)) + cut(array.get(a, at + 4)) + cut(array.get(a, at - width * 4)) + cut(array.get(a, at + width * 4)))
+}
+fn hairs(t: ref<b.Tally>, context: ref<GpuContext>, s: ref<studio.Studio>) -> unit effects {alloc, fs.read, gpu, io.write, thread, time} {
+  var rug: frame.Frame = b.scene(array.new(), array.new(), b.camera(space.vec(0.0, 0.32, 0.42), space.vec(0.0, 0.01, 0.0), 26.0, 0.0))
+  array.push(struct.borrow(rug, field=meshes), pile(70))
+  array.push(struct.borrow(rug, field=meshes), shapes.box(space.vec(1.0, 0.01, 1.0)))
+  array.push(struct.borrow(rug, field=instances), b.thing(0, b.at(0.0, 0.0, 0.0), 1))
+  array.push(struct.borrow(rug, field=instances), b.thing(1, b.at(0.0, -0.005, 0.0), 2))
+  kept(t, context, s, rug, "{\"sky\": {\"haze\": 1.5}, \"sun\": {\"from_scene\": false, \"height\": 35, \"heading\": 60}, \"camera\": {\"exposure\": \"16\"}, \"materials\": [{\"name\": \"it\", \"base\": \"matte\", \"colour\": \"#dedad1\", \"roughness\": 0.7, \"sheen\": 0.3}], \"objects\": [{\"id\": 1, \"material\": \"it\"}, {\"id\": 2, \"material\": \"chalk\"}]}", "pile")
+  // Panes 6 mm thick, seen along their edges, over checks.
+  var glass: frame.Frame = b.scene(array.new(), array.new(), b.camera(space.vec(0.1, 0.35, 0.7), space.vec(0.0, 0.1, 0.0), 30.0, 0.0))
+  array.push(struct.borrow(glass, field=meshes), shapes.box(space.vec(0.4, 0.006, 0.3)))
+  array.push(struct.borrow(glass, field=meshes), shapes.box(space.vec(0.006, 0.18, 0.3)))
+  array.push(struct.borrow(glass, field=meshes), shapes.box(space.vec(3.0, 0.01, 3.0)))
+  array.push(struct.borrow(glass, field=instances), b.thing(0, b.at(0.0, 0.2, 0.0), 1))
+  array.push(struct.borrow(glass, field=instances), b.thing(1, b.at(-0.15, 0.1, 0.0), 1))
+  array.push(struct.borrow(glass, field=instances), b.thing(1, b.at(0.15, 0.1, 0.0), 1))
+  array.push(struct.borrow(glass, field=instances), b.thing(2, b.at(0.0, -0.005, 0.0), 2))
+  kept(t, context, s, glass, "{\"sky\": {\"haze\": 1.5}, \"sun\": {\"from_scene\": false, \"height\": 35, \"heading\": 60}, \"camera\": {\"exposure\": \"16\"}, \"materials\": [{\"name\": \"it\", \"base\": \"glass\"}, {\"name\": \"floor\", \"base\": \"chalk\", \"colour\": \"#d8d0c0\", \"pattern\": \"checks\", \"size\": 0.04, \"second\": \"#806040\"}], \"objects\": [{\"id\": 1, \"material\": \"it\"}, {\"id\": 2, \"material\": \"floor\"}]}", "thin glass")
+}
+fn kept(t: ref<b.Tally>, context: ref<GpuContext>, s: ref<studio.Studio>, picture: ref<frame.Frame>, words: str, name: str) -> unit effects {alloc, fs.read, gpu, io.write, thread, time} {
+  var wanted: studio.Settings = b.settings(256, 160)
+  wanted.clamp = 50.0
+  wanted.seed = 77
+  var truth: array<f32> = b.shot(context, s, picture, words, wanted, 8192)
+  // The light is in candela per square metre: brought to a mean of 0.35, so that nothing is cut off. A patch burnt out, or with nothing
+  // in it, would pass everything.
+  let scale: f64 = 0.35 / b.mean(truth, 256, 0, 0, 256, 160, 1)
+  dim(truth, scale)
+  let bright: f64 = b.mean(truth, 256, 0, 0, 256, 160, 1)
+  let rich: f64 = roughly(truth, 256, 160) / bright
+  b.say("     ")
+  b.say(name)
+  b.say(": mean light ")
+  b.number(bright)
+  b.say(", fine detail as a share of it ")
+  b.number(rich)
+  b.say("\n")
+  b.check(t, bright > 0.05 and bright < 0.7 and rich > 0.02, "a patch with something to lose")
+  wanted.seed = 5
+  var l: look.Look = b.a_look(words)
+  let none: array<u64> = []
+  b.must(studio.start(context, s, picture, picture, l, array.view(none), wanted))
+  var samples: u32 = 64
+  var worse: u64 = 0
+  var least: f64 = 1.0
+  loop {
+    if samples > 1024 { break }
+    b.must(studio.add_samples(context, s, samples - s.samples))
+    b.must(studio.develop(context, s, false))
+    var raw: array<f32> = b.light(context, s)
+    dim(raw, scale)
+    b.must(studio.develop(context, s, true))
+    var clean: array<f32> = b.light(context, s)
+    dim(clean, scale)
+    let used: studio.Cleaner = s.cleaner
+    var bare: studio.Cleaner = used
+    bare.mend = 0.0
+    s.cleaner = bare
+    b.must(studio.develop(context, s, true))
+    var unmended: array<f32> = b.light(context, s)
+    dim(unmended, scale)
+    s.cleaner = used
+    let unmended_held: f64 = detail(unmended, truth, 256, 160)
+    let held: f64 = detail(clean, truth, 256, 160)
+    let plain: f64 = detail(raw, truth, 256, 160)
+    let before: f64 = apart(raw, truth)
+    let after: f64 = apart(clean, truth)
+    b.say("     ")
+    b.say(name)
+    b.say(", samples ")
+    b.count(cast.wrap(samples))
+    b.say(": error ")
+    b.number(before)
+    b.say(", cleaned ")
+    b.number(after)
+    b.say("; fine detail held ")
+    b.number(plain)
+    b.say(", cleaned ")
+    b.number(held)
+    b.say("; without mending ")
+    b.number(apart(unmended, truth))
+    b.say(" and ")
+    b.number(unmended_held)
+    b.say("\n")
+    if after > before { worse = worse + 1 }
+    if samples >= 256 and held < least { least = held }
+    samples = samples * 4
+  }
+  var one: string = string.copy(name)
+  string.append(one, ": cleaning brings it nearer to the truth at every step")
+  b.check(t, worse == 0, str.view(one))
+  var two: string = string.copy(name)
+  string.append(two, ": at Good and beyond at least nine tenths of the fine detail are kept")
+  b.check(t, least >= 0.9, str.view(two))
+}
+
+// How much of the pattern of `raw` a picture has, along rows y0 to y1: 1, as much. Only what is finer than 25 pixels counts.
+fn pattern_in(a: ref<array<f32>>, raw: ref<array<f32>>, wide: u64, y0: u64, y1: u64) -> f64 effects {} {
+  var both: f64 = 0.0
+  var square: f64 = 0.0
+  var y: u64 = y0
+  loop {
+    if y == y1 { break }
+    var x: u64 = 40
+    loop {
+      if x + 40 >= wide { break }
+      var ma: f64 = 0.0
+      var mr: f64 = 0.0
+      var k: u64 = 0
+      loop {
+        if k == 25 { break }
+        ma = ma + cast.float(array.get(a, (y * wide + x + k - 12) * 4 + 1)) / 25.0
+        mr = mr + cast.float(array.get(raw, (y * wide + x + k - 12) * 4 + 1)) / 25.0
+        k = k + 1
+      }
+      let da: f64 = cast.float(array.get(a, (y * wide + x) * 4 + 1)) - ma
+      let dr: f64 = cast.float(array.get(raw, (y * wide + x) * 4 + 1)) - mr
+      both = both + da * dr
+      square = square + dr * dr
+      x = x + 1
+    }
+    y = y + 1
+  }
+  both / square
+}
+// The focus goes over a floor of squares from 2 to 9 m in half a second. They differ in light only, as shadows do: what differs in the
+// colour of the surface goes past the cleaner and could not drag. A clip keeps something of the pictures before; its squares must
+// all the same be as strong as in a still of the same moment, not weaker because they come into focus late nor stronger because they stay.
+fn pull(t: ref<b.Tally>, context: ref<GpuContext>, s: ref<studio.Studio>) -> unit effects {alloc, fs.read, gpu, io.write, thread, time} {
+  let wide: u64 = 640
+  var floor: frame.Frame = b.scene([shapes.plane(12.0, 24.0), shapes.plane(0.12, 0.12)], [b.thing(0, b.at(0.0, 0.0, -10.0), 1)],
+    b.camera(space.vec(0.0, 1.2, 0.0), space.vec(0.0, 0.0, -5.0), 22.9, 0.0))
+  var i: u64 = 0
+  loop {
+    if i == 3200 { break }
+    let row: u64 = i / 40
+    let x: f64 = (cast.float(i % 40) * 2.0 + cast.float(row % 2) - 40.0) * 0.12
+    array.push(struct.borrow(floor, field=instances), b.thing(1, b.at(x, 0.0005, -1.5 - cast.float(row) * 0.12), 2))
+    i = i + 1
+  }
+  var truth: array<array<f32>> = array.new()
+  var stills: array<array<f32>> = array.new()
+  var worst: f64 = -1.0
+  var way: u64 = 0
+  loop {
+    if way == 3 { break }
+    var n: u64 = 0
+    loop {
+      if n == 12 { break }
+      let part: f64 = cast.float(n) / 11.0
+      var words: string = string.copy("{\"camera\": {\"exposure\": \"13\", \"f_stop\": 1.4, \"focus\": ")
+      string.append(words, str.view(string.from_float(2.0 + 7.0 * part * part * (3.0 - 2.0 * part))))
+      string.append(words, "}, \"sun\": {\"from_scene\": false, \"height\": 50, \"heading\": 30}, \"materials\": [{\"name\": \"a\", \"colour\": \"#969696\"}, {\"name\": \"b\", \"colour\": \"#969696\", \"glow\": 2500, \"glow_colour\": \"#ffffff\"}], \"objects\": [{\"id\": 1, \"material\": \"a\"}, {\"id\": 2, \"material\": \"b\"}]}")
+      var l: look.Look = b.a_look(str.view(words))
+      let none: array<u64> = []
+      var wanted: studio.Settings = b.settings(640, 360)
+      wanted.seed = cast.wrap(n + 1 + way * 100)
+      wanted.follow = way == 2 and n > 0
+      b.must(studio.start(context, s, floor, floor, l, array.view(none), wanted))
+      b.must(studio.add_samples(context, s, if way == 0 { 1024 } else { 256 }))
+      b.must(studio.develop(context, s, way > 0))
+      var got: array<f32> = b.light(context, s)
+      if way == 0 { array.push(truth, got) } else if way == 1 { array.push(stills, got) } else {
+        b.say("     picture ")
+        b.count(n + 1)
+        b.say(", squares of a still / of the clip, 1 as strong as the truth's: ")
+        var band: u64 = 0
+        loop {
+          if band == 3 { break }
+          let y0: u64 = if band == 0 { 215 } else if band == 1 { 240 } else { 295 }
+          let y1: u64 = y0 + 14
+          let of_clip: f64 = pattern_in(got, array.borrow(truth, n), wide, y0, y1)
+          let of_still: f64 = pattern_in(array.borrow(stills, n), array.borrow(truth, n), wide, y0, y1)
+          b.number(of_still)
+          b.say(" / ")
+          b.number(of_clip)
+          b.say("  ")
+          // Weaker than a still's: it comes late. Stronger than the truth's: it stays too long.
+          let miss: f64 = math.max(of_still - 0.04 - of_clip, of_clip - 1.07)
+          if miss > worst { worst = miss }
+          band = band + 1
+        }
+        b.say("\n")
+      }
+      n = n + 1
+    }
+    way = way + 1
+  }
+  b.check(t, worst <= 0.0, "sharpness does not drag behind when the focus is pulled: squares are never weaker than a still's by more than 0.04 nor stronger than the truth's by more than 0.07")
+}
+pub fn main(args: view<str>) -> i32 effects {alloc, env, fs.meta, fs.read, fs.write, gpu, io.write, process, sync, thread, time} {
+  let asked: string = if view.len(args) > 1 { string.copy(view.get(args, 1)) } else { string.new() }
+  let part: str = str.view(asked)
+  // How many files or folders each part needs; anything else is a mistake, never a pass.
+  let alone: bool = part == "box" or part == "less" or part == "shapes" or part == "blur" or part == "pull" or part == "promises" or part == "many" or part == "hair"
+  let with_one: bool = part == "lines" or part == "long" or part == "pictures"
+  let with_two: bool = part == "film" or part == "clean" or part == "flicker" or part == "settle"
+  let needs: u64 = if alone { 0 } else if with_one { 1 } else if with_two { 2 } else { 99 }
+  if view.len(args) < 2 + needs {
+    b.say("""How to call it:
+  scene_test box|less|shapes|blur|pull|promises|many|hair
+  scene_test lines|long SCENE.json                       for instance toolkits/scene3d/examples/table-shot.json
+  scene_test pictures FOLDER/
+  scene_test film SCENE.json FOLDER/
+  scene_test clean|flicker|settle SCENE.json LOOK.json    for instance kitchen.json kitchen.look.json of studio/examples
+""")
+    return 2
+  }
+  let other: string = if view.len(args) > 2 { string.copy(view.get(args, 2)) } else { string.new() }
+  var t: b.Tally = b.Tally { passed: 0, failed: 0 }
+  var context: GpuContext = match block.open_gpu() { ok(value) => value, err(problem) => {
+    b.say(str.view(problem))
+    b.say("\n")
+    return 77 }, }
+  var s: studio.Studio = match studio.open(context) { ok(value) => value, err(problem) => {
+    b.say(str.view(problem))
+    b.say("\n")
+    return 1 }, }
+  if part == "box" { boxes(t, context, s) }
+  if part == "less" { less(t, context, s) }
+  if part == "lines" { lines(t, context, s, str.view(other)) }
+  if part == "shapes" { shapes_closed(t, context, s) }
+  if part == "pictures" { pictures(t, context, s, str.view(other)) }
+  if part == "blur" { blur(t, context, s) }
+  if part == "pull" { pull(t, context, s) }
+  if part == "promises" { promises(t, context, s) }
+  if part == "many" { many(t, context, s) }
+  if part == "hair" { hairs(t, context, s) }
+  if part == "long" { long_run(t, context, s, str.view(other)) }
+  if part == "film" { filming(t, context, s, str.view(other), view.get(args, 3)) }
+  if part == "clean" or part == "flicker" or part == "settle" {
+    var k: Kitchen = kitchen(str.view(other), view.get(args, 3))
+    if part == "clean" { cleaning(t, context, s, k) } else if part == "settle" { settling(t, context, s, k) } else { flicker(t, context, s, k) }
+  }
+  b.finish(t)
+}

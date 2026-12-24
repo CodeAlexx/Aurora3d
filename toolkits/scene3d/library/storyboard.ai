@@ -1,0 +1,1375 @@
+// A film from one text file: who is in it, the scenes, and the shots of each with their camera, what happens and how long. The people
+// and things are written down once, so they keep their label, colour and reference picture in every shot. STORYBOARD.md
+// has the format. This builds the scenes, checks them, drafts the prompts and draws the sheet; film.ai also makes the clips.
+//
+// Every line inside a scene is a command of the command line without its file name. The program gives the function that
+// carries one out (tool.apply), so a line means here just what it means there.
+module toolkit.scene3d.library.storyboard
+import "../space.ai" as space
+import "../actor.ai" as actor
+import "../scene.ai" as scene
+import "../motion.ai" as motion
+import "../sample.ai" as sample
+import "../profile.ai" as profile
+import "../prompt.ai" as prompt
+import "../check.ai" as check
+import "../file.ai" as file
+import "../look.ai" as look
+import "../frame.ai" as frame
+import "../editor/package.ai" as package
+import "../gltf/library.ai" as models
+import "../gltf/store.ai" as store
+import "../rig/crowd.ai" as crowd
+import "places.ai" as places
+import "surfaces.ai" as place_surfaces
+import std.codec as codec
+import std.draw as draw
+import std.files as files
+import std.float as fl
+import std.geometry as geometry
+import std.image as image
+import std.math as math
+import std.path as path
+import std.text as text
+
+pub type Apply = fn(ref<scene.Scene>, ref<array<string>>) -> result<string, string> effects {alloc, env, fs.meta, fs.read, fs.write}
+// One line of the file as its words; quotes are gone.
+pub type Line = struct { number: u64, words: array<string> }
+pub type ShotText = struct { name: string, head: Line, lines: array<Line> }
+pub type SceneText = struct { name: string, head: Line, setup: array<Line>, shots: array<ShotText> }
+// settings: film, profile, pixels, look, hour, weather, "weather sound" and sound of the whole film.
+pub type Board = struct { name: string, settings: array<Line>, people: array<Line>, props: array<Line>, scenes: array<SceneText> }
+
+const MOST_LINES: u64 = 20000
+
+fn at_line(number: u64, words: str) -> string effects {alloc} {
+  var out: string = string.copy("line ")
+  string.append(out, string.from_int(number))
+  string.append(out, ": ")
+  string.append(out, words)
+  out
+}
+fn join2(a: str, b: str) -> string effects {alloc} { text.concat(a, b) }
+fn word(line: ref<Line>, i: u64) -> string effects {alloc} { if i < array.len(struct.borrow(line, field=words)) { string.copy(str.view(array.borrow(struct.borrow(line, field=words), i))) } else { string.new() } }
+fn size(line: ref<Line>) -> u64 effects {} { array.len(struct.borrow(line, field=words)) }
+fn copy_line(line: ref<Line>) -> Line effects {alloc} {
+  var words: array<string> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == size(line) { break }
+    array.push(words, string.copy(word(line, i)))
+    i = i + 1
+  }
+  Line {number: line.number, words: words}
+}
+
+// ---------------------------------------------------------------- reading
+// Words with spaces go in "double quotes"; \" is a quote inside them. A line that begins with # is a remark.
+fn split_words(source: str, number: u64) -> result<array<string>, string> effects {alloc} {
+  var out: array<string> = array.new()
+  var now: string = string.new()
+  var inside: bool = false
+  var some: bool = false
+  var i: u64 = 0
+  loop {
+    if i == str.len(source) { break }
+    let c: u8 = cast.bits(view.get(str.bytes(source), i))
+    let after: u8 = if i + 1 < str.len(source) { cast.bits(view.get(str.bytes(source), i + 1)) } else { 0 }
+    if inside and c == 92 and after == 34 {
+      string.append(now, "\"")
+      i = i + 2
+      continue
+    }
+    if c == 34 {
+      inside = not inside
+      some = true
+      i = i + 1
+      continue
+    }
+    if (c == 32 or c == 9) and not inside {
+      if some { array.push(out, now)
+        now = string.new() }
+      some = false
+      i = i + 1
+      continue
+    }
+    // Whole characters, so that letters of more than one byte stay in one piece.
+    var long: u64 = 1
+    if c >= 192 { long = if c >= 240 { 4 } else if c >= 224 { 3 } else { 2 } }
+    if i + long > str.len(source) { long = str.len(source) - i }
+    string.append(now, str.slice(source, i, i + long))
+    some = true
+    i = i + long
+  }
+  if inside { return result.err(at_line(number, "a quote is opened and not closed")) }
+  if some { array.push(out, now) }
+  result.ok(out)
+}
+fn is_setting(w: str) -> bool effects {} {
+  str.eq(w, "profile") or str.eq(w, "pixels") or str.eq(w, "look") or str.eq(w, "hour") or str.eq(w, "weather") or str.eq(w, "weather-sound") or str.eq(w, "sound") or str.eq(w, "floor")
+}
+fn known(list: ref<array<Line>>, name: str) -> bool effects {alloc} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { return false }
+    if str.eq(word(array.borrow(list, i), 1), name) { return true }
+    i = i + 1
+  }
+  false
+}
+pub fn read(source: str) -> result<Board, string> effects {alloc} {
+  var b: Board = Board {name: string.copy("Film"), settings: array.new(), people: array.new(), props: array.new(), scenes: array.new()}
+  if str.len(source) > 4000000 { return result.err(string.copy("the storyboard is longer than 4 million letters")) }
+  let plain: string = text.replace(source, "\r\n", "\n")
+  var lines: array<string> = text.split(str.view(plain), "\n")
+  if array.len(lines) > MOST_LINES { return result.err(string.copy("the storyboard has more than 20000 lines")) }
+  var i: u64 = 0
+  loop {
+    if i == array.len(lines) { break }
+    let raw: string = string.copy(text.trim(str.view(array.borrow(lines, i))))
+    i = i + 1
+    if str.len(str.view(raw)) == 0 or str.starts_with(str.view(raw), "#") { continue }
+    var line: Line = Line {number: i, words: try split_words(str.view(raw), i)}
+    let first: string = string.copy(word(line, 0))
+    let name: string = string.copy(word(line, 1))
+    let w: str = str.view(first)
+    if str.eq(w, "film") or str.eq(w, "person") or str.eq(w, "prop") or str.eq(w, "scene") or str.eq(w, "shot") {
+      if str.len(str.view(name)) == 0 or str.starts_with(str.view(name), "--") { return result.err(at_line(i, str.view(join2(w, " needs a name")))) }
+    }
+    if str.eq(w, "film") {
+      b.name = name
+      continue
+    }
+    if str.eq(w, "person") or str.eq(w, "prop") {
+      if array.len(struct.borrow(b, field=scenes)) > 0 { return result.err(at_line(i, "people and props come before the first scene")) }
+      if known(struct.borrow(b, field=people), str.view(name)) or known(struct.borrow(b, field=props), str.view(name)) { return result.err(at_line(i, str.view(join2(str.view(name), " is there already")))) }
+      if str.eq(w, "prop") and (size(line) < 3 or str.starts_with(word(line, 2), "--")) { return result.err(at_line(i, "a prop needs a kind after its name, such as car or box; see scene3d library")) }
+      if str.eq(w, "person") { array.push(struct.borrow(b, field=people), line) } else { array.push(struct.borrow(b, field=props), line) }
+      continue
+    }
+    if str.eq(w, "scene") {
+      var k: u64 = 0
+      loop {
+        if k == array.len(struct.borrow(b, field=scenes)) { break }
+        if str.eq(str.view(struct.borrow(array.borrow(struct.borrow(b, field=scenes), k), field=name)), str.view(name)) { return result.err(at_line(i, str.view(join2("there is a scene of that name already: ", str.view(name))))) }
+        k = k + 1
+      }
+      array.push(struct.borrow(b, field=scenes), SceneText {name: name, head: line, setup: array.new(), shots: array.new()})
+      continue
+    }
+    let many: u64 = array.len(struct.borrow(b, field=scenes))
+    if many == 0 {
+      if not is_setting(w) { return result.err(at_line(i, str.view(join2(w, " is not known before the first scene: film, profile, pixels, look, hour, weather, weather-sound, sound, floor, person, prop, scene")))) }
+      if size(line) != 2 { return result.err(at_line(i, str.view(join2(w, " takes one text; put quotes around it")))) }
+      array.push(struct.borrow(b, field=settings), line)
+      continue
+    }
+    let place: ref<SceneText> = array.borrow(struct.borrow(b, field=scenes), many - 1)
+    if str.eq(w, "shot") {
+      array.push(struct.borrow(place, field=shots), ShotText {name: name, head: line, lines: array.new()})
+      continue
+    }
+    let shots: u64 = array.len(struct.borrow(place, field=shots))
+    if shots == 0 { array.push(struct.borrow(place, field=setup), line) } else { array.push(struct.borrow(array.borrow(struct.borrow(place, field=shots), shots - 1), field=lines), line) }
+  }
+  result.ok(b)
+}
+
+// ---------------------------------------------------------------- options of a line
+// Where an option's value is, 0 when it is not there.
+fn option_at(line: ref<Line>, name: str) -> u64 effects {alloc} {
+  var i: u64 = 1
+  loop {
+    if i + 1 >= size(line) { return 0 }
+    if str.eq(word(line, i), name) { return i + 1 }
+    i = i + 1
+  }
+  0
+}
+fn value(line: ref<Line>, name: str) -> string effects {alloc} {
+  let i: u64 = option_at(line, name)
+  if i == 0 { string.new() } else { string.copy(word(line, i)) }
+}
+// Only these options may follow the name.
+fn only(line: ref<Line>, allowed: str) -> result<unit, string> effects {alloc} {
+  var i: u64 = 2
+  loop {
+    if i >= size(line) { return result.ok(()) }
+    var wrapped: string = string.copy(" ")
+    string.append(wrapped, word(line, i))
+    string.append(wrapped, " ")
+    if not str.starts_with(word(line, i), "--") or not text.contains(allowed, str.view(wrapped)) {
+      var words: string = string.copy(word(line, i))
+      string.append(words, " is not known here; there are")
+      string.append(words, allowed)
+      return result.err(at_line(line.number, text.trim(str.view(words))))
+    }
+    if i + 1 >= size(line) { return result.err(at_line(line.number, str.view(join2(word(line, i), " needs a value")))) }
+    i = i + 2
+  }
+  result.ok(())
+}
+
+// ---------------------------------------------------------------- building
+// One clip of the film: a shot, or several of one scene cut together.
+pub type Clip = struct { number: u64, name: string, scene: u64, shots: array<u64> }
+// from: the scene file it was, for --file; its models lie beside that. lib: models, shaped bodies and people, ready to be drawn.
+pub type Made = struct { name: string, world: scene.Scene, from: string, lib: models.Library }
+// notes: what the author should know, such as a length that was moved to one the model takes.
+pub type Film = struct { name: string, layout: profile.Profile, scenes: array<Made>, clips: array<Clip>, notes: array<string> }
+type Work = struct { number: u64, last: f64 }
+
+fn say(apply: Apply, world: ref<scene.Scene>, words: array<string> own, number: u64) -> result<string, string> effects {alloc, env, fs.meta, fs.read, fs.write} {
+  var list: array<string> = words
+  match apply(world, list) {
+    ok(said) => result.ok(said),
+    err(problem) => {
+      var line: string = text.join(list, " ")
+      string.append(line, ": ")
+      string.append(line, str.view(problem))
+      result.err(at_line(number, str.view(line))) },
+  }
+}
+// The end of what a command did: "until 4.2", or "312 until 4.2".
+fn until(said: str) -> option<f64> effects {alloc} {
+  match str.find(said, "until ") { some(at) => text.parse_f64(text.trim(str.slice(said, at + 6, str.len(said)))), none => option.none(), }
+}
+// Times in a shot count from its beginning. "then" is when the act of the line before was over, "then+0.5" half a second later.
+fn moved_time(words: str, from: f64, last: f64) -> option<string> effects {alloc} {
+  if str.starts_with(words, "then") {
+    var more: f64 = 0.0
+    if str.len(words) > 4 { more = match text.parse_f64(str.slice(words, if str.starts_with(words, "then+") { 5 } else { 4 }, str.len(words))) { some(number) => number, none => { return option.none() }, } }
+    return option.some(file.spelled(last + more))
+  }
+  match text.parse_f64(words) { some(number) => option.some(file.spelled(from + number)), none => option.none(), }
+}
+// A command with its times moved to where its shot is in the scene.
+fn timed(line: ref<Line>, from: f64, last: f64) -> result<array<string>, string> effects {alloc} {
+  var out: array<string> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == size(line) { return result.ok(out) }
+    array.push(out, string.copy(word(line, i)))
+    let time: bool = str.eq(word(line, i), "--start") or str.eq(word(line, i), "--time")
+    if time and i > 0 and i + 1 < size(line) {
+      i = i + 1
+      match moved_time(word(line, i), from, last) {
+        some(words) => { array.push(out, words) },
+        none => { return result.err(at_line(line.number, str.view(join2(word(line, i), " is no time: seconds from the beginning of the shot, or then, or then+0.5")))) },
+      }
+    }
+    i = i + 1
+  }
+  result.ok(out)
+}
+fn find_line(list: ref<array<Line>>, name: str) -> option<u64> effects {alloc} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { return option.none() }
+    if str.eq(word(array.borrow(list, i), 1), name) { return option.some(i) }
+    i = i + 1
+  }
+  option.none()
+}
+fn is_in(world: ref<scene.Scene>, name: str) -> bool effects {alloc} {
+  var list: u64 = 0
+  loop {
+    if list == 2 { return false }
+    var i: u64 = 0
+    loop {
+      if i == scene.count(world, list) { break }
+      if str.eq(str.view(scene.name_at(world, list, i)), name) { return true }
+      i = i + 1
+    }
+    list = list + 1
+  }
+  false
+}
+// Colours far enough apart from each other and from the greys, for people who were given none.
+fn usual_colour(i: u64) -> str effects {} {
+  if i == 0 { return "#283c96" }
+  if i == 1 { return "#c8501e" }
+  if i == 2 { return "#2a8c4a" }
+  if i == 3 { return "#8a2a9c" }
+  if i == 4 { return "#d8b020" }
+  if i == 5 { return "#1ea0b4" }
+  if i == 6 { return "#b41e3c" }
+  "#6a4a20"
+}
+// The options of a person or prop as they were written, its picture as a whole path, without those of the scene.
+fn own_options(out: ref<array<string>>, line: ref<Line>, first: u64, board_path: str) -> unit effects {alloc, fs.meta, fs.read} {
+  var i: u64 = first
+  loop {
+    if i >= size(line) { return () }
+    array.push(out, string.copy(word(line, i)))
+    if str.eq(word(line, i), "--picture") and i + 1 < size(line) {
+      i = i + 1
+      array.push(out, package.whole_path(word(line, i), board_path))
+    }
+    i = i + 1
+  }
+  ()
+}
+fn both_have(a: ref<Line>, first: u64, b: ref<Line>, second: u64) -> option<string> effects {alloc} {
+  var i: u64 = first
+  loop {
+    if i >= size(a) { return option.none() }
+    if str.starts_with(word(a, i), "--") {
+      var j: u64 = second
+      loop {
+        if j >= size(b) { break }
+        if str.eq(word(a, i), word(b, j)) { return option.some(string.copy(word(a, i))) }
+        j = j + 1
+      }
+    }
+    i = i + 2
+  }
+  option.none()
+}
+// with NAME [stand-at|beside|facing|sit-on|lie-on WHERE] [options]: a person or a prop of the film comes into this scene.
+fn come_in(b: ref<Board>, world: ref<scene.Scene>, line: ref<Line>, board_path: str, apply: Apply) -> result<unit, string> effects {alloc, env, fs.meta, fs.read, fs.write} {
+  let name: string = string.copy(word(line, 1))
+  if is_in(world, str.view(name)) { return result.err(at_line(line.number, str.view(join2(str.view(name), " is in this scene already")))) }
+  let how: string = string.copy(if size(line) > 2 and not str.starts_with(word(line, 2), "--") { word(line, 2) } else { "" })
+  let rest: u64 = if str.len(str.view(how)) > 0 { 4 } else { 2 }
+  if rest > size(line) { return result.err(at_line(line.number, str.view(join2(str.view(how), " needs a place after it")))) }
+  match find_line(struct.borrow(b, field=people), str.view(name)) {
+    some(i) => {
+      let who: ref<Line> = array.borrow(struct.borrow(b, field=people), i)
+      var words: array<string> = [string.copy("add"), string.copy("actor"), string.copy(str.view(name))]
+      own_options(words, who, 2, board_path)
+      if option_at(who, "--color") == 0 {
+        array.push(words, string.copy("--color"))
+        array.push(words, string.copy(usual_colour(i)))
+      }
+      if str.len(str.view(how)) == 0 {
+        match both_have(line, 2, who, 2) { some(twice) => { return result.err(at_line(line.number, str.view(join2(str.view(twice), " belongs to the person line, so that it is the same in every scene")))) }, none => {}, }
+        own_options(words, line, 2, board_path)
+      }
+      let _ = try say(apply, world, words, line.number)
+      if str.len(str.view(how)) > 0 {
+        var put: array<string> = [string.copy("place"), string.copy(str.view(name)), string.copy(str.view(how)), string.copy(word(line, 3))]
+        // On a mark of a place one stands, not before it.
+        if str.eq(str.view(how), "stand-at") and text.contains(word(line, 3), ".mark ") and option_at(line, "--gap") == 0 {
+          array.push(put, string.copy("--gap"))
+          array.push(put, string.copy("0"))
+        }
+        own_options(put, line, 4, board_path)
+        let _ = try say(apply, world, put, line.number)
+      }
+      return result.ok(()) },
+    none => {},
+  }
+  match find_line(struct.borrow(b, field=props), str.view(name)) {
+    some(i) => {
+      let what: ref<Line> = array.borrow(struct.borrow(b, field=props), i)
+      if str.len(str.view(how)) > 0 and not str.eq(str.view(how), "on") { return result.err(at_line(line.number, "a prop is put somewhere with --at, or with `on THING`")) }
+      var words: array<string> = [string.copy("add"), string.copy(word(what, 2)), string.copy(str.view(name))]
+      own_options(words, what, 3, board_path)
+      if str.len(str.view(how)) == 0 {
+        match both_have(line, 2, what, 3) { some(twice) => { return result.err(at_line(line.number, str.view(join2(str.view(twice), " belongs to the prop line, so that it is the same in every scene")))) }, none => {}, }
+        own_options(words, line, 2, board_path)
+      }
+      let _ = try say(apply, world, words, line.number)
+      if str.len(str.view(how)) > 0 {
+        var put: array<string> = [string.copy("place"), string.copy(str.view(name)), string.copy("on"), string.copy(word(line, 3))]
+        own_options(put, line, 4, board_path)
+        let _ = try say(apply, world, put, line.number)
+      }
+      return result.ok(()) },
+    none => {},
+  }
+  result.err(at_line(line.number, str.view(join2(str.view(name), " is no person or prop of the film; write a person or prop line above the first scene"))))
+}
+fn note_name(setting: str) -> string effects {alloc} {
+  string.copy(if str.eq(setting, "look") { "film look" } else if str.eq(setting, "hour") { "time of day" } else if str.eq(setting, "weather-sound") { "weather sound" } else if str.eq(setting, "sound") { "sound" } else if str.eq(setting, "floor") { "floor" } else { "weather" })
+}
+// hour, weather, look and sound, for the film, a scene or a shot. owner 0 is the scene.
+fn setting(world: ref<scene.Scene>, line: ref<Line>, owner: u64, room: u64) -> result<unit, string> effects {alloc} {
+  if size(line) > 2 and str.eq(word(line, 0), "look") { return result.err(at_line(line.number, "`look` is the style of the film, one text in quotes; to turn a head write `add look Ana --to Ben --start 1`")) }
+  if size(line) != 2 { return result.err(at_line(line.number, str.view(join2(word(line, 0), " takes one text; put quotes around it")))) }
+  if str.eq(word(line, 0), "floor") {
+    if owner != 0 { return result.err(at_line(line.number, "floor goes for a whole scene or the whole film, not for one shot")) }
+    if not scene.is_floor_style(word(line, 1)) { return result.err(at_line(line.number, "a floor is checks, soft, specks or plain")) }
+  }
+  // In a scene without a room, such as open space, the sound is the scene's.
+  let whose: u64 = if str.eq(word(line, 0), "sound") { room } else { owner }
+  match scene.set_note(world, whose, note_name(word(line, 0)), word(line, 1)) { ok(_) => result.ok(()), err(problem) => result.err(at_line(line.number, str.view(codec.describe(problem)))), }
+}
+fn first_room(world: ref<scene.Scene>) -> u64 effects {} {
+  var i: u64 = 0
+  loop {
+    if i == scene.count(world, scene.OBJECTS) { return 0 }
+    let e: ref<scene.Object> = array.borrow(struct.borrow(world, field=objects), i)
+    if str.eq(str.view(struct.borrow(e, field=kind)), "room") { return e.id }
+    i = i + 1
+  }
+  0
+}
+// A scene file as it is, with the film's people and things in it dressed as everywhere: whoever has the name of a person line gets its label,
+// height, colour and picture.
+fn opened(b: ref<Board>, world: ref<scene.Scene>, head: ref<Line>, name: str, board_path: str, apply: Apply) -> result<unit, string> effects {alloc, env, fs.meta, fs.read, fs.write} {
+  let made: scene.Scene = match file.load(name) { ok(found) => found, err(problem) => { return result.err(at_line(head.number, str.view(join2(str.view(join2(name, ": ")), str.view(codec.describe(problem)))))) }, }
+  let _ = ref.swap(world, made)
+  // Its pictures were looked for beside it.
+  var i: u64 = 0
+  loop {
+    if i == scene.count(world, scene.ACTORS) + scene.count(world, scene.OBJECTS) { break }
+    let people: u64 = scene.count(world, scene.ACTORS)
+    let given: string = if i < people { string.copy(str.view(struct.borrow(array.borrow(struct.borrow(world, field=actors), i), field=picture))) } else { string.copy(str.view(struct.borrow(array.borrow(struct.borrow(world, field=objects), i - people), field=picture))) }
+    if str.len(str.view(given)) > 0 {
+      let whole: string = package.whole_path(str.view(given), name)
+      if i < people { let _ = struct.replace(array.borrow(struct.borrow(world, field=actors), i), whole, field=picture) } else { let _ = struct.replace(array.borrow(struct.borrow(world, field=objects), i - people), whole, field=picture) }
+    }
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == scene.count(world, scene.SHOTS) { break }
+    let shot: ref<scene.Shot> = array.borrow(struct.borrow(world, field=shots), i)
+    let whole: string = package.whole_path(str.view(struct.borrow(shot, field=room_picture)), name)
+    let _ = struct.replace(shot, whole, field=room_picture)
+    i = i + 1
+  }
+  i = 0
+  let many: u64 = array.len(struct.borrow(b, field=people))
+  loop {
+    if i == many + array.len(struct.borrow(b, field=props)) { return result.ok(()) }
+    var line: Line = if i < many { copy_line(array.borrow(struct.borrow(b, field=people), i)) } else { copy_line(array.borrow(struct.borrow(b, field=props), i - many)) }
+    let person: bool = i < many
+    let which: u64 = i
+    i = i + 1
+    if not is_in(world, word(line, 1)) { continue }
+    var words: array<string> = [string.copy("set"), string.copy(word(line, 1))]
+    own_options(words, line, if person { 2 } else { 3 }, board_path)
+    if person and option_at(line, "--color") == 0 {
+      array.push(words, string.copy("--color"))
+      array.push(words, string.copy(usual_colour(which)))
+    }
+    if array.len(words) > 2 { let _ = try say(apply, world, words, line.number) }
+  }
+  result.ok(())
+}
+fn set_up(b: ref<Board>, world: ref<scene.Scene>, index: u64, board_path: str, apply: Apply) -> result<unit, string> effects {alloc, env, fs.meta, fs.read, fs.write} {
+  let s: ref<SceneText> = array.borrow(struct.borrow(b, field=scenes), index)
+  let head: ref<Line> = struct.borrow(s, field=head)
+  try only(head, " --place --from --file --room-picture ")
+  let from: string = value(head, "--from")
+  if str.len(str.view(from)) > 0 {
+    var k: u64 = 0
+    var found: bool = false
+    loop {
+      if k == index { break }
+      if str.eq(str.view(struct.borrow(array.borrow(struct.borrow(b, field=scenes), k), field=name)), str.view(from)) {
+        found = true
+        break
+      }
+      k = k + 1
+    }
+    if not found { return result.err(at_line(head.number, str.view(join2(str.view(from), " is no earlier scene to begin from")))) }
+    if option_at(head, "--place") > 0 { return result.err(at_line(head.number, "--from brings the place along; leave --place out")) }
+    let _ = try set_up(b, world, k, board_path, apply)
+  }
+  let own_file: string = value(head, "--file")
+  if str.len(str.view(own_file)) > 0 {
+    if option_at(head, "--place") > 0 or option_at(head, "--from") > 0 { return result.err(at_line(head.number, "--file brings a whole scene along; leave --place and --from out")) }
+    let _ = try opened(b, world, head, str.view(package.whole_path(str.view(own_file), board_path)), board_path, apply)
+  }
+  let place: string = value(head, "--place")
+  if str.len(str.view(place)) > 0 {
+    var list: array<places.Place> = places.all()
+    let which: u64 = match places.find(list, str.view(place)) { some(found) => found, none => { return result.err(at_line(head.number, str.view(join2(str.view(place), " is no ready-made place; scene3d library lists them")))) }, }
+    match place_surfaces.add(world, array.borrow(list, which), "") { ok(_) => {}, err(problem) => { return result.err(at_line(head.number, str.view(codec.describe(problem)))) }, }
+    loop {
+      if scene.count(world, scene.SHOTS) == 0 { break }
+      let _ = scene.remove(world, scene.id_at(world, scene.SHOTS, 0))
+    }
+  }
+  // The hour, weather, look and sound of the whole film come first; what the scene says goes over them.
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(b, field=settings)) or str.len(str.view(from)) > 0 { break }
+    let line: ref<Line> = array.borrow(struct.borrow(b, field=settings), i)
+    i = i + 1
+    if str.eq(word(line, 0), "profile") or str.eq(word(line, 0), "pixels") { continue }
+    // What a scene file says itself stays.
+    if str.len(str.view(own_file)) > 0 and str.len(str.view(scene.note(world, if str.eq(word(line, 0), "sound") { first_room(world) } else { 0 }, str.view(note_name(word(line, 0)))))) > 0 { continue }
+    let _ = try setting(world, line, 0, first_room(world))
+  }
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(s, field=setup)) { return result.ok(()) }
+    let line: ref<Line> = array.borrow(struct.borrow(s, field=setup), i)
+    i = i + 1
+    if str.eq(word(line, 0), "with") {
+      if size(line) < 2 { return result.err(at_line(line.number, "with needs a name")) }
+      let _ = try come_in(b, world, line, board_path, apply)
+      continue
+    }
+    if is_setting(word(line, 0)) {
+      if str.eq(word(line, 0), "profile") or str.eq(word(line, 0), "pixels") { return result.err(at_line(line.number, "the profile and the size of the picture belong to the whole film, above the first scene")) }
+      let _ = try setting(world, line, 0, first_room(world))
+      continue
+    }
+    var words: array<string> = try timed(line, 0.0, 0.0)
+    let _ = try said_line(b, apply, world, words, line)
+  }
+  result.ok(())
+}
+// Somebody of the film who is not in this scene is the likeliest slip.
+fn helped(b: ref<Board>, world: ref<scene.Scene>, line: ref<Line>, problem: string own) -> string effects {alloc} {
+  var out: string = problem
+  var i: u64 = 1
+  loop {
+    if i >= size(line) { break }
+    let w: string = word(line, i)
+    if (known(struct.borrow(b, field=people), str.view(w)) or known(struct.borrow(b, field=props), str.view(w))) and not is_in(world, str.view(w)) {
+      string.append(out, " (")
+      string.append(out, str.view(w))
+      string.append(out, " is not in this scene: add `with ")
+      string.append(out, str.view(w))
+      string.append(out, " ...` before its first shot)")
+      break
+    }
+    i = i + 1
+  }
+  out
+}
+// Carry out a line of a scene; the end of what it did, when it did something that takes time.
+fn said_line(b: ref<Board>, apply: Apply, world: ref<scene.Scene>, words: array<string> own, line: ref<Line>) -> result<option<f64>, string> effects {alloc, env, fs.meta, fs.read, fs.write} {
+  match say(apply, world, words, line.number) { ok(said) => result.ok(until(str.view(said))), err(problem) => result.err(helped(b, world, line, problem)), }
+}
+
+// ---------------------------------------------------------------- shots
+fn latest(a: f64, b: f64) -> f64 effects {} { if a > b { a } else { b } }
+fn yes(line: ref<Line>, name: str) -> result<bool, string> effects {alloc} {
+  let given: string = value(line, name)
+  if str.len(str.view(given)) == 0 or str.eq(str.view(given), "no") { return result.ok(false) }
+  if str.eq(str.view(given), "yes") { return result.ok(true) }
+  result.err(at_line(line.number, str.view(join2(name, " is yes or no"))))
+}
+fn number_of(line: ref<Line>, name: str) -> result<option<f64>, string> effects {alloc} {
+  if option_at(line, name) == 0 { return result.ok(option.none()) }
+  match text.parse_f64(str.view(value(line, name))) { some(number) => result.ok(option.some(number)), none => result.err(at_line(line.number, str.view(join2(name, " takes a number")))), }
+}
+// The word "camera" in a line is this shot's own camera.
+fn for_camera(line: ref<Line>, camera: str) -> Line effects {alloc} {
+  var out: Line = copy_line(line)
+  if size(line) > 1 and str.eq(word(line, 1), "camera") and (str.eq(word(line, 0), "move") or str.eq(word(line, 0), "frame") or str.eq(word(line, 0), "set") or str.eq(word(line, 0), "key")) {
+    let _ = ref.swap(array.borrow(struct.borrow(out, field=words), 1), string.copy(camera))
+  }
+  out
+}
+// Somebody moved by `place` or `set --at` stands there from the beginning of the scene, in the earlier shots as well.
+fn moves_the_start(world: ref<scene.Scene>, line: ref<Line>) -> bool effects {alloc} {
+  let set: bool = str.eq(word(line, 0), "set") and (option_at(line, "--at") > 0 or option_at(line, "--yaw") > 0 or option_at(line, "--pose") > 0)
+  if not set and not str.eq(word(line, 0), "place") { return false }
+  var i: u64 = 0
+  loop {
+    if i == scene.count(world, scene.ACTORS) { return false }
+    if str.eq(str.view(scene.name_at(world, scene.ACTORS, i)), word(line, 1)) { return true }
+    i = i + 1
+  }
+  false
+}
+// The number of frames the model takes that is next to a wish, or with `enough` the next one that is not shorter.
+fn frames_for(layout: ref<profile.Profile>, wish: u64, enough: bool) -> u64 effects {} {
+  var out: u64 = profile.nearest_frames(layout, wish)
+  loop {
+    if not enough or out >= wish or layout.frame_step == 0 or (layout.max_frames > 0 and out + layout.frame_step > layout.max_frames) { return out }
+    out = out + layout.frame_step
+  }
+  out
+}
+fn widest(world: ref<scene.Scene>) -> f64 effects {} {
+  var out: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == scene.count(world, scene.OBJECTS) { return if out > 90000.0 { 90000.0 } else { out } }
+    let e: ref<scene.Object> = array.borrow(struct.borrow(world, field=objects), i)
+    let reach: f64 = space.length(e.at) + space.length(e.size)
+    if reach > out { out = reach }
+    i = i + 1
+  }
+  out
+}
+type Cut = struct { start: f64, before: u64, first: bool }
+// A shot a scene file has already, as it is; only its length is brought to one the model takes, and its size to that of the film.
+fn kept_shot(b: ref<Board>, world: ref<scene.Scene>, film: ref<Film>, scene_index: u64, index: u64, slot: u64, at: Cut) -> result<Taken, string> effects {alloc} {
+  let text_of: ref<SceneText> = array.borrow(struct.borrow(b, field=scenes), scene_index)
+  let shot: ref<ShotText> = array.borrow(struct.borrow(text_of, field=shots), index)
+  let head: ref<Line> = struct.borrow(shot, field=head)
+  if array.len(struct.borrow(shot, field=lines)) > 0 { return result.err(at_line(struct.borrow(array.borrow(struct.borrow(shot, field=lines), 0), field=number), "this shot comes with its scene file; what happens in it is changed there")) }
+  let e: ref<scene.Shot> = array.borrow(struct.borrow(world, field=shots), slot)
+  let fps: f64 = e.fps
+  match try number_of(head, "--seconds") { some(seconds) => {
+    if not (seconds > 0.0 and seconds <= 600.0) { return result.err(at_line(head.number, "--seconds is more than 0 and at most 600")) }
+    e.duration = seconds }, none => {}, }
+  match try film_pixels(b) { some(p) => {
+    e.width = p.wide
+    e.height = p.high }, none => {}, }
+  let asked: u64 = cast.sat(fl.round(e.duration * fps))
+  var frames: u64 = if asked < 1 { 1 } else { asked }
+  let closes: bool = index + 1 == array.len(struct.borrow(text_of, field=shots)) or not try yes(struct.borrow(array.borrow(struct.borrow(text_of, field=shots), index + 1), field=head), "--cut")
+  if closes {
+    let whole: u64 = frames_for(struct.borrow(film, field=layout), at.before + frames, false)
+    if whole > at.before { frames = whole - at.before }
+  }
+  e.duration = cast.float(frames) / fps
+  result.ok(Taken {frames: frames, slot: slot})
+}
+fn is_own_camera(head: ref<Line>) -> bool effects {alloc} { option_at(head, "--camera") > 0 or option_at(head, "--frame") > 0 or option_at(head, "--at") > 0 }
+fn shot_named(world: ref<scene.Scene>, name: str) -> option<u64> effects {alloc} {
+  var i: u64 = 0
+  loop {
+    if i == scene.count(world, scene.SHOTS) { return option.none() }
+    if str.eq(str.view(scene.name_at(world, scene.SHOTS, i)), name) { return option.some(i) }
+    i = i + 1
+  }
+  option.none()
+}
+type Pixels = struct { wide: u64, high: u64 }
+fn film_pixels(b: ref<Board>) -> result<option<Pixels>, string> effects {alloc} {
+  let line_at: u64 = match pixels_of(b) { some(found) => found, none => { return result.ok(option.none()) }, }
+  let line: ref<Line> = array.borrow(struct.borrow(b, field=settings), line_at)
+  var p: array<string> = text.split(word(line, 1), ",")
+  let wide: u64 = if array.len(p) == 2 { match text.parse_u64(text.trim(str.view(array.borrow(p, 0)))) { some(n) => n, none => 0, } } else { 0 }
+  let high: u64 = if array.len(p) == 2 { match text.parse_u64(text.trim(str.view(array.borrow(p, 1)))) { some(n) => n, none => 0, } } else { 0 }
+  if wide < 16 or high < 16 or wide > 8192 or high > 8192 or wide % 2 == 1 or high % 2 == 1 { return result.err(at_line(line.number, "pixels are two even numbers from 16 to 8192, such as 144,256")) }
+  result.ok(option.some(Pixels {wide: wide, high: high}))
+}
+// How long a shot became, and which of the scene's shots it is.
+type Taken = struct { frames: u64, slot: u64 }
+fn one_shot(b: ref<Board>, world: ref<scene.Scene>, film: ref<Film>, scene_index: u64, index: u64, at: Cut, board_path: str, apply: Apply) -> result<Taken, string> effects {alloc, env, fs.meta, fs.read, fs.write} {
+  let text_of: ref<SceneText> = array.borrow(struct.borrow(b, field=scenes), scene_index)
+  let shot: ref<ShotText> = array.borrow(struct.borrow(text_of, field=shots), index)
+  let head: ref<Line> = struct.borrow(shot, field=head)
+  let name: string = string.copy(str.view(struct.borrow(shot, field=name)))
+  let number: u64 = head.number
+  if option_at(struct.borrow(text_of, field=head), "--file") > 0 and not is_own_camera(head) {
+    // `--of` names the shot of the file this one is; without it both have one name.
+    let given: string = value(head, "--of")
+    let which: string = if str.len(str.view(given)) > 0 { string.copy(str.view(given)) } else { string.copy(str.view(name)) }
+    match shot_named(world, str.view(which)) { some(slot) => {
+      let _ = try only(head, " --seconds --cut --of ")
+      if str.eq(str.view(which), str.view(name)) or option.is_some(shot_named(world, str.view(name))) { return kept_shot(b, world, film, scene_index, index, slot, at) }
+      // The same shot once more, under its own name and with its own length.
+      match scene.same_shot(world, slot, str.view(name)) { ok(_) => {}, err(problem) => { return result.err(at_line(number, str.view(codec.describe(problem)))) }, }
+      return kept_shot(b, world, film, scene_index, index, scene.count(world, scene.SHOTS) - 1, at) }, none => {}, }
+    if str.len(str.view(given)) > 0 { return result.err(at_line(number, str.view(join2(str.view(given), " is no shot of the scene file")))) }
+  }
+  try only(head, " --seconds --frame --on --angle --when --camera --at --aim --mm --move --shake --cut --room-picture ")
+  // Its camera.
+  var camera: string = value(head, "--camera")
+  let framed: string = value(head, "--frame")
+  let own_place: bool = option_at(head, "--at") > 0
+  if (str.len(str.view(camera)) > 0 and (str.len(str.view(framed)) > 0 or own_place)) or (str.len(str.view(framed)) > 0 and own_place) { return result.err(at_line(number, "one camera is enough: --frame with --on, or --camera, or --at with --aim")) }
+  if str.len(str.view(camera)) == 0 {
+    if str.len(str.view(framed)) == 0 and not own_place { return result.err(at_line(number, "the shot has no camera: --frame two-shot --on Ana,Ben, or --camera NAME, or --at x,y,z --aim x,y,z")) }
+    if str.len(str.view(framed)) > 0 and option_at(head, "--on") == 0 { return result.err(at_line(number, "--frame needs --on, whom or what it shows")) }
+    if own_place and option_at(head, "--aim") == 0 { return result.err(at_line(number, "--at needs --aim, what the camera looks at")) }
+    camera = places.free_name(world, str.view(join2("Camera ", str.view(name))))
+    var made: array<string> = [string.copy("add"), string.copy("camera"), string.copy(str.view(camera))]
+    var o: u64 = 0
+    loop {
+      if o == 3 { break }
+      let option_name: str = if o == 0 { "--at" } else if o == 1 { "--aim" } else { "--mm" }
+      if option_at(head, option_name) > 0 {
+        array.push(made, string.copy(option_name))
+        array.push(made, value(head, option_name))
+      }
+      o = o + 1
+    }
+    let _ = try say(apply, world, made, number)
+  }
+  // It sees as far as there is something, such as stars.
+  match camera_named(world, str.view(camera)) { some(id) => {
+    let far: f64 = 1.3 * widest(world)
+    let at_slot: u64 = option.unwrap(scene.slot_of(world, scene.CAMERAS, id))
+    let c: ref<scene.Camera> = array.borrow(struct.borrow(world, field=cameras), at_slot)
+    if far > c.far { c.far = far } }, none => {}, }
+  if option_at(head, "--shake") > 0 { let _ = try say(apply, world, [string.copy("set"), string.copy(str.view(camera)), string.copy("--shake"), value(head, "--shake")], number) }
+  // The shot, for now as long as was asked for.
+  let layout: ref<profile.Profile> = struct.borrow(film, field=layout)
+  let wanted: option<f64> = if str.eq(str.view(value(head, "--seconds")), "auto") { option.none() } else { try number_of(head, "--seconds") }
+  match wanted { some(seconds) => { if not (seconds > 0.0 and seconds <= 600.0) { return result.err(at_line(number, "--seconds is more than 0 and at most 600, or auto")) } }, none => {}, }
+  let camera_id: u64 = match camera_named(world, str.view(camera)) { some(id) => id, none => { return result.err(at_line(number, str.view(join2(str.view(camera), " is no camera of this scene")))) }, }
+  var entry: scene.Shot = scene.shot(str.view(name), camera_id, at.start)
+  profile.apply(layout, entry)
+  match try film_pixels(b) { some(p) => {
+    entry.width = p.wide
+    entry.height = p.high }, none => {}, }
+  entry.room = first_room(world)
+  let picture: string = if option_at(head, "--room-picture") > 0 { value(head, "--room-picture") } else { value(struct.borrow(text_of, field=head), "--room-picture") }
+  entry.room_picture = package.whole_path(str.view(picture), board_path)
+  match wanted { some(seconds) => { entry.duration = seconds }, none => {}, }
+  let fps: f64 = entry.fps
+  let shot_id: u64 = match scene.add_shot(world, entry) { ok(id) => id, err(problem) => { return result.err(at_line(number, str.view(codec.describe(problem)))) }, }
+  // What happens. Camera lines wait until the camera has its place.
+  var last: f64 = at.start
+  var over: f64 = at.start
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(shot, field=lines)) { break }
+    var line: Line = for_camera(array.borrow(struct.borrow(shot, field=lines), i), str.view(camera))
+    i = i + 1
+    let w: string = string.copy(word(line, 0))
+    if of_camera(world, line) { continue }
+    if is_setting(str.view(w)) {
+      if str.eq(str.view(w), "profile") or str.eq(str.view(w), "pixels") or str.eq(str.view(w), "sound") { return result.err(at_line(line.number, str.view(join2(str.view(w), " cannot change within a scene")))) }
+      let _ = try setting(world, line, shot_id, 0)
+      continue
+    }
+    if str.eq(str.view(w), "with") { return result.err(at_line(line.number, "who is in the scene is said before its first shot")) }
+    if index > 0 and moves_the_start(world, line) { return result.err(at_line(line.number, str.view(join2(word(line, 1), " would stand there from the beginning of the scene, in the shots before as well: walk there, or begin a new scene with --from")))) }
+    var words: array<string> = try timed(line, at.start, last)
+    match try said_line(b, apply, world, words, line) { some(end) => {
+      last = end
+      over = latest(over, end) }, none => {}, }
+  }
+  // How long it is, together with the shots it is cut to.
+  let closes: bool = index + 1 == array.len(struct.borrow(text_of, field=shots)) or not try yes(struct.borrow(array.borrow(struct.borrow(text_of, field=shots), index + 1), field=head), "--cut")
+  let asked: u64 = match wanted { some(seconds) => cast.sat(fl.round(seconds * fps)), none => cast.sat(fl.ceil((over - at.start + 0.4) * fps)), }
+  var frames: u64 = if asked < 1 { 1 } else { asked }
+  if closes {
+    let whole: u64 = frames_for(layout, at.before + frames, not option.is_some(wanted))
+    if whole > at.before { frames = whole - at.before }
+  }
+  let long: f64 = cast.float(frames) / fps
+  let slot: u64 = option.unwrap(scene.slot_of(world, scene.SHOTS, shot_id))
+  let made_shot: ref<scene.Shot> = array.borrow(struct.borrow(world, field=shots), slot)
+  made_shot.duration = long
+  match wanted { some(seconds) => { if fl.abs(long - seconds) > 0.11 {
+    var words: string = string.copy(str.view(name))
+    string.append(words, ": ")
+    string.append(words, math.format_fixed(seconds, 1))
+    string.append(words, " seconds became ")
+    string.append(words, math.format_fixed(long, 1))
+    string.append(words, ", a length the model takes.")
+    array.push(struct.borrow(film, field=notes), words) } }, none => {}, }
+  if over > at.start + long + 0.25 {
+    var words: string = string.copy(str.view(name))
+    string.append(words, ": what happens in it is over at ")
+    string.append(words, math.format_fixed(over - at.start, 1))
+    string.append(words, " seconds, but the shot ends at ")
+    string.append(words, math.format_fixed(long, 1))
+    string.append(words, "; the rest goes on in the next shot of this scene, or is not seen.")
+    array.push(struct.borrow(film, field=notes), words)
+  }
+  // The camera: its framing, then its moves.
+  if str.len(str.view(framed)) > 0 {
+    let when: f64 = match try number_of(head, "--when") { some(seconds) => at.start + seconds, none => at.start, }
+    var words: array<string> = [string.copy("frame"), string.copy(str.view(camera)), string.copy(str.view(framed)), string.copy("--on"), value(head, "--on"), string.copy("--time"), file.spelled(when)]
+    if option_at(head, "--angle") > 0 {
+      array.push(words, string.copy("--angle"))
+      array.push(words, value(head, "--angle"))
+    }
+    let _ = try said_line(b, apply, world, words, head)
+  }
+  if option_at(head, "--move") > 0 {
+    var given: array<string> = try split_words(str.view(value(head, "--move")), number)
+    var words: array<string> = [string.copy("move"), string.copy(str.view(camera))]
+    let first: u64 = array.len(words)
+    i = 0
+    loop {
+      if i == array.len(given) { break }
+      array.push(words, string.copy(str.view(array.borrow(given, i))))
+      i = i + 1
+    }
+    var as_line: Line = Line {number: number, words: words}
+    if option_at(as_line, "--start") == 0 {
+      array.push(struct.borrow(as_line, field=words), string.copy("--start"))
+      array.push(struct.borrow(as_line, field=words), string.copy("0"))
+    }
+    if option_at(as_line, "--duration") == 0 {
+      array.push(struct.borrow(as_line, field=words), string.copy("--duration"))
+      array.push(struct.borrow(as_line, field=words), file.spelled(long))
+    }
+    let _ = first
+    var moved: array<string> = try timed(as_line, at.start, last)
+    let _ = try said_line(b, apply, world, moved, head)
+  }
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(shot, field=lines)) { break }
+    var line: Line = for_camera(array.borrow(struct.borrow(shot, field=lines), i), str.view(camera))
+    i = i + 1
+    if not of_camera(world, line) { continue }
+    var words: array<string> = try timed(line, at.start, last)
+    let _ = try said_line(b, apply, world, words, line)
+  }
+  result.ok(Taken {frames: frames, slot: option.unwrap(scene.slot_of(world, scene.SHOTS, shot_id))})
+}
+// Lines about a camera wait until it stands where it should; ships and cars move at once, in the order of the text.
+fn of_camera(world: ref<scene.Scene>, line: ref<Line>) -> bool effects {alloc} {
+  if str.eq(word(line, 0), "frame") { return true }
+  str.eq(word(line, 0), "move") and size(line) > 1 and option.is_some(camera_named(world, word(line, 1)))
+}
+fn camera_named(world: ref<scene.Scene>, name: str) -> option<u64> effects {alloc} {
+  var i: u64 = 0
+  loop {
+    if i == scene.count(world, scene.CAMERAS) { return option.none() }
+    if str.eq(str.view(scene.name_at(world, scene.CAMERAS, i)), name) { return option.some(scene.id_at(world, scene.CAMERAS, i)) }
+    i = i + 1
+  }
+  option.none()
+}
+fn pixels_of(b: ref<Board>) -> option<u64> effects {alloc} { setting_line(b, "pixels") }
+fn setting_line(b: ref<Board>, name: str) -> option<u64> effects {alloc} {
+  var found: option<u64> = option.none()
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(b, field=settings)) { return found }
+    if str.eq(word(array.borrow(struct.borrow(b, field=settings), i), 0), name) { found = option.some(i) }
+    i = i + 1
+  }
+  found
+}
+fn copy_layout(layout: ref<profile.Profile>) -> result<profile.Profile, string> effects {alloc} {
+  match profile.encode(layout) { ok(words) => match profile.decode(str.view(words)) { ok(made) => result.ok(made), err(problem) => result.err(codec.describe(problem)), }, err(problem) => result.err(codec.describe(problem)), }
+}
+fn taken_name(names: ref<array<string>>, name: str) -> bool effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(names) { return false }
+    if str.eq(str.view(array.borrow(names, i)), name) { return true }
+    i = i + 1
+  }
+  false
+}
+fn last_end(world: ref<scene.Scene>) -> f64 effects {} {
+  var out: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == scene.count(world, scene.SHOTS) { return out }
+    let e: ref<scene.Shot> = array.borrow(struct.borrow(world, field=shots), i)
+    if e.start + e.duration > out { out = e.start + e.duration }
+    i = i + 1
+  }
+  out
+}
+fn its_shots(here: ref<SceneText>, world: ref<scene.Scene>) -> unit effects {alloc} {
+  let number: u64 = struct.borrow(here, field=head).number
+  var done: array<u64> = array.new()
+  loop {
+    if array.len(done) == scene.count(world, scene.SHOTS) { return () }
+    var next: u64 = scene.count(world, scene.SHOTS)
+    var i: u64 = 0
+    loop {
+      if i == scene.count(world, scene.SHOTS) { break }
+      if not contains(done, i) and (next == scene.count(world, scene.SHOTS) or array.borrow(struct.borrow(world, field=shots), i).start < array.borrow(struct.borrow(world, field=shots), next).start) { next = i }
+      i = i + 1
+    }
+    array.push(done, next)
+    let name: string = scene.name_at(world, scene.SHOTS, next)
+    let head: Line = Line {number: number, words: [string.copy("shot"), string.copy(str.view(name))]}
+    array.push(struct.borrow(here, field=shots), ShotText {name: name, head: head, lines: array.new()})
+  }
+  ()
+}
+// Make every scene of a storyboard. board_path is where its text came from: pictures are looked for beside it.
+pub fn build(source: str, board_path: str, apply: Apply) -> result<Film, string> effects {alloc, env, fs.meta, fs.read, fs.write} {
+  var b: Board = try read(source)
+  if array.len(struct.borrow(b, field=scenes)) == 0 { return result.err(string.copy("there is no scene in the storyboard")) }
+  var layout: profile.Profile = match setting_line(b, "profile") {
+    some(at) => {
+      let line: ref<Line> = array.borrow(struct.borrow(b, field=settings), at)
+      match profile.open(word(line, 1)) { ok(found) => found, err(problem) => { return result.err(at_line(line.number, str.view(codec.describe(problem)))) }, } },
+    none => profile.h3_reference(),
+  }
+  var film: Film = Film {name: string.copy(str.view(b.name)), layout: layout, scenes: array.new(), clips: array.new(), notes: array.new()}
+  var names: array<string> = array.new()
+  var used: array<string> = array.new()
+  var s: u64 = 0
+  loop {
+    if s == array.len(struct.borrow(b, field=scenes)) { break }
+    let scene_name: string = string.copy(str.view(struct.borrow(array.borrow(struct.borrow(b, field=scenes), s), field=name)))
+    var world: scene.Scene = scene.create(str.view(scene_name))
+    try set_up(b, world, s, board_path, apply)
+    let came: string = package.whole_path(str.view(value(struct.borrow(array.borrow(struct.borrow(b, field=scenes), s), field=head), "--file")), board_path)
+    let from_file: bool = str.len(str.view(came)) > 0
+    // A scene file without shot lines gives all its shots, in the order of their time.
+    let all_of_it: bool = from_file and array.len(struct.borrow(array.borrow(struct.borrow(b, field=scenes), s), field=shots)) == 0
+    if all_of_it { its_shots(array.borrow(struct.borrow(b, field=scenes), s), world) }
+    let here: ref<SceneText> = array.borrow(struct.borrow(b, field=scenes), s)
+    let shots: u64 = array.len(struct.borrow(here, field=shots))
+    var start: f64 = 0.0
+    if from_file { start = last_end(world) }
+    var before: u64 = 0
+    var i: u64 = 0
+    loop {
+      if i == shots { break }
+      let text_of: ref<ShotText> = array.borrow(struct.borrow(here, field=shots), i)
+      var name: string = string.copy(str.view(struct.borrow(text_of, field=name)))
+      let line: u64 = struct.borrow(text_of, field=head).number
+      // Scenes made in the window have shots of the same names, "Shot 1": the clip then has the scene's name before it.
+      if from_file and taken_name(names, str.view(name)) and option.is_some(shot_named(world, str.view(name))) and not is_own_camera(struct.borrow(text_of, field=head)) { name = join2(str.view(join2(str.view(scene_name), " ")), str.view(name)) }
+      var k: u64 = 0
+      loop {
+        if k == array.len(names) { break }
+        if str.eq(str.view(array.borrow(names, k)), str.view(name)) { return result.err(at_line(line, str.view(join2("there is a shot of that name already: ", str.view(name))))) }
+        k = k + 1
+      }
+      array.push(names, string.copy(str.view(name)))
+      let joined: bool = try yes(struct.borrow(text_of, field=head), "--cut")
+      if joined and i == 0 { return result.err(at_line(line, "the first shot of a scene has nothing before it to be cut to")) }
+      if not joined { before = 0 }
+      let taken: Taken = try one_shot(b, world, film, s, i, Cut {start: start, before: before, first: i == 0}, board_path, apply)
+      let frames: u64 = taken.frames
+      before = before + frames
+      let fps: f64 = array.borrow(struct.borrow(world, field=shots), taken.slot).fps
+      start = start + cast.float(frames) / fps
+      let made: u64 = array.len(struct.borrow(film, field=clips))
+      if joined { array.push(struct.borrow(array.borrow(struct.borrow(film, field=clips), made - 1), field=shots), taken.slot) } else {
+        array.push(struct.borrow(film, field=clips), Clip {number: made + 1, name: string.copy(str.view(name)), scene: s, shots: [taken.slot]})
+      }
+      i = i + 1
+    }
+    if shots == 0 { array.push(struct.borrow(film, field=notes), join2(str.view(scene_name), ": a scene without a shot.")) }
+    match scene.problem(world) { ok(_) => {}, err(problem) => { return result.err(at_line(struct.borrow(here, field=head).number, str.view(codec.describe(problem)))) }, }
+    // Everybody who was brought in, to tell who never was.
+    i = 0
+    loop {
+      if i == scene.count(world, scene.ACTORS) { break }
+      array.push(used, scene.name_at(world, scene.ACTORS, i))
+      i = i + 1
+    }
+    // What it needs to be drawn. What is missing is told, and a box stands in for it.
+    var lib: models.Library = models.empty()
+    lib.people = crowd.with_folder(crowd.usual_folder())
+    var wrong: array<string> = crowd.fill(struct.borrow(lib, field=people), world)
+    if from_file {
+      var missing: array<string> = store.fill(lib, world, str.view(came))
+      loop { match array.pop(missing) { some(words) => { array.push(wrong, words) }, none => { break }, } }
+    }
+    loop { match array.pop(wrong) { some(words) => { array.push(struct.borrow(film, field=notes), join2(str.view(join2(str.view(scene_name), ": ")), str.view(words))) }, none => { break }, } }
+    array.push(struct.borrow(film, field=scenes), Made {name: scene_name, world: world, from: came, lib: lib})
+    s = s + 1
+  }
+  if array.len(struct.borrow(film, field=clips)) == 0 { return result.err(string.copy("there is no shot in the storyboard")) }
+  s = 0
+  loop {
+    if s == array.len(struct.borrow(b, field=people)) { break }
+    let name: str = word(array.borrow(struct.borrow(b, field=people), s), 1)
+    var seen: bool = false
+    var k: u64 = 0
+    loop {
+      if k == array.len(used) { break }
+      if str.eq(str.view(array.borrow(used, k)), name) { seen = true }
+      k = k + 1
+    }
+    if not seen { array.push(struct.borrow(film, field=notes), join2(name, " is in no scene.")) }
+    s = s + 1
+  }
+  result.ok(film)
+}
+
+// ---------------------------------------------------------------- what is known of a clip
+pub fn frames_of(film: ref<Film>, clip: u64) -> u64 effects {} {
+  let c: ref<Clip> = array.borrow(struct.borrow(film, field=clips), clip)
+  let world: ref<scene.Scene> = struct.borrow(array.borrow(struct.borrow(film, field=scenes), c.scene), field=world)
+  var out: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(c, field=shots)) { return out }
+    out = out + sample.frame_count(world, array.get(struct.borrow(c, field=shots), i))
+    i = i + 1
+  }
+  out
+}
+pub fn seconds_of(film: ref<Film>, clip: u64) -> f64 effects {} {
+  let c: ref<Clip> = array.borrow(struct.borrow(film, field=clips), clip)
+  let world: ref<scene.Scene> = struct.borrow(array.borrow(struct.borrow(film, field=scenes), c.scene), field=world)
+  let e: ref<scene.Shot> = array.borrow(struct.borrow(world, field=shots), array.get(struct.borrow(c, field=shots), 0))
+  cast.float(frames_of(film, clip)) / e.fps
+}
+// "03-they-meet": the clip's folder and file names, in the order of the film.
+pub fn stem(film: ref<Film>, clip: u64) -> string effects {alloc} {
+  let c: ref<Clip> = array.borrow(struct.borrow(film, field=clips), clip)
+  var out: string = text.pad_decimal(c.number, 2)
+  string.append(out, "-")
+  string.append(out, text.lower_ascii(str.view(package.plain_name(str.view(struct.borrow(c, field=name))))))
+  out
+}
+pub fn scene_file(film: ref<Film>, index: u64) -> string effects {alloc} {
+  var out: string = string.copy("scenes/")
+  string.append(out, text.pad_decimal(index + 1, 2))
+  string.append(out, "-")
+  string.append(out, text.lower_ascii(str.view(package.plain_name(str.view(struct.borrow(array.borrow(struct.borrow(film, field=scenes), index), field=name))))))
+  string.append(out, ".json")
+  out
+}
+fn contains(list: ref<array<u64>>, one: u64) -> bool effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { return false }
+    if array.get(list, i) == one { return true }
+    i = i + 1
+  }
+  false
+}
+// The warnings about a clip: about its shots, how they go together with the others of the scene, and pictures that are missing.
+pub fn warnings(film: ref<Film>, clip: u64) -> array<string> effects {alloc, fs.meta, fs.read} {
+  let c: ref<Clip> = array.borrow(struct.borrow(film, field=clips), clip)
+  let world: ref<scene.Scene> = struct.borrow(array.borrow(struct.borrow(film, field=scenes), c.scene), field=world)
+  let layout: ref<profile.Profile> = struct.borrow(film, field=layout)
+  let shots: ref<array<u64>> = struct.borrow(c, field=shots)
+  var out: array<string> = array.new()
+  var found: array<check.Warning> = check.all(world, layout)
+  var i: u64 = 0
+  loop {
+    if i == array.len(found) { break }
+    let one: ref<check.Warning> = array.borrow(found, i)
+    i = i + 1
+    let slot: u64 = match scene.slot_of(world, scene.SHOTS, one.shot) { some(at) => at, none => { continue }, }
+    if not contains(shots, slot) { continue }
+    let code: str = str.view(struct.borrow(one, field=code))
+    if array.len(shots) > 1 and (str.eq(code, "length") or str.eq(code, "frames")) { continue }
+    // Somebody waits outside the picture while the camera is on the others.
+    if str.eq(code, "absent") and array.len(prompt.visible(world, slot)) > 0 { continue }
+    array.push(out, string.copy(str.view(struct.borrow(one, field=words))))
+  }
+  if array.len(shots) > 1 {
+    var cut: array<check.Warning> = check.together(world, shots, layout)
+    var lines: array<string> = check.sentences(cut)
+    i = 0
+    loop {
+      if i == array.len(lines) { break }
+      array.push(out, string.copy(str.view(array.borrow(lines, i))))
+      i = i + 1
+    }
+  }
+  var real: package.Usable = package.usable(world, "")
+  var refs: array<prompt.Reference> = prompt.references(world, shots, layout, "clip.mp4")
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(real, field=missing)) { break }
+    let missing: str = str.view(array.borrow(struct.borrow(real, field=missing), i))
+    // Only what this clip would have used.
+    var k: u64 = 0
+    loop {
+      if k == array.len(refs) { break }
+      let named: str = str.view(struct.borrow(array.borrow(refs, k), field=file))
+      if str.len(named) > 0 and text.contains(missing, named) {
+        array.push(out, string.copy(missing))
+        break
+      }
+      k = k + 1
+    }
+    i = i + 1
+  }
+  out
+}
+// The prompt of a clip; pictures that are not there are left out, so the labels match the files that are given.
+pub fn prompt_of(film: ref<Film>, clip: u64) -> string effects {alloc, fs.meta, fs.read} {
+  let c: ref<Clip> = array.borrow(struct.borrow(film, field=clips), clip)
+  var real: package.Usable = package.usable(struct.borrow(array.borrow(struct.borrow(film, field=scenes), c.scene), field=world), "")
+  prompt.draft(struct.borrow(real, field=world), struct.borrow(c, field=shots), struct.borrow(film, field=layout), "clip.mp4")
+}
+
+// ---------------------------------------------------------------- files
+pub const SCHEMA: str = "air.scene3d.storyboard.v1"
+fn there(name: str) -> bool effects {fs.meta} { match files.exists(name) { ok(found) => found, err(_) => false, } }
+fn folder(name: str) -> result<unit, string> effects {alloc, fs.write} {
+  match files.mkdirs(name) { ok(_) => result.ok(()), err(problem) => result.err(join2(str.view(join2("cannot make the folder ", name)), str.view(join2(": ", files.error_text(problem))))), }
+}
+fn put_file(name: str, words: str) -> result<unit, string> effects {alloc, fs.write} {
+  match files.write_atomic(name, str.view(join2(name, ".part")), words) { ok(_) => result.ok(()), err(problem) => result.err(join2(str.view(join2("cannot write ", name)), str.view(join2(": ", files.error_text(problem))))), }
+}
+// May a storyboard be written there? Into a new folder, or with `replace` over an older storyboard, never over anything else.
+pub fn may_write(out: str, replace: bool) -> result<unit, string> effects {alloc, fs.meta, fs.read} {
+  if not there(out) { return result.ok(()) }
+  let index: string = path.join(out, "storyboard.json")
+  let ours: bool = match files.read_text(str.view(index)) { ok(words) => text.contains(str.view(words), SCHEMA), err(_) => false, }
+  if ours and replace { return result.ok(()) }
+  if ours { return result.err(join2(out, " holds a storyboard already; --replace yes makes it anew")) }
+  match files.list_dir(out) { ok(entries) => { var list: array<string> = entries
+      if array.len(list) == 0 { return result.ok(()) } }, err(_) => {}, }
+  result.err(join2(out, " is there already and is no storyboard; give a new folder"))
+}
+pub fn no_film() -> Film effects {alloc} { Film {name: string.new(), layout: profile.h3_reference(), scenes: array.new(), clips: array.new(), notes: array.new()} }
+// Scenes and prompts.
+pub fn write_scenes(film: ref<Film>, out: str) -> result<unit, string> effects {alloc, fs.meta, fs.read, fs.write} {
+  try folder(str.view(path.join(out, "scenes")))
+  try folder(str.view(path.join(out, "prompts")))
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(film, field=scenes)) { break }
+    let world: ref<scene.Scene> = struct.borrow(array.borrow(struct.borrow(film, field=scenes), i), field=world)
+    let there_now: string = path.join(out, str.view(scene_file(film, i)))
+    let came: string = string.copy(str.view(struct.borrow(array.borrow(struct.borrow(film, field=scenes), i), field=from)))
+    if str.len(str.view(came)) > 0 { let _ = try store.carry(world, str.view(came), str.view(there_now)) }
+    match file.save(world, str.view(there_now)) { ok(_) => {}, err(problem) => { return result.err(codec.describe(problem)) }, }
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(film, field=clips)) { break }
+    try put_file(str.view(path.join(out, str.view(join2(str.view(join2("prompts/", str.view(stem(film, i)))), ".txt")))), str.view(prompt_of(film, i)))
+    i = i + 1
+  }
+  result.ok(())
+}
+// The index, which says that all the rest is there. clips: the folders under `clips` hold finished packages (film.ai).
+pub fn write_index(film: ref<Film>, source_path: str, out: str, clips: bool) -> result<unit, string> effects {alloc, fs.meta, fs.read, fs.write} {
+  put_file(str.view(path.join(out, "storyboard.json")), str.view(try index_of(film, source_path, clips)))
+}
+fn index_of(film: ref<Film>, source_path: str, clips: bool) -> result<string, string> effects {alloc, fs.meta, fs.read} {
+  var w: codec.Writer = codec.writer()
+  var total: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(film, field=clips)) { break }
+    total = total + seconds_of(film, i)
+    i = i + 1
+  }
+  codec.begin_object(w)
+  codec.field_text(w, "schema", SCHEMA)
+  codec.field_text(w, "film", str.view(struct.borrow(film, field=name)))
+  codec.field_text(w, "source", str.view(package.whole_path(source_path, "")))
+  codec.field_text(w, "profile", str.view(struct.borrow(struct.borrow(film, field=layout), field=name)))
+  codec.field_number(w, "seconds", str.view(file.spelled(fl.round(total * 1000.0) / 1000.0)))
+  codec.key(w, "clips")
+  codec.begin_array(w)
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(film, field=clips)) { break }
+    let c: ref<Clip> = array.borrow(struct.borrow(film, field=clips), i)
+    let world: ref<scene.Scene> = struct.borrow(array.borrow(struct.borrow(film, field=scenes), c.scene), field=world)
+    let scene_index: u64 = c.scene
+    codec.begin_object(w)
+    codec.field_u64(w, "number", c.number)
+    codec.field_text(w, "name", str.view(struct.borrow(c, field=name)))
+    codec.field_text(w, "scene", str.view(scene_file(film, scene_index)))
+    var names: array<string> = array.new()
+    var k: u64 = 0
+    loop {
+      if k == array.len(struct.borrow(c, field=shots)) { break }
+      array.push(names, scene.name_at(world, scene.SHOTS, array.get(struct.borrow(c, field=shots), k)))
+      k = k + 1
+    }
+    codec.field_text_array(w, "shots", names)
+    codec.field_number(w, "seconds", str.view(file.spelled(fl.round(seconds_of(film, i) * 1000.0) / 1000.0)))
+    codec.field_u64(w, "frames", frames_of(film, i))
+    var prompt_file: string = string.copy("prompts/")
+    string.append(prompt_file, stem(film, i))
+    string.append(prompt_file, ".txt")
+    codec.field_text(w, "prompt", str.view(prompt_file))
+    codec.field_text(w, "folder", str.view(if clips { join2("clips/", str.view(stem(film, i))) } else { string.new() }))
+    let told: array<string> = warnings(film, i)
+    codec.field_text_array(w, "warnings", told)
+    codec.end_object(w)
+    i = i + 1
+  }
+  codec.end_array(w)
+  codec.field_text_array(w, "notes", struct.borrow(film, field=notes))
+  codec.end_object(w)
+  match codec.finish(w) { ok(words) => result.ok(join2(str.view(words), "\n")), err(problem) => result.err(codec.describe(problem)), }
+}
+// One line for each clip, its warnings under it, for a person or a program to read.
+pub fn summary(film: ref<Film>) -> string effects {alloc, fs.meta, fs.read} {
+  var out: string = string.copy(str.view(struct.borrow(film, field=name)))
+  var total: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(film, field=clips)) { break }
+    total = total + seconds_of(film, i)
+    i = i + 1
+  }
+  string.append(out, ": ")
+  string.append(out, string.from_int(i))
+  string.append(out, " clips, ")
+  string.append(out, math.format_fixed(total, 1))
+  string.append(out, " seconds\n")
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(film, field=clips)) { break }
+    let c: ref<Clip> = array.borrow(struct.borrow(film, field=clips), i)
+    string.append(out, text.pad_right(str.view(stem(film, i)), 34, " "))
+    string.append(out, " ")
+    string.append(out, text.pad_left(str.view(math.format_fixed(seconds_of(film, i), 1)), 5, " "))
+    string.append(out, " s  ")
+    string.append(out, string.from_int(frames_of(film, i)))
+    string.append(out, " frames  ")
+    string.append(out, scene_file(film, c.scene))
+    if array.len(struct.borrow(c, field=shots)) > 1 {
+      string.append(out, "  ")
+      string.append(out, string.from_int(array.len(struct.borrow(c, field=shots))))
+      string.append(out, " shots cut together")
+    }
+    string.append(out, "\n")
+    var told: array<string> = warnings(film, i)
+    var k: u64 = 0
+    loop {
+      if k == array.len(told) { break }
+      string.append(out, "    ")
+      string.append(out, str.view(array.borrow(told, k)))
+      string.append(out, "\n")
+      k = k + 1
+    }
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(film, field=notes)) { return out }
+    string.append(out, "Note: ")
+    string.append(out, str.view(array.borrow(struct.borrow(film, field=notes), i)))
+    string.append(out, "\n")
+    i = i + 1
+  }
+  out
+}
+
+// ---------------------------------------------------------------- the sheet
+// A picture on the sheet: a frame of a shot, and where it goes.
+pub type Slot = struct { scene: u64, shot: u64, frame: u64, x: u64, y: u64, wide: u64, high: u64 }
+type Words = struct { x: u64, y: u64, text: string, scale: u32, tone: u8 }
+pub type Sheet = struct { wide: u64, high: u64, slots: array<Slot>, words: array<Words> }
+const GAP: u64 = 6
+const HEAD: u64 = 84
+fn scaled(e: ref<scene.Shot>) -> array<u64> effects {alloc} {
+  let long: u64 = if e.width > e.height { e.width } else { e.height }
+  let wide: u64 = e.width * 224 / long
+  let high: u64 = e.height * 224 / long
+  [if wide < 24 { 24 } else { wide }, if high < 24 { 24 } else { high }]
+}
+// Lines of at most `most` letters, broken between words; the rest after `lines` of them is left out.
+fn wrap(words: str, most: u64, lines: u64) -> array<string> effects {alloc} {
+  var out: array<string> = array.new()
+  var now: string = string.new()
+  var parts: array<string> = text.split(words, " ")
+  var i: u64 = 0
+  loop {
+    if i == array.len(parts) { break }
+    let one: str = str.view(array.borrow(parts, i))
+    if str.len(str.view(now)) > 0 and str.len(str.view(now)) + 1 + str.len(one) > most {
+      if array.len(out) + 1 == lines {
+        string.append(now, " ...")
+        array.push(out, now)
+        return out
+      }
+      array.push(out, now)
+      now = string.new()
+    }
+    if str.len(str.view(now)) > 0 { string.append(now, " ") }
+    string.append(now, one)
+    i = i + 1
+  }
+  if str.len(str.view(now)) > 0 { array.push(out, now) }
+  out
+}
+// Three moments of every shot, with its number, name, length and place above, and what happens in it. Shots cut together share a number.
+pub fn plan(film: ref<Film>) -> Sheet effects {alloc} {
+  var out: Sheet = Sheet {wide: 0, high: 0, slots: array.new(), words: array.new()}
+  // How large a card is, from the largest pictures of the film, and how many go side by side.
+  var wide: u64 = 24
+  var high: u64 = 24
+  var cards: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(film, field=clips)) { break }
+    let c: ref<Clip> = array.borrow(struct.borrow(film, field=clips), i)
+    let world: ref<scene.Scene> = struct.borrow(array.borrow(struct.borrow(film, field=scenes), c.scene), field=world)
+    var k: u64 = 0
+    loop {
+      if k == array.len(struct.borrow(c, field=shots)) { break }
+      let one: array<u64> = scaled(array.borrow(struct.borrow(world, field=shots), array.get(struct.borrow(c, field=shots), k)))
+      if array.get(one, 0) > wide { wide = array.get(one, 0) }
+      if array.get(one, 1) > high { high = array.get(one, 1) }
+      cards = cards + 1
+      k = k + 1
+    }
+    i = i + 1
+  }
+  let card: u64 = wide * 3 + 8
+  let fits: u64 = 1720 / (card + GAP)
+  let across: u64 = if fits < 1 { 1 } else if fits > cards { cards } else { fits }
+  out.wide = across * (card + GAP) + GAP
+  out.high = 40 + (cards + across - 1) / across * (HEAD + high + GAP * 2) + GAP
+  array.push(struct.borrow(out, field=words), Words {x: GAP + 2, y: 12, text: string.copy(str.view(struct.borrow(film, field=name))), scale: 3, tone: 255})
+  let letters: u64 = card / 6
+  var at: u64 = 0
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(film, field=clips)) { return out }
+    let c: ref<Clip> = array.borrow(struct.borrow(film, field=clips), i)
+    let scene_index: u64 = c.scene
+    let made: ref<Made> = array.borrow(struct.borrow(film, field=scenes), scene_index)
+    let world: ref<scene.Scene> = struct.borrow(made, field=world)
+    var k: u64 = 0
+    loop {
+      if k == array.len(struct.borrow(c, field=shots)) { break }
+      let shot: u64 = array.get(struct.borrow(c, field=shots), k)
+      let x: u64 = GAP + at % across * (card + GAP)
+      let y: u64 = 40 + at / across * (HEAD + high + GAP * 2)
+      let e: ref<scene.Shot> = array.borrow(struct.borrow(world, field=shots), shot)
+      let frames: u64 = scene.frames(e)
+      let long: f64 = cast.float(frames) / e.fps
+      let one: array<u64> = scaled(e)
+      var title: string = string.from_int(c.number)
+      if array.len(struct.borrow(c, field=shots)) > 1 { string.append(title, str.slice("abcdefghijklmnopqrstuvwxyz", k % 26, k % 26 + 1)) }
+      string.append(title, "  ")
+      string.append(title, str.view(struct.borrow(e, field=name)))
+      var headline: array<string> = wrap(str.view(title), letters / 2, 1)
+      if array.len(headline) > 0 { array.push(struct.borrow(out, field=words), Words {x: x + 2, y: y, text: string.copy(str.view(array.borrow(headline, 0))), scale: 2, tone: 255}) }
+      var under: string = math.format_fixed(long, 1)
+      string.append(under, " s   ")
+      string.append(under, str.view(struct.borrow(made, field=name)))
+      array.push(struct.borrow(out, field=words), Words {x: x + 2, y: y + 20, text: under, scale: 1, tone: 170})
+      var said: array<string> = prompt.told(world, shot)
+      var lines: array<string> = wrap(str.view(text.join(said, "  ")), letters, 5)
+      var n: u64 = 0
+      loop {
+        if n == array.len(lines) { break }
+        array.push(struct.borrow(out, field=words), Words {x: x + 2, y: y + 33 + n * 10, text: string.copy(str.view(array.borrow(lines, n))), scale: 1, tone: 215})
+        n = n + 1
+      }
+      n = 0
+      loop {
+        if n == 3 { break }
+        array.push(struct.borrow(out, field=slots), Slot {scene: scene_index, shot: shot, frame: if n == 0 { 0 } else if n == 1 { frames / 2 } else { frames - 1 }, x: x + n * (wide + 4), y: y + HEAD, wide: array.get(one, 0), high: array.get(one, 1)})
+        n = n + 1
+      }
+      at = at + 1
+      k = k + 1
+    }
+    i = i + 1
+  }
+  out
+}
+// The empty sheet with its words; the pictures of its slots are laid on it with look.lay.
+pub fn paper(plan_of: ref<Sheet>) -> result<draw.Surface, string> effects {alloc} {
+  if plan_of.wide > 8000 or plan_of.high > 30000 { return result.err(string.copy("the storyboard is too long for one sheet")) }
+  var made: draw.Surface = match draw.surface(cast.wrap(plan_of.wide), cast.wrap(plan_of.high)) { some(surface) => surface, none => { return result.err(string.copy("no room for the sheet")) }, }
+  var c: draw.Canvas = draw.canvas(made)
+  draw.fill_rect(c, geometry.Rect {left: 0.0, top: 0.0, right: cast.float(plan_of.wide), bottom: cast.float(plan_of.high)}, draw.rgb(34, 36, 40))
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(plan_of, field=words)) { break }
+    let w: ref<Words> = array.borrow(struct.borrow(plan_of, field=words), i)
+    let tone: u8 = w.tone
+    let _ = draw.text(c, geometry.Vec2 {x: cast.float(w.x), y: cast.float(w.y)}, str.view(struct.borrow(w, field=text)), draw.rgb(tone, tone, tone), w.scale)
+    i = i + 1
+  }
+  result.ok(struct.replace(c, option.unwrap(draw.surface(1, 1)), field=surface))
+}
+// One frame of a shot, with the models and people of its scene.
+pub fn drawn(film: ref<Film>, scene_index: u64, shot: u64, number: u64, people: bool) -> result<frame.Frame, codec.Error> effects {alloc} {
+  let made: ref<Made> = array.borrow(struct.borrow(film, field=scenes), scene_index)
+  sample.build_with(struct.borrow(made, field=world), struct.borrow(made, field=lib), shot, number, people)
+}
+// The sheet drawn on the processor.
+pub fn sheet(film: ref<Film>) -> result<draw.Surface, string> effects {alloc} {
+  var p: Sheet = plan(film)
+  var whole: draw.Surface = try paper(p)
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(p, field=slots)) { return result.ok(whole) }
+    let s: ref<Slot> = array.borrow(struct.borrow(p, field=slots), i)
+    var picture: frame.Frame = match drawn(film, s.scene, s.shot, s.frame, true) { ok(made) => made, err(problem) => { return result.err(codec.describe(problem)) }, }
+    match look.picture(picture, s.wide, s.high) { some(made) => { var one: draw.Surface = made
+        look.lay(whole, one, s.x, s.y) }, none => {}, }
+    i = i + 1
+  }
+  result.ok(whole)
+}

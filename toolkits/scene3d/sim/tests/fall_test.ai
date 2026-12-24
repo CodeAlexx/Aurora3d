@@ -1,0 +1,563 @@
+// People who fall, against mechanics: free fall, energy, momentum, the limits of every joint, coming to rest, taking over from a movement, and the bake.
+//   airc run toolkits/scene3d/sim/tests/fall_test.ai --mode release [-- SEED COUNT]
+module toolkit.scene3d.sim.fall_test
+import "../../actor.ai" as actor
+import "../../motion.ai" as motion
+import "../../scene.ai" as scene
+import "../../space.ai" as space
+import "../bake.ai" as bake
+import "../chain.ai" as chain
+import "../play.ai" as play
+import "../rigid.ai" as rigid
+import "../setup.ai" as setup
+import "../shape.ai" as shape
+import "../stage.ai" as stage
+import std.codec as codec
+import std.files as files
+import std.float as fl
+import std.testing as t
+import std.text as text
+
+const DT: f64 = 1.0 / 240.0
+const SMALL: u64 = 4
+const TALL: f64 = 1.75
+
+fn v(x: f64, y: f64, z: f64) -> space.Vec effects {} { space.vec(x, y, z) }
+fn must<T>(outcome: result<T, codec.Error> own) -> T effects {alloc, io.write} {
+  match outcome { ok(value) => value, err(why) => {
+    io.write(codec.describe(why))
+    panic "a step of the test was refused" }, }
+}
+fn right<T>(outcome: result<T, string> own) -> T effects {alloc, io.write} {
+  match outcome { ok(value) => value, err(why) => {
+    io.write(why)
+    panic "a step of the simulation was refused" }, }
+}
+fn near(s: ref<t.Suite>, got: f64, want: f64, off: f64, what: str) -> unit effects {alloc, io.write} {
+  let _ = t.near_f64(s, got, want, off, what)
+  ()
+}
+fn tell(what: str, value: f64) -> unit effects {alloc, io.write} {
+  var line: string = string.copy("  ")
+  string.append(line, what)
+  string.append(line, ": ")
+  string.append(line, string.from_float(value))
+  string.append(line, "\n")
+  io.write(line)
+}
+type Dice = struct { state: u64 }
+fn roll(d: ref<Dice>, low: f64, high: f64) -> f64 effects {} {
+  d.state = add.wrap(d.state, 0x9E3779B97F4A7C15)
+  var z: u64 = mul.wrap(d.state ^ (d.state >> 30), 0xBF58476D1CE4E5B9)
+  z = mul.wrap(z ^ (z >> 27), 0x94D049BB133111EB)
+  let part: f64 = cast.float((z ^ (z >> 31)) >> 11)
+  low + (high - low) * part / 9007199254740992.0
+}
+fn floor(w: ref<rigid.World>) -> unit effects {alloc, io.write} {
+  var shapes: array<shape.Shape> = array.new()
+  array.push(shapes, shape.box(v(40.0, 1.0, 40.0), space.here()))
+  var stuff: array<rigid.Matter> = [rigid.matter(1000.0, 0.5, 0.0)]
+  let _ = right(rigid.add(w, rigid.body(1, rigid.FIXED, v(0.0, -0.5, 0.0), space.still()), shapes, stuff))
+  ()
+}
+// Ten steps down along +Z from a landing 1.7 m up.
+fn stairs(w: ref<rigid.World>) -> unit effects {alloc, io.write} {
+  var i: u64 = 0
+  loop {
+    if i == 10 { break }
+    let n: f64 = cast.float(i)
+    let high: f64 = 1.7 - 0.17 * n
+    let deep: f64 = if i == 0 { 2.0 } else { 0.29 }
+    var shapes: array<shape.Shape> = array.new()
+    array.push(shapes, shape.box(v(3.0, high, deep), space.here()))
+    var stuff: array<rigid.Matter> = [rigid.matter(1000.0, 0.5, 0.0)]
+    let z: f64 = if i == 0 { -1.0 } else { 0.29 * n - 0.145 }
+    let _ = right(rigid.add(w, rigid.body(2 + i, rigid.FIXED, v(0.0, 0.5 * high, z), space.still()), shapes, stuff))
+    i = i + 1
+  }
+  ()
+}
+// A table with a top of 3 cm.
+fn table(w: ref<rigid.World>) -> unit effects {alloc, io.write} {
+  var shapes: array<shape.Shape> = array.new()
+  array.push(shapes, shape.box(v(1.6, 0.03, 0.8), space.here()))
+  var stuff: array<rigid.Matter> = [rigid.matter(1000.0, 0.5, 0.0)]
+  let _ = right(rigid.add(w, rigid.body(50, rigid.FIXED, v(0.0, 0.735, 0.0), space.still()), shapes, stuff))
+  ()
+}
+// Nobody begins inside a step or a table: higher up until there is room.
+fn high_enough(w: ref<rigid.World>, at: space.Vec, turn: space.Quat, pose: ref<actor.Pose>) -> space.Vec effects {alloc, io.write} {
+  var up: space.Vec = at
+  loop {
+    var places: array<space.Place> = actor.stand(space.place(turn, up), TALL, pose)
+    var lowest: f64 = 1.0e300
+    var i: u64 = 0
+    loop {
+      if (i == actor.JOINTS) { break }
+      let y: f64 = array.get(places, i).at.y
+      if y < lowest { lowest = y }
+      i = i + 1
+    }
+    // The highest thing there is under anybody: the floor, the landing of the stairs or the table.
+    let ground: f64 = match rigid.below(w, space.vec(up.x, 50.0, up.z), 60.0) { some(y) => y, none => 0.0, }
+    let top: f64 = match rigid.below(w, space.vec(0.0, 50.0, -0.1), 60.0) { some(y) => if y > ground { y } else { ground }, none => ground, }
+    if lowest > top + 0.25 or up.y > 20.0 { return up }
+    up = space.vec(up.x, up.y + 0.1, up.z)
+  }
+  up
+}
+// Somebody in a pose drawn by lot, turned any way, going and turning as one body.
+fn thrown(w: ref<rigid.World>, d: ref<Dice>, at: space.Vec, speed: f64, spin: f64) -> chain.Made effects {alloc, io.write} {
+  var pose: actor.Pose = actor.rest()
+  var i: u64 = 1
+  loop {
+    if (i == actor.JOINTS) { break }
+    let edge: actor.Limits = chain.limits(i)
+    actor.set_turn(pose, i, 0.4 * roll(d, edge.low.bend, edge.high.bend), 0.4 * roll(d, edge.low.side, edge.high.side), 0.4 * roll(d, edge.low.twist, edge.high.twist))
+    i = i + 1
+  }
+  let turn: space.Quat = space.then_by(space.yaw(roll(d, -180.0, 180.0)), space.about(v(roll(d, -1.0, 1.0), roll(d, -1.0, 1.0), roll(d, -1.0, 1.0)), roll(d, 0.0, 3.0)))
+  var places: array<space.Place> = actor.stand(space.place(turn, high_enough(w, at, turn, pose)), TALL, pose)
+  let made: chain.Made = right(chain.build(w, 100, TALL, chain.usual_mass(TALL), places))
+  rigid.untangle(w, made.body, actor.JOINTS)
+  let go: space.Vec = v(roll(d, -speed, speed), roll(d, -speed, speed), roll(d, -speed, speed))
+  let round: space.Vec = v(roll(d, -spin, spin), roll(d, -spin, spin), roll(d, -spin, spin))
+  i = 0
+  loop {
+    if (i == actor.JOINTS) { break }
+    rigid.set_motion(w, made.body + i, space.plus(go, space.cross(round, space.minus(rigid.middle_of(w, made.body + i), at))), round)
+    i = i + 1
+  }
+  made
+}
+fn at_ease(w: ref<rigid.World>, made: chain.Made, strength: f64) -> unit effects {alloc} {
+  var was: array<space.Quat> = array.repeat(space.still(), actor.JOINTS)
+  var list: array<chain.Want> = chain.wants(was, 3, 10.0, strength, false)
+  chain.aim(w, made.joint, chain.usual_mass(TALL), TALL, list, DT)
+}
+fn heart(w: ref<rigid.World>, made: chain.Made) -> space.Vec effects {} {
+  var sum: space.Vec = space.zero()
+  var mass: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if (i == actor.JOINTS) { break }
+    sum = space.plus(sum, space.times(rigid.middle_of(w, made.body + i), rigid.mass_of(w, made.body + i)))
+    mass = mass + rigid.mass_of(w, made.body + i)
+    i = i + 1
+  }
+  space.times(sum, 1.0 / mass)
+}
+fn past(value: f64, low: f64, high: f64) -> f64 effects {} { if value < low { low - value } else if value > high { value - high } else { 0.0 } }
+// The most any joint is past its limits, in degrees. An angle may be told as one more or one less whole turn.
+fn beyond(w: ref<rigid.World>, made: chain.Made) -> f64 effects {alloc} {
+  var most: f64 = 0.0
+  var i: u64 = 1
+  loop {
+    if (i == actor.JOINTS) { break }
+    let edge: actor.Limits = chain.limits(i)
+    let now: space.Turn = space.to_turn(rigid.turn_between(w, made.joint + i - 1))
+    var three: array<f64> = [past(now.bend, edge.low.bend, edge.high.bend), past(now.side, edge.low.side, edge.high.side), past(now.twist, edge.low.twist, edge.high.twist)]
+    let bend_low: f64 = past(now.bend - 360.0, edge.low.bend, edge.high.bend)
+    let bend_high: f64 = past(now.bend + 360.0, edge.low.bend, edge.high.bend)
+    if bend_low < array.get(three, 0) { array.set(three, 0, bend_low) }
+    if bend_high < array.get(three, 0) { array.set(three, 0, bend_high) }
+    var k: u64 = 0
+    loop {
+      if k == 3 { break }
+      if array.get(three, k) > most { most = array.get(three, k) }
+      k = k + 1
+    }
+    i = i + 1
+  }
+  most
+}
+// How far a joint has come apart, in metres.
+fn torn(w: ref<rigid.World>, made: chain.Made) -> f64 effects {alloc} {
+  var places: array<space.Place> = chain.places_of(w, made.body)
+  var most: f64 = 0.0
+  var i: u64 = 1
+  loop {
+    if (i == actor.JOINTS) { break }
+    let off: f64 = space.distance(array.get(places, i).at, space.point(array.get(places, actor.parent(i)), actor.joint_offset(i, TALL)))
+    if off > most { most = off }
+    i = i + 1
+  }
+  most
+}
+
+fn strength_of(n: u64) -> f64 effects {} { if n == 0 { 0.0 } else if n == 1 { 0.15 } else if n == 2 { 0.3 } else { 1.0 } }
+// How far a point is inside a box that stands on `low` and reaches to `high`.
+fn inside_box(p: space.Vec, low: space.Vec, high: space.Vec) -> f64 effects {alloc} {
+  var six: array<f64> = [p.x - low.x, high.x - p.x, p.y - low.y, high.y - p.y, p.z - low.z, high.z - p.z]
+  var least: f64 = 1.0e300
+  var i: u64 = 0
+  loop {
+    if i == 6 { return least }
+    if array.get(six, i) < least { least = array.get(six, i) }
+    i = i + 1
+  }
+  least
+}
+// How far the middle or a joint of any part of the body is inside the floor, a step or the table top.
+fn in_things(w: ref<rigid.World>, made: chain.Made, steps: bool, top: bool) -> f64 effects {alloc} {
+  var most: f64 = 0.0
+  var b: u64 = 0
+  loop {
+    if (b == 2 * actor.JOINTS) { return most }
+    let p: space.Vec = if (b < actor.JOINTS) { rigid.middle_of(w, made.body + b) } else { rigid.owner_place(w, made.body + b - actor.JOINTS).at }
+    b = b + 1
+    var deep: f64 = inside_box(p, v(-20.0, -1.0, -20.0), v(20.0, 0.0, 20.0))
+    if deep > most { most = deep }
+    if top { deep = inside_box(p, v(-0.8, 0.72, -0.4), v(0.8, 0.75, 0.4)) }
+    if deep > most { most = deep }
+    var i: u64 = 0
+    loop {
+      if i == 10 or not steps { break }
+      let n: f64 = cast.float(i)
+      deep = inside_box(p, v(-1.5, 0.0, if i == 0 { -2.0 } else { 0.29 * n - 0.29 }), v(1.5, 1.7 - 0.17 * n, if i == 0 { 0.0 } else { 0.29 * n }))
+      if deep > most { most = deep }
+      i = i + 1
+    }
+  }
+  most
+}
+fn weights(s: ref<t.Suite>) -> unit effects {alloc, io.write} {
+  var sum: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if (i == actor.JOINTS) { break }
+    sum = sum + chain.mass_share(i)
+    i = i + 1
+  }
+  near(s, sum, 1.0, 0.0002, "all parts together weigh what the person weighs")
+}
+// In the air: the middle of mass falls as a stone does, whatever the limbs do, and the swing the body left with stays.
+fn in_the_air(s: ref<t.Suite>, seed: u64) -> unit effects {alloc, io.write} {
+  var round: u64 = 0
+  loop {
+    if round == 6 { break }
+    var d: Dice = Dice {state: seed * 1000 + round}
+    var w: rigid.World = rigid.create(v(0.0, -9.81, 0.0))
+    let made: chain.Made = thrown(w, d, v(0.0, 100.0, 0.0), 3.0, 4.0)
+    at_ease(w, made, if round % 2 == 0 { 0.0 } else { 0.3 })
+    let from: space.Vec = heart(w, made)
+    let first: rigid.Motion = rigid.momentum(w)
+    let mass: f64 = chain.usual_mass(TALL)
+    let about: space.Vec = space.minus(first.w, space.cross(from, first.v))
+    var i: u64 = 0
+    loop {
+      if i == 240 { break }
+      right(rigid.step(w, DT, SMALL))
+      i = i + 1
+    }
+    let h: f64 = DT / 4.0
+    let want: space.Vec = space.plus(from, v(first.v.x / mass, first.v.y / mass - 0.5 * 9.81 * (1.0 + h), first.v.z / mass))
+    let end: space.Vec = heart(w, made)
+    near(s, space.distance(end, want), 0.0, 0.002, "one second of free fall")
+    let last: rigid.Motion = rigid.momentum(w)
+    let about_then: space.Vec = space.minus(last.w, space.cross(end, last.v))
+    near(s, space.length(space.minus(about_then, about)) / (1.0 + space.length(about)), 0.0, 0.01, "the swing it left with")
+    round = round + 1
+  }
+  ()
+}
+// Thrown at the floor and down stairs from any pose: no step adds energy, no joint goes past its limits, none comes apart, nothing sinks in, and it comes to rest.
+fn landings(s: ref<t.Suite>, seed: u64, many: u64) -> unit effects {alloc, io.write} {
+  var gained: f64 = 0.0
+  var most: f64 = 0.0
+  var apart: f64 = 0.0
+  var sunk: f64 = 0.0
+  var resting: u64 = 0
+  var longest: f64 = 0.0
+  var crept: f64 = 0.0
+  var pressed: f64 = 0.0
+  var round: u64 = 0
+  loop {
+    if round == many { break }
+    var d: Dice = Dice {state: seed * 77777 + round}
+    let strength: f64 = strength_of(round % 4)
+    var w: rigid.World = rigid.create(v(0.0, -9.81, 0.0))
+    floor(w)
+    if round % 2 == 1 { stairs(w) }
+    if round % 8 == 4 or round % 8 == 6 { table(w) }
+    let made: chain.Made = thrown(w, d, v(roll(d, -0.5, 0.5), if round % 2 == 1 { 3.6 } else { 2.0 }, roll(d, -0.4, 0.4)), 3.0, 5.0)
+    at_ease(w, made, strength)
+    var last: f64 = rigid.energy(w)
+    var still_at: f64 = -1.0
+    var i: u64 = 0
+    loop {
+      if i == 240 * 12 { break }
+      right(rigid.step(w, DT, SMALL))
+      let now: f64 = rigid.energy(w)
+      // The muscles of a limp body do nothing, so its energy only goes.
+      if strength == 0.0 and now - last > gained { gained = now - last }
+      if strength == 0.0 and now - last > 0.5 {
+        tell("  GAIN in throw", cast.float(round))
+        tell("   at step", cast.float(i))
+        tell("   joules", now - last)
+        tell("   apart, millimetres", torn(w, made) * 1000.0)
+        var b: u64 = 0
+        loop {
+          if (b == actor.JOINTS) { break }
+          let m: rigid.Motion = rigid.motion(w, made.body + b)
+          let at: space.Turn = if b == 0 { space.turn(0.0, 0.0, 0.0) } else { space.to_turn(rigid.turn_between(w, made.joint + b - 1)) }
+          if space.length(m.w) > 25.0 or space.length(m.v) > 10.0 {
+            tell(text.concat("     ", actor.joint_name(b)), space.length(m.v))
+            tell("       spin", space.length(m.w))
+            tell("       height", rigid.middle_of(w, made.body + b).y)
+            tell("       bend", at.bend)
+            tell("       side", at.side)
+            tell("       twist", at.twist)
+          }
+          b = b + 1
+        }
+      }
+      last = now
+      let off: f64 = beyond(w, made)
+      if off > most { most = off }
+      if off > 1.9 {
+        tell("  PAST in throw", cast.float(round))
+        tell("   at step", cast.float(i))
+        var k: u64 = 1
+        loop {
+          if (k == actor.JOINTS) { break }
+          let now: space.Turn = space.to_turn(rigid.turn_between(w, made.joint + k - 1))
+          let edge: actor.Limits = chain.limits(k)
+          if past(now.bend, edge.low.bend, edge.high.bend) + past(now.side, edge.low.side, edge.high.side) + past(now.twist, edge.low.twist, edge.high.twist) > 0.8 {
+            tell(text.concat("     ", actor.joint_name(k)), now.bend)
+            tell("      side", now.side)
+            tell("      twist", now.twist)
+            tell("      its spin", space.length(rigid.motion(w, made.body + k).w))
+            tell("      parent spin", space.length(rigid.motion(w, made.body + actor.parent(k)).w))
+          }
+          k = k + 1
+        }
+      }
+      let open: f64 = torn(w, made)
+      if open > apart { apart = open }
+      if rigid.is_asleep(w, made.body) and rigid.deepest(w) > sunk { sunk = rigid.deepest(w) }
+      let through: f64 = in_things(w, made, round % 2 == 1, round % 8 == 4 or round % 8 == 6)
+      if through > pressed { pressed = through }
+      if still_at < 0.0 and rigid.is_asleep(w, made.body) { still_at = cast.float(i) * DT }
+      i = i + 1
+    }
+    if rigid.is_asleep(w, made.body) {
+      resting = resting + 1
+      if still_at > longest { longest = still_at }
+      let there: space.Vec = heart(w, made)
+      i = 0
+      loop {
+        if i == 240 * 3 { break }
+        right(rigid.step(w, DT, SMALL))
+        i = i + 1
+      }
+      let moved: f64 = space.distance(heart(w, made), there)
+      if moved > crept { crept = moved }
+    }
+    round = round + 1
+  }
+  tell("the most energy a limp body gains in a step, joules", gained)
+  tell("the farthest past a limit, degrees", most)
+  tell("the widest a joint comes apart, millimetres", apart * 1000.0)
+  tell("the deepest in the floor or in itself once it lies, millimetres", sunk * 1000.0)
+  tell("the farthest the middle or a joint of any limb is inside floor, step or table top at any moment, millimetres", pressed * 1000.0)
+  tell("at rest", cast.float(resting))
+  tell("the last came to rest after seconds", longest)
+  let _ = t.check(s, gained < 0.5, "a limp body never gains energy, but for rounding: half a joule of some 1500")
+  let _ = t.check(s, most < 2.0, "no joint goes 2 degrees past its limit")
+  let _ = t.check(s, apart < 0.01, "no joint comes 1 cm apart")
+  let _ = t.check(s, pressed < 0.03, "even the hardest hit does not take the middle of a limb 3 cm in, and nothing goes through")
+  let _ = t.check(s, sunk < 0.01, "nobody lies 1 cm deep")
+  let _ = t.eq_u64(s, resting, many, "everybody comes to rest within 12 seconds")
+  near(s, crept, 0.0, 0.0, "and stays there")
+}
+// The muscles: at 1 an arm is held out level, at 0 it hangs.
+fn arms(s: ref<t.Suite>) -> unit effects {alloc, io.write} {
+  var angle: array<f64> = array.new()
+  var round: u64 = 0
+  loop {
+    if round == 4 { break }
+    let strength: f64 = strength_of(round)
+    var w: rigid.World = rigid.create(v(0.0, -9.81, 0.0))
+    var pose: actor.Pose = actor.rest()
+    actor.set_turn(pose, actor.LEFT_ARM, -90.0, 0.0, 0.0)
+    var places: array<space.Place> = actor.stand(space.here(), TALL, pose)
+    let made: chain.Made = right(chain.build(w, 100, TALL, chain.usual_mass(TALL), places))
+    // The trunk is held; the rest hangs from it.
+    rigid.take_in_hand(w, made.body)
+    rigid.take_in_hand(w, made.body + actor.TORSO)
+    var was: array<space.Quat> = array.new()
+    var i: u64 = 0
+    loop {
+      if (i == actor.JOINTS) { break }
+      array.push(was, chain.turn_at(places, i))
+      i = i + 1
+    }
+    i = 0
+    loop {
+      if i == 240 * 6 { break }
+      rigid.lead(w, made.body, array.get(places, 0).at, space.rotation(array.get(places, 0)))
+      rigid.lead(w, made.body + actor.TORSO, array.get(places, 1).at, space.rotation(array.get(places, 1)))
+      var list: array<chain.Want> = chain.wants(was, 3, 0.0, strength, false)
+      chain.aim(w, made.joint, chain.usual_mass(TALL), TALL, list, DT)
+      right(rigid.step(w, DT, SMALL))
+      i = i + 1
+    }
+    array.push(angle, space.to_turn(rigid.turn_between(w, made.joint + actor.LEFT_ARM - 1)).bend)
+    round = round + 1
+  }
+  tell("an arm held out level hangs at strength 0", array.get(angle, 0))
+  tell("at 0.15", array.get(angle, 1))
+  tell("at 0.3", array.get(angle, 2))
+  tell("at 1", array.get(angle, 3))
+  near(s, array.get(angle, 0), 0.0, 3.0, "a limp arm hangs")
+  near(s, array.get(angle, 3), -90.0, 16.0, "a strong one stays out")
+  let _ = t.check(s, array.get(angle, 1) > array.get(angle, 2) and array.get(angle, 2) > array.get(angle, 3) and array.get(angle, 1) < -2.0, "and those between are between")
+}
+
+// ---------------------------------------------------------------- in a scene
+fn walker(style: str, at: f64) -> scene.Scene effects {alloc, io.write} {
+  var w: scene.Scene = scene.create("walker")
+  let _ = must(scene.add_object(w, scene.object("Floor", "box", v(12.0, 0.2, 12.0), v(0.0, -0.1, 0.0))))
+  var one: scene.Actor = scene.person("Ana", TALL, v(0.0, 0.0, -2.0), 0.0)
+  one.style = string.copy(style)
+  let id: u64 = must(scene.add_actor(w, one))
+  let _ = must(scene.add_walk(w, scene.Walk {id: 0, actor: id, start: 0.0, duration: 4.0, path: [0.0, 3.5], face: option.none(), step: 0.0, pace: string.new(), rise: 0.0, mood: string.new()}))
+  var set: setup.World = must(setup.world_of(w))
+  set.length = 4.0
+  set.steps = 10
+  set.small = 4
+  must(setup.set_world(w, set))
+  var fall: setup.Fall = setup.Fall {at: at, x: 1.5}
+  must(setup.set_fall(w, id, fall))
+  w
+}
+type Stop = struct { at: u64 }
+fn go_on(s: ref<Stop>, done: u64, wanted: u64) -> bool effects {alloc, fs.meta, fs.read, io.write, sync, thread, time} { s.at == 0 or done < s.at }
+fn bake_until(w: ref<scene.Scene>, path: str, again: bool, at: u64) -> bake.Outcome effects {alloc, env, fs.meta, fs.read, fs.write, io.write, sync, thread, time} {
+  var stop: Stop = Stop {at: at}
+  must(bake.make(w, path, again, stop, go_on))
+}
+fn say_fall(w: ref<scene.Scene>, id: u64, at: f64, strength: f64) -> bool effects {alloc} {
+  var f: setup.Fall = setup.Fall {at: at, strength: strength}
+  result.is_ok(setup.set_fall(w, id, f))
+}
+fn taking_over(s: ref<t.Suite>) -> unit effects {alloc, env, fs.meta, fs.read, fs.write, io.write, sync, thread, time} {
+  // Without a push, one step after the beginning: every joint is where its own speed takes it, give or take what a step's gravity and muscles do.
+  var times: array<f64> = [1.3, 1.5, 2.0, 2.7]
+  var n: u64 = 0
+  var jump: f64 = 0.0
+  var kick: f64 = 0.0
+  loop {
+    if n == array.len(times) { break }
+    let from: f64 = array.get(times, n)
+    n = n + 1
+    var w: scene.Scene = walker("Rounded", from)
+    let _ = t.check(s, say_fall(w, scene.id_at(w, scene.ACTORS, 0), from, 0.2), "a fall")
+    var run: stage.Run = must(stage.open(w))
+    let made: chain.Made = array.borrow(struct.borrow(run, field=falls), 0).made
+    var before: array<space.Place> = array.new()
+    var earlier: array<space.Place> = array.new()
+    loop {
+      must(stage.one_step(run, w))
+      let now: f64 = cast.float(run.step) / 240.0
+      var places: array<space.Place> = chain.places_of(struct.borrow(run, field=world), made.body)
+      if now > from + 1.0e-9 {
+        var i: u64 = 0
+        loop {
+          if (i == actor.JOINTS) { break }
+          let was: space.Vec = space.minus(array.get(before, i).at, array.get(earlier, i).at)
+          let is_now: space.Vec = space.minus(array.get(places, i).at, array.get(before, i).at)
+          if space.length(is_now) > jump { jump = space.length(is_now) }
+          if space.distance(was, is_now) * 240.0 > kick { kick = space.distance(was, is_now) * 240.0 }
+          i = i + 1
+        }
+        break
+      }
+      earlier = before
+      before = places
+    }
+  }
+  tell("the farthest a joint goes in the first step, millimetres", jump * 1000.0)
+  tell("the most its speed changes in that step, metres a second", kick)
+  let _ = t.check(s, kick < 0.6, "the body goes on with the speed it had")
+  // Before it everything is as without a fall.
+  var with: scene.Scene = walker("Rounded", 1.3)
+  let folder: string = match t.temp_dir(s, "fall") { ok(path) => path, err(_) => string.copy("."), }
+  let path: string = text.concat(str.view(folder), "/one.sim")
+  let other: string = text.concat(str.view(folder), "/two.sim")
+  let whole: bake.Outcome = bake_until(with, path, false, 0)
+  let _ = t.eq_u64(s, whole.frames, 97, "four seconds of frames")
+  // Stopped before, while and after it falls.
+  var stops: array<u64> = [20, 40, 75, 0]
+  n = 0
+  loop {
+    if n == 4 { break }
+    let _ = bake_until(with, other, n > 0, array.get(stops, n))
+    n = n + 1
+  }
+  let _ = t.eq_str(s, match files.sha256(other) { ok(sum) => sum, err(_) => string.new(), }, match files.sha256(path) { ok(sum) => sum, err(_) => string.copy("x"), }, "stopped three times and gone on with: the same file")
+  // A frame asked for alone is the one met while playing; and what is drawn is what was simulated, in every style.
+  var styles: array<str> = ["Block", "Jointed blocks", "Rounded", "Person"]
+  n = 0
+  loop {
+    if n == 4 { break }
+    var w: scene.Scene = walker(array.get(styles, n), 1.3)
+    let _ = bake_until(w, path, false, 0)
+    var p: play.Player = must(play.open(w, path))
+    var q: play.Player = must(play.open(w, path))
+    var off: f64 = 0.0
+    var differs: bool = false
+    var i: u64 = 0
+    loop {
+      if i == 97 { break }
+      let time: f64 = cast.float(i) / 24.0
+      var still: stage.Still = must(play.still_at(p, time))
+      var joints: array<space.Place> = play.joints_in(p, still, 0)
+      var figure: motion.Figure = match must(play.scene_at(p, w, time)) { some(changed) => { var held: scene.Scene = changed
+          motion.figure_at(held, 0, time) }, none => motion.figure_at(w, 0, time), }
+      var k: u64 = 0
+      loop {
+        if (k == actor.JOINTS) { break }
+        let far: f64 = space.distance(array.get(joints, k).at, array.get(struct.borrow(figure, field=places), k).at)
+        if far > off { off = far }
+        k = k + 1
+      }
+      if i == 60 {
+        var alone: stage.Still = must(play.still_at(q, time))
+        k = 0
+        loop {
+          if k == array.len(struct.borrow(alone, field=bodies)) { break }
+          if array.get(struct.borrow(alone, field=bodies), k) != array.get(struct.borrow(still, field=bodies), k) { differs = true }
+          k = k + 1
+        }
+      }
+      i = i + 1
+    }
+    tell(text.concat(array.get(styles, n), ": drawn against simulated, millimetres"), off * 1000.0)
+    let _ = t.check(s, off < 0.02, "what is drawn is what was simulated")
+    let _ = t.check(s, not differs, "a frame alone is the same as in passing")
+    n = n + 1
+  }
+  // Said wrongly.
+  let id: u64 = scene.id_at(with, scene.ACTORS, 0)
+  let _ = t.check(s, not say_fall(with, id, 1.0, 1.5), "a strength of more than 1 is refused")
+  let _ = t.check(s, not say_fall(with, scene.id_at(with, scene.OBJECTS, 0), 1.0, 0.2), "a floor does not fall like a person")
+  let _ = t.eq_u64(s, setup.clear(with, id), 1, "it can be forgotten")
+}
+pub fn main(args: view<str>) -> i32 effects {alloc, env, fs.meta, fs.read, fs.write, io.write, sync, thread, time} {
+  let seed: u64 = if view.len(args) > 1 { match text.parse_u64(view.get(args, 1)) { some(value) => value, none => 1, } } else { 1 }
+  let many: u64 = if view.len(args) > 2 { match text.parse_u64(view.get(args, 2)) { some(value) => value, none => 40, } } else { 40 }
+  var s: t.Suite = t.suite("scene3d sim: people who fall", false)
+  if t.start(s, "what they weigh") { weights(s) }
+  let _ = t.done(s)
+  if t.start(s, "in the air") { in_the_air(s, seed) }
+  let _ = t.done(s)
+  if t.start(s, "muscles") { arms(s) }
+  let _ = t.done(s)
+  if t.start(s, "landing on floors and stairs") { landings(s, seed, many) }
+  let _ = t.done(s)
+  if t.start(s, "out of a walk, baked, shown") { taking_over(s) }
+  let _ = t.done(s)
+  t.conclude(s, "", 64)
+}

@@ -1,0 +1,608 @@
+// scene3d sim ...: say what falls, hangs and waves in a scene file, work it out, and look at the outcome. Every command
+// that changes the file does so only when the whole scene still makes sense. tool.ai passes "sim" on to here.
+module toolkit.scene3d.sim.sim_tool
+import "../space.ai" as space
+import "../scene.ai" as scene
+import "../file.ai" as file
+import "setup.ai" as setup
+import "mane.ai" as mane
+import "stage.ai" as stage
+import "../gltf/library.ai" as library
+import "../gltf/store.ai" as store
+import "../rig/crowd.ai" as crowd
+import "bake.ai" as bake
+import "play.ai" as play
+import "rigid.ai" as rigid
+import "cloth.ai" as cloth
+import "strand.ai" as strand
+import std.codec as codec
+import std.float as fl
+import std.text as text
+
+pub fn help() -> str effects {} {
+  """scene3d sim COMMAND FILE ...   (places are x,y,z in metres, Y up; WHAT is a name or id)
+
+  world FILE [--start T] [--length T] [--rate N] [--steps N] [--small N] [--fine N] [--gravity G] [--wind X,Y,Z]
+             [--gust 0-1] [--air D] [--seed N] [--solid yes|no]
+             when it begins and for how long, kept frames a second, whole steps for each, small steps in those for
+             solids and (fine) for cloth and hair; solid no: only things with a role are in the way
+  body FILE WHAT --role free|fixed|led|none [--density D | --mass M] [--friction F] [--bounce B] [--roll R]
+             [--speed X,Y,Z] [--spin X,Y,Z] [--gravity G] [--drag D] [--release T]
+             free falls; led follows its keyframes; a free group moves as one; --release lets go of it at that time
+  cloth FILE WHAT [--fabric cotton|silk|wool|denim|leather] [--spacing M] [--weight W] [--stretch S] [--shear S]
+             [--bend B] [--thickness M] [--friction F] [--damping D] [--apart yes|no] [--tear SHARE]
+             [--high M | --sides M] [--filling KG] [--firm PA] [--piping M] [--full yes|no]
+             a plane is a sheet; --high makes a cushion of it, --sides a seat cushion with walls that high.
+             Any other shape is cloth as it stands; --full yes fills a closed one
+  pin FILE WHAT WHERE [--to WHAT] [--strength N]
+             WHERE: corner-1 to corner-4, corners, left, right, back, front, rim, or U,V from 0 to 1; top, bottom of shapes
+  unpin FILE PLANE
+  wear FILE NAME skirt|jacket|coat --on PERSON [--fabric F] [--length M] [--flare DEGREES] [--ease M] [--open M] [--sleeve 0-1]
+             [--spacing M] [--settle T]      clothes that hang and swing; for people of style Person. The group NAME gives
+             their colour; open: how far apart the front edges of a jacket or coat hang
+  fall FILE PERSON --at T [--push X,Y,Z] [--shove SPEED --toward DEGREES] [--awake 0-1] [--get-up T|no] [--strength 0-1] [--mass KG]
+             from that time the body falls by itself, with the pose and the speed it has then. --push: a shove at the chest
+             that changes its speed by so many metres a second; --strength: 0 limp, 0.2 usual, 1 stiff. The floor has to be a thing.
+             --awake: 0 only falls; 1 tries to stay up with arms and steps, reaches for the ground, lies there breathing
+             --shove, --toward: a push as she sees it: 0 straight ahead, 90 to her left, 180 back, 270 to her right
+             --get-up: so many seconds after coming to lie somebody awake gets up and goes on with what was planned
+  joint FILE NAME ball|hinge|glue|rope --a WHAT [--b WHAT] --at P [--axis X,Y,Z] [--low L] [--high H] [--drive D]
+             [--torque T] [--breaks N] [--twist NM] [--touch yes|no]      without --b it is fixed to the world
+  rope FILE NAME --from P --to P [--a WHAT] [--b WHAT] [--loose yes] [--length M] [--width M] [--weight W] [--bend B]
+             [--points N]
+  hair FILE WHAT [--style straight|wavy|curly|short|shag] [--length M] [--guides N] [--hairs N] [--points N] [--width M]
+             [--cap A] [--tilt A] [--comb C] [--curl M] [--coil M] [--bend B] [--clump C] [--stray M] [--drag D] [--settle T]
+             [--seed N] [--color R,G,B] [--push N]
+             --push: room hair keeps from hair, 0 none, 1 usual, 2 twice as much; new hair has 1, a rug 0
+  saw FILE BOX NX,NY,NZ [--strength N]     into glued pieces that come apart under more newtons per square metre
+  clear FILE WHAT|scene                    forget what was said about it
+  list FILE                                everything that is said, and how its bake stands
+  bake FILE [--out F.sim] [--again yes] [--until N]      work it out; --again goes on with one that was stopped,
+             --until stops after that many frames
+  inspect FILE [--out F.sim] [--frame N]   how the bake stands, and where everything is in a frame
+"""
+}
+pub type Fault = struct { code: i32, words: string }
+fn fault(code: i32, words: str) -> Fault effects {alloc} { Fault {code: code, words: string.copy(words)} }
+fn no(failure: codec.Error own) -> Fault effects {alloc} { Fault {code: 1, words: codec.describe(failure)} }
+fn done<T>(outcome: result<T, codec.Error> own) -> result<T, Fault> effects {alloc} { match outcome { ok(value) => result.ok(value), err(why) => result.err(no(why)), } }
+
+type Options = struct { names: array<string>, values: array<string>, used: array<bool>, words: array<string> }
+fn read_options(args: view<str>) -> result<Options, Fault> effects {alloc} {
+  var out: Options = Options {names: array.new(), values: array.new(), used: array.new(), words: array.new()}
+  var i: u64 = 0
+  loop {
+    if i >= view.len(args) { break }
+    let word: str = view.get(args, i)
+    i = i + 1
+    if not str.starts_with(word, "--") {
+      array.push(struct.borrow(out, field=words), string.copy(word))
+      continue
+    }
+    if option.is_some(find_option(out, word)) { return result.err(fault(2, text.concat(word, " is given twice"))) }
+    if i >= view.len(args) { return result.err(fault(2, text.concat(word, " needs a value"))) }
+    array.push(struct.borrow(out, field=names), string.copy(word))
+    array.push(struct.borrow(out, field=used), false)
+    array.push(struct.borrow(out, field=values), string.copy(view.get(args, i)))
+    i = i + 1
+  }
+  result.ok(out)
+}
+fn find_option(o: ref<Options>, name: str) -> option<u64> effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(o, field=names)) { break }
+    if str.eq(str.view(array.borrow(struct.borrow(o, field=names), i)), name) { return option.some(i) }
+    i = i + 1
+  }
+  option.none()
+}
+fn take(o: ref<Options>, name: str) -> option<string> effects {alloc} {
+  match find_option(o, name) {
+    some(i) => {
+      array.set(struct.borrow(o, field=used), i, true)
+      option.some(string.copy(str.view(array.borrow(struct.borrow(o, field=values), i)))) },
+    none => option.none(),
+  }
+}
+fn need(o: ref<Options>, name: str) -> result<string, Fault> effects {alloc} {
+  match take(o, name) { some(value) => result.ok(value), none => result.err(fault(2, text.concat(name, " is needed here"))), }
+}
+fn word_at(o: ref<Options>, i: u64, what: str) -> result<string, Fault> effects {alloc} {
+  if i >= array.len(struct.borrow(o, field=words)) { return result.err(fault(2, text.concat(what, " is missing; see scene3d sim help"))) }
+  result.ok(string.copy(str.view(array.borrow(struct.borrow(o, field=words), i))))
+}
+fn exactly(source: str, name: str, count: u64) -> result<array<f64>, Fault> effects {alloc} {
+  var out: array<f64> = array.new()
+  var parts: array<string> = text.split(source, ",")
+  var i: u64 = 0
+  loop {
+    if i == array.len(parts) { break }
+    match text.parse_f64(text.trim(str.view(array.borrow(parts, i)))) {
+      some(value) => { array.push(out, value) },
+      none => { return result.err(fault(2, text.concat(name, str.view(text.concat(": this is not a number: ", str.view(array.borrow(parts, i))))))) },
+    }
+    i = i + 1
+  }
+  if array.len(out) != count {
+    var line: string = string.copy(name)
+    string.append(line, " takes ")
+    string.append(line, string.from_int(count))
+    string.append(line, if count == 1 { " number" } else { " numbers with commas between" })
+    return result.err(fault(2, line))
+  }
+  result.ok(out)
+}
+fn number(o: ref<Options>, name: str, otherwise: f64) -> result<f64, Fault> effects {alloc} {
+  match take(o, name) { some(word) => { var p: array<f64> = try exactly(word, name, 1)
+      result.ok(array.get(p, 0)) }, none => result.ok(otherwise), }
+}
+fn count_of(o: ref<Options>, name: str, otherwise: u64) -> result<u64, Fault> effects {alloc} {
+  match take(o, name) {
+    some(word) => match text.parse_u64(word) { some(value) => result.ok(value), none => result.err(fault(2, text.concat(name, " takes a whole number"))), },
+    none => result.ok(otherwise),
+  }
+}
+fn vec(o: ref<Options>, name: str, otherwise: space.Vec) -> result<space.Vec, Fault> effects {alloc} {
+  match take(o, name) { some(word) => { var p: array<f64> = try exactly(word, name, 3)
+      result.ok(space.vec(array.get(p, 0), array.get(p, 1), array.get(p, 2))) }, none => result.ok(otherwise), }
+}
+fn yes_no(o: ref<Options>, name: str, otherwise: bool) -> result<bool, Fault> effects {alloc} {
+  match take(o, name) {
+    some(word) => {
+      if str.eq(str.view(word), "yes") { return result.ok(true) }
+      if str.eq(str.view(word), "no") { return result.ok(false) }
+      result.err(fault(2, text.concat(name, " is yes or no"))) },
+    none => result.ok(otherwise),
+  }
+}
+fn id_of(world: ref<scene.Scene>, word: str) -> result<u64, Fault> effects {alloc} { done(scene.named(world, word)) }
+fn thing(world: ref<scene.Scene>, o: ref<Options>, name: str) -> result<u64, Fault> effects {alloc} { match take(o, name) { some(word) => id_of(world, word), none => result.ok(0), } }
+// A group of this name to keep something in: the one there is, or a new one.
+fn keeper(world: ref<scene.Scene>, name: str) -> result<u64, Fault> effects {alloc} {
+  match scene.named(world, name) { ok(id) => { return result.ok(id) }, err(_) => {}, }
+  done(scene.add_object(world, scene.object(name, "group", space.zero(), space.zero())))
+}
+
+fn set_up(name: str, o: ref<Options>, world: ref<scene.Scene>) -> result<string, Fault> effects {alloc} {
+  if str.eq(name, "world") {
+    var w: setup.World = try done(setup.world_of(world))
+    w.start = try number(o, "--start", w.start)
+    w.length = try number(o, "--length", w.length)
+    w.rate = try count_of(o, "--rate", w.rate)
+    w.steps = try count_of(o, "--steps", w.steps)
+    w.small = try count_of(o, "--small", w.small)
+    w.fine = try count_of(o, "--fine", w.fine)
+    w.gravity = try number(o, "--gravity", w.gravity)
+    let wind: space.Vec = try vec(o, "--wind", space.vec(w.wind_x, w.wind_y, w.wind_z))
+    w.wind_x = wind.x
+    w.wind_y = wind.y
+    w.wind_z = wind.z
+    w.gust = try number(o, "--gust", w.gust)
+    w.air = try number(o, "--air", w.air)
+    w.seed = try count_of(o, "--seed", w.seed)
+    w.solid = try yes_no(o, "--solid", w.solid)
+    try done(setup.set_world(world, w))
+    return result.ok(string.new())
+  }
+  let what: string = try word_at(o, 2, "what")
+  if str.eq(name, "body") {
+    let id: u64 = try id_of(world, what)
+    var b: setup.Body = match try done(setup.body_of(world, id)) { some(held) => held, none => setup.new_body("free"), }
+    match take(o, "--role") { some(word) => { let _ = ref.swap(struct.borrow(b, field=role), word) }, none => {}, }
+    b.density = try number(o, "--density", b.density)
+    b.mass = try number(o, "--mass", b.mass)
+    b.friction = try number(o, "--friction", b.friction)
+    b.bounce = try number(o, "--bounce", b.bounce)
+    b.roll = try number(o, "--roll", b.roll)
+    let speed: space.Vec = try vec(o, "--speed", space.vec(b.vx, b.vy, b.vz))
+    b.vx = speed.x
+    b.vy = speed.y
+    b.vz = speed.z
+    let spin: space.Vec = try vec(o, "--spin", space.vec(b.sx, b.sy, b.sz))
+    b.sx = spin.x
+    b.sy = spin.y
+    b.sz = spin.z
+    b.gravity = try number(o, "--gravity", b.gravity)
+    b.drag = try number(o, "--drag", b.drag)
+    b.release = try number(o, "--release", b.release)
+    try done(setup.set_body(world, id, b))
+    return result.ok(string.new())
+  }
+  if str.eq(name, "cloth") or str.eq(name, "pin") or str.eq(name, "unpin") {
+    let id: u64 = try id_of(world, what)
+    var c: setup.Cloth = match try done(setup.cloth_of(world, id)) { some(held) => held, none => setup.new_cloth("cotton"), }
+    if str.eq(name, "cloth") {
+      match take(o, "--fabric") { some(word) => { let _ = ref.swap(struct.borrow(c, field=fabric), word) }, none => {}, }
+      c.spacing = try number(o, "--spacing", c.spacing)
+      c.weight = try number(o, "--weight", c.weight)
+      c.stretch = try number(o, "--stretch", c.stretch)
+      c.shear = try number(o, "--shear", c.shear)
+      c.bend = try number(o, "--bend", c.bend)
+      c.thickness = try number(o, "--thickness", c.thickness)
+      c.friction = try number(o, "--friction", c.friction)
+      c.damping = try number(o, "--damping", c.damping)
+      c.apart = try yes_no(o, "--apart", c.apart)
+      c.tear = try number(o, "--tear", c.tear)
+      c.high = try number(o, "--high", c.high)
+      c.filling = try number(o, "--filling", c.filling)
+      c.firm = try number(o, "--firm", c.firm)
+      c.sides = try number(o, "--sides", c.sides)
+      c.piping = try number(o, "--piping", c.piping)
+      c.full = try yes_no(o, "--full", c.full)
+    } else {
+      if str.eq(name, "unpin") { let _ = ref.swap(struct.borrow(c, field=pins), array.new()) } else {
+        let where_to: string = try word_at(o, 3, "where to pin it")
+        let to: u64 = try thing(world, o, "--to")
+        let strength: f64 = try number(o, "--strength", 0.0)
+        array.push(struct.borrow(c, field=pins), setup.Pin {at: where_to, to: to, strength: strength})
+      }
+    }
+    try done(setup.set_cloth(world, id, c))
+    return result.ok(string.new())
+  }
+  if str.eq(name, "fall") {
+    let id: u64 = try id_of(world, what)
+    let had: option<setup.Fall> = try done(setup.fall_of(world, id))
+    if not option.is_some(had) and not option.is_some(find_option(o, "--at")) { return result.err(fault(2, "--at is needed here: when the fall begins, in seconds")) }
+    var f: setup.Fall = match had { some(held) => held, none => setup.Fall {at: 0.0}, }
+    f.at = try number(o, "--at", f.at)
+    let push: space.Vec = try vec(o, "--push", space.vec(f.x, f.y, f.z))
+    f.x = push.x
+    f.y = push.y
+    f.z = push.z
+    f.strength = try number(o, "--strength", f.strength)
+    f.mass = try number(o, "--mass", f.mass)
+    f.awake = try number(o, "--awake", f.awake)
+    f.push = try number(o, "--shove", f.push)
+    f.way = try number(o, "--toward", f.way)
+    match take(o, "--get-up") {
+      some(word) => {
+        if str.eq(str.view(word), "no") { f.rise = false } else { match text.parse_f64(str.view(word)) { some(value) => {
+          f.rest = value
+          f.rise = true }, none => { return result.err(fault(2, "--get-up takes seconds, or no")) }, } }
+      },
+      none => {},
+    }
+    try done(setup.set_fall(world, id, f))
+    let _ = try done(setup.ready_for_falls(world))
+    let set: setup.World = try done(setup.world_of(world))
+    if f.at >= set.start + set.length { return result.ok(string.copy("Note: that is after the simulation has ended; make it longer with sim world --length.\n")) }
+    return result.ok(string.new())
+  }
+  if str.eq(name, "wear") {
+    let cut: string = try word_at(o, 3, "skirt, jacket or coat")
+    let id: u64 = try keeper(world, what)
+    var w: setup.Wear = setup.new_wear(str.view(cut), try id_of(world, try need(o, "--on")))
+    match take(o, "--fabric") { some(word) => { let _ = ref.swap(struct.borrow(w, field=fabric), word) }, none => {}, }
+    w.spacing = try number(o, "--spacing", w.spacing)
+    w.length = try number(o, "--length", w.length)
+    w.ease = try number(o, "--ease", w.ease)
+    w.flare = try number(o, "--flare", w.flare)
+    w.open = try number(o, "--open", w.open)
+    w.sleeve = try number(o, "--sleeve", w.sleeve)
+    w.settle = try number(o, "--settle", w.settle)
+    try done(setup.set_wear(world, id, w))
+    return result.ok(string.new())
+  }
+  if str.eq(name, "joint") {
+    let kind: string = try word_at(o, 3, "ball, hinge, glue or rope")
+    let id: u64 = try keeper(world, what)
+    let is_rope: bool = str.eq(str.view(kind), "rope")
+    var j: setup.Joint = setup.new_joint(kind, try id_of(world, try need(o, "--a")), try thing(world, o, "--b"), space.zero())
+    let source: string = try need(o, "--at")
+    var at: array<f64> = try exactly(source, "--at", 3)
+    j.x = array.get(at, 0)
+    j.y = array.get(at, 1)
+    j.z = array.get(at, 2)
+    let axis: space.Vec = try vec(o, "--axis", space.vec(0.0, 1.0, 0.0))
+    j.axis_x = axis.x
+    j.axis_y = axis.y
+    j.axis_z = axis.z
+    j.low = try number(o, "--low", if is_rope { 0.0 } else { 1.0 })
+    j.high = try number(o, "--high", if is_rope { 1.0 } else { -1.0 })
+    j.drive = try number(o, "--drive", 0.0)
+    j.torque = try number(o, "--torque", 0.0)
+    j.breaks = try number(o, "--breaks", 0.0)
+    j.twist = try number(o, "--twist", 0.0)
+    j.touch = try yes_no(o, "--touch", false)
+    try done(setup.set_joint(world, id, j))
+    return result.ok(text.concat(str.view(string.from_int(id)), "\n"))
+  }
+  if str.eq(name, "rope") {
+    let id: u64 = try keeper(world, what)
+    let first: string = try need(o, "--from")
+    let second: string = try need(o, "--to")
+    var a: array<f64> = try exactly(first, "--from", 3)
+    var b: array<f64> = try exactly(second, "--to", 3)
+    var r: setup.Rope = setup.Rope {ax: array.get(a, 0), ay: array.get(a, 1), az: array.get(a, 2), bx: array.get(b, 0), by: array.get(b, 1), bz: array.get(b, 2)}
+    r.a = try thing(world, o, "--a")
+    r.b = try thing(world, o, "--b")
+    r.loose = try yes_no(o, "--loose", false)
+    r.length = try number(o, "--length", 0.0)
+    r.width = try number(o, "--width", r.width)
+    r.weight = try number(o, "--weight", r.weight)
+    r.bend = try number(o, "--bend", r.bend)
+    r.points = try count_of(o, "--points", r.points)
+    try done(setup.set_rope(world, id, r))
+    return result.ok(text.concat(str.view(string.from_int(id)), "\n"))
+  }
+  if str.eq(name, "hair") {
+    let id: u64 = try id_of(world, what)
+    var h: setup.Hair = match try done(setup.hair_of(world, id)) { some(held) => held, none => setup.new_hair("straight"), }
+    match take(o, "--style") { some(word) => { let _ = ref.swap(struct.borrow(h, field=style), word) }, none => {}, }
+    h.guides = try count_of(o, "--guides", h.guides)
+    h.hairs = try count_of(o, "--hairs", h.hairs)
+    h.points = try count_of(o, "--points", h.points)
+    h.length = try number(o, "--length", h.length)
+    h.width = try number(o, "--width", h.width)
+    h.cap = try number(o, "--cap", h.cap)
+    h.tilt = try number(o, "--tilt", h.tilt)
+    h.comb = try number(o, "--comb", h.comb)
+    h.curl = try number(o, "--curl", h.curl)
+    h.coil = try number(o, "--coil", h.coil)
+    h.bend = try number(o, "--bend", h.bend)
+    h.clump = try number(o, "--clump", h.clump)
+    h.stray = try number(o, "--stray", h.stray)
+    h.drag = try number(o, "--drag", h.drag)
+    h.settle = try number(o, "--settle", h.settle)
+    h.seed = try count_of(o, "--seed", h.seed)
+    match take(o, "--color") { some(word) => { var c: array<f64> = try exactly(word, "--color", 3)
+        h.r = cast.sat(array.get(c, 0))
+        h.g = cast.sat(array.get(c, 1))
+        h.b = cast.sat(array.get(c, 2)) }, none => {}, }
+    let push: f64 = try number(o, "--push", try done(mane.push_or_new(world, id)))
+    try done(setup.set_hair(world, id, h))
+    try done(mane.set_push(world, id, push))
+    return result.ok(string.new())
+  }
+  if str.eq(name, "saw") {
+    let source: string = try word_at(o, 3, "how many pieces each way")
+    var n: array<f64> = try exactly(source, "the pieces", 3)
+    let made: u64 = try done(setup.saw(world, try id_of(world, what), cast.sat(array.get(n, 0)), cast.sat(array.get(n, 1)), cast.sat(array.get(n, 2)), try number(o, "--strength", 50000.0)))
+    return result.ok(text.concat(str.view(string.from_int(made)), " pieces\n"))
+  }
+  if str.eq(name, "clear") {
+    let id: u64 = if str.eq(str.view(what), "scene") { 0 } else { try id_of(world, what) }
+    let _ = setup.clear(world, id)
+    mane.clear(world, id)
+    return result.ok(string.new())
+  }
+  result.err(fault(2, text.concat(name, " is no command; see scene3d sim help")))
+}
+
+fn listed(world: ref<scene.Scene>, path: str) -> result<string, Fault> effects {alloc, fs.meta, fs.read} {
+  var out: string = string.new()
+  let set: setup.World = try done(setup.world_of(world))
+  string.append(out, "from ")
+  string.append(out, string.from_float(set.start))
+  string.append(out, " s for ")
+  string.append(out, string.from_float(set.length))
+  string.append(out, " s, ")
+  string.append(out, string.from_int(set.rate))
+  string.append(out, " frames a second\n")
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(world, field=notes)) { break }
+    let n: ref<scene.Note> = array.borrow(struct.borrow(world, field=notes), i)
+    let owner: u64 = n.owner
+    let name: string = string.copy(str.view(struct.borrow(n, field=name)))
+    let words: string = string.copy(str.view(struct.borrow(n, field=text)))
+    i = i + 1
+    if str.starts_with(str.view(name), "sim.") {
+      string.append(out, str.slice(str.view(name), 4, str.len(str.view(name))))
+      string.append(out, "  ")
+      match scene.find(world, owner) { some(at) => { string.append(out, scene.name_at(world, at.list, at.slot)) }, none => {}, }
+      string.append(out, " (id ")
+      string.append(out, string.from_int(owner))
+      string.append(out, ")  ")
+      string.append(out, words)
+      string.append(out, "\n")
+    }
+  }
+  match setup.problem(world) { ok(_) => {}, err(why) => { return result.err(no(why)) }, }
+  var state: bake.State = try done(bake.look(world, path))
+  string.append(out, "bake: ")
+  string.append(out, bake.told(state))
+  string.append(out, "\n")
+  result.ok(out)
+}
+type Progress = struct { until: u64, told: u64, begun: u64 }
+fn go_on(p: ref<Progress>, done_frames: u64, wanted: u64) -> bool effects {alloc, fs.meta, fs.read, io.write, sync, thread, time} {
+  let tenth: u64 = done_frames * 10 / wanted
+  if tenth > p.told or done_frames == wanted {
+    p.told = tenth
+    var line: string = string.copy("frame ")
+    string.append(line, string.from_int(done_frames))
+    string.append(line, " of ")
+    string.append(line, string.from_int(wanted))
+    string.append(line, ", ")
+    string.append(line, string.from_int((time.monotonic_ns() - p.begun) / 1000000))
+    string.append(line, " ms\n")
+    io.write(line)
+  }
+  p.until == 0 or done_frames < p.until
+}
+fn put_vec(out: ref<string>, p: space.Vec) -> unit effects {alloc} {
+  string.append(out, string.from_float(fl.round(p.x * 10000.0) / 10000.0))
+  string.append(out, ", ")
+  string.append(out, string.from_float(fl.round(p.y * 10000.0) / 10000.0))
+  string.append(out, ", ")
+  string.append(out, string.from_float(fl.round(p.z * 10000.0) / 10000.0))
+  ()
+}
+fn inspected(world: ref<scene.Scene>, lib: ref<library.Library>, path: str, wanted: option<u64>) -> result<string, Fault> effects {alloc, fs.meta, fs.read} {
+  var state: bake.State = try done(bake.look(world, path))
+  var out: string = string.copy("bake: ")
+  string.append(out, bake.told(state))
+  string.append(out, "\n")
+  if not bake.can_show(state) { return result.ok(out) }
+  var p: play.Player = try done(play.open(world, path))
+  string.append(out, "frames: ")
+  string.append(out, string.from_int(play.frames(p)))
+  string.append(out, "\n")
+  let number_of: u64 = match wanted { some(n) => n, none => play.frames(p) - 1, }
+  var still: stage.Still = try done(bake.read(struct.borrow(p, field=bake), number_of))
+  string.append(out, "frame ")
+  string.append(out, string.from_int(number_of))
+  string.append(out, ":\n")
+  // The whole stage, for weights and for what goes through what.
+  var run: stage.Run = try done(stage.open_with(world, lib))
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(run, field=moved)) { break }
+    let id: u64 = array.get(struct.borrow(run, field=moved), i).id
+    let b: ref<array<f64>> = struct.borrow(still, field=bodies)
+    named(out, world, id, "body")
+    string.append(out, "at ")
+    put_vec(out, space.vec(array.get(b, i * 7), array.get(b, i * 7 + 1), array.get(b, i * 7 + 2)))
+    let turn: space.Turn = space.to_turn(space.quat(array.get(b, i * 7 + 3), array.get(b, i * 7 + 4), array.get(b, i * 7 + 5), array.get(b, i * 7 + 6)))
+    string.append(out, "  turned ")
+    put_vec(out, space.vec(turn.bend, turn.side, turn.twist))
+    string.append(out, "  mass ")
+    string.append(out, string.from_float(fl.round(rigid.mass_of(struct.borrow(run, field=world), array.get(struct.borrow(run, field=moved), i).body) * 10000.0) / 10000.0))
+    string.append(out, "\n")
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(run, field=cloths)) { break }
+    named(out, world, array.borrow(struct.borrow(run, field=cloths), i).id, "cloth")
+    let c: ref<stage.Sheet> = array.borrow(struct.borrow(still, field=cloths), i)
+    span(out, struct.borrow(c, field=points), cloth.count(array.borrow(struct.borrow(run, field=cloths), i)))
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(run, field=tresses)) { break }
+    named(out, world, array.borrow(struct.borrow(run, field=tresses), i).id, if array.borrow(struct.borrow(run, field=tresses), i).is_rope { "rope" } else { "hair" })
+    span(out, array.borrow(struct.borrow(still, field=lines), i), strand.count(array.borrow(struct.borrow(run, field=lines), i)))
+    i = i + 1
+  }
+  if array.len(struct.borrow(run, field=cloths)) > 0 {
+    string.append(out, "  cloth through cloth: ")
+    string.append(out, string.from_int(stage.crossings_in(run, still)))
+    string.append(out, " places\n")
+  }
+  result.ok(out)
+}
+fn named(out: ref<string>, world: ref<scene.Scene>, id: u64, kind: str) -> unit effects {alloc} {
+  string.append(out, "  ")
+  string.append(out, kind)
+  string.append(out, " ")
+  match scene.find(world, id) { some(at) => { string.append(out, scene.name_at(world, at.list, at.slot)) }, none => {}, }
+  string.append(out, ": ")
+  ()
+}
+fn span(out: ref<string>, points: ref<array<f32>>, before: u64) -> unit effects {alloc} {
+  let count: u64 = array.len(points) / 3
+  string.append(out, string.from_int(count))
+  string.append(out, " points")
+  if count > before { string.append(out, " (torn)") }
+  var low: space.Vec = space.vec(1.0e30, 1.0e30, 1.0e30)
+  var high: space.Vec = space.vec(-1.0e30, -1.0e30, -1.0e30)
+  var i: u64 = 0
+  loop {
+    if i == count { break }
+    let x: f64 = cast.float(array.get(points, 3 * i))
+    let y: f64 = cast.float(array.get(points, 3 * i + 1))
+    let z: f64 = cast.float(array.get(points, 3 * i + 2))
+    if x < low.x { low.x = x }
+    if y < low.y { low.y = y }
+    if z < low.z { low.z = z }
+    if x > high.x { high.x = x }
+    if y > high.y { high.y = y }
+    if z > high.z { high.z = z }
+    i = i + 1
+  }
+  string.append(out, " from ")
+  put_vec(out, low)
+  string.append(out, " to ")
+  put_vec(out, high)
+  string.append(out, "\n")
+  ()
+}
+fn all_used(o: ref<Options>) -> result<unit, Fault> effects {alloc} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(o, field=used)) { break }
+    if not array.get(struct.borrow(o, field=used), i) {
+      return result.err(fault(2, text.concat(str.view(array.borrow(struct.borrow(o, field=names), i)), " means nothing here; see scene3d sim help")))
+    }
+    i = i + 1
+  }
+  result.ok(())
+}
+fn most_words(name: str) -> u64 effects {} {
+  if str.eq(name, "world") or str.eq(name, "list") or str.eq(name, "bake") or str.eq(name, "inspect") { return 2 }
+  if str.eq(name, "pin") or str.eq(name, "wear") or str.eq(name, "joint") or str.eq(name, "saw") { return 4 }
+  3
+}
+// The models, shaped bodies and people of the scene. One that cannot be read is an error here: a bake around a box in its place would be wrong.
+fn ready(lib: ref<library.Library>, world: ref<scene.Scene>, path: str) -> result<unit, Fault> effects {alloc, env, fs.meta, fs.read, fs.write} {
+  var unread: array<string> = store.fill(lib, world, path)
+  if array.len(unread) > 0 { return result.err(fault(1, str.view(text.join(unread, "\n")))) }
+  lib.people = crowd.with_folder(crowd.usual_folder())
+  unread = crowd.fill(struct.borrow(lib, field=people), world)
+  if array.len(unread) > 0 { return result.err(fault(1, str.view(text.join(unread, "\n")))) }
+  result.ok(())
+}
+// The words after "sim".
+pub fn work(args: view<str>) -> result<string, Fault> effects {alloc, env, fs.meta, fs.read, fs.write, io.write, sync, thread, time} {
+  var o: Options = try read_options(args)
+  let name: string = try word_at(o, 0, "a command")
+  if str.eq(str.view(name), "help") { return result.ok(string.copy(help())) }
+  let path: string = try word_at(o, 1, "the scene file")
+  if array.len(struct.borrow(o, field=words)) > most_words(name) { return result.err(fault(2, text.concat("too many words; put quotes around names with spaces: ", str.view(try word_at(o, most_words(name), ""))))) }
+  var world: scene.Scene = try done(file.load(path))
+  let is_bake: bool = str.eq(str.view(name), "bake")
+  if str.eq(str.view(name), "list") or is_bake or str.eq(str.view(name), "inspect") {
+    let out: string = match take(o, "--out") { some(word) => word, none => bake.beside(path), }
+    if str.eq(str.view(name), "list") {
+      try all_used(o)
+      return listed(world, out)
+    }
+    var lib: library.Library = library.empty()
+    try ready(lib, world, str.view(path))
+    if not is_bake {
+      let wanted: option<u64> = match take(o, "--frame") { some(word) => match text.parse_u64(word) { some(n) => option.some(n), none => { return result.err(fault(2, "--frame takes a whole number")) }, }, none => option.none(), }
+      try all_used(o)
+      return inspected(world, lib, out, wanted)
+    }
+    let again: bool = try yes_no(o, "--again", false)
+    let until: u64 = try count_of(o, "--until", 0)
+    try all_used(o)
+    var p: Progress = Progress {until: until, told: 0, begun: time.monotonic_ns()}
+    let made: bake.Outcome = try done(bake.make_with(world, lib, out, again, p, go_on))
+    var line: string = string.copy(if made.cancelled { "stopped after " } else { "baked " })
+    string.append(line, string.from_int(made.frames))
+    string.append(line, " frames, ")
+    string.append(line, string.from_int(made.bytes / 1024))
+    string.append(line, " KB: ")
+    string.append(line, out)
+    string.append(line, "\n")
+    return result.ok(line)
+  }
+  let said: string = try set_up(name, o, world)
+  try all_used(o)
+  try done(file.save(world, path))
+  result.ok(said)
+}
+// For tool.ai: does the command, says what there is to say, and gives the exit code.
+pub fn main_of(args: view<str>) -> i32 effects {alloc, env, fs.meta, fs.read, fs.write, io.write, sync, thread, time} {
+  if view.len(args) == 0 {
+    io.write(help())
+    return 2
+  }
+  match work(args) {
+    ok(said) => {
+      io.write(said)
+      0 },
+    err(failed) => {
+      var problem: Fault = failed
+      io.ewrite("scene3d sim: ")
+      io.ewrite(str.view(struct.borrow(problem, field=words)))
+      io.ewrite("\n")
+      problem.code },
+  }
+}

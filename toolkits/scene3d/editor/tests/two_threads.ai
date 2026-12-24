@@ -1,0 +1,109 @@
+// Two threads that use the card at the same time, as the window and the work beside it do. The driver has been seen to fault (0xC0000005 in
+// ze_intel_gpu64.dll) when one of them opened a context while the other copied a picture back. This does it again and again.
+//
+//   two_threads opens SECONDS FILE     the helper opens contexts and lets go of them, the main thread draws
+//   two_threads works SECONDS FILE     the main thread waits until the helper has its one context (it then writes FILE); from there on both draw,
+//                                      the helper with a new renderer every time
+module toolkit.scene3d.editor.tests.two_threads
+import "../../frame.ai" as frame
+import "../../render.ai" as render
+import "../../sample.ai" as sample
+import "../document.ai" as document
+import "../starts.ai" as starts
+import std.draw as draw
+import std.files as files
+import std.tasks as tasks
+import std.text as text
+
+type Given = struct { seconds: u64, works: bool, told: string }
+type Back = struct { times: u64, problem: string }
+
+fn a_picture() -> result<frame.Frame, string> effects {alloc} {
+  var doc: document.Document = match starts.make(0) { ok(value) => value, err(_) => { return result.err("no scene") }, }
+  result.ok(sample.at_time(struct.borrow(doc, field=world), 0, 0.0, true, true))
+}
+fn draws(context: ref<GpuContext>, r: ref<render.Renderer>, picture: ref<frame.Frame>) -> result<unit, string> effects {alloc, gpu} {
+  try render.draw(context, r, picture, 640, 360, 1)
+  var seen: draw.Surface = try render.surface(context, r)
+  if array.len(struct.borrow(seen, field=pixels)) != 921600 { return result.err("the picture has the wrong size") }
+  result.ok(())
+}
+fn once(context: ref<GpuContext>, picture: ref<frame.Frame>) -> result<unit, string> effects {alloc, gpu} {
+  var r: render.Renderer = try render.open(context)
+  try draws(context, r, picture)
+  render.close(r)
+}
+fn work_on(given: Given own, times: ref<array<u64>>) -> result<unit, string> effects {alloc, fs.write, gpu, time} {
+  var g: Given = given
+  var picture: frame.Frame = try a_picture()
+  let until: u64 = time.monotonic_ns() + g.seconds * 1000000000
+  if not g.works {
+    loop {
+      if time.monotonic_ns() >= until { return result.ok(()) }
+      let _ = try render.open_gpu()
+      array.set(times, 0, array.get(times, 0) + 1)
+    }
+  }
+  var context: GpuContext = try render.open_gpu()
+  let _ = files.write_text(str.view(struct.borrow(g, field=told)), "open")
+  loop {
+    if time.monotonic_ns() >= until { break }
+    try once(context, picture)
+    array.set(times, 0, array.get(times, 0) + 1)
+  }
+  result.ok(())
+}
+fn helper(given: Given own) -> Back effects {alloc, fs.write, gpu, time} {
+  var times: array<u64> = [0]
+  let why: string = match work_on(given, times) { ok(_) => string.new(), err(problem) => problem, }
+  Back {times: array.get(times, 0), problem: why}
+}
+fn run(mode: str, seconds: u64, told: str) -> result<unit, string> effects {alloc, fs.meta, fs.write, gpu, io.write, thread, time} {
+  var picture: frame.Frame = try a_picture()
+  var context: GpuContext = try render.open_gpu()
+  var r: render.Renderer = try render.open(context)
+  try draws(context, r, picture)
+  let began: u64 = time.monotonic_ns()
+  let _ = try render.open_gpu()
+  io.write("a second context takes microseconds: ")
+  io.write(string.from_int((time.monotonic_ns() - began) / 1000))
+  io.write("\n")
+  var drawn: u64 = 0
+  let works: bool = str.eq(mode, "works")
+  var fault: string = string.new()
+  task.scope {
+    var beside: array<task<Back>> = array.new()
+    array.push(beside, task.spawn(Given {seconds: seconds, works: works, told: string.copy(told)}, fn=helper))
+    loop {
+      if not works or option.is_some(tasks.ready_now(beside)) { break }
+      match files.exists(told) { ok(true) => { break }, ok(_) => {}, err(_) => {}, }
+      time.sleep_ms(1)
+    }
+    loop {
+      if option.is_some(tasks.ready_now(beside)) or str.len(str.view(fault)) > 0 { break }
+      match draws(context, r, picture) { ok(_) => {}, err(why) => { fault = why }, }
+      drawn = drawn + 1
+    }
+    match array.pop(beside) { some(job) => {
+        var back: Back = task.join(job)
+        if str.len(str.view(fault)) == 0 { string.append(fault, str.view(struct.borrow(back, field=problem))) }
+        io.write("fine: beside ")
+        io.write(string.from_int(back.times))
+        io.write(" times, pictures ")
+        io.write(string.from_int(drawn))
+        io.write("\n") }, none => {}, }
+  }
+  if str.len(str.view(fault)) > 0 { return result.err(fault) }
+  result.ok(())
+}
+pub fn main(args: view<str>) -> i32 effects {alloc, fs.meta, fs.write, gpu, io.write, thread, time} {
+  if view.len(args) < 4 { return 2 }
+  let seconds: u64 = match text.parse_u64(view.get(args, 2)) { some(value) => value, none => 10, }
+  match run(view.get(args, 1), seconds, view.get(args, 3)) {
+    ok(_) => 0,
+    err(why) => {
+      io.write(str.view(why))
+      io.write("\n")
+      1 },
+  }
+}

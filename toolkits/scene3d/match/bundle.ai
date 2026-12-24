@@ -1,0 +1,690 @@
+// Cameras, places in the world and the lens put right together, so that every place falls where it was seen (bundle adjustment: Triggs and
+// others, 2000). Each place touches only the cameras that saw it, so the places are eliminated first and a much smaller system for the
+// cameras and the lens is left (Brown, 1958). What does not fit counts less and less (Cauchy's weights), so that a wrong track cannot pull.
+//
+// Seen places are compared without the bend of the lens: what a straight lens would have shown.
+module toolkit.scene3d.match.bundle
+import "../space.ai" as space
+import "numbers.ai" as numbers
+import "lens.ai" as lens
+import std.float as fl
+
+// turn takes world directions to camera directions; at: where the camera stands. zoom: how many times as long its lens is as the one of all.
+pub type Eye = struct { turn: space.Quat, at: space.Vec, zoom: f64 = 1.0 }
+// Place `point` was seen by camera `eye` at `at`, in pixels of the picture as it is. out: taken out as wrong.
+pub type Seen = struct { eye: u64, point: u64, at: lens.Spot, out: bool = false }
+// free_lens, free_bend: may they change. still_eyes: only turns change (a camera that only turns; places are then directions, kept at the distance they
+// have). keep: this many first cameras stay as they are. usual_focal, focal_spread: what the lens probably is, and how surely (share); 0 for nothing known.
+// usual_bend and bend_spread likewise. free_zoom: every eye but the first may have a lens of its own; from one to the next it changes by about zoom_step (share). soft: from how many pixels on a difference counts less.
+pub type Wish = struct { free_lens: bool, free_bend: bool, still_eyes: bool, keep: u64, usual_focal: f64, focal_spread: f64, usual_bend: f64 = 0.0, bend_spread: f64 = 0.05, soft: f64 = 1.0, rounds: u64 = 20, free_zoom: bool = false, zoom_step: f64 = 0.05 }
+pub type Outcome = struct { lens: lens.Lens, cost: f64, rounds: u64, focal_off: f64, bend_off: f64 }
+
+pub fn into(e: Eye, p: space.Vec) -> space.Vec effects {} { space.turned(e.turn, space.minus(p, e.at)) }
+// How far a place falls from where it was seen, in pixels without the bend. Behind the camera: 1000.
+pub fn miss(l: lens.Lens, e: Eye, p: space.Vec, at: lens.Spot) -> f64 effects {} {
+  let v: space.Vec = into(e, p)
+  if v.z > -1.0e-6 { return 1000.0 }
+  let q: lens.Spot = lens.unbent(l, at)
+  let f: f64 = l.focal * e.zoom
+  fl.hypot(l.mid_x - f * v.x / v.z - q.x, l.mid_y + f * v.y / v.z - q.y)
+}
+fn weight(r2: f64, soft: f64) -> f64 effects {} { 1.0 / (1.0 + r2 / (soft * soft)) }
+fn loss(r2: f64, soft: f64) -> f64 effects {} { soft * soft * fl.log1p(r2 / (soft * soft)) }
+
+fn total(eyes: ref<array<Eye>>, points: ref<array<space.Vec>>, seen: ref<array<Seen>>, l: lens.Lens, w: Wish) -> f64 effects {} {
+  var sum: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == array.len(seen) { break }
+    let s: Seen = array.get(seen, i)
+    if not s.out {
+      let m: f64 = miss(l, array.get(eyes, s.eye), array.get(points, s.point), s.at)
+      sum = sum + loss(m * m, w.soft)
+    }
+    i += 1
+  }
+  sum + lens_cost(l, w) + zoom_cost(eyes, w)
+}
+const ZOOM_ALL: f64 = 0.8
+fn zoom_cost(eyes: ref<array<Eye>>, w: Wish) -> f64 effects {} {
+  if not w.free_zoom { return 0.0 }
+  var sum: f64 = 0.0
+  var i: u64 = 1
+  loop {
+    if i >= array.len(eyes) { break }
+    let u: f64 = fl.log(array.get(eyes, i).zoom)
+    let d: f64 = (u - fl.log(array.get(eyes, i - 1).zoom)) / w.zoom_step
+    sum = sum + d * d + u * u / (ZOOM_ALL * ZOOM_ALL)
+    i += 1
+  }
+  sum
+}
+fn lens_cost(l: lens.Lens, w: Wish) -> f64 effects {} {
+  var sum: f64 = 0.0
+  if w.focal_spread > 0.0 { let f: f64 = fl.log(l.focal / w.usual_focal) / w.focal_spread
+    sum = f * f }
+  let b: f64 = (l.bend - w.usual_bend) / w.bend_spread
+  sum + b * b
+}
+
+// seen must be sorted by point. Changes eyes and points in place.
+pub fn adjust(eyes: ref<array<Eye>>, points: ref<array<space.Vec>>, seen: ref<array<Seen>>, start: lens.Lens, w: Wish) -> Outcome effects {alloc} {
+  let cams: u64 = array.len(eyes)
+  // Turn and place of each eye, and with free_zoom its lens.
+  let per: u64 = if w.free_zoom { 7 } else { 6 }
+  let n: u64 = cams * per + 2
+  let lens_at: u64 = cams * per
+  var l: lens.Lens = start
+  var cost: f64 = total(eyes, points, seen, l, w)
+  var damp: f64 = 0.0001
+  var out: Outcome = Outcome {lens: l, cost: cost, rounds: 0, focal_off: 1.0, bend_off: 1.0}
+  var s: array<f64> = numbers.zeros(n * n)
+  var g: array<f64> = numbers.zeros(n)
+  // For each seeing: the 6 x 3 block between camera and place; for each place: 2 x 3 with the lens, its own 3 x 3 inverse and 3.
+  var across: array<f64> = numbers.zeros(array.len(seen) * per * 3)
+  var with_lens: array<f64> = numbers.zeros(array.len(points) * 6)
+  var own_inverse: array<f64> = numbers.zeros(array.len(points) * 6)
+  var own_g: array<f64> = numbers.zeros(array.len(points) * 3)
+  var jc: array<f64> = numbers.zeros(2 * per)
+  var jp: array<f64> = numbers.zeros(6)
+  var y: array<f64> = numbers.zeros(per * 3)
+  var round: u64 = 0
+  loop {
+    if round == w.rounds { break }
+    round += 1
+    var tries: u64 = 0
+    var gain: f64 = -1.0
+    loop {
+      if tries == 6 { break }
+      tries += 1
+      numbers.fill(s, 0.0)
+      numbers.fill(g, 0.0)
+      numbers.fill(across, 0.0)
+      var i: u64 = 0
+      loop {
+        if i == array.len(seen) { break }
+        // All seeings of one place.
+        let point: u64 = array.get(seen, i).point
+        let first: u64 = i
+        let p: space.Vec = array.get(points, point)
+        var v0: f64 = 0.0
+        var v1: f64 = 0.0
+        var v2: f64 = 0.0
+        var v3: f64 = 0.0
+        var v4: f64 = 0.0
+        var v5: f64 = 0.0
+        var g0: f64 = 0.0
+        var g1: f64 = 0.0
+        var g2: f64 = 0.0
+        let pl: u64 = point * 6
+        var k: u64 = 0
+        loop {
+          if k == 6 { break }
+          array.set(with_lens, pl + k, 0.0)
+          k += 1
+        }
+        loop {
+          if i == array.len(seen) { break }
+          let one: Seen = array.get(seen, i)
+          if one.point != point { break }
+          i += 1
+          if one.out { continue }
+          let e: Eye = array.get(eyes, one.eye)
+          let v: space.Vec = into(e, p)
+          if v.z > -1.0e-6 { continue }
+          let iz: f64 = -1.0 / v.z
+          let f: f64 = l.focal * e.zoom
+          let q: lens.Spot = lens.unbent(l, one.at)
+          let px: f64 = l.mid_x + f * v.x * iz
+          let py: f64 = l.mid_y - f * v.y * iz
+          let rx: f64 = q.x - px
+          let ry: f64 = q.y - py
+          let wt: f64 = weight(rx * rx + ry * ry, w.soft)
+          // Slopes of the place in the picture by camera space.
+          let ax: f64 = f * iz
+          let az: f64 = f * v.x * iz * iz
+          let by: f64 = -f * iz
+          let bz: f64 = -f * v.y * iz * iz
+          // By the camera's turn (turned a little about its own axes): dv = o x v; by its place: dv = -turn d; by the point: dv = turn d.
+          let m: space.Place = space.place(e.turn, space.zero())
+          // dx row
+          array.set(jc, 0, az * v.y)
+          array.set(jc, 1, ax * v.z - az * v.x)
+          array.set(jc, 2, -ax * v.y)
+          array.set(jp, 0, ax * m.x.x + az * m.x.z)
+          array.set(jp, 1, ax * m.y.x + az * m.y.z)
+          array.set(jp, 2, ax * m.z.x + az * m.z.z)
+          // dy row
+          array.set(jc, per, bz * v.y - by * v.z)
+          array.set(jc, per + 1, -bz * v.x)
+          array.set(jc, per + 2, by * v.x)
+          array.set(jp, 3, by * m.x.y + bz * m.x.z)
+          array.set(jp, 4, by * m.y.y + bz * m.y.z)
+          array.set(jp, 5, by * m.z.y + bz * m.z.z)
+          k = 0
+          loop {
+            if k == 3 { break }
+            array.set(jc, 3 + k, if w.still_eyes { 0.0 } else { -array.get(jp, k) })
+            array.set(jc, per + 3 + k, if w.still_eyes { 0.0 } else { -array.get(jp, 3 + k) })
+            k += 1
+          }
+          // By the logarithm of the focal length, and by the bend (which moves the seen place, so with the other sign).
+          let half: f64 = lens.half_diagonal(l)
+          let dx: f64 = one.at.x - l.mid_x
+          let dy: f64 = one.at.y - l.mid_y
+          let rho: f64 = (dx * dx + dy * dy) / (half * half)
+          let under: f64 = 1.0 + l.bend * rho
+          let fx: f64 = px - l.mid_x
+          let fy: f64 = py - l.mid_y
+          if w.free_zoom {
+            array.set(jc, 6, fx)
+            array.set(jc, 13, fy)
+          }
+          let ex: f64 = dx * rho / (under * under)
+          let ey: f64 = dy * rho / (under * under)
+          if w.free_lens {
+            more_at(s, lens_at * n + lens_at, wt * (fx * fx + fy * fy))
+            more_at(g, lens_at, wt * (fx * rx + fy * ry))
+          }
+          if w.free_bend {
+            more_at(s, (lens_at + 1) * n + lens_at + 1, wt * (ex * ex + ey * ey))
+            more_at(g, lens_at + 1, wt * (ex * rx + ey * ry))
+            if w.free_lens { more_at(s, (lens_at + 1) * n + lens_at, wt * (fx * ex + fy * ey)) }
+          }
+          k = 0
+          loop {
+            if k == 3 { break }
+            let a: f64 = array.get(jp, k)
+            let b: f64 = array.get(jp, 3 + k)
+            if w.free_lens { more_at(with_lens, pl + k, wt * (fx * a + fy * b)) }
+            if w.free_bend { more_at(with_lens, pl + 3 + k, wt * (ex * a + ey * b)) }
+            k += 1
+          }
+          v0 = v0 + wt * (array.get(jp, 0) * array.get(jp, 0) + array.get(jp, 3) * array.get(jp, 3))
+          v1 = v1 + wt * (array.get(jp, 0) * array.get(jp, 1) + array.get(jp, 3) * array.get(jp, 4))
+          v2 = v2 + wt * (array.get(jp, 0) * array.get(jp, 2) + array.get(jp, 3) * array.get(jp, 5))
+          v3 = v3 + wt * (array.get(jp, 1) * array.get(jp, 1) + array.get(jp, 4) * array.get(jp, 4))
+          v4 = v4 + wt * (array.get(jp, 1) * array.get(jp, 2) + array.get(jp, 4) * array.get(jp, 5))
+          v5 = v5 + wt * (array.get(jp, 2) * array.get(jp, 2) + array.get(jp, 5) * array.get(jp, 5))
+          g0 = g0 + wt * (array.get(jp, 0) * rx + array.get(jp, 3) * ry)
+          g1 = g1 + wt * (array.get(jp, 1) * rx + array.get(jp, 4) * ry)
+          g2 = g2 + wt * (array.get(jp, 2) * rx + array.get(jp, 5) * ry)
+          if one.eye >= w.keep {
+            let c: u64 = one.eye * per
+            var j: u64 = 0
+            loop {
+              if j == per { break }
+              let a: f64 = array.get(jc, j)
+              let b: f64 = array.get(jc, per + j)
+              more_at(g, c + j, wt * (a * rx + b * ry))
+              k = 0
+              loop {
+                if k > j { break }
+                more_at(s, (c + j) * n + c + k, wt * (a * array.get(jc, k) + b * array.get(jc, per + k)))
+                k += 1
+              }
+              k = 0
+              loop {
+                if k == 3 { break }
+                array.set(across, ((i - 1) * per + j) * 3 + k, wt * (a * array.get(jp, k) + b * array.get(jp, 3 + k)))
+                k += 1
+              }
+              if w.free_lens { more_at(s, lens_at * n + c + j, wt * (fx * a + fy * b)) }
+              if w.free_bend { more_at(s, (lens_at + 1) * n + c + j, wt * (ex * a + ey * b)) }
+              j += 1
+            }
+          }
+        }
+        // The place's own block, inverted; damped so that places seen from nearly one spot stay put.
+        let more: f64 = (v0 + v3 + v5) * 1.0e-9 + 1.0e-12
+        let a: f64 = v0 * (1.0 + damp) + more
+        let d: f64 = v3 * (1.0 + damp) + more
+        let h: f64 = v5 * (1.0 + damp) + more
+        let m0: f64 = d * h - v4 * v4
+        let m1: f64 = v2 * v4 - v1 * h
+        let m2: f64 = v1 * v4 - v2 * d
+        let det: f64 = a * m0 + v1 * m1 + v2 * m2
+        let inv: f64 = if det > 1.0e-300 { 1.0 / det } else { 0.0 }
+        let i0: f64 = m0 * inv
+        let i1: f64 = m1 * inv
+        let i2: f64 = m2 * inv
+        let i3: f64 = (a * h - v2 * v2) * inv
+        let i4: f64 = (v1 * v2 - a * v4) * inv
+        let i5: f64 = (a * d - v1 * v1) * inv
+        array.set(own_inverse, pl, i0)
+        array.set(own_inverse, pl + 1, i1)
+        array.set(own_inverse, pl + 2, i2)
+        array.set(own_inverse, pl + 3, i3)
+        array.set(own_inverse, pl + 4, i4)
+        array.set(own_inverse, pl + 5, i5)
+        array.set(own_g, point * 3, g0)
+        array.set(own_g, point * 3 + 1, g1)
+        array.set(own_g, point * 3 + 2, g2)
+        let h0: f64 = i0 * g0 + i1 * g1 + i2 * g2
+        let h1: f64 = i1 * g0 + i3 * g1 + i4 * g2
+        let h2: f64 = i2 * g0 + i4 * g1 + i5 * g2
+        // Taken out of the cameras' and the lens' equations.
+        var p1: u64 = first
+        loop {
+          if p1 == i { break }
+          let one: Seen = array.get(seen, p1)
+          if one.out or one.eye < w.keep {
+            p1 += 1
+            continue
+          }
+          let c: u64 = one.eye * per
+          var j: u64 = 0
+          loop {
+            if j == per { break }
+            let q0: f64 = array.get(across, (p1 * per + j) * 3)
+            let q1: f64 = array.get(across, (p1 * per + j) * 3 + 1)
+            let q2: f64 = array.get(across, (p1 * per + j) * 3 + 2)
+            array.set(y, j * 3, q0 * i0 + q1 * i1 + q2 * i2)
+            array.set(y, j * 3 + 1, q0 * i1 + q1 * i3 + q2 * i4)
+            array.set(y, j * 3 + 2, q0 * i2 + q1 * i4 + q2 * i5)
+            more_at(g, c + j, -(q0 * h0 + q1 * h1 + q2 * h2))
+            j += 1
+          }
+          var p2: u64 = first
+          loop {
+            if p2 == i { break }
+            let other: Seen = array.get(seen, p2)
+            if not other.out and other.eye >= w.keep and other.eye <= one.eye {
+              let c2: u64 = other.eye * per
+              j = 0
+              loop {
+                if j == per { break }
+                let y0: f64 = array.get(y, j * 3)
+                let y1: f64 = array.get(y, j * 3 + 1)
+                let y2: f64 = array.get(y, j * 3 + 2)
+                let row: u64 = (c + j) * n + c2
+                k = 0
+                loop {
+                  if k == per { break }
+                  let at: u64 = (p2 * per + k) * 3
+                  more_at(s, row + k, -(y0 * array.get(across, at) + y1 * array.get(across, at + 1) + y2 * array.get(across, at + 2)))
+                  k += 1
+                }
+                j += 1
+              }
+            }
+            p2 += 1
+          }
+          j = 0
+          loop {
+            if j == per { break }
+            more_at(s, lens_at * n + c + j, -(array.get(y, j * 3) * array.get(with_lens, pl) + array.get(y, j * 3 + 1) * array.get(with_lens, pl + 1) + array.get(y, j * 3 + 2) * array.get(with_lens, pl + 2)))
+            more_at(s, (lens_at + 1) * n + c + j, -(array.get(y, j * 3) * array.get(with_lens, pl + 3) + array.get(y, j * 3 + 1) * array.get(with_lens, pl + 4) + array.get(y, j * 3 + 2) * array.get(with_lens, pl + 5)))
+            j += 1
+          }
+          p1 += 1
+        }
+        k = 0
+        loop {
+          if k == 2 { break }
+          let q0: f64 = array.get(with_lens, pl + k * 3)
+          let q1: f64 = array.get(with_lens, pl + k * 3 + 1)
+          let q2: f64 = array.get(with_lens, pl + k * 3 + 2)
+          let y0: f64 = q0 * i0 + q1 * i1 + q2 * i2
+          let y1: f64 = q0 * i1 + q1 * i3 + q2 * i4
+          let y2: f64 = q0 * i2 + q1 * i4 + q2 * i5
+          more_at(g, lens_at + k, -(q0 * h0 + q1 * h1 + q2 * h2))
+          var j: u64 = 0
+          loop {
+            if j > k { break }
+            more_at(s, (lens_at + k) * n + lens_at + j, -(y0 * array.get(with_lens, pl + j * 3) + y1 * array.get(with_lens, pl + j * 3 + 1) + y2 * array.get(with_lens, pl + j * 3 + 2)))
+            j += 1
+          }
+          k += 1
+        }
+      }
+      // What is known of the lens; what must not move gets a wall.
+      if w.focal_spread > 0.0 and w.free_lens {
+        more_at(s, lens_at * n + lens_at, 1.0 / (w.focal_spread * w.focal_spread))
+        more_at(g, lens_at, -fl.log(l.focal / w.usual_focal) / (w.focal_spread * w.focal_spread))
+      }
+      if w.free_bend {
+        more_at(s, (lens_at + 1) * n + lens_at + 1, 1.0 / (w.bend_spread * w.bend_spread))
+        more_at(g, lens_at + 1, -(l.bend - w.usual_bend) / (w.bend_spread * w.bend_spread))
+      }
+      if w.free_zoom {
+        let all: f64 = 1.0 / (ZOOM_ALL * ZOOM_ALL)
+        let step: f64 = 1.0 / (w.zoom_step * w.zoom_step)
+        var z: u64 = 1
+        // The first one is the measure of the others.
+        more_at(s, 6 * n + 6, 1.0e12)
+        loop {
+          if z >= cams { break }
+          let at: u64 = z * per + 6
+          let before: u64 = at - per
+          let u: f64 = fl.log(array.get(eyes, z).zoom)
+          let d: f64 = u - fl.log(array.get(eyes, z - 1).zoom)
+          more_at(s, at * n + at, all + step)
+          more_at(g, at, -all * u - step * d)
+          more_at(s, before * n + before, step)
+          more_at(g, before, step * d)
+          more_at(s, at * n + before, -step)
+          z += 1
+        }
+      }
+      var j: u64 = 0
+      loop {
+        if j == n { break }
+        let held: f64 = array.get(s, j * n + j)
+        array.set(s, j * n + j, held * (1.0 + damp) + 1.0e-9)
+        j += 1
+      }
+      if not w.free_lens { array.set(s, lens_at * n + lens_at, 1.0) }
+      if not w.free_bend { array.set(s, (lens_at + 1) * n + lens_at + 1, 1.0) }
+      if not numbers.root_of(s, n) {
+        damp = damp * 10.0 + 1.0e-9
+        continue
+      }
+      numbers.back_solve(s, g, 0, n)
+      // Try it.
+      var eyes_next: array<Eye> = array.new()
+      j = 0
+      loop {
+        if j == cams { break }
+        let e: Eye = array.get(eyes, j)
+        let c: u64 = j * per
+        array.push(eyes_next, if j < w.keep { e } else { Eye {turn: space.quat_unit(space.then_by(numbers.turn_by(space.vec(array.get(g, c), array.get(g, c + 1), array.get(g, c + 2))), e.turn)),
+          at: if w.still_eyes { e.at } else { space.plus(e.at, space.vec(array.get(g, c + 3), array.get(g, c + 4), array.get(g, c + 5))) },
+          zoom: if w.free_zoom { e.zoom * fl.exp(space.clamp(array.get(g, c + 6), -0.3, 0.3)) } else { e.zoom }} })
+        j += 1
+      }
+      var lens_next: lens.Lens = l
+      lens_next.focal = l.focal * fl.exp(space.clamp(array.get(g, lens_at), -0.3, 0.3))
+      lens_next.bend = space.clamp(l.bend + array.get(g, lens_at + 1), -0.5, 0.5)
+      var points_next: array<space.Vec> = array.copy(array.view(points))
+      i = 0
+      loop {
+        if i == array.len(seen) { break }
+        let point: u64 = array.get(seen, i).point
+        var r0: f64 = array.get(own_g, point * 3)
+        var r1: f64 = array.get(own_g, point * 3 + 1)
+        var r2: f64 = array.get(own_g, point * 3 + 2)
+        loop {
+          if i == array.len(seen) { break }
+          let one: Seen = array.get(seen, i)
+          if one.point != point { break }
+          if not one.out and one.eye >= w.keep {
+            let c: u64 = one.eye * per
+            j = 0
+            loop {
+              if j == per { break }
+              let d: f64 = array.get(g, c + j)
+              r0 = r0 - array.get(across, (i * per + j) * 3) * d
+              r1 = r1 - array.get(across, (i * per + j) * 3 + 1) * d
+              r2 = r2 - array.get(across, (i * per + j) * 3 + 2) * d
+              j += 1
+            }
+          }
+          i += 1
+        }
+        let df: f64 = array.get(g, lens_at)
+        let db: f64 = array.get(g, lens_at + 1)
+        let pl: u64 = point * 6
+        r0 = r0 - array.get(with_lens, pl) * df - array.get(with_lens, pl + 3) * db
+        r1 = r1 - array.get(with_lens, pl + 1) * df - array.get(with_lens, pl + 4) * db
+        r2 = r2 - array.get(with_lens, pl + 2) * df - array.get(with_lens, pl + 5) * db
+        let d: space.Vec = space.vec(array.get(own_inverse, pl) * r0 + array.get(own_inverse, pl + 1) * r1 + array.get(own_inverse, pl + 2) * r2,
+          array.get(own_inverse, pl + 1) * r0 + array.get(own_inverse, pl + 3) * r1 + array.get(own_inverse, pl + 4) * r2,
+          array.get(own_inverse, pl + 2) * r0 + array.get(own_inverse, pl + 4) * r1 + array.get(own_inverse, pl + 5) * r2)
+        let was: space.Vec = array.get(points, point)
+        var now: space.Vec = space.plus(was, d)
+        if w.still_eyes { now = space.times(space.unit_or(now, was), numbers.most(space.length(was), 1.0e-9)) }
+        array.set(points_next, point, if space.finite(now) { now } else { was })
+      }
+      let there: f64 = total(eyes_next, points_next, seen, lens_next, w)
+      if there <= cost and fl.is_finite(there) {
+        gain = (cost - there) / numbers.most(cost, 1.0e-300)
+        cost = there
+        l = lens_next
+        j = 0
+        loop {
+          if j == cams { break }
+          array.set(eyes, j, array.get(eyes_next, j))
+          j += 1
+        }
+        j = 0
+        loop {
+          if j == array.len(points) { break }
+          array.set(points, j, array.get(points_next, j))
+          j += 1
+        }
+        damp = numbers.most(damp * 0.15, 1.0e-10)
+        break
+      }
+      damp = damp * 8.0
+    }
+    out.rounds = round
+    if gain < 1.0e-6 { break }
+  }
+  // The last factor of the system says how sure the lens is, with everything else free to go along: its lower right corner.
+  let bb: f64 = array.get(s, (lens_at + 1) * n + lens_at + 1)
+  let ab: f64 = array.get(s, (lens_at + 1) * n + lens_at)
+  let aa: f64 = array.get(s, lens_at * n + lens_at)
+  if aa > 0.0 and bb > 0.0 {
+    out.bend_off = 1.0 / bb
+    // Two by two: l = (aa 0; ab bb), the inverse of l l' has 1/aa^2 (1 + ab^2 / bb^2) first.
+    out.focal_off = fl.sqrt(1.0 + ab * ab / (bb * bb)) / aa
+  }
+  out.lens = l
+  out.cost = cost
+  out
+}
+fn more_at(a: ref<array<f64>>, i: u64, v: f64) -> unit effects {} { array.set(a, i, array.get(a, i) + v) }
+
+// ---------------------------------------------------------------- one camera, places known
+// Finds a camera from places in the world and where it sees them. `use_seen` says which count. Returns the camera and how many places fall within `limit` pixels.
+pub type Stood = struct { eye: Eye, count: u64, spread: f64 }
+pub fn stand(points: ref<array<space.Vec>>, at: ref<array<lens.Spot>>, l: lens.Lens, start: Eye, soft: f64, limit: f64, still: bool) -> Stood effects {alloc} {
+  var e: Eye = start
+  var s: array<f64> = numbers.zeros(36)
+  var g: array<f64> = numbers.zeros(6)
+  var j6: array<f64> = numbers.zeros(12)
+  var damp: f64 = 0.0001
+  var wide: f64 = soft * 16.0
+  var cost: f64 = 1.0e300
+  var round: u64 = 0
+  loop {
+    if round == 40 { break }
+    round += 1
+    cost = pose_cost(points, at, l, e, wide)
+    numbers.fill(s, 0.0)
+    numbers.fill(g, 0.0)
+    var i: u64 = 0
+    loop {
+      if i == array.len(points) { break }
+      let v: space.Vec = into(e, array.get(points, i))
+      if v.z < -1.0e-6 {
+        let q: lens.Spot = lens.unbent(l, array.get(at, i))
+        let iz: f64 = -1.0 / v.z
+        let f: f64 = l.focal
+        let rx: f64 = q.x - l.mid_x - f * v.x * iz
+        let ry: f64 = q.y - l.mid_y + f * v.y * iz
+        let wt: f64 = weight(rx * rx + ry * ry, wide)
+        let ax: f64 = f * iz
+        let az: f64 = f * v.x * iz * iz
+        let by: f64 = -f * iz
+        let bz: f64 = -f * v.y * iz * iz
+        array.set(j6, 0, az * v.y)
+        array.set(j6, 1, ax * v.z - az * v.x)
+        array.set(j6, 2, -ax * v.y)
+        array.set(j6, 6, bz * v.y - by * v.z)
+        array.set(j6, 7, -bz * v.x)
+        array.set(j6, 8, by * v.x)
+        // The place in the camera's own axes: v moves the other way.
+        array.set(j6, 3, if still { 0.0 } else { -ax })
+        array.set(j6, 4, 0.0)
+        array.set(j6, 5, if still { 0.0 } else { -az })
+        array.set(j6, 9, 0.0)
+        array.set(j6, 10, if still { 0.0 } else { -by })
+        array.set(j6, 11, if still { 0.0 } else { -bz })
+        var j: u64 = 0
+        loop {
+          if j == 6 { break }
+          let a: f64 = array.get(j6, j)
+          let b: f64 = array.get(j6, 6 + j)
+          more_at(g, j, wt * (a * rx + b * ry))
+          var k: u64 = 0
+          loop {
+            if k > j { break }
+            more_at(s, j * 6 + k, wt * (a * array.get(j6, k) + b * array.get(j6, 6 + k)))
+            k += 1
+          }
+          j += 1
+        }
+      }
+      i += 1
+    }
+    var better: bool = false
+    var gain: f64 = 0.0
+    var tries: u64 = 0
+    loop {
+      if tries == 6 { break }
+      tries += 1
+      var m: array<f64> = array.copy(array.view(s))
+      var x: array<f64> = array.copy(array.view(g))
+      var j: u64 = 0
+      loop {
+        if j == 6 { break }
+        array.set(m, j * 7, array.get(m, j * 7) * (1.0 + damp) + 1.0e-9)
+        j += 1
+      }
+      if numbers.solve_even(m, x, 6) {
+        let next: Eye = Eye {turn: space.quat_unit(space.then_by(numbers.turn_by(space.vec(array.get(x, 0), array.get(x, 1), array.get(x, 2))), e.turn)),
+          at: space.plus(e.at, space.turned(space.back(e.turn), space.vec(array.get(x, 3), array.get(x, 4), array.get(x, 5))))}
+        let there: f64 = pose_cost(points, at, l, next, wide)
+        if there <= cost and fl.is_finite(there) {
+          gain = (cost - there) / numbers.most(cost, 1.0e-300)
+          e = next
+          damp = numbers.most(damp * 0.2, 1.0e-10)
+          better = true
+          break
+        }
+      }
+      damp = damp * 8.0
+    }
+    // From forgiving to strict, so that a poor start can still find its way.
+    if not better or gain < 0.0001 {
+      if wide <= soft { break }
+      wide = numbers.most(soft, wide * 0.5)
+      damp = 0.0001
+    }
+  }
+  var out: Stood = Stood {eye: e, count: 0, spread: 0.0}
+  var sum: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == array.len(points) { break }
+    let m: f64 = miss(l, e, array.get(points, i), array.get(at, i))
+    if m < limit {
+      out.count = out.count + 1
+      sum = sum + m * m
+    }
+    i += 1
+  }
+  if out.count > 0 { out.spread = fl.sqrt(sum / numbers.whole(out.count)) }
+  out
+}
+fn pose_cost(points: ref<array<space.Vec>>, at: ref<array<lens.Spot>>, l: lens.Lens, e: Eye, soft: f64) -> f64 effects {} {
+  var sum: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == array.len(points) { break }
+    let m: f64 = miss(l, e, array.get(points, i), array.get(at, i))
+    sum = sum + loss(m * m, soft)
+    i += 1
+  }
+  sum
+}
+
+// ---------------------------------------------------------------- one place, cameras known
+// Where the looks from several cameras come closest, then moved to fit best. none when they are all nearly the same look or it lies behind one.
+pub type Found = struct { at: space.Vec, miss: f64, angle: f64 }
+pub fn cross_point(eyes: ref<array<Eye>>, at: ref<array<lens.Spot>>, l: lens.Lens) -> option<Found> effects {alloc} {
+  let n: u64 = array.len(eyes)
+  if n < 2 { return option.none() }
+  var a: array<f64> = numbers.zeros(9)
+  var b: array<f64> = numbers.zeros(3)
+  var ways: array<space.Vec> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == n { break }
+    let e: Eye = array.get(eyes, i)
+    let d: space.Vec = space.unit_or(space.turned(space.back(e.turn), lens.toward(l, array.get(at, i))), space.vec(0.0, 0.0, -1.0))
+    array.push(ways, d)
+    let k: f64 = space.dot(d, e.at)
+    more_at(a, 0, 1.0 - d.x * d.x)
+    more_at(a, 3, -d.x * d.y)
+    more_at(a, 4, 1.0 - d.y * d.y)
+    more_at(a, 6, -d.x * d.z)
+    more_at(a, 7, -d.y * d.z)
+    more_at(a, 8, 1.0 - d.z * d.z)
+    more_at(b, 0, e.at.x - k * d.x)
+    more_at(b, 1, e.at.y - k * d.y)
+    more_at(b, 2, e.at.z - k * d.z)
+    i += 1
+  }
+  more_at(a, 0, 1.0e-12)
+  more_at(a, 4, 1.0e-12)
+  more_at(a, 8, 1.0e-12)
+  if not numbers.solve_even(a, b, 3) { return option.none() }
+  var p: space.Vec = space.vec(array.get(b, 0), array.get(b, 1), array.get(b, 2))
+  // Gauss and Newton on the pixels.
+  var round: u64 = 0
+  loop {
+    if round == 6 { break }
+    round += 1
+    numbers.fill(a, 0.0)
+    numbers.fill(b, 0.0)
+    i = 0
+    loop {
+      if i == n { break }
+      let e: Eye = array.get(eyes, i)
+      let v: space.Vec = into(e, p)
+      if v.z > -1.0e-6 { return option.none() }
+      let q: lens.Spot = lens.unbent(l, array.get(at, i))
+      let iz: f64 = -1.0 / v.z
+      let f: f64 = l.focal
+      let rx: f64 = q.x - l.mid_x - f * v.x * iz
+      let ry: f64 = q.y - l.mid_y + f * v.y * iz
+      let wt: f64 = weight(rx * rx + ry * ry, 2.0)
+      let m: space.Place = space.place(e.turn, space.zero())
+      let az: f64 = f * v.x * iz * iz
+      let bz: f64 = -f * v.y * iz * iz
+      let jx: space.Vec = space.vec(f * iz * m.x.x + az * m.x.z, f * iz * m.y.x + az * m.y.z, f * iz * m.z.x + az * m.z.z)
+      let jy: space.Vec = space.vec(-f * iz * m.x.y + bz * m.x.z, -f * iz * m.y.y + bz * m.y.z, -f * iz * m.z.y + bz * m.z.z)
+      more_at(a, 0, wt * (jx.x * jx.x + jy.x * jy.x))
+      more_at(a, 3, wt * (jx.x * jx.y + jy.x * jy.y))
+      more_at(a, 4, wt * (jx.y * jx.y + jy.y * jy.y))
+      more_at(a, 6, wt * (jx.x * jx.z + jy.x * jy.z))
+      more_at(a, 7, wt * (jx.y * jx.z + jy.y * jy.z))
+      more_at(a, 8, wt * (jx.z * jx.z + jy.z * jy.z))
+      more_at(b, 0, wt * (jx.x * rx + jy.x * ry))
+      more_at(b, 1, wt * (jx.y * rx + jy.y * ry))
+      more_at(b, 2, wt * (jx.z * rx + jy.z * ry))
+      i += 1
+    }
+    let more: f64 = 1.0e-9 * (array.get(a, 0) + array.get(a, 4) + array.get(a, 8)) + 1.0e-300
+    more_at(a, 0, more)
+    more_at(a, 4, more)
+    more_at(a, 8, more)
+    if not numbers.solve_even(a, b, 3) { return option.none() }
+    p = space.plus(p, space.vec(array.get(b, 0), array.get(b, 1), array.get(b, 2)))
+    if not space.finite(p) { return option.none() }
+  }
+  var out: Found = Found {at: p, miss: 0.0, angle: 0.0}
+  var worst: f64 = 1.0
+  i = 0
+  loop {
+    if i == n { break }
+    out.miss = numbers.most(out.miss, miss(l, array.get(eyes, i), p, array.get(at, i)))
+    worst = numbers.least(worst, space.dot(array.get(ways, 0), array.get(ways, i)))
+    i += 1
+  }
+  out.angle = space.degrees(fl.acos(space.clamp(worst, -1.0, 1.0)))
+  option.some(out)
+}

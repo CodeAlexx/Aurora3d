@@ -1,0 +1,446 @@
+// The tools of shaping in the 3D view: choosing points, edges and faces, moving them, pulling out, a rim, rounding, and cuts all
+// round. They all choose with a click, with Shift for more and a box round several; each has its handle with an exact number.
+module toolkit.scene3d.editor.shape.tools
+import "../../frame.ai" as frame
+import "../../model/body.ai" as body
+import "../../model/bodies.ai" as bodies
+import "../../model/choose.ai" as choose
+import "../../scene.ai" as scene
+import "../../space.ai" as space
+import "../app.ai" as app
+import "../handles.ai" as handles
+import "../kit.ai" as kit
+import "../overlay.ai" as overlay
+import "../props.ai" as props
+import "../scenery.ai" as scenery
+import "../session.ai" as session
+import "../states.ai" as states
+import "hold.ai" as hold
+import "snapped.ai" as snapped
+import "state.ai" as state
+import "work.ai" as work
+import std.float as fl
+import std.widgets as w
+
+// How long a handle is, and how near the pointer has to be, in points.
+const LONG: f64 = 72.0
+const NEAR: f64 = 11.0
+// So many edges are drawn; of finer things only what is chosen.
+const MOST_EDGES: u64 = 24000
+
+pub fn register(k: ref<kit.Kit>) -> unit effects {alloc} {
+  var t: kit.Tool = kit.new_tool("choose parts", "Choose", "Click a face, edge or point. Shift adds, a drag draws a box. Drag an arrow to move what is chosen.", "Shape")
+  t.pointer = choose_pointer
+  plug(k, t)
+  var e: kit.Tool = kit.new_tool("pull out", "Pull out", "Click a face, then drag its arrow: the face comes out, or goes in. Ctrl moves in steps.", "Shape")
+  e.pointer = extrude_pointer
+  plug(k, e)
+  var i: kit.Tool = kit.new_tool("rim", "Rim", "Click a face, then drag its arrow: a smaller face inside, with a rim round it. Pull out goes on from there.", "Shape")
+  i.pointer = inset_pointer
+  plug(k, i)
+  var b: kit.Tool = kit.new_tool("round edges", "Round", "Click edges, then drag the arrow: the edge becomes slanted or round. The page says how many rows.", "Shape")
+  b.pointer = bevel_pointer
+  plug(k, b)
+  var c: kit.Tool = kit.new_tool("cut round", "Cut round", "Point at an edge and click: a cut goes across it and all round the thing. Keys 1 to 9 make so many.", "Shape")
+  c.pointer = cut_pointer
+  c.key = cut_key
+  c.lines = cut_lines
+  c.live = live
+  c.leave = leave
+  c.outline = false
+  kit.tool(k, c)
+}
+fn plug(k: ref<kit.Kit>, given: kit.Tool own) -> unit effects {alloc} {
+  var t: kit.Tool = given
+  t.lines = lines
+  t.live = live
+  t.key = key
+  t.leave = leave
+  t.outline = false
+  kit.tool(k, t)
+}
+fn leave(a: ref<app.App>) -> unit effects {alloc} {
+  let m: ref<state.State> = hold.mine(a)
+  m.hot = option.none()
+  m.hot_handle = 0
+  m.box_on = false
+}
+// Keys the tools share. Delete works on what is chosen of the thing, not on the thing.
+fn key(a: ref<app.App>, press: w.KeyPress) -> bool effects {alloc} {
+  if press.control { return false }
+  if press.code == w.key_delete() {
+    hold.do_simple(a, "delete", "Delete parts")
+    return true
+  }
+  let code: u32 = w.letter(press.code)
+  let kind: option<u64> = if code == 49 { option.some(choose.VERTS) } else if code == 50 { option.some(choose.EDGES) } else if code == 51 { option.some(choose.FACES) } else { option.none() }
+  match kind {
+    some(wanted) => {
+      match struct.borrow(hold.mine(a), field=work) { some(one) => { work.change_kind(one, wanted) }, none => {}, }
+      kit.fresh(a)
+      kit.redraw(a)
+      true },
+    none => false,
+  }
+}
+
+// ---------------------------------------------------------------- the pointer
+fn axis(i: u64) -> space.Vec effects {} { if i == 1 { space.vec(1.0, 0.0, 0.0) } else if i == 2 { space.vec(0.0, 1.0, 0.0) } else { space.vec(0.0, 0.0, 1.0) } }
+// The arrow of a tool: its foot and way in the scene. For moving, part 1 to 3 is an axis of the scene; the other tools have one.
+type Arrow = struct { at: space.Vec, way: space.Vec }
+fn arrow(one: ref<state.Work>, which: u64, part: u64) -> option<Arrow> effects {alloc} {
+  let f: work.Front = match work.front(one) { some(value) => value, none => { return option.none() }, }
+  let at: space.Vec = work.in_scene(one, f.at)
+  if (which == hold.SHIFT) { return option.some(Arrow {at: at, way: axis(part)}) }
+  if (which == hold.INSET) {
+    // Across the face.
+    let way: space.Vec = work.way_in_scene(one, f.way)
+    return option.some(Arrow {at: at, way: space.unit_or(space.cross(way, if fl.abs(way.y) < 0.9 { space.vec(0.0, 1.0, 0.0) } else { space.vec(1.0, 0.0, 0.0) }), space.vec(1.0, 0.0, 0.0))})
+  }
+  option.some(Arrow {at: at, way: work.way_in_scene(one, f.way)})
+}
+fn parts(which: u64) -> u64 effects {} { if (which == hold.SHIFT) { 3 } else { 1 } }
+fn arrow_at(a: ref<app.App>, which: u64, t: ref<kit.Touch>) -> u64 effects {alloc} {
+  let one: ref<state.Work> = match struct.borrow(hold.mine(a), field=work) { some(value) => value, none => { return 0 }, }
+  if work.how_many(one) == 0 { return 0 }
+  var i: u64 = 1
+  loop {
+    if i > parts(which) { break }
+    match arrow(one, which, i) {
+      some(h) => { if overlay.away(t.view, t.scale, overlay.handle_end(t.view, t.scale, h.at, h.way, LONG), t.x, t.y) < NEAR { return i } },
+      none => {},
+    }
+    i = i + 1
+  }
+  0
+}
+fn choose_pointer(a: ref<app.App>, t: ref<kit.Touch>) -> bool effects {alloc} { pointer(a, t, hold.SHIFT) }
+fn extrude_pointer(a: ref<app.App>, t: ref<kit.Touch>) -> bool effects {alloc} { pointer(a, t, hold.EXTRUDE) }
+fn inset_pointer(a: ref<app.App>, t: ref<kit.Touch>) -> bool effects {alloc} { pointer(a, t, hold.INSET) }
+fn bevel_pointer(a: ref<app.App>, t: ref<kit.Touch>) -> bool effects {alloc} { pointer(a, t, hold.BEVEL) }
+
+fn found_at(a: ref<app.App>, t: ref<kit.Touch>) -> option<u64> effects {} {
+  match struct.borrow(hold.mine(a), field=work) { some(one) => work.under(one, t.view, t.x, t.y, 12.0 * t.scale), none => option.none(), }
+}
+fn is_same(a: option<u64>, b: option<u64>) -> bool effects {} { match a { some(x) => match b { some(y) => x == y, none => false, }, none => not option.is_some(b), } }
+fn pointer(a: ref<app.App>, t: ref<kit.Touch>, which: u64) -> bool effects {alloc} {
+  if snapped.drag(a, t, which) { return true }
+  if (t.kind == kit.CANCEL) {
+    if hold.dragging(a) { hold.end_drag(a, which, false) }
+    struct.set(hold.mine(a), false, field=box_on)
+    kit.redraw(a)
+    return true
+  }
+  if hold.dragging(a) {
+    let along: option<f64> = match struct.borrow(hold.mine(a), field=drag) { some(d) => overlay.along(t.view, d.at, d.way, t.x, t.y), none => option.none(), }
+    match along { some(far) => { hold.drag_to(a, which, far, t.control != struct.borrow(a, field=s).snap) }, none => {}, }
+    if (t.kind == kit.UP) { hold.end_drag(a, which, true) }
+    return true
+  }
+  if hold.mine(a).box_on {
+    let m: ref<state.State> = hold.mine(a)
+    m.now_x = t.x
+    m.now_y = t.y
+    if (t.kind == kit.UP) { end_box(a, t) }
+    kit.redraw(a)
+    return true
+  }
+  if str.len(str.view(hold.ready(a))) > 0 { return false }
+  let part: u64 = if t.inside { arrow_at(a, which, t) } else { 0 }
+  if (t.kind == kit.HOVER) {
+    let hot: option<u64> = if part == 0 and t.inside { found_at(a, t) } else { option.none() }
+    let m: ref<state.State> = hold.mine(a)
+    if part != m.hot_handle or not is_same(m.hot, hot) {
+      m.hot_handle = part
+      m.hot = hot
+      kit.redraw(a)
+    }
+    return false
+  }
+  if (t.kind != kit.DOWN) { return true }
+  if part != 0 {
+    let h: option<Arrow> = match struct.borrow(hold.mine(a), field=work) { some(one) => arrow(one, which, part), none => option.none(), }
+    match h {
+      some(value) => match overlay.along(t.view, value.at, value.way, t.x, t.y) { some(start) => { return hold.begin_drag(a, value.at, value.way, start, part) }, none => {}, },
+      none => {},
+    }
+    kit.complain(a, "The arrow points straight at you. Turn the view a little.")
+    return true
+  }
+  let here: option<u64> = found_at(a, t)
+  if option.is_some(here) {
+    if snapped.begin(a, t, which, here) { return true }
+    match struct.borrow(hold.mine(a), field=work) { some(one) => { work.pick(one, here, t.shift) }, none => {}, }
+    said(a)
+    return true
+  }
+  // Another thing is chosen as always; beside everything a box begins.
+  let mine_id: u64 = match struct.borrow(hold.mine(a), field=work) { some(one) => one.id, none => 0, }
+  if t.under != 0 and t.under != mine_id and is_thing(a, t.under) { return false }
+  let m: ref<state.State> = hold.mine(a)
+  m.box_on = true
+  m.box_x = t.x
+  m.box_y = t.y
+  m.now_x = t.x
+  m.now_y = t.y
+  true
+}
+// Walls and floors of a room are what lies behind; a box may begin on them.
+pub fn is_thing(a: ref<app.App>, id: u64) -> bool effects {alloc} {
+  let world: ref<scene.Scene> = app.world(a)
+  let slot: u64 = match scene.slot_of(world, scene.OBJECTS, id) { some(value) => value, none => { return true }, }
+  let parent: u64 = struct.get(array.borrow(struct.borrow(world, field=objects), slot), field=parent)
+  match scene.slot_of(world, scene.OBJECTS, parent) { some(holder) => not str.eq(str.view(struct.borrow(array.borrow(struct.borrow(world, field=objects), holder), field=kind)), "room"), none => true, }
+}
+fn end_box(a: ref<app.App>, t: ref<kit.Touch>) -> unit effects {alloc} {
+  let m: ref<state.State> = hold.mine(a)
+  m.box_on = false
+  let x: f64 = m.box_x
+  let y: f64 = m.box_y
+  let drawn: bool = fl.hypot(t.x - x, t.y - y) > 4.0 * t.scale
+  match struct.borrow(m, field=work) {
+    // A click beside everything chooses nothing.
+    some(one) => { if drawn { work.pick_box(one, t.view, x, y, t.x, t.y, t.shift) } else if not t.shift { body.choose_nothing(struct.borrow(one, field=made)) } },
+    none => {},
+  }
+  said(a)
+}
+pub fn said(a: ref<app.App>) -> unit effects {alloc} {
+  let words: string = match struct.borrow(hold.mine(a), field=work) { some(one) => work.counted(one), none => string.new(), }
+  kit.say(a, str.view(words))
+  kit.fresh(a)
+  kit.redraw(a)
+}
+
+// ---------------------------------------------------------------- cuts all round
+fn cut_pointer(a: ref<app.App>, t: ref<kit.Touch>) -> bool effects {alloc} {
+  if (t.kind == kit.CANCEL) or (t.kind == kit.MOVE) or (t.kind == kit.UP) { return true }
+  if str.len(str.view(hold.ready(a))) > 0 { return false }
+  match struct.borrow(hold.mine(a), field=work) { some(one) => { if (one.kind != choose.EDGES) { work.change_kind(one, choose.EDGES) } }, none => {}, }
+  let hot: option<u64> = if t.inside { found_at(a, t) } else { option.none() }
+  if (t.kind == kit.HOVER) {
+    if not is_same(hold.mine(a).hot, hot) {
+      struct.set(hold.mine(a), hot, field=hot)
+      kit.redraw(a)
+    }
+    return false
+  }
+  if not option.is_some(hot) { return false }
+  match struct.borrow(hold.mine(a), field=work) { some(one) => { work.pick(one, hot, false) }, none => {}, }
+  struct.set(hold.mine(a), option.none(), field=hot)
+  hold.do_it(a, hold.CUT)
+  true
+}
+fn cut_key(a: ref<app.App>, press: w.KeyPress) -> bool effects {alloc} {
+  let code: u32 = w.letter(press.code)
+  if press.control or code < 49 or code > 57 { return key_delete_only(a, press) }
+  struct.set(hold.mine(a), cast.wrap(code - 48), field=cuts)
+  kit.fresh(a)
+  kit.redraw(a)
+  true
+}
+fn key_delete_only(a: ref<app.App>, press: w.KeyPress) -> bool effects {alloc} {
+  if press.code != w.key_delete() { return false }
+  key(a, press)
+}
+
+// ---------------------------------------------------------------- what is drawn
+fn seen_edge(o: ref<overlay.Overlay>, one: ref<state.Work>, slot: u64, ink: scenery.Ink) -> unit effects {alloc} {
+  let b: ref<body.Body> = struct.borrow(one, field=made)
+  if slot >= body.edge_count(b) { return }
+  let e: body.Edge = array.get(struct.borrow(b, field=edges), slot)
+  let p: space.Vec = body.where(b, body.wide(e.a))
+  let q: space.Vec = body.where(b, body.wide(e.b))
+  overlay.line(o, work.in_scene(one, p), work.in_scene(one, q), ink)
+}
+fn refresh_place(s: ref<session.Session>, one: ref<state.Work>) -> bool effects {alloc} {
+  let slot: u64 = match scene.slot_of(session.world(s), scene.OBJECTS, one.id) { some(value) => value, none => { return false }, }
+  one.place = bodies.into_scene(session.world(s), slot, s.time)
+  true
+}
+fn net(o: ref<overlay.Overlay>, one: ref<state.Work>) -> unit effects {alloc} {
+  let many: u64 = body.edge_count(struct.borrow(one, field=made))
+  var i: u64 = 0
+  loop {
+    if i == many { break }
+    let on: bool = (one.kind == choose.EDGES) and body.edge_chosen(struct.borrow(one, field=made), i)
+    if on { seen_edge(o, one, i, overlay.chosen()) } else if many <= MOST_EDGES { seen_edge(o, one, i, scenery.ink(30, 40, 60, 170, 1.0, false)) }
+    i = i + 1
+  }
+  if (one.kind != choose.VERTS) { return }
+  let points: u64 = body.vert_count(struct.borrow(one, field=made))
+  i = 0
+  loop {
+    if i == points { break }
+    let on: bool = body.vert_chosen(struct.borrow(one, field=made), i)
+    let at: space.Vec = work.in_scene(one, body.where(struct.borrow(one, field=made), i))
+    if on { overlay.dot(o, at, 9.0, overlay.chosen()) } else if points <= 6000 { overlay.dot(o, at, 5.0, scenery.ink(30, 40, 60, 220, 5.0, false)) }
+    i = i + 1
+  }
+}
+fn hot_part(o: ref<overlay.Overlay>, one: ref<state.Work>, slot: u64) -> unit effects {alloc} {
+  if (one.kind == choose.EDGES) {
+    seen_edge(o, one, slot, overlay.hot())
+    return
+  }
+  if (one.kind == choose.VERTS) {
+    if slot < body.vert_count(struct.borrow(one, field=made)) { overlay.dot(o, work.in_scene(one, body.where(struct.borrow(one, field=made), slot)), 10.0, overlay.hot()) }
+    return
+  }
+  if slot >= body.face_count(struct.borrow(one, field=made)) { return }
+  let first: u64 = body.first(struct.borrow(one, field=made), slot)
+  let many: u64 = body.sides(struct.borrow(one, field=made), slot)
+  var i: u64 = 0
+  loop {
+    if i == many { break }
+    let e: u64 = body.edge_of(struct.borrow(one, field=made), first + i)
+    seen_edge(o, one, e, overlay.hot())
+    i = i + 1
+  }
+}
+fn which_of(s: ref<session.Session>, hand: str) -> u64 effects {} {
+  if str.eq(hand, "pull out") { return hold.EXTRUDE }
+  if str.eq(hand, "rim") { return hold.INSET }
+  if str.eq(hand, "round edges") { return hold.BEVEL }
+  hold.SHIFT
+}
+fn number_words(by: f64) -> string effects {alloc} { props.short(fl.round(by * 10000.0) / 10000.0) }
+fn lines(known: ref<states.States>, s: ref<session.Session>, o: ref<overlay.Overlay>) -> unit effects {alloc} {
+  let m: ref<state.State> = struct.borrow(known, field=shape)
+  let which: u64 = which_of(s, str.view(struct.borrow(s, field=hand)))
+  let hot: option<u64> = m.hot
+  let hot_handle: u64 = m.hot_handle
+  let boxed: bool = m.box_on
+  let soft: f64 = m.soft
+  if boxed { box_lines(o, m) }
+  var pulled: u64 = 0
+  var by: f64 = 0.0
+  var from: space.Vec = space.zero()
+  var way: space.Vec = space.zero()
+  match struct.borrow(m, field=drag) {
+    some(d) => {
+      pulled = d.part
+      by = d.by
+      from = d.at
+      way = d.way },
+    none => {},
+  }
+  let one: ref<state.Work> = match struct.borrow(m, field=work) { some(value) => value, none => { return }, }
+  if not refresh_place(s, one) { return }
+  net(o, one)
+  match hot { some(slot) => { if pulled == 0 { hot_part(o, one, slot) } }, none => {}, }
+  if pulled != 0 {
+    let end: space.Vec = space.plus(from, space.times(way, by))
+    overlay.line(o, from, end, overlay.hot())
+    if (pulled == snapped.LOOSE) { overlay.dot(o, end, 9.0, overlay.hot()) } else { overlay.arrow(o, end, way, LONG, overlay.hot()) }
+    var words: string = number_words(by)
+    string.append(words, " m")
+    overlay.say(o, end, str.view(words))
+    return
+  }
+  if work.how_many(one) == 0 { return }
+  var i: u64 = 1
+  loop {
+    if i > parts(which) { break }
+    match arrow(one, which, i) {
+      some(h) => {
+        let ink: scenery.Ink = if hot_handle == i { overlay.hot() } else if (which == hold.SHIFT) { scenery.axis_ink(i, 1.0, 2.6) } else { overlay.chosen() }
+        overlay.arrow(o, h.at, h.way, LONG, ink)
+        if i == 1 and soft > 0.0 and (which == hold.SHIFT) { overlay.ring(o, h.at, o.view.place.z, soft, overlay.quiet()) } },
+      none => {},
+    }
+    i = i + 1
+  }
+}
+// A box in the picture is drawn a little way in front of the eye.
+fn box_lines(o: ref<overlay.Overlay>, m: ref<state.State>) -> unit effects {alloc} {
+  let xs: array<f64> = [m.box_x, m.now_x, m.now_x, m.box_x]
+  let ys: array<f64> = [m.box_y, m.box_y, m.now_y, m.now_y]
+  var i: u64 = 0
+  loop {
+    if i == 4 { break }
+    let k: u64 = (i + 1) % 4
+    overlay.line(o, before_eye(o.view, array.get(xs, i), array.get(ys, i)), before_eye(o.view, array.get(xs, k), array.get(ys, k)), overlay.hot())
+    i = i + 1
+  }
+}
+fn before_eye(v: handles.View, x: f64, y: f64) -> space.Vec effects {} {
+  let r: space.Ray = handles.ray(v, x, y)
+  space.plus(r.from_point, space.times(space.unit_or(r.along, space.vec(0.0, 0.0, 1.0)), 1.0))
+}
+fn cut_lines(known: ref<states.States>, s: ref<session.Session>, o: ref<overlay.Overlay>) -> unit effects {alloc} {
+  let m: ref<state.State> = struct.borrow(known, field=shape)
+  let hot: option<u64> = m.hot
+  let cuts: u64 = m.cuts
+  let slide: f64 = m.slide
+  let one: ref<state.Work> = match struct.borrow(m, field=work) { some(value) => value, none => { return }, }
+  if not refresh_place(s, one) { return }
+  net(o, one)
+  let slot: u64 = match hot { some(value) => value, none => { return }, }
+  if slot >= body.edge_count(struct.borrow(one, field=made)) { return }
+  // The edges the cut would go across, and where.
+  var trial: body.Body = body.copy(struct.borrow(one, field=made))
+  body.choose_nothing(trial)
+  body.choose_edge(trial, slot, true)
+  var across: array<bool> = choose.rings(trial)
+  var i: u64 = 0
+  loop {
+    if i == array.len(across) { break }
+    if array.get(across, i) {
+      let e: body.Edge = array.get(struct.borrow(trial, field=edges), i)
+      let p: space.Vec = work.in_scene(one, body.where(trial, body.wide(e.a)))
+      let q: space.Vec = work.in_scene(one, body.where(trial, body.wide(e.b)))
+      overlay.line(o, p, q, overlay.hot())
+      var n: u64 = 1
+      loop {
+        if n > cuts { break }
+        let part: f64 = cast.float(n) / cast.float(cuts + 1) + (if cuts == 1 { slide * 0.5 } else { 0.0 })
+        overlay.dot(o, space.between(p, q, space.clamp(part, 0.0, 1.0)), 8.0, overlay.chosen())
+        n = n + 1
+      }
+    }
+    i = i + 1
+  }
+  var words: string = string.from_int(cuts)
+  string.append(words, if cuts == 1 { " cut" } else { " cuts" })
+  let e: body.Edge = array.get(struct.borrow(trial, field=edges), slot)
+  overlay.say(o, work.in_scene(one, space.between(body.where(trial, body.wide(e.a)), body.where(trial, body.wide(e.b)), 0.5)), str.view(words))
+}
+// While something is dragged the body in the hand is shown in the place of the thing; and the chosen faces are orange.
+pub fn without(picture: ref<frame.Frame>, id: u64) -> option<frame.Instance> effects {alloc} {
+  var first: option<frame.Instance> = option.none()
+  var rest: array<frame.Instance> = array.new()
+  var all: array<frame.Instance> = struct.replace(picture, array.new(), field=instances)
+  loop {
+    match array.pop(all) {
+      some(one) => {
+        let same: bool = body.wide(one.object_id) == id
+        if same { first = option.some(one) } else { array.push(rest, one) } },
+      none => { break },
+    }
+  }
+  // In the order they were.
+  loop { match array.pop(rest) { some(one) => { array.push(struct.borrow(picture, field=instances), one) }, none => { break }, } }
+  first
+}
+fn live(known: ref<states.States>, s: ref<session.Session>, picture: ref<frame.Frame>) -> unit effects {alloc} {
+  let m: ref<state.State> = struct.borrow(known, field=shape)
+  let dragged: bool = match struct.borrow(m, field=drag) { some(_) => true, none => false, }
+  let one: ref<state.Work> = match struct.borrow(m, field=work) { some(value) => value, none => { return }, }
+  if not refresh_place(s, one) { return }
+  if dragged {
+    match without(picture, one.id) {
+      some(was) => {
+        work.triangles_again(one)
+        work.drawn(one, picture, was.r, was.g, was.b, was.lit) },
+      none => { return },
+    }
+  }
+  match work.chosen_faces(one) {
+    some(mesh) => {
+      let at: u32 = cast.wrap(array.len(struct.borrow(picture, field=meshes)))
+      array.push(struct.borrow(picture, field=meshes), mesh)
+      array.push(struct.borrow(picture, field=instances), frame.Instance {mesh: at, model: space.matrix(one.place), r: 255, g: 150, b: 40, object_id: cast.wrap(one.id), lit: false}) },
+    none => {},
+  }
+}

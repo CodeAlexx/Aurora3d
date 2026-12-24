@@ -1,0 +1,254 @@
+// What a surface looks like from place to place: pictures, and wood, plaster, cloth, tiles and brushed metal made by
+// formula. Everything is measured in metres in the object's own space, so a pattern stays with a moving thing
+// and has its real size on any shape. A flat pattern is laid on the side of the box the surface faces most.
+module toolkit.scene3d.studio.pattern_air_kernels
+import "vector_air_kernels.ai" as v
+
+device fn part(a: f32x4, axis: u32) -> f32 effects {gpu} { select(axis == 0, a.x, select(axis == 1, a.y, a.z)) }
+
+// Which side of a box a normal belongs to: 0 +X, 1 -X, 2 +Y, 3 -Y, 4 +Z, 5 -Z.
+pub device fn side_of_box(n: f32x4) -> u32 effects {gpu} {
+  let x: f32 = fabs(n.x)
+  let y: f32 = fabs(n.y)
+  let z: f32 = fabs(n.z)
+  if x > y and x > z { return select(n.x > 0.0, u32(0), u32(1)) }
+  if y > z { return select(n.y > 0.0, u32(2), u32(3)) }
+  select(n.z > 0.0, u32(4), u32(5))
+}
+// Right and up on that side as someone in front of it sees them; on top, up is -Z.
+pub device fn laid(p: f32x4, side: u32) -> f32x2 effects {gpu} {
+  if side == 0 { return f32x2(-p.z, p.y) }
+  if side == 1 { return f32x2(p.z, p.y) }
+  if side == 2 { return f32x2(p.x, -p.z) }
+  if side == 3 { return f32x2(p.x, p.z) }
+  if side == 4 { return f32x2(p.x, p.y) }
+  f32x2(-p.x, p.y)
+}
+
+// ---- Pictures ------------------------------------------------------------------------------------------------------
+// A record of 4 u32: first texel, width, height, levels. Texels are 8-bit RGBA, each level half the one before. With 256 added to
+// the levels a texel is one byte, four to a number, and every level begins at a whole number (pictures.ai).
+
+device fn texel(texels: cptr<u32>, curve: cptr<f32>, at: u32, w: u32, h: u32, x: i32, y: i32, tiled: bool, light: bool, grey: bool) -> f32x4
+    effects {gpu} {
+  let wi: i32 = i32(w)
+  let hi: i32 = i32(h)
+  let px: i32 = select(tiled, ((x % wi) + wi) % wi, min(max(x, 0), wi - 1))
+  let py: i32 = select(tiled, ((y % hi) + hi) % hi, min(max(y, 0), hi - 1))
+  let place: u64 = u64(u32(py)) * u64(w) + u64(u32(px))
+  if grey {
+    let one: f32 = f32((texels[u64(at) + place / 4] >> (u32(place & 3) * 8)) & 255) / 255.0
+    return v.v3(one, one, one)
+  }
+  let word: u32 = texels[u64(at) + place]
+  if light { return v.v3(curve[word & 255], curve[(word >> 8) & 255], curve[(word >> 16) & 255]) }
+  v.v3(f32(word & 255) / 255.0, f32((word >> 8) & 255) / 255.0, f32((word >> 16) & 255) / 255.0)
+}
+// u, w in picture widths and heights, w downward. wide: how much of the picture's width one ray covers. Blended
+// between four texels and two levels, after turning them into linear light when the picture is a colour.
+pub device fn picture(records: cptr<u32>, texels: cptr<u32>, curve: cptr<f32>, number: u32, u: f32, w: f32, wide: f32,
+    tiled: bool, light: bool) -> f32x4 effects {gpu} {
+  let r: cptr<u32> = records + u64(number) * 4
+  let levels: u32 = r[3] & 255
+  let grey: bool = (r[3] & 256) != 0
+  let level: f32 = fmin(fmax(log2(fmax(wide * f32(r[1]), 0.000001)), 0.0), f32(levels - 1))
+  let low: u32 = u32(level)
+  var out: f32x4 = v.v3(0.0, 0.0, 0.0)
+  var at: u32 = r[0]
+  var lw: u32 = r[1]
+  var lh: u32 = r[2]
+  var i: u32 = 0
+  let cu: f32 = select(tiled, u - floor(u), v.unit_range(u))
+  let cw: f32 = select(tiled, w - floor(w), v.unit_range(w))
+  loop {
+    if i > low + 1 or i >= levels { break }
+    if i >= low {
+      let share: f32 = select(i == low, 1.0 - (level - f32(low)), level - f32(low))
+      if share > 0.0 {
+        let x: f32 = cu * f32(lw) - 0.5
+        let y: f32 = cw * f32(lh) - 0.5
+        let x0: f32 = floor(x)
+        let y0: f32 = floor(y)
+        comptime for c in range(0, 4) {
+          let a: f32 = select((c & 1) != 0, x - x0, 1.0 - (x - x0)) * select((c & 2) != 0, y - y0, 1.0 - (y - y0))
+          out = v.vadd(out, v.vtimes(texel(texels, curve, at, lw, lh, i32(x0) + i32(c & 1), i32(y0) + i32(c >> 1), tiled, light, grey), a * share))
+        }
+      }
+    }
+    at += select(grey, (lw * lh + 3) / 4, lw * lh)
+    lw = max(lw / 2, 1)
+    lh = max(lh / 2, 1)
+    i += 1
+  }
+  out
+}
+
+// ---- Patterns ------------------------------------------------------------------------------------------------------
+// The answer: x how much of the second colour, y added roughness, z height (about -1 to 1), w a factor on the colour.
+
+device fn wood(along: f32, b: f32, c: f32, size: f32, wide: f32) -> f32x4 effects {gpu} {
+  let bend: f32 = v.clouds(along * 1.3, b * 5.0, c * 5.0, 3, wide * 5.0)
+  let x: f32 = b + 0.13
+  let y: f32 = c + 0.31
+  // A trunk gets thinner upward, so a board cut along it shows its rings as long tongues.
+  let r: f32 = (sqrt(x * x + y * y) + 0.03 * bend + 0.012 * along) / size
+  let ring: f32 = r - floor(r)
+  let plain: f32 = v.unit_range(wide / size - 0.3)
+  let late: f32 = v.between(0.35, 0.9, ring) * (1.0 - v.between(0.92, 1.0, ring))
+  let fine: f32 = 0.0012
+  let fibre: f32 = v.noise(along * 9.0, b / fine, c / fine) * v.unit_range(2.0 - 2.0 * wide / fine)
+  // Years of quick and of slow growth: streaks some centimetres wide, which are seen from across a room.
+  let streak: f32 = v.clouds(along * 0.7, b * 28.0, c * 28.0 + 3.0, 3, wide * 28.0)
+  let shown: f32 = late + (0.33 - late) * plain
+  f32x4(v.unit_range(0.75 * shown + 0.12 * fibre + 0.45 * streak + 0.08), 0.1 * shown + 0.08 * streak, 0.7 * fibre - 0.3 * shown, 1.0 + 0.1 * bend + 0.06 * fibre + 0.12 * streak)
+}
+
+// How much of a strip as wide as the ray, `off` from the middle of a line, that line covers. half: half the line's width; lines come
+// every `apart`.
+device fn share_of_line(off: f32, half: f32, wide: f32, apart: f32) -> f32 effects {gpu} {
+  let w: f32 = fmax(wide, 0.0004)
+  if w >= apart { return 2.0 * half / apart }
+  fmax(fmin(off + 0.5 * w, half) - fmax(off - 0.5 * w, -half), 0.0) / w
+}
+
+// Boards `size` wide and nine times as long, their ends out of step.
+device fn planks(q: f32x2, upright: bool, size: f32, ring: f32, wide: f32) -> f32x4 effects {gpu} {
+  let across: f32 = select(upright, q.x, q.y) / size
+  let board: f32 = floor(across)
+  let h1: u32 = v.mixed2(u32(i32(board)), 311)
+  let along: f32 = select(upright, q.y, q.x) / (size * 9.0) + f32(h1 & 1023) / 1024.0
+  let cut: f32 = floor(along)
+  let h2: u32 = v.mixed2(h1, u32(i32(cut)))
+  let ex: f32 = fmin(across - board, 1.0 - (across - board)) * size
+  let ey: f32 = fmin(along - cut, 1.0 - (along - cut)) * size * 9.0
+  let gap: f32 = 1.0 - v.between(0.0005, 0.0015 + 0.5 * wide, fmin(ex, ey))
+  let shade: f32 = 0.82 + 0.36 * f32((h2 >> 10) & 1023) / 1024.0
+  let away: f32 = f32(h2 & 255) * 0.37
+  let w: f32x4 = wood(along * size * 9.0 + away, (across - board) * size + 0.02 * f32((h2 >> 20) & 15), away * 0.01, ring, wide)
+  f32x4(w.x, w.y + 0.3 * gap, w.z * 0.25 - 2.0 * gap * v.unit_range(0.0015 / fmax(wide, 0.000001)), w.w * shade * (1.0 - 0.75 * gap * v.unit_range(0.003 / fmax(wide, 0.0001))))
+}
+
+// Small round pits, one in each cell of `cell` metres for `often` of them, in the flat of q: how deep at q, 0 to 1. They fade
+// where the ray covers more than a cell.
+device fn pits(q: f32x2, cell: f32, radius: f32, often: f32, wide: f32, seed: u32) -> f32 effects {gpu} {
+  let shown: f32 = v.unit_range(2.0 - 2.0 * wide / cell)
+  if shown <= 0.0 { return 0.0 }
+  let x: f32 = q.x / cell
+  let y: f32 = q.y / cell
+  let h: u32 = v.mixed2(u32(i32(floor(x))) + seed, u32(i32(floor(y))))
+  if f32(h & 1023) / 1024.0 >= often { return 0.0 }
+  let r: f32 = radius * (0.4 + 0.6 * f32((h >> 10) & 255) / 255.0)
+  // The pit stays inside its cell.
+  let dx: f32 = (x - floor(x) - (0.35 + 0.3 * f32((h >> 18) & 127) / 127.0)) * cell
+  let dy: f32 = (y - floor(y) - (0.35 + 0.3 * f32((h >> 25) & 127) / 127.0)) * cell
+  shown * (1.0 - v.between(0.5 * r, r + wide, sqrt(dx * dx + dy * dy)))
+}
+
+// Cast concrete. `size` is the width of the boards it was cast against, half as high: joints between them that stand a
+// little proud or leak, tie holes, pores, clouds in the colour, runs of water downward and a rare rust mark.
+device fn concrete(p: f32x4, q: f32x2, size: f32, wide: f32) -> f32x4 effects {gpu} {
+  let tall: f32 = size * 0.5
+  let row: f32 = floor(q.y / tall)
+  let column: f32 = floor(q.x / size)
+  let fx: f32 = q.x - column * size
+  let fy: f32 = q.y - row * tall
+  let h: u32 = v.mixed2(u32(i32(column)) + 91, u32(i32(row)))
+  let large: f32 = v.clouds(p.x / 0.9, p.y / 0.9, p.z / 0.9, 3, wide / 0.9)
+  let small: f32 = v.clouds(p.x / 0.09 + 3.1, p.y / 0.09, p.z / 0.09, 4, wide / 0.09)
+  let grit: f32 = v.noise(p.x / 0.0025, p.y / 0.0025, p.z / 0.0025) * v.unit_range(2.0 - wide / 0.0025)
+  let runs: f32 = v.between(0.15, 0.7, v.clouds(q.x / 0.11, q.y / 1.7, 4.0, 3, wide / 0.11) + 0.35 * large)
+  let ax: f32 = share_of_line(fmin(fx, size - fx), 0.003 + 0.0015 * small, wide, size)
+  let ay: f32 = share_of_line(fmin(fy, tall - fy), 0.003 + 0.0015 * small, wide, tall)
+  let joint: f32 = 1.0 - (1.0 - ax) * (1.0 - ay)
+  // Water comes out at the joints: a darker, softer band around them.
+  let damp: f32 = (1.0 - v.between(0.0, 0.05, fmin(fmin(fx, size - fx), fmin(fy, tall - fy)))) * v.unit_range(0.5 + 1.5 * small)
+  // Two tie holes to a board, on its middle line.
+  let hx: f32 = fmin(fabs(fx - 0.25 * size), fabs(fx - 0.75 * size))
+  let hy: f32 = fy - 0.5 * tall
+  let hole: f32 = 1.0 - v.between(0.011, 0.013 + wide, sqrt(hx * hx + hy * hy))
+  let pore: f32 = fmax(pits(q, 0.011, 0.0022, 0.35, wide, 5), pits(f32x2(q.x + 0.37, q.y), 0.045, 0.006, 0.3, wide, 77))
+  let rust: f32 = select((h & 31) == 3, v.between(0.25, 0.7, v.clouds(q.x / 0.03, q.y / 0.22, 9.0, 3, wide / 0.03)) * v.unit_range(1.0 - fabs(fx - 0.5 * size) / 0.05), 0.0)
+  let tone: f32 = 0.86 + 0.28 * f32((h >> 8) & 255) / 255.0
+  let shade: f32 = tone * (1.0 + 0.28 * large + 0.2 * small + 0.06 * grit) * (1.0 - 0.22 * runs) * (1.0 - 0.3 * damp) * (1.0 - 0.55 * joint) * (1.0 - 0.75 * hole) * (1.0 - 0.45 * pore)
+  f32x4(v.unit_range(0.35 * runs + rust), 0.08 * small, 0.25 * small + 0.15 * grit - 1.2 * joint - 3.0 * hole - 1.2 * pore, shade)
+}
+
+// Veined stone: thin lines where a bent noise passes through nothing, some strong and some faint, over soft clouds. size: how far
+// the large veins are apart, about.
+device fn marble(p: f32x4, size: f32, wide: f32) -> f32x4 effects {gpu} {
+  let x: f32x4 = v.vtimes(p, 1.0 / size)
+  let far: f32 = wide / size
+  let bx: f32 = v.clouds(x.x * 1.1, x.y * 1.1, x.z * 1.1 + 7.0, 4, far)
+  let by: f32 = v.clouds(x.x * 1.1 + 5.0, x.y * 1.1, x.z * 1.1, 4, far)
+  let a: f32 = v.noise(x.x * 0.9 + 0.9 * bx, x.y * 0.9 + 0.9 * by, x.z * 1.9 + 0.7 * bx)
+  let b: f32 = v.noise(x.x * 2.7 + 1.1 * by, x.y * 2.7 + 1.1 * bx, x.z * 2.1 + 9.0)
+  // A line w wide seen by a ray that covers more: as much of it as the ray covers.
+  let line: f32 = 0.05 / (0.05 + fabs(a) * (0.5 + fabs(by)) + 0.15 * far)
+  let hair: f32 = 0.5 * 0.03 / (0.03 + fabs(b) + 0.5 * far)
+  let cloud: f32 = v.clouds(x.x * 0.6 + bx, x.y * 0.6, x.z * 0.6 + by, 3, far)
+  f32x4(v.unit_range(0.95 * line * line + hair * hair * 1.5 + 0.35 * v.unit_range(cloud + 0.1)), 0.05 * line, 0.0, 1.0 + 0.22 * cloud)
+}
+
+// Kinds: 1 wood, 2 planks, 3 plaster, 4 fabric, 5 tiles, 6 brushed metal, 7 checks, 8 concrete, 9 marble, 10 marble slabs `size` wide, 11 planks with year rings of true size. grain: the axis wood and
+// brushing run along. wide: the size on the surface of what one ray stands for.
+pub device fn pattern(kind: u32, p: f32x4, side: u32, grain: u32, size: f32, wide: f32) -> f32x4 effects {gpu} {
+  let one: u32 = select(grain == 0, u32(1), u32(0))
+  let two: u32 = select(grain == 2, u32(1), u32(2))
+  if kind == 1 { return wood(part(p, grain), part(p, one), part(p, two), size, wide) }
+  if kind == 3 {
+    let x: f32x4 = v.vtimes(p, 1.0 / size)
+    let rough: f32 = v.clouds(x.x, x.y, x.z, 5, wide / size)
+    return f32x4(0.0, 0.0, rough, 1.0 + 0.04 * rough)
+  }
+  if kind == 6 {
+    let line: f32 = v.noise(part(p, grain) * 4.0, part(p, one) / size, part(p, two) / size) * v.unit_range(2.0 - 2.0 * wide / size)
+    return f32x4(0.0, 0.05 * line, line, 1.0 + 0.05 * line)
+  }
+  if kind == 9 { return marble(p, size, wide) }
+  let q: f32x2 = laid(p, side)
+  if kind == 8 { return concrete(p, q, size, wide) }
+  if kind == 2 or kind == 11 {
+    // Along the grain when it lies upright in this side, else along the side's right.
+    let upright: bool = (side < 2 and grain == 1) or (side == 2 and grain == 2) or (side == 3 and grain == 2) or (side >= 4 and grain == 1)
+    return planks(q, upright, size, select(kind == 11, f32(0.0035), size * 0.09), wide)
+  }
+  let x: f32 = q.x / size
+  let y: f32 = q.y / size
+  let fx: f32 = x - floor(x)
+  let fy: f32 = y - floor(y)
+  let odd: bool = ((i32(floor(x)) + i32(floor(y))) & 1) != 0
+  if kind == 4 {
+    // Plain weave: threads go over and under each other in turn.
+    let round: f32 = sin(3.14159265 * select(odd, fx, fy))
+    let over: f32 = 0.6 + 0.4 * sin(3.14159265 * select(odd, fy, fx))
+    let shown: f32 = v.unit_range(1.6 - 2.0 * wide / size)
+    let high: f32 = round * over
+    let uneven: f32 = v.noise(select(odd, floor(x), x * 0.05), select(odd, y * 0.05, floor(y)), 3.5)
+    return f32x4(0.0, 0.0, (high - 0.5) * shown, 1.0 + shown * (0.45 * high - 0.2448) + 0.1 * uneven * v.unit_range(2.0 - wide / size))
+  }
+  if kind == 5 {
+    let edge: f32 = fmin(fmin(fx, 1.0 - fx), fmin(fy, 1.0 - fy)) * size
+    // The share of joint in what the ray covers, so that a floor keeps its colour from near to far.
+    let ax: f32 = share_of_line(fmin(fx, 1.0 - fx) * size, 0.0015, wide, size)
+    let ay: f32 = share_of_line(fmin(fy, 1.0 - fy) * size, 0.0015, wide, size)
+    let shown: f32 = 1.0 - (1.0 - ax) * (1.0 - ay)
+    let h: u32 = v.mixed2(u32(i32(floor(x))), u32(i32(floor(y))))
+    // The step down to the joint fades out where a ray covers more than the step is wide.
+    let step: f32 = (v.between(0.001, 0.004 + wide, edge) - 1.0) * v.unit_range(0.004 / fmax(wide, 0.000001))
+    return f32x4(shown, 0.5 * shown, step, 0.96 + 0.08 * f32(h & 1023) / 1024.0)
+  }
+  if kind == 10 {
+    // Every slab is cut from another place of the block.
+    let h: u32 = v.mixed2(u32(i32(floor(x))) + 17, u32(i32(floor(y))))
+    let from: f32x4 = v.v3(q.x + 0.013 * f32(h & 1023), q.y + 0.017 * f32((h >> 10) & 1023), 0.31 * f32(h >> 20))
+    let a: f32x4 = marble(from, 0.45, wide)
+    let ax: f32 = share_of_line(fmin(fx, 1.0 - fx) * size, 0.003, wide, size)
+    let ay: f32 = share_of_line(fmin(fy, 1.0 - fy) * size, 0.003, wide, size)
+    let joint: f32 = 1.0 - (1.0 - ax) * (1.0 - ay)
+    // Slabs lie a hair's breadth out of level, which breaks reflections from one to the next.
+    let lean: f32 = (f32((h >> 4) & 63) / 63.0 - 0.5) * (fx - 0.5) + (f32((h >> 12) & 63) / 63.0 - 0.5) * (fy - 0.5)
+    return f32x4(a.x * (1.0 - joint), a.y + 0.5 * joint, lean - 2.0 * joint * v.unit_range(0.003 / fmax(wide, 0.000001)), a.w * (0.88 + 0.24 * f32((h >> 8) & 255) / 255.0) * (1.0 - 0.45 * joint))
+  }
+  if kind == 7 { return f32x4(select(odd, 1.0, 0.0), 0.0, 0.0, 1.0) }
+  f32x4(0.0, 0.0, 0.0, 1.0)
+}

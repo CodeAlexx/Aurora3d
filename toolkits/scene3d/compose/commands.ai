@@ -1,0 +1,344 @@
+// The command line of compositing: scene3d compose ..., or this folder's own program (compose_tool.ai).
+module toolkit.scene3d.compose.commands
+import "kinds.ai" as kinds
+import "plan.ai" as plan
+import "plane.ai" as plane
+import "reading.ai" as reading
+import "writing.ai" as writing
+import "make.ai" as make
+import "store.ai" as store
+import "sound.ai" as sound
+import "../sound/track.ai" as track
+import std.files as files
+import std.float as fl
+import std.parallel as parallel
+import std.path as path
+import std.text as text
+
+pub fn help() -> str effects {} {
+  "scene3d compose COMMAND ...    pictures and films in layers, put together after rendering\n\n  kinds [WORD]                             every source, place, mask, effect and sound there is, with its fields\n  new PLAN.json --size W,H [--fps F] --frames N [--film FILE] [--picture FILE]     a plan to begin with\n  check PLAN.json                          reads it and looks whether its files are there\n  picture PLAN.json OUT.png|OUT.exr [--frame N] [--scale S] [--again yes]          one picture\n  sheet PLAN.json OUT.png [--count N] [--across N] [--wide PIXELS] [--again yes]   some pictures of all of it\n  film PLAN.json OUT.mp4 [--scale S] [--from N] [--to N] [--quality CRF] [--cores N] [--sound no] [--again yes]\n  pictures PLAN.json OUT_####.png|exr [--from N] [--to N] [--scale S]              every picture as a file\n  sound PLAN.json OUT.wav                  only its sound\n\nPictures are counted from 0. --to is the last one that is made. The program compose_card has the same commands and makes the pictures on the graphics card, or fails and says why. Films and most sounds need FFmpeg (AIR_FFMPEG, AIR_FFPROBE).\n"
+}
+pub type Said = struct { words: array<string>, names: array<string>, values: array<string> }
+fn split(given: ref<array<string>>) -> result<Said, string> effects {alloc} {
+  var out: Said = Said {words: array.new(), names: array.new(), values: array.new()}
+  var i: u64 = 0
+  loop {
+    if i == array.len(given) { return result.ok(out) }
+    let one: string = string.copy(str.view(array.borrow(given, i)))
+    if str.starts_with(str.view(one), "--") {
+      if i + 1 == array.len(given) { return result.err(text.concat(str.view(one), " needs a value")) }
+      array.push(out.names, one)
+      array.push(out.values, string.copy(str.view(array.borrow(given, i + 1))))
+      i += 2
+    } else {
+      array.push(out.words, one)
+      i += 1
+    }
+  }
+  result.ok(out)
+}
+fn option_of(s: ref<Said>, name: str, usual: str) -> string effects {alloc} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(s.names) { return string.copy(usual) }
+    if str.eq(str.view(array.borrow(s.names, i)), name) { return string.copy(str.view(array.borrow(s.values, i))) }
+    i += 1
+  }
+  string.new()
+}
+fn number_of(s: ref<Said>, name: str, usual: f64, low: f64, high: f64) -> result<f64, string> effects {alloc} {
+  let word: string = option_of(s, name, "")
+  if str.len(str.view(word)) == 0 { return result.ok(usual) }
+  match text.parse_f64(str.view(word)) { some(v) => { if v >= low and v <= high { return result.ok(v) } }, none => {}, }
+  var words: string = string.copy(name)
+  string.append(words, " is a number from ")
+  string.append(words, string.from_float(low))
+  string.append(words, " to ")
+  string.append(words, string.from_float(high))
+  result.err(words)
+}
+fn known(s: ref<Said>, names: str) -> result<unit, string> effects {alloc} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(s.names) { return result.ok(()) }
+    if not kinds.is_choice(names, str.view(array.borrow(s.names, i))) { return result.err(text.concat(str.view(array.borrow(s.names, i)), " means nothing here")) }
+    i += 1
+  }
+  result.ok(())
+}
+fn yes(s: ref<Said>, name: str, usual: bool) -> bool effects {alloc} { str.eq(str.view(option_of(s, name, if usual { "yes" } else { "no" })), "yes") }
+fn word(s: ref<Said>, i: u64, what: str) -> result<string, string> effects {alloc} {
+  if i < array.len(s.words) { result.ok(string.copy(str.view(array.borrow(s.words, i)))) } else { result.err(text.concat("it needs ", what)) }
+}
+fn folder_of(name: str) -> string effects {alloc} { path.dirname(str.view(text.replace(name, "\\", "/"))) }
+pub type Saver = struct { film: store.Film, done: u64, all: u64 }
+pub fn save(s: ref<Saver>, frame: u64, data: view<byte>) -> result<unit, string> effects {alloc, fs.write, io.write, process, time} {
+  try store.add_picture(struct.borrow(s, field=film), data)
+  s.done += 1
+  if s.done % 100 == 0 or s.done == s.all {
+    var words: string = string.from_int(s.done)
+    string.append(words, " of ")
+    string.append(words, string.from_int(s.all))
+    string.append(words, " pictures\n")
+    io.ewrite(str.view(words))
+  }
+  result.ok(())
+}
+// What a film was asked for, with its sound already mixed into a file beside it, which film_over takes away.
+pub type Asked = struct { plan: plan.Plan, folder: string, to: string, wav: string, first: u64, last: u64, cores: u64, quality: u64, scale: f64, again: bool, said: string }
+pub fn film_asked(given: ref<array<string>>) -> result<Asked, string> effects {alloc, env, fs.meta, fs.read, fs.write, process, time} {
+  var s: Said = try split(given)
+  try known(s, "--scale/--from/--to/--quality/--cores/--sound/--again")
+  let name: string = try word(s, 1, "the plan")
+  let to: string = try word(s, 2, "the film to write")
+  var p: plan.Plan = try reading.load(str.view(name))
+  let first: u64 = cast.sat(try number_of(s, "--from", 0.0, 0.0, plane.count_f(p.frames - 1)))
+  let last: u64 = cast.sat(try number_of(s, "--to", plane.count_f(p.frames - 1), 0.0, plane.count_f(p.frames - 1)))
+  if last < first { return result.err("--to lies before --from") }
+  let usual: u64 = if parallel.default_jobs() > 8 { 8 } else { parallel.default_jobs() }
+  let folder: string = folder_of(str.view(name))
+  let sounds: bool = array.len(p.sounds) > 0 and yes(s, "--sound", true)
+  var a: Asked = Asked {plan: p, folder: folder, to: to, wav: string.new(), first: first, last: last, cores: cast.sat(try number_of(s, "--cores", plane.count_f(usual), 1.0, 256.0)),
+    quality: cast.sat(try number_of(s, "--quality", 15.0, 0.0, 51.0)), scale: try number_of(s, "--scale", 1.0, 0.01, 16.0), again: yes(s, "--again", false), said: string.new()}
+  if not sounds { return result.ok(a) }
+  var all: sound.Mixed = try sound.mix(struct.borrow(a, field=plan), str.view(a.folder))
+  if all.turned_down > 0.0 {
+    string.append(a.said, "peaks of the sound turned down by up to ")
+    string.append(a.said, string.from_float(fl.round(all.turned_down * 10.0) / 10.0))
+    string.append(a.said, " dB\n")
+  }
+  var wav: string = string.copy(str.view(a.to))
+  string.append(wav, ".")
+  string.append(wav, string.from_int(time.monotonic_ns()))
+  string.append(wav, ".part.wav")
+  let begin: u64 = sound.place_of(plane.count_f(first), a.plan.fps)
+  let end: u64 = sound.place_of(plane.count_f(last + 1), a.plan.fps)
+  var part: track.Track = track.piece(struct.borrow(all, field=track), begin, end - begin)
+  try sound.write(part, str.view(wav))
+  a.wav = wav
+  result.ok(a)
+}
+pub fn film_over(a: ref<Asked>) -> unit effects {alloc, fs.write} { if str.len(str.view(a.wav)) > 0 { let _ = files.remove(str.view(a.wav)) } }
+fn made_by(out: ref<string>, count: u64, by: str) -> unit effects {alloc} {
+  string.append(out, ": ")
+  string.append(out, string.from_int(count))
+  string.append(out, if count == 1 { " picture, made by " } else { " pictures, made by " })
+  string.append(out, by)
+  string.append(out, "\n")
+}
+pub fn film_said(a: ref<Asked>, by: str) -> string effects {alloc} {
+  var out: string = string.copy(str.view(a.said))
+  string.append(out, str.view(a.to))
+  made_by(out, a.last + 1 - a.first, by)
+  out
+}
+pub fn saver(a: ref<Asked>, wide: u64, high: u64, fps: f64) -> result<Saver, string> effects {alloc, env, fs.meta, io.write, process, time} {
+  result.ok(Saver {film: try store.begin(str.view(a.to), wide, high, fps, str.view(a.wav), a.quality, a.again), done: 0, all: a.last + 1 - a.first})
+}
+pub fn saved(out: ref<Saver>, made: result<unit, string> own) -> result<unit, string> effects {alloc, fs.write, process, time} {
+  match made {
+    ok(_) => store.finish(struct.borrow(out, field=film)),
+    err(words) => {
+      store.abandon(struct.borrow(out, field=film))
+      result.err(words) },
+  }
+}
+fn film(given: ref<array<string>>) -> result<string, string> effects {alloc, env, fs.meta, fs.read, fs.write, io.write, process, thread, time} {
+  var a: Asked = try film_asked(given)
+  let done: result<unit, string> = filmed(a)
+  film_over(a)
+  try done
+  result.ok(film_said(a, "the processor"))
+}
+fn filmed(a: ref<Asked>) -> result<unit, string> effects {alloc, env, fs.meta, fs.read, fs.write, io.write, process, thread, time} {
+  var m: make.Maker = try make.begin(ref.swap(struct.borrow(a, field=plan), plan.empty(1, 1, 1.0, 1)), str.view(a.folder), a.scale)
+  var out: Saver = try saver(a, m.wide, m.high, m.fps)
+  let made: result<unit, string> = make.run<Saver>(m, a.first, a.last + 1, a.cores, out, save)
+  make.end(m)
+  saved(out, made)
+}
+// One picture, or a row of them with #### in the name.
+pub type Rows = struct { plan: plan.Plan, folder: string, scale: f64, to: string, first: u64, last: u64, again: bool }
+pub fn pictures_asked(given: ref<array<string>>) -> result<Rows, string> effects {alloc, env, fs.meta, fs.read, io.write, process, time} {
+  var s: Said = try split(given)
+  let many: bool = str.eq(str.view(try word(s, 0, "a command")), "pictures")
+  try known(s, if many { "--scale/--from/--to/--again" } else { "--scale/--frame/--again" })
+  let name: string = try word(s, 1, "the plan")
+  let to: string = try word(s, 2, if many { "the pictures to write, with #### in the name" } else { "the picture to write" })
+  if many and not option.is_some(str.find(str.view(to), "#")) { return result.err("the name needs # where the number goes") }
+  var p: plan.Plan = try reading.load(str.view(name))
+  let end: f64 = plane.count_f(p.frames - 1)
+  let first: u64 = cast.sat(try number_of(s, if many { "--from" } else { "--frame" }, 0.0, 0.0, end))
+  let last: u64 = if many { cast.sat(try number_of(s, "--to", end, 0.0, end)) } else { first }
+  if last < first { return result.err("--to lies before --from") }
+  result.ok(Rows {plan: p, folder: folder_of(str.view(name)), scale: try number_of(s, "--scale", 1.0, 0.01, 16.0), to: to, first: first, last: last, again: yes(s, "--again", false)})
+}
+pub fn rows_said(a: ref<Rows>, by: str) -> string effects {alloc} {
+  var out: string = string.copy(str.view(a.to))
+  made_by(out, a.last + 1 - a.first, by)
+  out
+}
+fn pictures(given: ref<array<string>>) -> result<string, string> effects {alloc, env, fs.meta, fs.read, fs.write, io.write, process, time} {
+  var a: Rows = try pictures_asked(given)
+  var m: make.Maker = try make.begin(ref.swap(struct.borrow(a, field=plan), plan.empty(1, 1, 1.0, 1)), str.view(a.folder), a.scale)
+  var i: u64 = a.first
+  loop {
+    if i > a.last { break }
+    var p: plane.Plane = try make.picture(m, i)
+    try store.write(p, str.view(store.numbered(str.view(a.to), i)), a.again)
+    i += 1
+  }
+  make.end(m)
+  result.ok(rows_said(a, "the processor"))
+}
+/// The command itself.
+pub fn first_word(given: ref<array<string>>) -> string effects {alloc} {
+  match split(given) { ok(v) => { var s: Said = v
+      if array.len(s.words) > 0 { string.copy(str.view(array.borrow(s.words, 0))) } else { string.new() } }, err(_) => string.new(), }
+}
+fn sheet(s: ref<Said>) -> result<string, string> effects {alloc, env, fs.meta, fs.read, fs.write, io.write, process, time} {
+  try known(s, "--count/--across/--wide/--again")
+  let name: string = try word(s, 1, "the plan")
+  let to: string = try word(s, 2, "the picture to write")
+  var p: plan.Plan = try reading.load(str.view(name))
+  let count: u64 = cast.sat(try number_of(s, "--count", 12.0, 1.0, 400.0))
+  let across: u64 = cast.sat(try number_of(s, "--across", 4.0, 1.0, 40.0))
+  let wide: f64 = try number_of(s, "--wide", 480.0, 16.0, 4096.0)
+  let scale: f64 = wide / plane.count_f(p.width)
+  var m: make.Maker = try make.begin(p, str.view(folder_of(str.view(name))), scale)
+  let many: u64 = if count > m.frames { m.frames } else { count }
+  let rows: u64 = (many + across - 1) / across
+  var out: plane.Plane = plane.filled(across * m.wide, rows * m.high, 0.0, 0.0, 0.0, 1.0)
+  var i: u64 = 0
+  loop {
+    if i == many { break }
+    let frame: u64 = if many == 1 { 0 } else { i * (m.frames - 1) / (many - 1) }
+    var one: plane.Plane = try make.picture(m, frame)
+    plane.as_coded(one, false)
+    var y: u64 = 0
+    loop {
+      if y == m.high { break }
+      var x: u64 = 0
+      loop {
+        if x == m.wide * 4 { break }
+        array.set(out.px, (((i / across) * m.high + y) * out.wide + (i % across) * m.wide) * 4 + x, array.get(one.px, y * m.wide * 4 + x))
+        x += 1
+      }
+      y += 1
+    }
+    i += 1
+  }
+  make.end(m)
+  try store.write(out, str.view(to), yes(s, "--again", false))
+  result.ok(text.concat(str.view(to), "\n"))
+}
+fn fresh(s: ref<Said>) -> result<string, string> effects {alloc, env, fs.meta, fs.write, io.write, process, time} {
+  try known(s, "--size/--fps/--frames/--film/--picture")
+  let to: string = try word(s, 1, "the plan to write")
+  let clip: string = option_of(s, "--film", "")
+  let still: string = option_of(s, "--picture", "")
+  var wide: f64 = 0.0
+  var high: f64 = 0.0
+  var fps: f64 = try number_of(s, "--fps", 24.0, 0.1, 1000.0)
+  var frames: f64 = try number_of(s, "--frames", 0.0, 0.0, 10000000.0)
+  if str.len(str.view(clip)) > 0 {
+    let a: store.About = try store.about(str.view(clip))
+    wide = plane.count_f(a.wide)
+    high = plane.count_f(a.high)
+    if str.len(str.view(option_of(s, "--fps", ""))) == 0 { fps = a.fps }
+    if frames == 0.0 { frames = plane.count_f(a.frames) }
+  }
+  let size: string = option_of(s, "--size", "")
+  if str.len(str.view(size)) > 0 {
+    var sides: array<string> = text.split(str.view(size), ",")
+    if array.len(sides) != 2 { return result.err("--size is width,height") }
+    wide = match text.parse_f64(str.view(array.borrow(sides, 0))) { some(v) => v, none => 0.0, }
+    high = match text.parse_f64(str.view(array.borrow(sides, 1))) { some(v) => v, none => 0.0, }
+  }
+  if not (wide >= 1.0 and high >= 1.0 and wide <= 32768.0 and high <= 32768.0) { return result.err("how large? --size W,H, or --film FILE, whose size it takes") }
+  if frames < 1.0 { return result.err("how many pictures? --frames N") }
+  var p: plan.Plan = plan.empty(cast.sat(wide), cast.sat(high), fps, cast.sat(frames))
+  if str.len(str.view(clip)) > 0 {
+    var source: plan.Part = plan.part("film")
+    plan.say_words(source, "file", str.view(clip))
+    array.push(p.layers, plan.layer("film", source, 0, p.frames))
+    var heard: plan.Part = plan.part("file")
+    plan.say_words(heard, "file", str.view(clip))
+    let a: store.About = try store.about(str.view(clip))
+    if a.sound { array.push(p.sounds, plan.Sound {name: "sound of the film", source: heard, from: 0, frames: p.frames, off: false}) }
+  }
+  if str.len(str.view(still)) > 0 {
+    var source: plan.Part = plan.part("picture")
+    plan.say_words(source, "file", str.view(still))
+    array.push(p.layers, plan.layer("picture", source, 0, p.frames))
+  }
+  match files.write_new_text(str.view(to), str.view(writing.write(p))) { ok(_) => result.ok(text.concat(str.view(to), "\n")), err(why) => result.err(text.concat("cannot write the plan: ", files.error_text(why))), }
+}
+fn told(list: ref<array<plan.Layer>>, indent: str, out: ref<string>) -> unit effects {alloc} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { break }
+    let l: ref<plan.Layer> = array.borrow(list, i)
+    string.append(out, indent)
+    string.append(out, str.view(text.pad_right(str.view(struct.borrow(l, field=name)), 24, " ")))
+    string.append(out, " ")
+    string.append(out, str.view(struct.borrow(struct.borrow(l, field=source), field=kind)))
+    string.append(out, ", pictures ")
+    string.append(out, string.from_int(l.from))
+    string.append(out, " to ")
+    string.append(out, string.from_int(if l.frames > 0 { l.from + l.frames - 1 } else { l.from }))
+    if l.off { string.append(out, ", off") }
+    string.append(out, "\n")
+    told(struct.borrow(l, field=layers), str.view(text.concat(indent, "  ")), out)
+    i += 1
+  }
+}
+fn check(s: ref<Said>) -> result<string, string> effects {alloc, env, fs.meta, fs.read, io.write, process, time} {
+  try known(s, "")
+  let name: string = try word(s, 1, "the plan")
+  var p: plan.Plan = try reading.load(str.view(name))
+  var out: string = string.new()
+  told(p.layers, "", out)
+  // Every film has to have the pictures that are asked of it.
+  let folder: string = folder_of(str.view(name))
+  let problems: string = try make.trouble(p, str.view(folder))
+  if str.len(str.view(problems)) > 0 { return result.err(problems) }
+  string.append(out, string.from_int(p.frames))
+  string.append(out, " pictures, ")
+  string.append(out, string.from_int(p.width))
+  string.append(out, " x ")
+  string.append(out, string.from_int(p.height))
+  string.append(out, ", ")
+  string.append(out, string.from_int(array.len(p.sounds)))
+  string.append(out, " sounds. Nothing is missing.\n")
+  result.ok(out)
+}
+fn heard(s: ref<Said>) -> result<string, string> effects {alloc, env, fs.meta, fs.read, fs.write, process, time} {
+  try known(s, "")
+  let name: string = try word(s, 1, "the plan")
+  let to: string = try word(s, 2, "the sound file to write")
+  var p: plan.Plan = try reading.load(str.view(name))
+  var all: sound.Mixed = try sound.mix(p, str.view(folder_of(str.view(name))))
+  try sound.write(struct.borrow(all, field=track), str.view(to))
+  result.ok(text.concat(str.view(to), "\n"))
+}
+/// given: the words after "compose".
+pub fn run(given: ref<array<string>>) -> result<string, string> effects {alloc, env, fs.meta, fs.read, fs.write, io.write, process, thread, time} {
+  var s: Said = try split(given)
+  if array.len(s.words) == 0 { return result.ok(string.copy(help())) }
+  let first: string = string.copy(str.view(array.borrow(s.words, 0)))
+  let c: str = str.view(first)
+  if str.eq(c, "help") { return result.ok(string.copy(help())) }
+  if str.eq(c, "kinds") {
+    let only: string = if array.len(s.words) > 1 { string.copy(str.view(array.borrow(s.words, 1))) } else { string.new() }
+    let words: string = kinds.help(str.view(only))
+    return if str.len(str.view(words)) == 0 { result.err("there is nothing of that name; `kinds` alone tells all") } else { result.ok(words) }
+  }
+  if str.eq(c, "new") { return fresh(s) }
+  if str.eq(c, "check") { return check(s) }
+  if str.eq(c, "picture") or str.eq(c, "pictures") { return pictures(given) }
+  if str.eq(c, "sheet") { return sheet(s) }
+  if str.eq(c, "film") { return film(given) }
+  if str.eq(c, "sound") { return heard(s) }
+  result.err(text.concat(c, " is no command of compose; see compose help"))
+}

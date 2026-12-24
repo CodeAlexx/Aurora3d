@@ -1,0 +1,118 @@
+// scene-director-sound FILE START AGAIN CLOCK : plays a sound on the loudspeakers for the window, which must neither wait for it nor fall with it.
+//
+// FILE: any sound store.ai reads. START: seconds into it. AGAIN: 1, it goes round without a gap. CLOCK: a file it writes once the first sample
+// is heard ("go"), so that the pictures can begin at that moment, or when it cannot play ("problem ..." with a sentence).
+// It ends with its sound, or as soon as its input is closed, which also happens when the window is gone. The library that talks to the
+// loudspeakers (toolkits/pcm-output) lies beside this program.
+module toolkit.scene3d.sound.player
+import "store.ai" as store
+import "track.ai" as track
+import "wave.ai" as wave
+import std.cabi as foreign
+import std.files as files
+import std.float as fl
+import std.media.pcm_output as pcm
+import std.path as path
+import std.process as proc
+import std.system as system
+import std.text as text
+
+const BLOCK: u64 = 4800
+fn tell(clock: str, words: str) -> unit effects {alloc, fs.write} {
+  // Written aside and then named, so that nobody reads half of it.
+  let spare: string = text.concat(clock, ".new")
+  let _ = files.write_text(str.view(spare), words)
+  let _ = files.rename(str.view(spare), clock)
+  ()
+}
+fn beside(name: str) -> string effects {alloc, fs.read} {
+  let me: string = match system.executable_path() { ok(value) => text.replace(str.view(value), "\\", "/"), err(_) => string.copy(name), }
+  path.join(str.view(path.dirname(str.view(me))), name)
+}
+// All of it as the loudspeakers take it, and a block more: the beginning once more when it goes round, else silence. So nothing has to be worked out while it
+// plays, and Stop is heard at once.
+fn ready(t: ref<track.Track>, again: bool) -> bytes effects {alloc} {
+  var out: array<byte> = array.new()
+  let many: u64 = track.len(t)
+  array.reserve(out, (many + BLOCK) * 4)
+  var i: u64 = 0
+  loop {
+    if i == many + BLOCK { break }
+    let k: u64 = if again { i % many } else { i }
+    var side: u64 = 0
+    loop {
+      if side == 2 { break }
+      let v: f64 = if k < many { if side == 0 { array.get(t.left, k) } else { array.get(t.right, k) } } else { 0.0 }
+      let n: u64 = cast.bits(wave.whole(v, 16))
+      let low: u8 = cast.wrap(n & 255)
+      let high: u8 = cast.wrap((n >> 8) & 255)
+      array.push(out, cast.bits(low))
+      array.push(out, cast.bits(high))
+      side += 1
+    }
+    i += 1
+  }
+  bytes.from_array(out)
+}
+// A little before other programs in line for the processor, so that a busy machine neither tears the sound nor holds up Stop. It needs next to nothing.
+fn hurry() -> unit effects {alloc, env, ffi} {
+  if not str.eq(system.platform(), "windows") { return () }
+  var library: CAbiLibrary = match foreign.open("C:/Windows/System32/kernel32.dll") { ok(value) => value, err(_) => { return () }, }
+  // -1 is this program itself; 128 the class High.
+  let me: i64 = -1
+  let class: u32 = 128
+  let _: result<i32, cabi.error> = cabi.call(library, me, class, symbol="SetPriorityClass")
+  let _ = foreign.close(library)
+  ()
+}
+// Whether the window still wants it.
+fn wanted() -> bool effects {fs.read, time} {
+  match proc.read_stdin(16, proc.deadline_in(2)) { ok(raw) => view.len(bytes.view(raw)) > 0, err(why) => why.code == 10, }
+}
+fn play(file: str, start: f64, again: bool, clock: str) -> result<unit, string> effects {alloc, env, ffi, fs.meta, fs.read, fs.write, process, time} {
+  var found: store.Heard = try store.read_any(file)
+  var t: track.Track = track.of_wave(struct.borrow(found, field=wave))
+  let many: u64 = track.len(t)
+  if many == 0 { return result.err(string.copy("the sound is empty")) }
+  // A loud recording is turned down where it would not fit, never cut off and never above full scale.
+  let _ = track.limited(t, 0.98, 0.2)
+  let all: bytes = ready(t, again)
+  let library: string = beside(if str.eq(system.platform(), "windows") { "air-pcm-output.dll" } else { "air-pcm-output.so" })
+  var out: pcm.Output = match pcm.open_with(str.view(library)) { ok(value) => value, err(_) => { return result.err(string.copy("the part that plays sound (air-pcm-output) is missing beside the program")) }, }
+  var o: pcm.Options = pcm.options()
+  match pcm.start(out, o) { ok(_) => {}, err(_) => { return result.err(string.copy("no loudspeakers were found")) }, }
+  let first: u64 = cast.sat(fl.round(start * 48000.0))
+  var at: u64 = if again { first % many } else { first }
+  var told: bool = false
+  var outcome: result<unit, string> = result.ok(())
+  loop {
+    let c: pcm.Clock = match pcm.clock(out) { ok(value) => value, err(why) => {
+      outcome = result.err(why)
+      break }, }
+    if c.samples > 0 and not told {
+      tell(clock, "go")
+      told = true
+    }
+    if c.queued < 3 and (again or at < many) {
+      match pcm.queue_pcm16(out, view.slice(bytes.view(all), at * 4, (at + BLOCK) * 4)) { ok(_) => {}, err(why) => {
+        outcome = result.err(why)
+        break }, }
+      at = if again { (at + BLOCK) % many } else { at + BLOCK }
+      continue
+    }
+    if c.queued == 0 or not wanted() { break }
+  }
+  pcm.close(out)
+  outcome
+}
+pub fn main(args: view<str>) -> i32 effects {alloc, env, ffi, fs.meta, fs.read, fs.write, io.write, process, time} {
+  if view.len(args) != 5 {
+    io.write("scene-director-sound FILE START AGAIN CLOCK\n")
+    return 2
+  }
+  hurry()
+  let start: f64 = match text.parse_f64(view.get(args, 2)) { some(v) => if fl.is_finite(v) and v >= 0.0 { v } else { 0.0 }, none => 0.0, }
+  match play(view.get(args, 1), start, str.eq(view.get(args, 3), "1"), view.get(args, 4)) { ok(_) => 0, err(why) => {
+    tell(view.get(args, 4), str.view(text.concat("problem ", str.view(why))))
+    1 }, }
+}

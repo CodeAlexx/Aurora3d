@@ -1,0 +1,744 @@
+// What a thing is to the simulation: its outline for collisions, and its volume, centre and inertia.
+//
+// A shape is a core of points with a radius around it. A ball is one point, a capsule two; boxes, cylinders and
+// other solid shapes are convex bodies with flat faces and radius 0. A cylinder has the same 24 sides the toolkit
+// draws. A mesh is any set of triangles; it takes part as something others hit, seen from its outer side only
+// (counter-clockwise from outside), so it may not itself be a free body.
+module toolkit.scene3d.sim.shape
+import "../space.ai" as space
+import std.float as fl
+
+// The plane way . p = off, with way pointing out. first, count: its corners in `loops`, counter-clockwise from outside.
+pub type Face = struct { way: space.Vec, off: f64, first: u64, count: u64 }
+// From corner a to b with the face `left` on the left seen from outside; `right` runs it the other way.
+pub type Edge = struct { a: u64, b: u64, left: u64, right: u64 }
+// A box of a mesh's tree. count 0: two boxes, at `first` and `first + 1`; else `count` entries of `order` from `first`.
+pub type Node = struct { low: space.Vec, high: space.Vec, first: u64, count: u64 }
+// reach: the farthest point from the origin. thin: the smallest size, which says how far it may move unwatched.
+// tris: 3 corners each, for a mesh only. smooth: per triangle side, whether the surface goes on flat or hollow there.
+pub type Shape = struct { points: array<space.Vec>, round: f64, faces: array<Face>, loops: array<u64>, edges: array<Edge>,
+  tris: array<u64>, smooth: array<bool>, nodes: array<Node>, order: array<u64>, low: space.Vec, high: space.Vec, reach: f64, thin: f64 }
+// A symmetric 3x3 matrix.
+pub type Six = struct { xx: f64, yy: f64, zz: f64, xy: f64, xz: f64, yz: f64 }
+// Volume in cubic metres, centre, and the inertia of density 1 about that centre.
+pub type Mass = struct { volume: f64, centre: space.Vec, about: Six }
+
+pub const SIDES: u64 = 24
+// More corners than this in one solid shape are refused: outlines for collisions should be simple.
+pub const MOST_CORNERS: u64 = 256
+
+pub fn six(xx: f64, yy: f64, zz: f64) -> Six effects {} { Six {xx: xx, yy: yy, zz: zz, xy: 0.0, xz: 0.0, yz: 0.0} }
+pub fn six_plus(a: Six, b: Six, k: f64) -> Six effects {} {
+  Six {xx: a.xx + b.xx * k, yy: a.yy + b.yy * k, zz: a.zz + b.zz * k, xy: a.xy + b.xy * k, xz: a.xz + b.xz * k, yz: a.yz + b.yz * k}
+}
+pub fn six_times(m: Six, v: space.Vec) -> space.Vec effects {} {
+  space.vec(m.xx * v.x + m.xy * v.y + m.xz * v.z, m.xy * v.x + m.yy * v.y + m.yz * v.z, m.xz * v.x + m.yz * v.y + m.zz * v.z)
+}
+// What a unit point mass at r adds to an inertia.
+pub fn six_point(r: space.Vec) -> Six effects {} {
+  Six {xx: r.y * r.y + r.z * r.z, yy: r.x * r.x + r.z * r.z, zz: r.x * r.x + r.y * r.y, xy: -r.x * r.y, xz: -r.x * r.z, yz: -r.y * r.z}
+}
+// The inverse, or zeros for a matrix that has none.
+pub fn six_inverse(m: Six) -> Six effects {} {
+  let a: f64 = m.yy * m.zz - m.yz * m.yz
+  let b: f64 = m.xz * m.yz - m.xy * m.zz
+  let c: f64 = m.xy * m.yz - m.xz * m.yy
+  let det: f64 = m.xx * a + m.xy * b + m.xz * c
+  if not (det > 1.0e-300) { return six(0.0, 0.0, 0.0) }
+  let k: f64 = 1.0 / det
+  Six {xx: a * k, yy: (m.xx * m.zz - m.xz * m.xz) * k, zz: (m.xx * m.yy - m.xy * m.xy) * k, xy: b * k, xz: c * k, yz: (m.xy * m.xz - m.xx * m.yz) * k}
+}
+// The same inertia seen after turning by the axes of `m`: M I M^T.
+pub fn six_turned(i: Six, m: space.Place) -> Six effects {} {
+  let x: space.Vec = space.vec(m.x.x, m.y.x, m.z.x)
+  let y: space.Vec = space.vec(m.x.y, m.y.y, m.z.y)
+  let z: space.Vec = space.vec(m.x.z, m.y.z, m.z.z)
+  let ix: space.Vec = six_times(i, x)
+  let iy: space.Vec = six_times(i, y)
+  let iz: space.Vec = six_times(i, z)
+  Six {xx: space.dot(x, ix), yy: space.dot(y, iy), zz: space.dot(z, iz), xy: space.dot(x, iy), xz: space.dot(x, iz), yz: space.dot(y, iz)}
+}
+
+pub fn low_of(a: space.Vec, b: space.Vec) -> space.Vec effects {} {
+  space.vec(if a.x < b.x { a.x } else { b.x }, if a.y < b.y { a.y } else { b.y }, if a.z < b.z { a.z } else { b.z })
+}
+pub fn high_of(a: space.Vec, b: space.Vec) -> space.Vec effects {} {
+  space.vec(if a.x > b.x { a.x } else { b.x }, if a.y > b.y { a.y } else { b.y }, if a.z > b.z { a.z } else { b.z })
+}
+pub fn smallest(v: space.Vec) -> f64 effects {} {
+  let a: f64 = if v.x < v.y { v.x } else { v.y }
+  if a < v.z { a } else { v.z }
+}
+fn blank() -> Shape effects {alloc} {
+  Shape {points: array.new(), round: 0.0, faces: array.new(), loops: array.new(), edges: array.new(), tris: array.new(),
+    smooth: array.new(), nodes: array.new(), order: array.new(), low: space.zero(), high: space.zero(), reach: 0.0, thin: 0.0}
+}
+// Sizes after the points are known.
+fn measured(made: Shape own) -> Shape effects {alloc} {
+  var s: Shape = made
+  let points: ref<array<space.Vec>> = struct.borrow(s, field=points)
+  var low: space.Vec = array.get(points, 0)
+  var high: space.Vec = low
+  var reach: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == array.len(points) { break }
+    let p: space.Vec = array.get(points, i)
+    low = low_of(low, p)
+    high = high_of(high, p)
+    let far: f64 = space.length(p)
+    if far > reach { reach = far }
+    i = i + 1
+  }
+  let r: space.Vec = space.vec(s.round, s.round, s.round)
+  s.low = space.minus(low, r)
+  s.high = space.plus(high, r)
+  s.reach = reach + s.round
+  s.thin = smallest(space.minus(s.high, s.low))
+  s
+}
+
+pub fn ball(radius: f64, at: space.Vec) -> Shape effects {alloc} {
+  var s: Shape = blank()
+  s.round = radius
+  array.push(struct.borrow(s, field=points), at)
+  measured(s)
+}
+pub fn capsule(radius: f64, a: space.Vec, b: space.Vec) -> Shape effects {alloc} {
+  if space.distance(a, b) < radius * 0.000001 { return ball(radius, space.between(a, b, 0.5)) }
+  var s: Shape = blank()
+  s.round = radius
+  array.push(struct.borrow(s, field=points), a)
+  array.push(struct.borrow(s, field=points), b)
+  array.push(struct.borrow(s, field=edges), Edge {a: 0, b: 1, left: 0, right: 0})
+  measured(s)
+}
+fn add_face(s: ref<Shape>, corners: view<u64>) -> unit effects {alloc} {
+  let first: u64 = array.len(struct.borrow(s, field=loops))
+  var i: u64 = 0
+  // Newell's sum: right for any flat polygon.
+  var way: space.Vec = space.zero()
+  var middle: space.Vec = space.zero()
+  let count: u64 = view.len(corners)
+  loop {
+    if i == count { break }
+    let p: space.Vec = array.get(struct.borrow(s, field=points), view.get(corners, i))
+    let q: space.Vec = array.get(struct.borrow(s, field=points), view.get(corners, (i + 1) % count))
+    way = space.plus(way, space.cross(p, q))
+    middle = space.plus(middle, p)
+    array.push(struct.borrow(s, field=loops), view.get(corners, i))
+    i = i + 1
+  }
+  let n: f64 = cast.float(count)
+  way = space.unit_or(way, space.vec(0.0, 1.0, 0.0))
+  array.push(struct.borrow(s, field=faces), Face {way: way, off: space.dot(way, space.times(middle, 1.0 / n)), first: first, count: count})
+  ()
+}
+// Every side is met twice, once each way.
+fn add_edges(s: ref<Shape>) -> unit effects {alloc} {
+  var f: u64 = 0
+  loop {
+    if f == array.len(struct.borrow(s, field=faces)) { break }
+    let face: Face = array.get(struct.borrow(s, field=faces), f)
+    var i: u64 = 0
+    loop {
+      if i == face.count { break }
+      let a: u64 = array.get(struct.borrow(s, field=loops), face.first + i)
+      let b: u64 = array.get(struct.borrow(s, field=loops), face.first + (i + 1) % face.count)
+      var met: bool = false
+      var e: u64 = 0
+      loop {
+        if e == array.len(struct.borrow(s, field=edges)) { break }
+        let held: ref<Edge> = array.borrow(struct.borrow(s, field=edges), e)
+        if held.a == b and held.b == a {
+          held.right = f
+          met = true
+          break
+        }
+        e = e + 1
+      }
+      if not met { array.push(struct.borrow(s, field=edges), Edge {a: a, b: b, left: f, right: f}) }
+      i = i + 1
+    }
+    f = f + 1
+  }
+  ()
+}
+pub fn box(size: space.Vec, m: space.Place) -> Shape effects {alloc} {
+  var s: Shape = blank()
+  var i: u64 = 0
+  loop {
+    if i == 8 { break }
+    let x: f64 = if i & 1 == 0 { -0.5 } else { 0.5 }
+    let y: f64 = if i & 2 == 0 { -0.5 } else { 0.5 }
+    let z: f64 = if i & 4 == 0 { -0.5 } else { 0.5 }
+    array.push(struct.borrow(s, field=points), space.point(m, space.vec(x * size.x, y * size.y, z * size.z)))
+    i = i + 1
+  }
+  add_face(s, [1, 3, 7, 5])
+  add_face(s, [0, 4, 6, 2])
+  add_face(s, [2, 6, 7, 3])
+  add_face(s, [0, 1, 5, 4])
+  add_face(s, [4, 5, 7, 6])
+  add_face(s, [0, 2, 3, 1])
+  add_edges(s)
+  measured(s)
+}
+pub fn cylinder(width: f64, height: f64, m: space.Place) -> Shape effects {alloc} {
+  var s: Shape = blank()
+  var i: u64 = 0
+  var top: array<u64> = array.new()
+  var bottom: array<u64> = array.new()
+  loop {
+    if i == SIDES { break }
+    let step: f64 = cast.float(i)
+    let all: f64 = cast.float(SIDES)
+    let angle: f64 = 2.0 * space.pi() * step / all
+    let x: f64 = 0.5 * width * fl.cos(angle)
+    let z: f64 = 0.5 * width * fl.sin(angle)
+    array.push(struct.borrow(s, field=points), space.point(m, space.vec(x, -0.5 * height, z)))
+    array.push(struct.borrow(s, field=points), space.point(m, space.vec(x, 0.5 * height, z)))
+    array.push(bottom, 2 * i)
+    array.push(top, 2 * (SIDES - 1 - i) + 1)
+    i = i + 1
+  }
+  add_face(s, array.view(bottom))
+  add_face(s, array.view(top))
+  i = 0
+  loop {
+    if i == SIDES { break }
+    let next: u64 = (i + 1) % SIDES
+    var side: array<u64> = [2 * i, 2 * i + 1, 2 * next + 1, 2 * next]
+    add_face(s, array.view(side))
+    i = i + 1
+  }
+  add_edges(s)
+  measured(s)
+}
+// Move the corners of a shape that keeps its form, for a body part that stretches.
+pub fn reshape_box(s: ref<Shape>, size: space.Vec) -> unit effects {alloc} {
+  var fresh: Shape = box(size, space.here())
+  let _ = ref.swap(struct.borrow(s, field=points), struct.replace(fresh, array.new(), field=points))
+  let _ = ref.swap(struct.borrow(s, field=faces), struct.replace(fresh, array.new(), field=faces))
+  s.low = fresh.low
+  s.high = fresh.high
+  s.reach = fresh.reach
+  s.thin = fresh.thin
+}
+
+// ---------------------------------------------------------------- the solid shape around some points
+fn told(words: str) -> string effects {alloc} { string.copy(words) }
+// The smallest convex shape that holds the points. Points in one plane, or fewer than four, are refused.
+pub fn hull(cloud: view<space.Vec>) -> result<Shape, string> effects {alloc} {
+  let count: u64 = view.len(cloud)
+  if count < 4 { return result.err(told("a solid shape needs at least 4 points")) }
+  var low: space.Vec = view.get(cloud, 0)
+  var high: space.Vec = low
+  var i: u64 = 0
+  loop {
+    if i == count { break }
+    if not space.finite(view.get(cloud, i)) { return result.err(told("a point is not a finite number")) }
+    low = low_of(low, view.get(cloud, i))
+    high = high_of(high, view.get(cloud, i))
+    i = i + 1
+  }
+  let size: f64 = space.distance(low, high)
+  let slack: f64 = size * 0.000001
+  // Four points that span a volume: two ends, the farthest from their line, the farthest from that plane.
+  var a: u64 = 0
+  var b: u64 = 0
+  i = 0
+  loop {
+    if i == count { break }
+    if space.distance(view.get(cloud, i), view.get(cloud, 0)) > space.distance(view.get(cloud, b), view.get(cloud, 0)) { b = i }
+    i = i + 1
+  }
+  var c: u64 = 0
+  var best: f64 = 0.0
+  let line: space.Vec = space.minus(view.get(cloud, b), view.get(cloud, a))
+  i = 0
+  loop {
+    if i == count { break }
+    let off: f64 = space.length(space.cross(line, space.minus(view.get(cloud, i), view.get(cloud, a))))
+    if off > best {
+      best = off
+      c = i
+    }
+    i = i + 1
+  }
+  if best <= slack * size { return result.err(told("the points lie on one line")) }
+  let flat: space.Vec = space.unit_or(space.cross(line, space.minus(view.get(cloud, c), view.get(cloud, a))), space.vec(0.0, 1.0, 0.0))
+  var d: u64 = 0
+  best = 0.0
+  i = 0
+  loop {
+    if i == count { break }
+    let off: f64 = fl.abs(space.dot(flat, space.minus(view.get(cloud, i), view.get(cloud, a))))
+    if off > best {
+      best = off
+      d = i
+    }
+    i = i + 1
+  }
+  if best <= slack { return result.err(told("the points lie in one plane")) }
+  if space.dot(flat, space.minus(view.get(cloud, d), view.get(cloud, a))) > 0.0 {
+    let held: u64 = b
+    b = c
+    c = held
+  }
+  // Triangles, 3 corners each. Every point outside replaces what it sees with a cone from the rim.
+  var tris: array<u64> = [a, b, c, a, d, b, b, d, c, c, d, a]
+  i = 0
+  loop {
+    if i == count { break }
+    let p: space.Vec = view.get(cloud, i)
+    var kept: array<u64> = array.new()
+    var rim: array<u64> = array.new()
+    var seen: bool = false
+    var k: u64 = 0
+    loop {
+      if k == array.len(tris) { break }
+      let x: u64 = array.get(tris, k)
+      let y: u64 = array.get(tris, k + 1)
+      let z: u64 = array.get(tris, k + 2)
+      let way: space.Vec = space.unit_or(space.cross(space.minus(view.get(cloud, y), view.get(cloud, x)), space.minus(view.get(cloud, z), view.get(cloud, x))), space.zero())
+      if space.dot(way, space.minus(p, view.get(cloud, x))) > slack {
+        seen = true
+        rim_side(rim, x, y)
+        rim_side(rim, y, z)
+        rim_side(rim, z, x)
+      } else {
+        array.push(kept, x)
+        array.push(kept, y)
+        array.push(kept, z)
+      }
+      k = k + 3
+    }
+    if seen {
+      k = 0
+      loop {
+        if k == array.len(rim) { break }
+        array.push(kept, array.get(rim, k))
+        array.push(kept, array.get(rim, k + 1))
+        array.push(kept, i)
+        k = k + 2
+      }
+      tris = kept
+    }
+    i = i + 1
+  }
+  from_hull_triangles(cloud, tris, slack)
+}
+// Sides met from both triangles are inside the hole; the rest is its rim.
+fn rim_side(rim: ref<array<u64>>, a: u64, b: u64) -> unit effects {alloc} {
+  var k: u64 = 0
+  loop {
+    if k == array.len(rim) { break }
+    if array.get(rim, k) == b and array.get(rim, k + 1) == a {
+      let last_b: u64 = option.unwrap(array.pop(rim))
+      let last_a: u64 = option.unwrap(array.pop(rim))
+      if k < array.len(rim) {
+        array.set(rim, k, last_a)
+        array.set(rim, k + 1, last_b)
+      }
+      return ()
+    }
+    k = k + 2
+  }
+  array.push(rim, a)
+  array.push(rim, b)
+  ()
+}
+fn from_hull_triangles(cloud: view<space.Vec>, tris: ref<array<u64>>, slack: f64) -> result<Shape, string> effects {alloc} {
+  // Planes that differ by less than the slack are one face with all the corners on it, sorted round its middle.
+  var ways: array<space.Vec> = array.new()
+  var offs: array<f64> = array.new()
+  var k: u64 = 0
+  loop {
+    if k == array.len(tris) { break }
+    let p: space.Vec = view.get(cloud, array.get(tris, k))
+    let way: space.Vec = space.unit_or(space.cross(space.minus(view.get(cloud, array.get(tris, k + 1)), p), space.minus(view.get(cloud, array.get(tris, k + 2)), p)), space.zero())
+    k = k + 3
+    if space.length(way) < 0.5 { continue }
+    var i: u64 = 0
+    var met: bool = false
+    loop {
+      if i == array.len(ways) { break }
+      if space.dot(array.get(ways, i), way) > 0.9999995 and fl.abs(space.dot(way, p) - array.get(offs, i)) < 4.0 * slack { met = true }
+      i = i + 1
+    }
+    if not met {
+      array.push(ways, way)
+      array.push(offs, space.dot(way, p))
+    }
+  }
+  var s: Shape = blank()
+  var names: array<u64> = array.repeat(18446744073709551615, view.len(cloud))
+  k = 0
+  loop {
+    if k == array.len(ways) { break }
+    let way: space.Vec = array.get(ways, k)
+    let off: f64 = array.get(offs, k)
+    var round: array<u64> = array.new()
+    var middle: space.Vec = space.zero()
+    var i: u64 = 0
+    loop {
+      if i == array.len(tris) { break }
+      let corner: u64 = array.get(tris, i)
+      if fl.abs(space.dot(way, view.get(cloud, corner)) - off) < 4.0 * slack and not has(round, corner) {
+        array.push(round, corner)
+        middle = space.plus(middle, view.get(cloud, corner))
+      }
+      i = i + 1
+    }
+    let n: f64 = cast.float(array.len(round))
+    middle = space.times(middle, 1.0 / n)
+    let right: space.Vec = space.unit_or(space.minus(view.get(cloud, array.get(round, 0)), middle), space.vec(1.0, 0.0, 0.0))
+    let up: space.Vec = space.cross(way, right)
+    var angles: array<f64> = array.new()
+    i = 0
+    loop {
+      if i == array.len(round) { break }
+      let from_middle: space.Vec = space.minus(view.get(cloud, array.get(round, i)), middle)
+      array.push(angles, fl.atan2(space.dot(from_middle, up), space.dot(from_middle, right)))
+      var j: u64 = i
+      loop {
+        if j == 0 { break }
+        if array.get(angles, j - 1) <= array.get(angles, j) { break }
+        array.swap(angles, j, j - 1)
+        array.swap(round, j, j - 1)
+        j = j - 1
+      }
+      i = i + 1
+    }
+    i = 0
+    loop {
+      if i == array.len(round) { break }
+      let corner: u64 = array.get(round, i)
+      if array.get(names, corner) == 18446744073709551615 {
+        array.set(names, corner, array.len(struct.borrow(s, field=points)))
+        array.push(struct.borrow(s, field=points), view.get(cloud, corner))
+      }
+      array.set(round, i, array.get(names, corner))
+      i = i + 1
+    }
+    if array.len(round) >= 3 { add_face(s, array.view(round)) }
+    k = k + 1
+  }
+  if array.len(struct.borrow(s, field=points)) > MOST_CORNERS { return result.err(told("the solid shape has more than 256 corners; use a simpler outline")) }
+  if array.len(struct.borrow(s, field=faces)) < 4 { return result.err(told("the points are too close to one plane")) }
+  add_edges(s)
+  result.ok(measured(s))
+}
+fn has(list: ref<array<u64>>, value: u64) -> bool effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { break }
+    if array.get(list, i) == value { return true }
+    i = i + 1
+  }
+  false
+}
+
+// ---------------------------------------------------------------- triangle meshes
+type Side = struct { low: u64, high: u64, tri: u64, slot: u64 }
+fn side_before(a: Side, b: Side) -> bool effects {} {
+  if a.low != b.low { return a.low < b.low }
+  if a.high != b.high { return a.high < b.high }
+  a.tri * 3 + a.slot < b.tri * 3 + b.slot
+}
+fn sort_sides(list: ref<array<Side>>) -> unit effects {} {
+  // Heap sort: no extra memory, the same order every time.
+  let count: u64 = array.len(list)
+  var start: u64 = count / 2
+  loop {
+    if start == 0 { break }
+    start = start - 1
+    sift(list, start, count)
+  }
+  var last: u64 = count
+  loop {
+    if last < 2 { break }
+    last = last - 1
+    array.swap(list, 0, last)
+    sift(list, 0, last)
+  }
+  ()
+}
+fn sift(list: ref<array<Side>>, from_here: u64, count: u64) -> unit effects {} {
+  var at: u64 = from_here
+  loop {
+    var big: u64 = at * 2 + 1
+    if big >= count { break }
+    if big + 1 < count and side_before(array.get(list, big), array.get(list, big + 1)) { big = big + 1 }
+    if not side_before(array.get(list, at), array.get(list, big)) { break }
+    array.swap(list, at, big)
+    at = big
+  }
+  ()
+}
+// Triangles as something to collide with. Triangles without area are left out.
+pub fn mesh(cloud: view<space.Vec>, corners: view<u32>) -> result<Shape, string> effects {alloc} {
+  if view.len(corners) % 3 != 0 or view.len(corners) == 0 { return result.err(told("a mesh needs three corners for every triangle, and at least one triangle")) }
+  if view.len(corners) > 6000000 { return result.err(told("a mesh for collisions may have at most two million triangles")) }
+  var s: Shape = blank()
+  var i: u64 = 0
+  loop {
+    if i == view.len(cloud) { break }
+    if not space.finite(view.get(cloud, i)) { return result.err(told("a point is not a finite number")) }
+    array.push(struct.borrow(s, field=points), view.get(cloud, i))
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == view.len(corners) { break }
+    let a: u64 = cast.wrap(view.get(corners, i))
+    let b: u64 = cast.wrap(view.get(corners, i + 1))
+    let c: u64 = cast.wrap(view.get(corners, i + 2))
+    if a >= view.len(cloud) or b >= view.len(cloud) or c >= view.len(cloud) { return result.err(told("a triangle uses a point that is not there")) }
+    let area: space.Vec = space.cross(space.minus(view.get(cloud, b), view.get(cloud, a)), space.minus(view.get(cloud, c), view.get(cloud, a)))
+    if space.length(area) > 1.0e-14 {
+      array.push(struct.borrow(s, field=tris), a)
+      array.push(struct.borrow(s, field=tris), b)
+      array.push(struct.borrow(s, field=tris), c)
+    }
+    i = i + 3
+  }
+  let count: u64 = array.len(struct.borrow(s, field=tris)) / 3
+  if count == 0 { return result.err(told("no triangle of the mesh has an area")) }
+  // Two triangles with a side in common, by the points' numbers: is the surface flat or hollow there?
+  var sides: array<Side> = array.new()
+  i = 0
+  loop {
+    if i == count * 3 { break }
+    let a: u64 = array.get(struct.borrow(s, field=tris), i)
+    let b: u64 = array.get(struct.borrow(s, field=tris), if i % 3 == 2 { i - 2 } else { i + 1 })
+    array.push(sides, Side {low: if a < b { a } else { b }, high: if a < b { b } else { a }, tri: i / 3, slot: i % 3})
+    array.push(struct.borrow(s, field=smooth), false)
+    i = i + 1
+  }
+  sort_sides(sides)
+  i = 0
+  loop {
+    if i + 1 >= array.len(sides) { break }
+    let one: Side = array.get(sides, i)
+    let two: Side = array.get(sides, i + 1)
+    if one.low == two.low and one.high == two.high {
+      let way: space.Vec = tri_way(s, one.tri)
+      let far: space.Vec = array.get(struct.borrow(s, field=points), array.get(struct.borrow(s, field=tris), two.tri * 3 + (two.slot + 2) % 3))
+      let on: space.Vec = array.get(struct.borrow(s, field=points), one.low)
+      let rise: f64 = space.dot(way, space.unit_or(space.minus(far, on), space.zero()))
+      if rise > -0.01 {
+        array.set(struct.borrow(s, field=smooth), one.tri * 3 + one.slot, true)
+        array.set(struct.borrow(s, field=smooth), two.tri * 3 + two.slot, true)
+      }
+    }
+    i = i + 1
+  }
+  grow_tree(s, count)
+  result.ok(measured(s))
+}
+pub fn tri_point(s: ref<Shape>, tri: u64, corner: u64) -> space.Vec effects {} {
+  array.get(struct.borrow(s, field=points), array.get(struct.borrow(s, field=tris), tri * 3 + corner))
+}
+pub fn tri_way(s: ref<Shape>, tri: u64) -> space.Vec effects {} {
+  let a: space.Vec = tri_point(s, tri, 0)
+  space.unit_or(space.cross(space.minus(tri_point(s, tri, 1), a), space.minus(tri_point(s, tri, 2), a)), space.vec(0.0, 1.0, 0.0))
+}
+fn tri_middle(s: ref<Shape>, tri: u64) -> space.Vec effects {} {
+  space.times(space.plus(space.plus(tri_point(s, tri, 0), tri_point(s, tri, 1)), tri_point(s, tri, 2)), 1.0 / 3.0)
+}
+fn grow_tree(s: ref<Shape>, count: u64) -> unit effects {alloc} {
+  var i: u64 = 0
+  loop {
+    if i == count { break }
+    array.push(struct.borrow(s, field=order), i)
+    i = i + 1
+  }
+  array.push(struct.borrow(s, field=nodes), Node {low: space.zero(), high: space.zero(), first: 0, count: count})
+  var next: u64 = 0
+  loop {
+    if next == array.len(struct.borrow(s, field=nodes)) { break }
+    var node: Node = array.get(struct.borrow(s, field=nodes), next)
+    var low: space.Vec = tri_point(s, array.get(struct.borrow(s, field=order), node.first), 0)
+    var high: space.Vec = low
+    var mid_low: space.Vec = tri_middle(s, array.get(struct.borrow(s, field=order), node.first))
+    var mid_high: space.Vec = mid_low
+    i = node.first
+    loop {
+      if i == node.first + node.count { break }
+      let tri: u64 = array.get(struct.borrow(s, field=order), i)
+      var c: u64 = 0
+      loop {
+        if c == 3 { break }
+        low = low_of(low, tri_point(s, tri, c))
+        high = high_of(high, tri_point(s, tri, c))
+        c = c + 1
+      }
+      mid_low = low_of(mid_low, tri_middle(s, tri))
+      mid_high = high_of(mid_high, tri_middle(s, tri))
+      i = i + 1
+    }
+    node.low = low
+    node.high = high
+    if node.count > 4 {
+      // Halve the space of the middles along its longest way; when that leaves one side empty, halve the list.
+      let wide: space.Vec = space.minus(mid_high, mid_low)
+      let axis: u64 = if wide.x >= wide.y and wide.x >= wide.z { 0 } else if wide.y >= wide.z { 1 } else { 2 }
+      let cut: f64 = 0.5 * (along_axis(mid_low, axis) + along_axis(mid_high, axis))
+      var a: u64 = node.first
+      var b: u64 = node.first + node.count
+      loop {
+        if a >= b { break }
+        if along_axis(tri_middle(s, array.get(struct.borrow(s, field=order), a)), axis) < cut { a = a + 1 } else {
+          b = b - 1
+          array.swap(struct.borrow(s, field=order), a, b)
+        }
+      }
+      if a == node.first or a == node.first + node.count { a = node.first + node.count / 2 }
+      let rest: u64 = node.first + node.count - a
+      let children: u64 = array.len(struct.borrow(s, field=nodes))
+      array.push(struct.borrow(s, field=nodes), Node {low: low, high: high, first: node.first, count: a - node.first})
+      array.push(struct.borrow(s, field=nodes), Node {low: low, high: high, first: a, count: rest})
+      node.first = children
+      node.count = 0
+    }
+    array.set(struct.borrow(s, field=nodes), next, node)
+    next = next + 1
+  }
+  ()
+}
+pub fn along_axis(v: space.Vec, axis: u64) -> f64 effects {} { if axis == 0 { v.x } else if axis == 1 { v.y } else { v.z } }
+pub fn meet(a_low: space.Vec, a_high: space.Vec, b_low: space.Vec, b_high: space.Vec) -> bool effects {} {
+  a_low.x <= b_high.x and b_low.x <= a_high.x and a_low.y <= b_high.y and b_low.y <= a_high.y and a_low.z <= b_high.z and b_low.z <= a_high.z
+}
+// The triangles whose boxes meet a box, in a fixed order. `stack` is room to work in.
+pub fn find_tris(s: ref<Shape>, low: space.Vec, high: space.Vec, stack: ref<array<u64>>, out: ref<array<u64>>) -> unit effects {alloc} {
+  loop { match array.pop(out) { some(_) => {}, none => { break }, } }
+  array.push(stack, 0)
+  loop {
+    let at: u64 = match array.pop(stack) { some(value) => value, none => { break }, }
+    let node: Node = array.get(struct.borrow(s, field=nodes), at)
+    if not meet(node.low, node.high, low, high) { continue }
+    if node.count == 0 {
+      array.push(stack, node.first + 1)
+      array.push(stack, node.first)
+      continue
+    }
+    var i: u64 = node.first
+    loop {
+      if i == node.first + node.count { break }
+      let tri: u64 = array.get(struct.borrow(s, field=order), i)
+      let a: space.Vec = tri_point(s, tri, 0)
+      let b: space.Vec = tri_point(s, tri, 1)
+      let c: space.Vec = tri_point(s, tri, 2)
+      if meet(low_of(a, low_of(b, c)), high_of(a, high_of(b, c)), low, high) { array.push(out, tri) }
+      i = i + 1
+    }
+  }
+  ()
+}
+pub fn is_mesh(s: ref<Shape>) -> bool effects {} { array.len(struct.borrow(s, field=tris)) > 0 }
+
+// ---------------------------------------------------------------- mass
+// Of a closed surface, from the signed tetrahedra between its triangles and the origin.
+fn tetra(sum: ref<Mass>, a: space.Vec, b: space.Vec, c: space.Vec) -> unit effects {} {
+  let six_volume: f64 = space.dot(a, space.cross(b, c))
+  let all: space.Vec = space.plus(space.plus(a, b), c)
+  sum.volume = sum.volume + six_volume / 6.0
+  sum.centre = space.plus(sum.centre, space.times(all, six_volume / 24.0))
+  // The integral of p p^T over the tetrahedron, as xx yy zz xy xz yz.
+  let k: f64 = six_volume / 120.0
+  var m: Six = sum.about
+  m.xx = m.xx + k * (a.x * a.x + b.x * b.x + c.x * c.x + all.x * all.x)
+  m.yy = m.yy + k * (a.y * a.y + b.y * b.y + c.y * c.y + all.y * all.y)
+  m.zz = m.zz + k * (a.z * a.z + b.z * b.z + c.z * c.z + all.z * all.z)
+  m.xy = m.xy + k * (a.x * a.y + b.x * b.y + c.x * c.y + all.x * all.y)
+  m.xz = m.xz + k * (a.x * a.z + b.x * b.z + c.x * c.z + all.x * all.z)
+  m.yz = m.yz + k * (a.y * a.z + b.y * b.z + c.y * c.z + all.y * all.z)
+  sum.about = m
+}
+pub fn mass(s: ref<Shape>) -> Mass effects {} {
+  let r: f64 = s.round
+  let a: space.Vec = array.get(struct.borrow(s, field=points), 0)
+  if array.len(struct.borrow(s, field=points)) == 1 {
+    let v: f64 = 4.0 / 3.0 * space.pi() * r * r * r
+    let i: f64 = 0.4 * v * r * r
+    return Mass {volume: v, centre: a, about: six(i, i, i)}
+  }
+  if array.len(struct.borrow(s, field=points)) == 2 and array.len(struct.borrow(s, field=faces)) == 0 {
+    let b: space.Vec = array.get(struct.borrow(s, field=points), 1)
+    let h: f64 = space.distance(a, b)
+    let tube: f64 = space.pi() * r * r * h
+    let ends: f64 = 4.0 / 3.0 * space.pi() * r * r * r
+    // Along the axis, and across it: the two half balls sit h/2 + 3r/8 out.
+    let long: f64 = 0.5 * tube * r * r + 0.4 * ends * r * r
+    let wide: f64 = tube * (h * h / 12.0 + r * r / 4.0) + ends * (0.4 * r * r + h * h / 4.0 + 3.0 * h * r / 8.0)
+    let way: space.Vec = space.times(space.minus(b, a), 1.0 / h)
+    let d: f64 = long - wide
+    return Mass {volume: tube + ends, centre: space.between(a, b, 0.5), about: Six {xx: wide + d * way.x * way.x, yy: wide + d * way.y * way.y, zz: wide + d * way.z * way.z,
+      xy: d * way.x * way.y, xz: d * way.x * way.z, yz: d * way.y * way.z}}
+  }
+  var sum: Mass = Mass {volume: 0.0, centre: space.zero(), about: six(0.0, 0.0, 0.0)}
+  if is_mesh(s) {
+    var t: u64 = 0
+    loop {
+      if t == array.len(struct.borrow(s, field=tris)) / 3 { break }
+      tetra(sum, tri_point(s, t, 0), tri_point(s, t, 1), tri_point(s, t, 2))
+      t = t + 1
+    }
+  } else {
+    var f: u64 = 0
+    loop {
+      if f == array.len(struct.borrow(s, field=faces)) { break }
+      let face: Face = array.get(struct.borrow(s, field=faces), f)
+      let p: space.Vec = array.get(struct.borrow(s, field=points), array.get(struct.borrow(s, field=loops), face.first))
+      var i: u64 = 1
+      loop {
+        if i + 1 >= face.count { break }
+        tetra(sum, p, array.get(struct.borrow(s, field=points), array.get(struct.borrow(s, field=loops), face.first + i)),
+          array.get(struct.borrow(s, field=points), array.get(struct.borrow(s, field=loops), face.first + i + 1)))
+        i = i + 1
+      }
+      f = f + 1
+    }
+  }
+  let volume: f64 = sum.volume
+  let m: Six = sum.about
+  if not (volume > 0.0) { return Mass {volume: 0.0, centre: space.zero(), about: six(0.0, 0.0, 0.0)} }
+  let centre: space.Vec = space.times(sum.centre, 1.0 / volume)
+  let about_origin: Six = Six {xx: m.yy + m.zz, yy: m.xx + m.zz, zz: m.xx + m.yy, xy: -m.xy, xz: -m.xz, yz: -m.yz}
+  Mass {volume: volume, centre: centre, about: six_plus(about_origin, six_point(centre), -volume)}
+}
+// The same shape moved, for putting its body's centre of mass at the origin.
+pub fn shift(s: ref<Shape>, by: space.Vec) -> unit effects {} {
+  var reach: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(s, field=points)) { break }
+    let p: space.Vec = space.plus(array.get(struct.borrow(s, field=points), i), by)
+    array.set(struct.borrow(s, field=points), i, p)
+    if space.length(p) > reach { reach = space.length(p) }
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(s, field=faces)) { break }
+    var face: Face = array.get(struct.borrow(s, field=faces), i)
+    face.off = face.off + space.dot(face.way, by)
+    array.set(struct.borrow(s, field=faces), i, face)
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(s, field=nodes)) { break }
+    var node: Node = array.get(struct.borrow(s, field=nodes), i)
+    node.low = space.plus(node.low, by)
+    node.high = space.plus(node.high, by)
+    array.set(struct.borrow(s, field=nodes), i, node)
+    i = i + 1
+  }
+  s.low = space.plus(s.low, by)
+  s.high = space.plus(s.high, by)
+  s.reach = reach + s.round
+}

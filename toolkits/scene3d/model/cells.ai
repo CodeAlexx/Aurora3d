@@ -1,0 +1,395 @@
+// A body made anew from evenly sized four-sided faces: a grid of points is laid through it, each found to be inside or outside
+// by how often lines along the axes go in and out, and every cell the surface passes through gets a vertex where the surface
+// inside it meets best (Ju, Losasso, Schaefer and Warren, "Dual contouring of Hermite data", 2002). A cell that two separate
+// pieces of surface pass through gets two vertices, so the result never pinches. Parts that overlap become one.
+module toolkit.scene3d.model.cells
+import "../space.ai" as space
+import "body.ai" as body
+import "exact.ai" as exact
+import "grow.ai" as grow
+import "show.ai" as show
+import std.collections as collections
+import std.float as fl
+
+pub const MOST_POINTS: u64 = 300000000
+// at: how far along its edge the surface crosses, 0 to 1; tri: the triangle that crosses there, NONE when there is none to be found.
+type Crossing = struct { at: f64, tri: u32 }
+// A line along an axis passes a triangle: line and place along it, in steps of the grid; way: 1 going out, -1 going in.
+type Pass = struct { line: u64, at: f64, tri: u32, way: i32 }
+type Grid = struct { low: space.Vec, step: f64, n: array<u64>, inside: array<u8>, edges: body.Pairs, crossings: array<Crossing>, normals: array<space.Vec>, tris: show.Triangles }
+
+fn earlier(items: ref<array<Pass>>, i: u64, j: u64) -> bool effects {} {
+  let a: Pass = array.get(items, i)
+  let b: Pass = array.get(items, j)
+  if a.line != b.line { a.line < b.line } else { a.at < b.at }
+}
+fn point_id(g: ref<Grid>, x: u64, y: u64, z: u64) -> u64 effects {} { (z * array.get(g.n, 1) + y) * array.get(g.n, 0) + x }
+
+// size: how wide a face is to be. sharp: vertices go to edges and corners of the old surface; otherwise to the middle of what crosses their
+// cell, which rounds everything off a little.
+pub fn remesh(b: ref<body.Body>, size: f64, sharp: bool) -> result<unit, string> effects {alloc} {
+  let is: body.State = body.state(b)
+  if not (size > 0.0) or not fl.is_finite(size) { return result.err("the size of the new faces is more than 0 metres") }
+  if is.unbalanced > 0 or is.faces == 0 { return result.err("only a closed body can be remeshed; fill the holes first") }
+  let wide: space.Vec = space.minus(is.high, is.low)
+  var n: array<u64> = array.new()
+  var total: f64 = 1.0
+  var axis: u64 = 0
+  loop {
+    if axis == 3 { break }
+    let many: f64 = fl.ceil(body.axis_of(wide, axis) / size) + 4.0
+    total = total * many
+    array.push(n, cast.sat(many))
+    axis += 1
+  }
+  if total > body.count_f(MOST_POINTS) {
+    var words: string = string.copy("faces this small are too many; for this body the size must be about ")
+    string.append(words, body.told(size * fl.cbrt(total / body.count_f(MOST_POINTS)) * 1.05))
+    string.append(words, " or more")
+    return result.err(words)
+  }
+  // The grid begins a little askew, so that its lines do not run along the body's own sides.
+  let low: space.Vec = space.minus(is.low, space.vec(size * 1.4142135, size * 1.3819660, size * 1.4472135))
+  var g: Grid = Grid {low: low, step: size, n: n, inside: array.repeat(0, cast.sat(total)), edges: body.pairs(1024), crossings: array.new(), normals: array.new(),
+    tris: show.triangles(b)}
+  var i: u64 = 0
+  loop {
+    if i == array.len(g.tris.faces) { break }
+    let p: space.Vec = body.where(b, body.at32(g.tris.verts, i * 3))
+    let q: space.Vec = body.where(b, body.at32(g.tris.verts, i * 3 + 1))
+    let r: space.Vec = body.where(b, body.at32(g.tris.verts, i * 3 + 2))
+    array.push(g.normals, body.direction(space.cross(space.minus(q, p), space.minus(r, p)), space.zero()))
+    i += 1
+  }
+  axis = 0
+  loop {
+    if axis == 3 { break }
+    pass_along(b, g, axis)
+    axis += 1
+  }
+  build(b, g, sharp)
+  result.ok(())
+}
+// The side of the line p -> q a point is on, the same for both triangles that share the line: asked with its lower-numbered end first.
+fn side(b: ref<body.Body>, v: u64, w: u64, ub: u64, uc: u64, x: f64, y: f64) -> i32 effects {alloc} {
+  let turned: bool = v > w
+  let p: space.Vec = body.where(b, if turned { w } else { v })
+  let q: space.Vec = body.where(b, if turned { v } else { w })
+  let way: i32 = exact.turn(body.axis_of(p, ub), body.axis_of(p, uc), body.axis_of(q, ub), body.axis_of(q, uc), x, y)
+  // On the line counts as to the left of it as asked.
+  let sure: i32 = if way >= 0 { 1 } else { -1 }
+  if turned { -sure } else { sure }
+}
+// All lines along one axis. The lines along x say what is inside; the others only where the surface is between two points that
+// differ.
+fn pass_along(b: ref<body.Body>, g: ref<Grid>, axis: u64) -> unit effects {alloc} {
+  let ub: u64 = (axis + 1) % 3
+  let uc: u64 = (axis + 2) % 3
+  let nb: u64 = array.get(g.n, ub)
+  let step: f64 = g.step
+  let lb: f64 = body.axis_of(g.low, ub)
+  let lc: f64 = body.axis_of(g.low, uc)
+  let la: f64 = body.axis_of(g.low, axis)
+  var passes: array<Pass> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(g.tris.faces) { break }
+    let v0: u64 = body.at32(g.tris.verts, i * 3)
+    let v1: u64 = body.at32(g.tris.verts, i * 3 + 1)
+    let v2: u64 = body.at32(g.tris.verts, i * 3 + 2)
+    let p: space.Vec = body.where(b, v0)
+    let q: space.Vec = body.where(b, v1)
+    let r: space.Vec = body.where(b, v2)
+    let low: space.Vec = body.low_of(p, body.low_of(q, r))
+    let high: space.Vec = body.high_of(p, body.high_of(q, r))
+    let b0: u64 = cast.sat(fl.ceil((body.axis_of(low, ub) - lb) / step))
+    let b1: u64 = cast.sat(fl.floor((body.axis_of(high, ub) - lb) / step))
+    let c0: u64 = cast.sat(fl.ceil((body.axis_of(low, uc) - lc) / step))
+    let c1: u64 = cast.sat(fl.floor((body.axis_of(high, uc) - lc) / step))
+    let n: space.Vec = array.get(g.normals, i)
+    let slope: f64 = body.axis_of(n, axis)
+    var y: u64 = c0
+    loop {
+      if y > c1 { break }
+      var x: u64 = b0
+      let pc: f64 = lc + step * body.count_f(y)
+      loop {
+        if x > b1 { break }
+        let pb: f64 = lb + step * body.count_f(x)
+        let s0: i32 = side(b, v0, v1, ub, uc, pb, pc)
+        let s1: i32 = side(b, v1, v2, ub, uc, pb, pc)
+        let s2: i32 = side(b, v2, v0, ub, uc, pb, pc)
+        if s0 == s1 and s1 == s2 {
+          var at: f64 = body.axis_of(p, axis)
+          if slope != 0.0 { at = at - ((pb - body.axis_of(p, ub)) * body.axis_of(n, ub) + (pc - body.axis_of(p, uc)) * body.axis_of(n, uc)) / slope }
+          at = space.clamp(at, body.axis_of(low, axis), body.axis_of(high, axis))
+          array.push(passes, Pass {line: y * nb + x, at: (at - la) / step, tri: body.slim(i), way: s0})
+        }
+        x += 1
+      }
+      y += 1
+    }
+    i += 1
+  }
+  collections.sort_unstable(passes, earlier)
+  // Along each line: how often it is wound round after each crossing.
+  var wound: i32 = 0
+  i = 0
+  loop {
+    if i == array.len(passes) { break }
+    let p: Pass = array.get(passes, i)
+    let last: bool = if i + 1 == array.len(passes) { true } else { array.get(passes, i + 1).line != p.line }
+    let was: i32 = wound
+    wound -= p.way
+    let x: u64 = p.line % nb
+    let y: u64 = p.line / nb
+    if axis == 0 and wound != 0 and not last {
+      // Points between this crossing and the next are inside.
+      var k: u64 = cast.sat(fl.ceil(p.at))
+      let stop: f64 = array.get(passes, i + 1).at
+      loop {
+        if body.count_f(k) >= stop { break }
+        array.set(g.inside, point_id(g, k, x, y), 1)
+        k += 1
+      }
+    }
+    if (was == 0) != (wound == 0) {
+      let k: u64 = cast.sat(fl.floor(p.at))
+      // Which axis is which: (axis, ub, uc) turn round x, y, z.
+      let px: u64 = if axis == 0 { k } else if axis == 1 { y } else { x }
+      let py: u64 = if axis == 0 { x } else if axis == 1 { k } else { y }
+      let pz: u64 = if axis == 0 { y } else if axis == 1 { x } else { k }
+      let id: u64 = point_id(g, px, py, pz) * 3 + axis
+      if not option.is_some(body.find_key(g.edges, id)) {
+        body.put_key(struct.borrow(g, field=edges), id, array.len(g.crossings))
+        array.push(g.crossings, Crossing {at: space.clamp(p.at - body.count_f(k), 0.0, 1.0), tri: p.tri})
+      }
+    }
+    if last { wound = 0 }
+    i += 1
+  }
+}
+fn crossing(g: ref<Grid>, x: u64, y: u64, z: u64, axis: u64) -> Crossing effects {} {
+  match body.find_key(g.edges, point_id(g, x, y, z) * 3 + axis) { some(slot) => array.get(g.crossings, slot), none => Crossing {at: 0.5, tri: body.NONE}, }
+}
+
+// ---------------------------------------------------------------- from points to faces
+// Corner c of a cell is at (c & 1, c >> 1 & 1, c >> 2). Its edges: 0-3 along x, 4-7 along y, 8-11 along z, by their first corner.
+fn edge_corner(e: u64) -> u64 effects {} {
+  let k: u64 = e % 4
+  if e < 4 { (k % 2) * 2 + (k / 2) * 4 } else if e < 8 { k % 2 + (k / 2) * 4 } else { k % 2 + (k / 2) * 2 }
+}
+// The sides of a cell: corners in a ring, and the edge from each to the next.
+fn ring_corner(f: u64, i: u64) -> u64 effects {} {
+  let s: u64 = f % 2
+  let k: u64 = i % 4
+  let u: u64 = if k == 1 or k == 2 { 1 } else { 0 }
+  let v: u64 = if k >= 2 { 1 } else { 0 }
+  if f < 2 { s * 4 + u + v * 2 } else if f < 4 { s * 2 + u + v * 4 } else { s + u * 2 + v * 4 }
+}
+fn ring_edge(f: u64, i: u64) -> u64 effects {} {
+  let s: u64 = f % 2
+  if f < 2 { if i == 0 { s * 2 } else if i == 1 { 5 + s * 2 } else if i == 2 { 1 + s * 2 } else { 4 + s * 2 } }
+  else if f < 4 { if i == 0 { s } else if i == 1 { 9 + s * 2 } else if i == 2 { s + 2 } else { 8 + s * 2 } }
+  else { if i == 0 { 4 + s } else if i == 1 { 10 + s } else if i == 2 { 6 + s } else { 8 + s } }
+}
+fn build(b: ref<body.Body>, g: ref<Grid>, sharp: bool) -> unit effects {alloc} {
+  let nx: u64 = array.get(g.n, 0)
+  let ny: u64 = array.get(g.n, 1)
+  let nz: u64 = array.get(g.n, 2)
+  var out: body.Body = body.empty()
+  // For each cell with surface in it: which of its vertices each of its edges belongs to, four bits an edge, and its first vertex.
+  var cells: body.Pairs = body.pairs(1024)
+  var maps: array<u64> = array.new()
+  var firsts: array<u32> = array.new()
+  var group: array<u32> = array.repeat(0, 12)
+  var z: u64 = 0
+  loop {
+    if z + 1 == nz { break }
+    var y: u64 = 0
+    loop {
+      if y + 1 == ny { break }
+      var x: u64 = 0
+      loop {
+        if x + 1 == nx { break }
+        let id: u64 = point_id(g, x, y, z)
+        let mask: u64 = corner_bits(g, id, nx, nx * ny)
+        if mask != 0 and mask != 255 { add_cell(b, g, out, cells, maps, firsts, group, id, mask, x, y, z, sharp) }
+        x += 1
+      }
+      y += 1
+    }
+    z += 1
+  }
+  // A face for every step of the grid that crosses the surface, on the four cells round it.
+  var r: body.Ring = body.ring()
+  z = 1
+  loop {
+    if z + 1 >= nz { break }
+    var y: u64 = 1
+    loop {
+      if y + 1 >= ny { break }
+      var x: u64 = 1
+      loop {
+        if x + 1 >= nx { break }
+        let id: u64 = point_id(g, x, y, z)
+        let here: u8 = array.get(g.inside, id)
+        var axis: u64 = 0
+        loop {
+          if axis == 3 { break }
+          let there: u8 = array.get(g.inside, id + (if axis == 0 { 1 } else if axis == 1 { nx } else { nx * ny }))
+          if here != there {
+            // The cells before the edge on both other axes, on one, on none, on the other: a ring that turns about the axis.
+            let du: u64 = if axis == 0 { nx } else if axis == 1 { nx * ny } else { 1 }
+            let dv: u64 = if axis == 0 { nx * ny } else if axis == 1 { 1 } else { nx }
+            let cut: Crossing = crossing(g, x, y, z, axis)
+            let ink: u32 = if (cut.tri == body.NONE) { 0 } else { show.face_ink(b, body.at32(g.tris.faces, body.wide(cut.tri))) }
+            body.clear(r)
+            var k: u64 = 0
+            loop {
+              if k == 4 { break }
+              let lu: u64 = if k == 0 or k == 3 { 1 } else { 0 }
+              let lv: u64 = if k < 2 { 1 } else { 0 }
+              // The edge as the cell sees it: lu and lv say it is on the far side.
+              let e: u64 = if axis == 0 { lu + lv * 2 } else if axis == 1 { 4 + lv + lu * 2 } else { 8 + lu + lv * 2 }
+              let cell: u64 = option.unwrap(body.find_key(cells, id - lu * du - lv * dv))
+              let which: u64 = (array.get(maps, cell) >> (e * 4)) & 15
+              body.put(r, body.at32(firsts, cell) + which, body.no_uv(), ink)
+              k += 1
+            }
+            if here == 0 { body.reverse(r) }
+            let _ = body.add_face(out, r, 0, if sharp { 0 } else { body.SMOOTH })
+          }
+          axis += 1
+        }
+        x += 1
+      }
+      y += 1
+    }
+    z += 1
+  }
+  var hints: array<body.Hint> = body.no_hints()
+  body.knit(out, hints)
+  let _ = ref.swap(b, out)
+}
+fn corner_bits(g: ref<Grid>, id: u64, dy: u64, dz: u64) -> u64 effects {} {
+  let a: u64 = cast.wrap(array.get(g.inside, id) | (array.get(g.inside, id + 1) << 1) | (array.get(g.inside, id + dy) << 2) | (array.get(g.inside, id + dy + 1) << 3))
+  let c: u64 = cast.wrap(array.get(g.inside, id + dz) | (array.get(g.inside, id + dz + 1) << 1) | (array.get(g.inside, id + dz + dy) << 2) | (array.get(g.inside, id + dz + dy + 1) << 3))
+  a | (c << 4)
+}
+fn lowest(group: ref<array<u32>>, e: u64) -> u64 effects {} {
+  var at: u64 = e
+  loop {
+    if body.at32(group, at) == at { break }
+    at = body.at32(group, at)
+  }
+  at
+}
+fn tie(group: ref<array<u32>>, e: u64, d: u64) -> unit effects {} {
+  let p: u64 = lowest(group, e)
+  let q: u64 = lowest(group, d)
+  if p < q { array.set(group, q, body.slim(p)) } else { array.set(group, p, body.slim(q)) }
+}
+fn add_cell(b: ref<body.Body>, g: ref<Grid>, out: ref<body.Body>, cells: ref<body.Pairs>, maps: ref<array<u64>>, firsts: ref<array<u32>>, group: ref<array<u32>>,
+    id: u64, mask: u64, x: u64, y: u64, z: u64, sharp: bool) -> unit effects {alloc} {
+  var e: u64 = 0
+  loop {
+    if e == 12 { break }
+    array.set(group, e, body.slim(e))
+    e += 1
+  }
+  // Edges that the surface crosses belong together when it runs from one to the other over a side of the cell. Where a side is
+  // crossed four times, the surface goes round each corner that is inside; the cell on the other side of it sees the same.
+  var f: u64 = 0
+  loop {
+    if f == 6 { break }
+    var on: u64 = 0
+    var first: u64 = 0
+    var last: u64 = 0
+    var i: u64 = 0
+    loop {
+      if i == 4 { break }
+      if (mask >> ring_corner(f, i)) & 1 != (mask >> ring_corner(f, i + 1)) & 1 {
+        if on == 0 { first = ring_edge(f, i) }
+        last = ring_edge(f, i)
+        on += 1
+      }
+      i += 1
+    }
+    if on == 2 { tie(group, first, last) }
+    i = 0
+    loop {
+      if on != 4 or i == 4 { break }
+      if (mask >> ring_corner(f, i)) & 1 == 1 { tie(group, ring_edge(f, (i + 3) % 4), ring_edge(f, i)) }
+      i += 1
+    }
+    f += 1
+  }
+  // Number the groups, and put a vertex into each.
+  let first_vert: u64 = body.vert_count(out)
+  var map: u64 = 0
+  var many: u64 = 0
+  e = 0
+  loop {
+    if e == 12 { break }
+    let c: u64 = edge_corner(e)
+    let d: u64 = c + (if e < 4 { 1 } else if e < 8 { 2 } else { 4 })
+    if (mask >> c) & 1 != (mask >> d) & 1 and lowest(group, e) == e {
+      let place: space.Vec = settle(b, g, group, e, mask, x, y, z, sharp)
+      let _ = body.add_vert(out, place)
+      var k: u64 = e
+      loop {
+        if k == 12 { break }
+        if lowest(group, k) == e { map |= many << (k * 4) }
+        k += 1
+      }
+      many += 1
+    }
+    e += 1
+  }
+  body.put_key(cells, id, array.len(maps))
+  array.push(maps, map)
+  array.push(firsts, body.slim(first_vert))
+}
+fn settle(b: ref<body.Body>, g: ref<Grid>, group: ref<array<u32>>, top: u64, mask: u64, x: u64, y: u64, z: u64, sharp: bool) -> space.Vec effects {} {
+  var sum: space.Vec = space.zero()
+  var many: f64 = 0.0
+  var fit: grow.Fit = grow.fit()
+  let corner: space.Vec = space.plus(g.low, space.times(space.vec(body.count_f(x), body.count_f(y), body.count_f(z)), g.step))
+  var pass: u64 = 0
+  var middle: space.Vec = space.zero()
+  loop {
+    if pass == 2 { break }
+    var e: u64 = top
+    loop {
+      if e == 12 { break }
+      let c: u64 = edge_corner(e)
+      let axis: u64 = e / 4
+      if lowest(group, e) == top and (mask >> c) & 1 != (mask >> (c + (1 << axis))) & 1 {
+        let px: u64 = c & 1
+        let py: u64 = (c >> 1) & 1
+        let pz: u64 = c >> 2
+        let cut: Crossing = crossing(g, x + px, y + py, z + pz, axis)
+        // In steps of the grid from the corner of the cell.
+        let p: space.Vec = space.vec(body.count_f(px) + (if axis == 0 { cut.at } else { 0.0 }), body.count_f(py) + (if axis == 1 { cut.at } else { 0.0 }), body.count_f(pz) + (if axis == 2 { cut.at } else { 0.0 }))
+        if pass == 0 {
+          sum = space.plus(sum, p)
+          many += 1.0
+        } else if (cut.tri != body.NONE) {
+          let n: space.Vec = array.get(g.normals, body.wide(cut.tri))
+          fit = grow.ask(fit, n, space.dot(n, space.minus(p, middle)))
+        }
+      }
+      e += 1
+    }
+    if pass == 0 { middle = space.times(sum, 1.0 / many) }
+    pass += 1
+  }
+  var to: space.Vec = middle
+  if sharp {
+    let found: space.Vec = space.plus(middle, grow.answer_within(fit, 0.02))
+    // Never out of its cell, or faces would turn over.
+    to = space.vec(space.clamp(found.x, 0.0, 1.0), space.clamp(found.y, 0.0, 1.0), space.clamp(found.z, 0.0, 1.0))
+  }
+  space.plus(corner, space.times(to, g.step))
+}

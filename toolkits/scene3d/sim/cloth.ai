@@ -1,0 +1,1910 @@
+// Cloth: a net of points that resists stretching, shearing and bending as a real fabric does, falls over solid things,
+// does not pass through itself, waves in the wind and may tear.
+//
+// The step is split into many small ones, each with one round over the constraints (M. Macklin et al., "XPBD", 2016,
+// and "Small steps in physics simulation", 2019). Bending is the quadratic model of M. Bergou et al., "A quadratic
+// bending model for inextensible surfaces", 2006. All cloths of a scene make their small steps together, so that they can
+// lie on each other (touch.ai). All of it on one thread, the same bits every time.
+module toolkit.scene3d.sim.cloth
+import "../space.ai" as space
+import "air.ai" as air
+import "bump.ai" as bump
+import "collide.ai" as collide
+import "rigid.ai" as rigid
+import "shape.ai" as shape
+import "thread.ai" as thread
+import "touch.ai" as touch
+import "veil.ai" as veil
+import "net.ai" as net
+import std.float as fl
+
+// weight: kilograms per square metre. stretch, shear: newtons per metre of width for a stretch of 1. bend: newton metres.
+// thickness in metres: how far it keeps from things and from itself. friction: two things that touch take the root of
+// the product. damping: share of the speed of stretching and bending lost per second.
+pub type Fabric = struct { weight: f64, stretch: f64, shear: f64, bend: f64, thickness: f64, friction: f64, damping: f64 }
+// A point held at a place that may move. strength: newtons it holds; 0 for good.
+pub type Pin = struct { point: u64, from_at: space.Vec, to_at: space.Vec, strength: f64, pull: space.Vec }
+// kind: ACROSS or ALONG the weave, or SLANTED to it; forward: from a to b goes up in x or z of the pattern. alone: in no thread.
+type Link = struct { a: u64, b: u64, rest: f64, give: f64, straight: bool, alone: bool, kind: u64, forward: bool }
+const ACROSS: u64 = 0
+const ALONG: u64 = 1
+const SLANTED: u64 = 2
+// Through a filling of foam, which takes up what moves in it: this share of the speed per second.
+const FOAM: u64 = 3
+const FOAM_TAKES: f64 = 60.0
+type Bend = struct { a: u64, b: u64, c: u64, d: u64, ka: f64, kb: f64, kc: f64, kd: f64, give: f64, rest: f64 }
+// rest: where each point lies when nothing pulls: on the flat cloth (x and z in metres), or in the shape it was made from.
+// flat: for every corner of every triangle where it lies on the pattern the cloth was cut from. Only a triangle's own three
+// belong together, so a pattern may be cut into panels and sewn. panel: which one a triangle is of; two panels meet in a seam, which
+// folds freely. tone: which of its thing's colours a triangle has. uvs: 2 numbers per corner. woven: threads run along x and z of the pattern;
+// else it is as stretchy one way as another. ties: threads through a filling of foam.
+// piping: the radius of the cord sewn into the seams, for pictures only.
+// version counts tears: the triangles changed.
+// across, along: its columns and rows, whose points come first. A cushion has volume above 0, what its filling wants to take up,
+// firm, the pressure in pascals that grows as it is pressed to half of that, and load, the filling's kg per square metre of face.
+// wings: the two corners that face each side, touch.NONE at a hem. start: where the points were when the step began. rests: which points
+// lie on something that cannot give way. crossings: how many
+// sides went through a triangle of any cloth when the last step began; caught: for how many steps in a row there were any.
+// tear: the stretch it stands, 0.3 for 30 percent; 0 never tears.
+pub type Cloth = struct { id: u64, fabric: Fabric, x: array<space.Vec>, was: array<space.Vec>, v: array<space.Vec>, inv: array<f64>, rest: array<space.Vec>,
+  tris: array<u64>, sides: array<u64>, links: array<Link>, bends: array<Bend>, pins: array<Pin>, apart: bool, tear: f64, spacing: f64, version: u64,
+  light: array<f64>, threads: array<u64>, line: array<u64>, line_rest: array<f64>, line_give: array<f64>, room: thread.Room, stack: array<u64>, found: array<u64>, per: f64,
+  wings: array<u64>, start: array<space.Vec>, rests: array<bool>, crossings: u64, caught: u64,
+  across: u64, along: u64, load: f64, volume: f64, firm: f64,
+  flat: array<space.Vec>, uvs: array<f64>, panel: array<u64>, tone: array<u64>, woven: bool, ties: array<Link>, piping: f64 }
+// What the cloth did to a free body in a step: newton seconds, and where.
+// shift, tilt: how far it has already pushed it, and turned it (an axis times an angle).
+pub type Push = struct { body: u64, push: space.Vec, twist: space.Vec, shift: space.Vec, tilt: space.Vec }
+
+pub const MOST_POINTS: u64 = 250000
+fn told(words: str) -> string effects {alloc} { string.copy(words) }
+fn clear<T>(list: ref<array<T>>) -> unit effects {} {
+  loop { match array.pop(list) { some(_) => {}, none => { break }, } }
+  ()
+}
+// What is wrong with a fabric; empty for nothing.
+pub fn fabric_problem(f: Fabric) -> str effects {} {
+  if not (f.weight >= 0.005 and f.weight <= 50.0) { return "weight must be 0.005 to 50 kg per square metre" }
+  if not (f.stretch >= 0.1 and f.stretch <= 1.0e7) { return "stretch must be 0.1 to 10000000 newtons per metre" }
+  if not (f.shear >= 0.0 and f.shear <= 1.0e7) { return "shear must be 0 to 10000000 newtons per metre" }
+  if not (f.bend >= 0.0 and f.bend <= 100.0) { return "bend must be 0 to 100 newton metres" }
+  if not (f.thickness >= 0.0002 and f.thickness <= 0.2) { return "thickness must be 0.0002 to 0.2 metres" }
+  if not (f.friction >= 0.0 and f.friction <= 5.0) { return "friction must be 0 to 5" }
+  if not (f.damping >= 0.0 and f.damping <= 1000.0) { return "damping must be 0 to 1000" }
+  ""
+}
+fn blank(id: u64, f: Fabric) -> Cloth effects {alloc} {
+  Cloth {id: id, fabric: f, x: array.new(), was: array.new(), v: array.new(), inv: array.new(), rest: array.new(), tris: array.new(), sides: array.new(),
+    links: array.new(), bends: array.new(), pins: array.new(), apart: true, tear: 0.0, spacing: 0.0, version: 0, light: array.new(), threads: array.new(), line: array.new(), line_rest: array.new(),
+    line_give: array.new(), room: thread.room(),
+    stack: array.new(), found: array.new(), per: 0.0, wings: array.new(), start: array.new(), rests: array.new(), crossings: 0, caught: 0, across: 0, along: 0, load: 0.0, volume: 0.0, firm: 0.0,
+    flat: array.new(), uvs: array.new(), panel: array.new(), tone: array.new(), woven: true, ties: array.new(), piping: 0.0}
+}
+// A rectangle of cloth lying in X and Z around the origin of `place`, its upper side up, with points about `spacing`
+// metres apart. Point i + j * (across + 1) is column i along X, row j along Z.
+pub fn sheet(id: u64, place: space.Place, width: f64, depth: f64, spacing: f64, f: Fabric) -> result<Cloth, string> effects {alloc} {
+  if str.len(fabric_problem(f)) > 0 { return result.err(told(fabric_problem(f))) }
+  if not (width > 0.0 and depth > 0.0 and spacing > 0.0 and width / spacing < 2000.0 and depth / spacing < 2000.0) { return result.err(told("a cloth needs a size, and points not too close for it")) }
+  let across: u64 = pieces(width, spacing)
+  let along: u64 = pieces(depth, spacing)
+  if (across + 1) * (along + 1) > MOST_POINTS { return result.err(told("a cloth may have at most 250000 points; give it a wider spacing")) }
+  var c: Cloth = blank(id, f)
+  c.across = across
+  c.along = along
+  let nx: f64 = cast.float(across)
+  let nz: f64 = cast.float(along)
+  let one: f64 = width / nx
+  let two: f64 = depth / nz
+  c.spacing = if one < two { one } else { two }
+  var j: u64 = 0
+  loop {
+    if j > along { break }
+    var i: u64 = 0
+    loop {
+      if i > across { break }
+      let u: f64 = cast.float(i)
+      let w: f64 = cast.float(j)
+      let flat: space.Vec = space.vec(u * one - 0.5 * width, 0.0, w * two - 0.5 * depth)
+      let at: space.Vec = space.point(place, flat)
+      if not space.finite(at) { return result.err(told("a cloth needs a place")) }
+      array.push(struct.borrow(c, field=rest), flat)
+      array.push(struct.borrow(c, field=x), at)
+      array.push(struct.borrow(c, field=was), at)
+      array.push(struct.borrow(c, field=v), space.zero())
+      if i < across and j < along {
+        let a: u64 = i + j * (across + 1)
+        let b: u64 = a + across + 1
+        // The slant goes the other way in every second square, so the net has no grain of its own.
+        if (i + j) % 2 == 0 {
+          tri(c, a, b, b + 1)
+          tri(c, a, b + 1, a + 1)
+        } else {
+          tri(c, a, b, a + 1)
+          tri(c, a + 1, b, b + 1)
+        }
+      }
+      i = i + 1
+    }
+    j = j + 1
+  }
+  lay_flat(c, 0, 0, width, depth)
+  sew(c)
+  result.ok(c)
+}
+// The pattern of the triangles from first on is where their points rest. Pictures are spread once over the width and depth.
+fn lay_flat(c: ref<Cloth>, first: u64, panel: u64, width: f64, depth: f64) -> unit effects {alloc} {
+  var t: u64 = 3 * first
+  loop {
+    if t == array.len(struct.borrow(c, field=tris)) { break }
+    let at: space.Vec = array.get(struct.borrow(c, field=rest), array.get(struct.borrow(c, field=tris), t))
+    array.push(struct.borrow(c, field=flat), at)
+    array.push(struct.borrow(c, field=uvs), at.x / width + 0.5)
+    array.push(struct.borrow(c, field=uvs), 0.5 - at.z / depth)
+    if t % 3 == 0 {
+      array.push(struct.borrow(c, field=panel), panel)
+      array.push(struct.borrow(c, field=tone), 0)
+    }
+    t = t + 1
+  }
+  ()
+}
+// A cushion: two sheets sewn together at the rim and filled. `high` is how high it starts in the middle; the sewn sheets cannot
+// stretch, so its sides are drawn in and its corners crease. filling: kg of it; firm: pascals.
+pub fn cushion(id: u64, place: space.Place, width: f64, depth: f64, spacing: f64, f: Fabric, high: f64, filling: f64, firm: f64) -> result<Cloth, string> effects {alloc} {
+  if not (high > 0.0 and high <= 2.0 and filling >= 0.0 and filling <= 1000.0 and firm > 0.0 and firm <= 1000000.0) { return result.err(told("a cushion needs a height up to 2 metres, up to 1000 kg of filling and a firmness up to 1000000 pascals")) }
+  var c: Cloth = try sheet(id, space.here(), width, depth, spacing, f)
+  if c.across < 2 or c.along < 2 { return result.err(told("a cushion needs its points closer together")) }
+  let row: u64 = c.across + 1
+  let grid: u64 = count(c)
+  if grid * 2 > MOST_POINTS { return result.err(told("a cloth may have at most 250000 points; give it a wider spacing")) }
+  c.load = filling / (2.0 * width * depth)
+  // The lower sheet has its own points but for the rim, and looks down.
+  var below: array<u64> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == grid { break }
+    let at: space.Vec = array.get(struct.borrow(c, field=rest), i)
+    let u: f64 = 2.0 * at.x / width
+    let v: f64 = 2.0 * at.z / depth
+    let bulge: f64 = (1.0 - u * u * u * u) * (1.0 - v * v * v * v)
+    let up: f64 = 0.5 * high * fl.sqrt(if bulge > 0.0 { bulge } else { 0.0 })
+    array.set(struct.borrow(c, field=x), i, space.point(place, space.vec(at.x, up, at.z)))
+    if i % row == 0 or i % row == c.across or i < row or i / row == c.along { array.push(below, i) } else {
+      let low: space.Vec = space.point(place, space.vec(at.x, -up, at.z))
+      array.push(below, count(c))
+      array.push(struct.borrow(c, field=x), low)
+      array.push(struct.borrow(c, field=was), low)
+      array.push(struct.borrow(c, field=v), space.zero())
+      array.push(struct.borrow(c, field=rest), at)
+    }
+    i = i + 1
+  }
+  let corners: u64 = array.len(struct.borrow(c, field=tris))
+  i = 0
+  loop {
+    if i == corners { break }
+    let a: u64 = array.get(below, array.get(struct.borrow(c, field=tris), i))
+    let b: u64 = array.get(below, array.get(struct.borrow(c, field=tris), i + 1))
+    let d: u64 = array.get(below, array.get(struct.borrow(c, field=tris), i + 2))
+    tri(c, a, d, b)
+    i = i + 3
+  }
+  // Room as for the full shape; the sheets start much flatter, hardly stretched, and are filled out from there.
+  c.volume = 0.62 * holds(c)
+  i = 0
+  loop {
+    if i == count(c) { break }
+    let at: space.Vec = array.get(struct.borrow(c, field=rest), i)
+    let u: f64 = 2.0 * at.x / width
+    let v: f64 = 2.0 * at.z / depth
+    let up: f64 = 0.2 * high * (1.0 - u * u) * (1.0 - v * v)
+    let to: space.Vec = space.point(place, space.vec(at.x, if i < grid { up } else { -up }, at.z))
+    array.set(struct.borrow(c, field=x), i, to)
+    array.set(struct.borrow(c, field=was), i, to)
+    i = i + 1
+  }
+  c.firm = firm
+  lay_flat(c, corners / 3, 1, width, depth)
+  sew(c)
+  result.ok(c)
+}
+// A seat cushion: a top and a bottom with walls of height `high` between them, sewn along all edges and filled with foam that
+// takes about `firm` pascals to press to half.
+pub fn box_cushion(id: u64, place: space.Place, width: f64, depth: f64, spacing: f64, f: Fabric, high: f64, filling: f64, firm: f64) -> result<Cloth, string> effects {alloc} {
+  if str.len(fabric_problem(f)) > 0 { return result.err(told(fabric_problem(f))) }
+  if not (width > 0.0 and depth > 0.0 and spacing > 0.0 and width / spacing < 2000.0 and depth / spacing < 2000.0) { return result.err(told("a cloth needs a size, and points not too close for it")) }
+  if not (high > 0.0 and high <= 2.0 and high / spacing < 2000.0 and filling >= 0.0 and filling <= 1000.0 and firm > 0.0 and firm <= 1000000.0) { return result.err(told("a cushion needs a height up to 2 metres, up to 1000 kg of filling and a firmness up to 1000000 pascals")) }
+  let nx: u64 = pieces(width, spacing)
+  let nz: u64 = pieces(depth, spacing)
+  let ny: u64 = pieces(high, spacing)
+  if nx < 2 or nz < 2 { return result.err(told("a cushion needs its points closer together")) }
+  let grid: u64 = (nx + 1) * (nz + 1)
+  if grid * 2 + 2 * (nx + nz) * ny > MOST_POINTS { return result.err(told("a cloth may have at most 250000 points; give it a wider spacing")) }
+  var c: Cloth = blank(id, f)
+  c.across = nx
+  c.along = nz
+  c.load = filling / (2.0 * width * depth + 2.0 * (width + depth) * high)
+  let fx: f64 = cast.float(nx)
+  let fz: f64 = cast.float(nz)
+  let fy: f64 = cast.float(ny)
+  let dx: f64 = width / fx
+  let dz: f64 = depth / fz
+  let dy: f64 = high / fy
+  c.spacing = least_of(least_of(dx, dz), dy)
+  // Points: the top, the bottom, then the rings of the walls from the top down.
+  var side: u64 = 0
+  loop {
+    if side == 2 { break }
+    var i: u64 = 0
+    loop {
+      if i == grid { break }
+      let u: f64 = cast.float(i % (nx + 1))
+      let w: f64 = cast.float(i / (nx + 1))
+      point_at(c, place, space.vec(u * dx - 0.5 * width, if side == 0 { 0.5 * high } else { -0.5 * high }, w * dz - 0.5 * depth))
+      i = i + 1
+    }
+    side = side + 1
+  }
+  let round: u64 = 2 * (nx + nz)
+  var row: u64 = 1
+  loop {
+    if row >= ny { break }
+    let down: f64 = cast.float(row)
+    var k: u64 = 0
+    loop {
+      if k == round { break }
+      let up: space.Vec = array.get(struct.borrow(c, field=rest), rim_point(nx, nz, k))
+      point_at(c, place, space.vec(up.x, 0.5 * high - down * dy, up.z))
+      k = k + 1
+    }
+    row = row + 1
+  }
+  // Two faces of the grid.
+  side = 0
+  loop {
+    if side == 2 { break }
+    var i: u64 = 0
+    loop {
+      if i == nx * nz { break }
+      let col: u64 = i % nx
+      let line_of: u64 = i / nx
+      let a: u64 = side * grid + col + line_of * (nx + 1)
+      let b: u64 = a + nx + 1
+      let u: f64 = cast.float(col) * dx
+      let w: f64 = cast.float(line_of) * dz
+      square(c, a, b, b + 1, a + 1, space.vec(u, 0.0, w), space.vec(u, 0.0, w + dz), space.vec(u + dx, 0.0, w + dz), space.vec(u + dx, 0.0, w), side, (col + line_of) % 2 == 0, side == 1)
+      i = i + 1
+    }
+    side = side + 1
+  }
+  // The walls, a panel for each side.
+  row = 0
+  loop {
+    if row == ny { break }
+    let down: f64 = cast.float(row)
+    var k: u64 = 0
+    var far: f64 = 0.0
+    loop {
+      if k == round { break }
+      let next: u64 = (k + 1) % round
+      let which: u64 = if k < nx { 2 } else if k < nx + nz { 3 } else if k < 2 * nx + nz { 4 } else { 5 }
+      let step_: f64 = if which % 2 == 0 { dx } else { dz }
+      let a: u64 = wall_point(nx, nz, ny, row, k)
+      let b: u64 = wall_point(nx, nz, ny, row + 1, k)
+      let d: u64 = wall_point(nx, nz, ny, row + 1, next)
+      let e: u64 = wall_point(nx, nz, ny, row, next)
+      square(c, a, b, d, e, space.vec(far, 0.0, down * dy), space.vec(far, 0.0, down * dy + dy), space.vec(far + step_, 0.0, down * dy + dy), space.vec(far + step_, 0.0, down * dy), which, (row + k) % 2 == 0, true)
+      far = far + step_
+      k = k + 1
+    }
+    row = row + 1
+  }
+  // Foam: every point of the top stands on the one below it. It and the air in the cover carry half of the load each.
+  var i: u64 = 0
+  loop {
+    if i == grid { break }
+    let col: u64 = i % (nx + 1)
+    let line_of: u64 = i / (nx + 1)
+    let share: f64 = (if col == 0 or col == nx { 0.5 } else { 1.0 }) * (if line_of == 0 or line_of == nz { 0.5 } else { 1.0 })
+    let stiff: f64 = firm * dx * dz * share / high
+    array.push(struct.borrow(c, field=ties), Link {a: i, b: grid + i, rest: high, give: 1.0 / stiff, straight: false, alone: true, kind: FOAM, forward: true})
+    // Foam does not lean either: slanted threads, about as far across as they are high, both ways. A third of the
+    // stiffness for leaning, as in any solid that keeps its size.
+    let over_x: u64 = least_whole(whole_or_one(high / dx), nx)
+    let over_z: u64 = least_whole(whole_or_one(high / dz), nz)
+    if col + over_x <= nx {
+      lean_tie(c, i, grid + i + over_x, firm / 3.0 * dx * dz * share / high)
+      lean_tie(c, i + over_x, grid + i, firm / 3.0 * dx * dz * share / high)
+    }
+    if line_of + over_z <= nz {
+      lean_tie(c, i, grid + i + over_z * (nx + 1), firm / 3.0 * dx * dz * share / high)
+      lean_tie(c, i + over_z * (nx + 1), grid + i, firm / 3.0 * dx * dz * share / high)
+    }
+    i = i + 1
+  }
+  // A little more than the box holds keeps the cover tight and its faces slightly round.
+  c.volume = 1.03 * holds(c)
+  c.firm = firm
+  sew(c)
+  if not space.finite(array.get(struct.borrow(c, field=x), 0)) { return result.err(told("a cloth needs a place")) }
+  result.ok(c)
+}
+// Cloth in the shape of any net of triangles, as it lies in the world. It is as stretchy one way as another, keeps the bends it was
+// made with as strongly as its fabric bends, and is cut finer where the net is wider than `spacing`. A closed one with a filling is
+// blown up by it with `firm` pascals; without, it falls in on itself.
+pub fn from_net(id: u64, source: ref<net.Net>, spacing: f64, f: Fabric, filling: f64, firm: f64) -> result<Cloth, string> effects {alloc} {
+  if str.len(fabric_problem(f)) > 0 { return result.err(told(fabric_problem(f))) }
+  if not (spacing > 0.0 and filling >= 0.0 and filling <= 1000.0 and firm > 0.0 and firm <= 1000000.0) { return result.err(told("a cloth needs a spacing, up to 1000 kg of filling and a firmness up to 1000000 pascals")) }
+  if array.len(struct.borrow(source, field=x)) > 4 * MOST_POINTS or net.count(source) > 1000000 { return result.err(told("a cloth may have at most 250000 points; this shape has far more")) }
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(source, field=x)) { break }
+    let p: space.Vec = array.get(struct.borrow(source, field=x), i)
+    if not (space.finite(p) and space.length(p) < 1.0e9) { return result.err(told("a cloth needs a place")) }
+    i = i + 1
+  }
+  var made: net.Net = net.weld(source)
+  if net.count(made) == 0 { return result.err(told("there is no surface here to make cloth from")) }
+  if array.len(struct.borrow(made, field=x)) > MOST_POINTS { return result.err(told("a cloth may have at most 250000 points; make the shape coarser")) }
+  // Halves are never shorter than this: a side just over it is cut to two of 0.7.
+  var fine: net.Net = net.refine(made, 1.4 * spacing, MOST_POINTS)
+  if array.len(struct.borrow(fine, field=x)) >= MOST_POINTS { return result.err(told("a cloth may have at most 250000 points; give it a wider spacing")) }
+  let rim: net.Rim = net.rim_of(fine)
+  if rim.crowded { return result.err(told("more than two of its faces meet in one edge; cloth cannot")) }
+  if net.count(fine) > 1000000 { return result.err(told("a cloth may have at most 250000 points; give it a wider spacing")) }
+  var c: Cloth = blank(id, f)
+  c.woven = false
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(fine, field=x)) { break }
+    point_at(c, space.here(), array.get(struct.borrow(fine, field=x), i))
+    i = i + 1
+  }
+  var area: f64 = 0.0
+  var sides: f64 = 0.0
+  i = 0
+  loop {
+    if i == net.count(fine) { break }
+    let a: u64 = array.get(struct.borrow(fine, field=tris), 3 * i)
+    let b: u64 = array.get(struct.borrow(fine, field=tris), 3 * i + 1)
+    let d: u64 = array.get(struct.borrow(fine, field=tris), 3 * i + 2)
+    tri(c, a, b, d)
+    // Each triangle flat by itself: its first side along x.
+    let pa: space.Vec = array.get(struct.borrow(c, field=x), a)
+    let ab: space.Vec = space.minus(array.get(struct.borrow(c, field=x), b), pa)
+    let ad: space.Vec = space.minus(array.get(struct.borrow(c, field=x), d), pa)
+    let long: f64 = space.length(ab)
+    let high: f64 = space.length(space.cross(ab, ad)) / long
+    array.push(struct.borrow(c, field=flat), space.zero())
+    array.push(struct.borrow(c, field=flat), space.vec(long, 0.0, 0.0))
+    array.push(struct.borrow(c, field=flat), space.vec(space.dot(ab, ad) / long, 0.0, high))
+    area = area + 0.5 * long * high
+    sides = sides + long
+    var k: u64 = 0
+    loop {
+      if k == 6 { break }
+      array.push(struct.borrow(c, field=uvs), array.get(struct.borrow(fine, field=uvs), 6 * i + k))
+      k = k + 1
+    }
+    array.push(struct.borrow(c, field=panel), 0)
+    array.push(struct.borrow(c, field=tone), array.get(struct.borrow(fine, field=tone), i))
+    i = i + 1
+  }
+  let many: f64 = cast.float(net.count(fine))
+  c.spacing = least_of(sides / many, spacing)
+  if filling > 0.0 {
+    if not rim.closed { return result.err(told("only a closed shape, with all its faces looking outwards, can be filled")) }
+    c.load = filling / area
+    c.volume = holds(c)
+    if c.volume <= 0.0 { return result.err(told("this shape is inside out and cannot be filled")) }
+    c.firm = firm
+  }
+  sew(c)
+  result.ok(c)
+}
+fn whole_or_one(v: f64) -> u64 effects {} {
+  let n: u64 = cast.sat(fl.round(v))
+  if n < 1 { 1 } else { n }
+}
+fn least_whole(a: u64, b: u64) -> u64 effects {} { if a < b { a } else { b } }
+fn lean_tie(c: ref<Cloth>, a: u64, b: u64, stiff: f64) -> unit effects {alloc} {
+  let long: f64 = space.distance(array.get(struct.borrow(c, field=rest), a), array.get(struct.borrow(c, field=rest), b))
+  array.push(struct.borrow(c, field=ties), Link {a: a, b: b, rest: long, give: 1.0 / stiff, straight: false, alone: true, kind: FOAM, forward: true})
+}
+fn point_at(c: ref<Cloth>, place: space.Place, rest: space.Vec) -> unit effects {alloc} {
+  let at: space.Vec = space.point(place, rest)
+  array.push(struct.borrow(c, field=rest), rest)
+  array.push(struct.borrow(c, field=x), at)
+  array.push(struct.borrow(c, field=was), at)
+  array.push(struct.borrow(c, field=v), space.zero())
+}
+// Point k of the way round a grid: along its first row, down the last column, back, and up.
+fn rim_point(nx: u64, nz: u64, k: u64) -> u64 effects {} {
+  if k < nx { return k }
+  if k < nx + nz { return nx + (k - nx) * (nx + 1) }
+  if k < 2 * nx + nz { return nz * (nx + 1) + nx - (k - nx - nz) }
+  (nz - (k - 2 * nx - nz)) * (nx + 1)
+}
+fn wall_point(nx: u64, nz: u64, ny: u64, row: u64, k: u64) -> u64 effects {} {
+  let grid: u64 = (nx + 1) * (nz + 1)
+  if row == 0 { return rim_point(nx, nz, k) }
+  if row == ny { return grid + rim_point(nx, nz, k) }
+  2 * grid + (row - 1) * 2 * (nx + nz) + k
+}
+// For clothes (tailor.ai): points and squares one by one, then sew it.
+pub fn begin_cut(id: u64, f: Fabric) -> result<Cloth, string> effects {alloc} {
+  if str.len(fabric_problem(f)) > 0 { return result.err(told(fabric_problem(f))) }
+  result.ok(blank(id, f))
+}
+// No cloth at all, to leave in the place of one that is taken out.
+pub fn nothing() -> Cloth effects {alloc} { blank(0, Fabric {weight: 1.0, stretch: 1.0, shear: 0.0, bend: 0.0, thickness: 0.001, friction: 0.0, damping: 0.0}) }
+pub fn put_point(c: ref<Cloth>, at: space.Vec) -> u64 effects {alloc} {
+  point_at(c, space.here(), at)
+  count(c) - 1
+}
+// The pattern has this point somewhere else than where it is put: the cloth is cut to the size it has there, and pulls itself into that shape.
+pub fn cut_as(c: ref<Cloth>, point: u64, at: space.Vec) -> unit effects {} { array.set(struct.borrow(c, field=rest), point, at) }
+// A square of four points in turn whose first side goes down and whose last goes along `grain`; cut to the size it has where it lies.
+// at_u, at_v: its corner on a picture in metres, wide and high what it takes of that.
+pub fn put_square(c: ref<Cloth>, a: u64, b: u64, d: u64, e: u64, grain: space.Vec, panel: u64, slant: bool, over: bool, at_u: f64, at_v: f64, wide: f64, high: f64) -> unit effects {alloc} {
+  let first: u64 = array.len(struct.borrow(c, field=tris))
+  square(c, a, b, d, e, space.vec(at_u, 0.0, at_v), space.vec(at_u, 0.0, at_v + high), space.vec(at_u + wide, 0.0, at_v + high), space.vec(at_u + wide, 0.0, at_v), panel, slant, over)
+  // The pictures keep these places; the pattern takes each triangle as it is.
+  var t: u64 = first
+  loop {
+    if t == array.len(struct.borrow(c, field=tris)) { break }
+    let p: space.Vec = array.get(struct.borrow(c, field=rest), array.get(struct.borrow(c, field=tris), t))
+    let q: space.Vec = space.minus(array.get(struct.borrow(c, field=rest), array.get(struct.borrow(c, field=tris), t + 1)), p)
+    let w: space.Vec = space.minus(array.get(struct.borrow(c, field=rest), array.get(struct.borrow(c, field=tris), t + 2)), p)
+    let up: space.Vec = space.unit_or(space.cross(q, w), space.vec(0.0, 1.0, 0.0))
+    let across: space.Vec = space.unit_or(space.minus(grain, space.times(up, space.dot(grain, up))), space.vec(1.0, 0.0, 0.0))
+    let down: space.Vec = space.cross(across, up)
+    array.set(struct.borrow(c, field=flat), t, space.zero())
+    array.set(struct.borrow(c, field=flat), t + 1, space.vec(space.dot(q, across), 0.0, space.dot(q, down)))
+    array.set(struct.borrow(c, field=flat), t + 2, space.vec(space.dot(w, across), 0.0, space.dot(w, down)))
+    t = t + 3
+  }
+  ()
+}
+// spacing: how far its points are from each other, as a rule.
+pub fn finish_cut(c: ref<Cloth>, spacing: f64) -> result<unit, string> effects {alloc} {
+  if count(c) > MOST_POINTS { return result.err(told("a cloth may have at most 250000 points; give it a wider spacing")) }
+  var i: u64 = 0
+  loop {
+    if i == count(c) { break }
+    if not space.finite(array.get(struct.borrow(c, field=x), i)) { return result.err(told("this cut does not fit the one it is for")) }
+    i = i + 1
+  }
+  c.spacing = spacing
+  sew(c)
+  result.ok(())
+}
+// Put the whole of a cloth that has not moved yet somewhere else.
+pub fn carry_to(c: ref<Cloth>, place: space.Place) -> unit effects {} {
+  var i: u64 = 0
+  loop {
+    if i == count(c) { break }
+    let at: space.Vec = space.point(place, array.get(struct.borrow(c, field=x), i))
+    array.set(struct.borrow(c, field=x), i, at)
+    array.set(struct.borrow(c, field=was), i, at)
+    i = i + 1
+  }
+  ()
+}
+// Four points in turn as two triangles, with their places on the pattern. slant: which way it is cut; over: with its other side up.
+// Pictures repeat every metre.
+pub fn square(c: ref<Cloth>, a: u64, b: u64, d: u64, e: u64, fa: space.Vec, fb: space.Vec, fd: space.Vec, fe: space.Vec, panel: u64, slant: bool, over: bool) -> unit effects {alloc} {
+  if slant {
+    piece(c, a, b, d, fa, fb, fd, panel, over)
+    piece(c, a, d, e, fa, fd, fe, panel, over)
+  } else {
+    piece(c, a, b, e, fa, fb, fe, panel, over)
+    piece(c, e, b, d, fe, fb, fd, panel, over)
+  }
+  ()
+}
+fn piece(c: ref<Cloth>, a: u64, b: u64, d: u64, fa: space.Vec, fb: space.Vec, fd: space.Vec, panel: u64, over: bool) -> unit effects {alloc} {
+  if over { tri(c, a, d, b) } else { tri(c, a, b, d) }
+  let two: space.Vec = if over { fd } else { fb }
+  let three: space.Vec = if over { fb } else { fd }
+  array.push(struct.borrow(c, field=flat), fa)
+  array.push(struct.borrow(c, field=flat), two)
+  array.push(struct.borrow(c, field=flat), three)
+  put_uv(c, fa)
+  put_uv(c, two)
+  put_uv(c, three)
+  array.push(struct.borrow(c, field=panel), panel)
+  array.push(struct.borrow(c, field=tone), 0)
+}
+fn put_uv(c: ref<Cloth>, at: space.Vec) -> unit effects {alloc} {
+  array.push(struct.borrow(c, field=uvs), at.x)
+  array.push(struct.borrow(c, field=uvs), -at.z)
+}
+// What a closed cloth encloses, in cubic metres.
+pub fn holds(c: ref<Cloth>) -> f64 effects {} {
+  let from_here: space.Vec = array.get(struct.borrow(c, field=x), 0)
+  var six: f64 = 0.0
+  var t: u64 = 0
+  loop {
+    if t == array.len(struct.borrow(c, field=tris)) { break }
+    let a: space.Vec = space.minus(array.get(struct.borrow(c, field=x), array.get(struct.borrow(c, field=tris), t)), from_here)
+    let b: space.Vec = space.minus(array.get(struct.borrow(c, field=x), array.get(struct.borrow(c, field=tris), t + 1)), from_here)
+    let d: space.Vec = space.minus(array.get(struct.borrow(c, field=x), array.get(struct.borrow(c, field=tris), t + 2)), from_here)
+    six = six + space.dot(a, space.cross(b, d))
+    t = t + 3
+  }
+  six / 6.0
+}
+// A filling soaks up every change of shape: the points lose speed against the cushion's motion as a whole, which keeps its
+// momentum and its spin.
+const SOAKS: f64 = 12.0
+fn soak_up(c: ref<Cloth>, h: f64) -> unit effects {} {
+  var mass: f64 = 0.0
+  var at: space.Vec = space.zero()
+  var go_on: space.Vec = space.zero()
+  var i: u64 = 0
+  loop {
+    if i == count(c) { break }
+    let m: f64 = 1.0 / array.get(struct.borrow(c, field=inv), i)
+    mass = mass + m
+    at = space.plus(at, space.times(array.get(struct.borrow(c, field=x), i), m))
+    go_on = space.plus(go_on, space.times(array.get(struct.borrow(c, field=v), i), m))
+    i = i + 1
+  }
+  at = space.times(at, 1.0 / mass)
+  go_on = space.times(go_on, 1.0 / mass)
+  var turning: space.Vec = space.zero()
+  var about: shape.Six = shape.six(0.0, 0.0, 0.0)
+  i = 0
+  loop {
+    if i == count(c) { break }
+    let m: f64 = 1.0 / array.get(struct.borrow(c, field=inv), i)
+    let r: space.Vec = space.minus(array.get(struct.borrow(c, field=x), i), at)
+    turning = space.plus(turning, space.times(space.cross(r, array.get(struct.borrow(c, field=v), i)), m))
+    about = shape.six_plus(about, shape.six_point(r), m)
+    i = i + 1
+  }
+  let spin: space.Vec = shape.six_times(shape.six_inverse(about), turning)
+  let share: f64 = 1.0 - fl.exp(-SOAKS * h)
+  i = 0
+  loop {
+    if i == count(c) { break }
+    if inv_of(c, i) > 0.0 {
+      let v: space.Vec = array.get(struct.borrow(c, field=v), i)
+      let whole: space.Vec = space.plus(go_on, space.cross(spin, space.minus(array.get(struct.borrow(c, field=x), i), at)))
+      array.set(struct.borrow(c, field=v), i, space.between(v, whole, share))
+    }
+    i = i + 1
+  }
+  ()
+}
+// The filling pushes out while there is less room than it wants. It is one constraint on all points, so it cannot shake.
+fn fill_out(c: ref<Cloth>, per: f64) -> unit effects {alloc} {
+  // A torn cushion has lost it.
+  if c.volume <= 0.0 or c.version > 0 { return () }
+  let missing: f64 = c.volume - holds(c)
+  if missing <= 0.0 { return () }
+  var ways: array<space.Vec> = array.repeat(space.zero(), count(c))
+  var t: u64 = 0
+  loop {
+    if t == array.len(struct.borrow(c, field=tris)) { break }
+    let i: u64 = array.get(struct.borrow(c, field=tris), t)
+    let j: u64 = array.get(struct.borrow(c, field=tris), t + 1)
+    let k: u64 = array.get(struct.borrow(c, field=tris), t + 2)
+    t = t + 3
+    let a: space.Vec = array.get(struct.borrow(c, field=x), i)
+    let face: space.Vec = space.times(space.cross(space.minus(array.get(struct.borrow(c, field=x), j), a), space.minus(array.get(struct.borrow(c, field=x), k), a)), 1.0 / 6.0)
+    let one: space.Vec = array.get(ways, i)
+    array.set(ways, i, space.plus(one, face))
+    let two: space.Vec = array.get(ways, j)
+    array.set(ways, j, space.plus(two, face))
+    let three: space.Vec = array.get(ways, k)
+    array.set(ways, k, space.plus(three, face))
+  }
+  var sum: f64 = c.volume / c.firm * per
+  t = 0
+  loop {
+    if t == count(c) { break }
+    let way: space.Vec = array.get(ways, t)
+    sum = sum + inv_of(c, t) * space.dot(way, way)
+    t = t + 1
+  }
+  t = 0
+  loop {
+    if t == count(c) { break }
+    go(c, t, space.times(array.get(ways, t), inv_of(c, t) * missing / sum))
+    t = t + 1
+  }
+  ()
+}
+fn pieces(size: f64, spacing: f64) -> u64 effects {} {
+  let n: u64 = cast.sat(fl.round(size / spacing))
+  if n < 1 { 1 } else { n }
+}
+fn tri(c: ref<Cloth>, i: u64, j: u64, k: u64) -> unit effects {alloc} {
+  array.push(struct.borrow(c, field=tris), i)
+  array.push(struct.borrow(c, field=tris), j)
+  array.push(struct.borrow(c, field=tris), k)
+  ()
+}
+// Work out masses, links and bends from the triangles and the flat cloth.
+fn sew(c: ref<Cloth>) -> unit effects {alloc} {
+  clear(struct.borrow(c, field=links))
+  clear(struct.borrow(c, field=bends))
+  clear(struct.borrow(c, field=sides))
+  clear(struct.borrow(c, field=wings))
+  let points: u64 = array.len(struct.borrow(c, field=x))
+  let corners: u64 = array.len(struct.borrow(c, field=tris))
+  let f: Fabric = c.fabric
+  var mass: array<f64> = array.repeat(0.0, points)
+  var keys: array<u64> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == corners { break }
+    let area: f64 = rest_area(c, i / 3)
+    var k: u64 = 0
+    loop {
+      if k == 3 { break }
+      let a: u64 = array.get(struct.borrow(c, field=tris), i + k)
+      let b: u64 = array.get(struct.borrow(c, field=tris), i + (k + 1) % 3)
+      array.set(mass, a, array.get(mass, a) + (f.weight + c.load) * area / 3.0)
+      array.push(keys, (if a < b { a << 21 | b } else { b << 21 | a }) << 22 | (i + k))
+      k = k + 1
+    }
+    i = i + 3
+  }
+  let fresh: array<f64> = array.new()
+  let _ = ref.swap(struct.borrow(c, field=inv), fresh)
+  i = 0
+  loop {
+    if i == points { break }
+    let m: f64 = array.get(mass, i)
+    array.push(struct.borrow(c, field=inv), if m > 0.0 { 1.0 / m } else { 0.0 })
+    i = i + 1
+  }
+  rigid.sort_numbers(keys)
+  i = 0
+  loop {
+    if i == array.len(keys) { break }
+    let key: u64 = array.get(keys, i)
+    let edge: u64 = key >> 22
+    let a: u64 = edge >> 21
+    let b: u64 = edge & 2097151
+    let one: u64 = key & 4194303
+    var two: option<u64> = option.none()
+    if i + 1 < array.len(keys) { if array.get(keys, i + 1) >> 22 == edge { two = option.some(array.get(keys, i + 1) & 4194303) } }
+    // Measured on the pattern, in each triangle by itself.
+    let one_side: Side = side_of(c, one, a)
+    let d: space.Vec = one_side.way
+    var long: f64 = space.length(d)
+    match two { some(other) => { long = 0.5 * (long + space.length(side_of(c, other, a).way)) }, none => {}, }
+    let area_one: f64 = rest_area(c, one / 3)
+    let area_two: f64 = match two { some(other) => rest_area(c, other / 3), none => 0.0, }
+    array.push(struct.borrow(c, field=sides), a)
+    array.push(struct.borrow(c, field=sides), b)
+    let kind: u64 = if not c.woven { ACROSS } else if fl.abs(d.z) < 0.25 * long { ACROSS } else if fl.abs(d.x) < 0.25 * long { ALONG } else { SLANTED }
+    let straight: bool = kind != SLANTED
+    let forward: bool = if kind == ALONG { d.z > 0.0 } else { d.x > 0.0 }
+    // A thread stands for the cloth beside it: width = area / length. A slant carries the shear.
+    let area: f64 = area_one + area_two
+    let stiff: f64 = if straight { f.stretch * area / (long * long) } else { 2.0 * f.shear * area / (long * long) }
+    if stiff > 0.0 { array.push(struct.borrow(c, field=links), Link {a: a, b: b, rest: long, give: 1.0 / stiff, straight: straight, alone: true, kind: kind, forward: forward}) }
+    match two {
+      some(other) => {
+        let p1: u64 = corner_after(c, one)
+        let q: u64 = corner_after(c, other)
+        array.push(struct.borrow(c, field=wings), p1)
+        array.push(struct.borrow(c, field=wings), q)
+        let two_side: Side = side_of(c, other, a)
+        if not straight and stiff > 0.0 {
+          // How far apart the two facing corners are with both triangles laid flat beside each other.
+          let shift: f64 = one_side.along - two_side.along
+          let width: f64 = one_side.high + two_side.high
+          let cross_long: f64 = fl.sqrt(shift * shift + width * width)
+          array.push(struct.borrow(c, field=links), Link {a: p1, b: q, rest: cross_long, give: cross_long * cross_long / (2.0 * f.shear * area), straight: false, alone: true, kind: SLANTED, forward: true})
+        }
+        // A seam folds freely.
+        if f.bend > 0.0 and array.get(struct.borrow(c, field=panel), one / 3) == array.get(struct.borrow(c, field=panel), other / 3) {
+          // On this net of right-angled triangles only the threads across a bend feel it, each for the cloth beside it, so
+          // that half bend / area times the square of the sum below is the energy of the curve.
+          let at_a0: f64 = one_side.along / one_side.high
+          let at_a1: f64 = two_side.along / two_side.high
+          let at_b0: f64 = (long - one_side.along) / one_side.high
+          let at_b1: f64 = (long - two_side.along) / two_side.high
+          var bend: Bend = Bend {a: a, b: b, c: p1, d: q, ka: at_b0 + at_b1, kb: at_a0 + at_a1, kc: -at_a0 - at_b0, kd: -at_a1 - at_b1, give: area / f.bend, rest: 0.0}
+          // Cloth made in a shape of its own is bent already when it rests.
+          if not c.woven { bend.rest = space.length(bent_by(struct.borrow(c, field=rest), bend)) }
+          array.push(struct.borrow(c, field=bends), bend)
+        }
+        i = i + 1 },
+      none => {
+        let facing: u64 = corner_after(c, one)
+        array.push(struct.borrow(c, field=wings), facing)
+        array.push(struct.borrow(c, field=wings), touch.NONE) },
+    }
+    i = i + 1
+  }
+  if c.woven { string_threads(c) } else { string_any(c) }
+  // Foam goes with its cover until that is torn.
+  if c.version == 0 {
+    i = 0
+    loop {
+      if i == array.len(struct.borrow(c, field=ties)) { break }
+      let tie: Link = array.get(struct.borrow(c, field=ties), i)
+      array.push(struct.borrow(c, field=links), tie)
+      i = i + 1
+    }
+  }
+}
+// A side of a triangle on the pattern, seen from point `from_here`: its way, how far along it the facing corner stands, and how high.
+type Side = struct { way: space.Vec, along: f64, high: f64 }
+fn side_of(c: ref<Cloth>, slot: u64, from_here: u64) -> Side effects {} {
+  let first: u64 = slot / 3 * 3
+  let next: u64 = first + (slot % 3 + 1) % 3
+  let last: u64 = first + (slot % 3 + 2) % 3
+  let turned: bool = array.get(struct.borrow(c, field=tris), slot) != from_here
+  let a: space.Vec = array.get(struct.borrow(c, field=flat), if turned { next } else { slot })
+  let b: space.Vec = array.get(struct.borrow(c, field=flat), if turned { slot } else { next })
+  let top: space.Vec = space.minus(array.get(struct.borrow(c, field=flat), last), a)
+  let way: space.Vec = space.minus(b, a)
+  let long: f64 = space.length(way)
+  Side {way: way, along: space.dot(top, way) / long, high: space.length(space.cross(way, top)) / long}
+}
+fn part_of_thread(c: ref<Cloth>, i: u64) -> unit effects {} {
+  let held: ref<Link> = array.borrow(struct.borrow(c, field=links), i)
+  held.alone = false
+}
+fn put_line(c: ref<Cloth>, at: u64, rest: f64, give: f64) -> unit effects {alloc} {
+  array.push(struct.borrow(c, field=line), at)
+  array.push(struct.borrow(c, field=line_rest), rest)
+  array.push(struct.borrow(c, field=line_give), give)
+}
+// Without a weave: at every point the sides that go on straightest are one thread, so that a pull still goes through the whole
+// cloth in one go.
+fn string_any(c: ref<Cloth>) -> unit effects {alloc} {
+  clear(struct.borrow(c, field=threads))
+  clear(struct.borrow(c, field=line))
+  clear(struct.borrow(c, field=line_rest))
+  clear(struct.borrow(c, field=line_give))
+  let links: u64 = array.len(struct.borrow(c, field=links))
+  // Which links end at a point.
+  var firsts: array<u64> = array.repeat(0, count(c) + 1)
+  var i: u64 = 0
+  loop {
+    if i == links { break }
+    let l: Link = array.get(struct.borrow(c, field=links), i)
+    array.set(firsts, l.a, array.get(firsts, l.a) + 1)
+    array.set(firsts, l.b, array.get(firsts, l.b) + 1)
+    i = i + 1
+  }
+  var sum: u64 = 0
+  i = 0
+  loop {
+    if i > count(c) { break }
+    sum = sum + array.get(firsts, i)
+    array.set(firsts, i, sum)
+    i = i + 1
+  }
+  var ends: array<u64> = array.repeat(0, 2 * links)
+  i = links
+  loop {
+    if i == 0 { break }
+    i = i - 1
+    let l: Link = array.get(struct.borrow(c, field=links), i)
+    let ea: u64 = array.get(firsts, l.a) - 1
+    array.set(firsts, l.a, ea)
+    array.set(ends, ea, 2 * i)
+    let eb: u64 = array.get(firsts, l.b) - 1
+    array.set(firsts, l.b, eb)
+    array.set(ends, eb, 2 * i + 1)
+  }
+  // The link that goes on at each end of each link.
+  var on: array<u64> = array.repeat(touch.NONE, 2 * links)
+  i = 0
+  loop {
+    if i == count(c) { break }
+    let here: space.Vec = array.get(struct.borrow(c, field=rest), i)
+    let stop: u64 = array.get(firsts, i + 1)
+    loop {
+      var best: f64 = -0.7
+      var one: u64 = touch.NONE
+      var two: u64 = touch.NONE
+      var p: u64 = array.get(firsts, i)
+      loop {
+        if p == stop { break }
+        let e: u64 = array.get(ends, p)
+        p = p + 1
+        if (array.get(on, e) != touch.NONE) { continue }
+        var q: u64 = p
+        loop {
+          if q == stop { break }
+          let g: u64 = array.get(ends, q)
+          q = q + 1
+          if (array.get(on, g) != touch.NONE) { continue }
+          let bend: f64 = space.dot(space.unit_or(space.minus(array.get(struct.borrow(c, field=rest), other_end(c, e)), here), space.zero()), space.unit_or(space.minus(array.get(struct.borrow(c, field=rest), other_end(c, g)), here), space.zero()))
+          if bend < best {
+            best = bend
+            one = e
+            two = g
+          }
+        }
+      }
+      if (one == touch.NONE) { break }
+      array.set(on, one, two)
+      array.set(on, two, one)
+    }
+    i = i + 1
+  }
+  // Threads with an end first, then the rings, which are cut at one link.
+  var used: array<bool> = array.repeat(false, links)
+  var rings: u64 = 0
+  loop {
+    if rings == 2 { break }
+    i = 0
+    loop {
+      if i == 2 * links { break }
+      if not array.get(used, i / 2) and (rings == 1 or array.get(on, i) == touch.NONE) { run_thread(c, on, used, i) }
+      i = i + 1
+    }
+    rings = rings + 1
+  }
+  array.push(struct.borrow(c, field=threads), array.len(struct.borrow(c, field=line)))
+  ()
+}
+// The point at the far end of a link from its end e.
+fn other_end(c: ref<Cloth>, e: u64) -> u64 effects {} {
+  let l: Link = array.get(struct.borrow(c, field=links), e / 2)
+  if e % 2 == 0 { l.b } else { l.a }
+}
+fn run_thread(c: ref<Cloth>, on: ref<array<u64>>, used: ref<array<bool>>, start: u64) -> unit effects {alloc} {
+  array.push(struct.borrow(c, field=threads), array.len(struct.borrow(c, field=line)))
+  let first: Link = array.get(struct.borrow(c, field=links), start / 2)
+  let from_here: u64 = if start % 2 == 0 { first.a } else { first.b }
+  var e: u64 = start
+  loop {
+    let l: Link = array.get(struct.borrow(c, field=links), e / 2)
+    array.set(used, e / 2, true)
+    let at: u64 = if e % 2 == 0 { l.a } else { l.b }
+    let to: u64 = other_end(c, e)
+    // Back where it began: the last link stays one of its own.
+    if to == from_here {
+      put_line(c, at, 0.0, 0.0)
+      break
+    }
+    part_of_thread(c, e / 2)
+    put_line(c, at, l.rest, l.give)
+    let next: u64 = array.get(on, e ^ 1)
+    if (next == touch.NONE) {
+      put_line(c, to, 0.0, 0.0)
+      break
+    }
+    if array.get(used, next / 2) {
+      put_line(c, to, 0.0, 0.0)
+      break
+    }
+    e = next
+  }
+  ()
+}
+// Follow the straight links from one side of the cloth to the other: along X, then along Z.
+fn string_threads(c: ref<Cloth>) -> unit effects {alloc} {
+  clear(struct.borrow(c, field=threads))
+  clear(struct.borrow(c, field=line))
+  clear(struct.borrow(c, field=line_rest))
+  clear(struct.borrow(c, field=line_give))
+  let none_at_all: u64 = 18446744073709551615
+  var way: u64 = 0
+  loop {
+    if way == 2 { break }
+    var after: array<u64> = array.repeat(none_at_all, count(c))
+    var led: array<bool> = array.repeat(false, count(c))
+    var i: u64 = 0
+    loop {
+      if i == array.len(struct.borrow(c, field=links)) { break }
+      let l: ref<Link> = array.borrow(struct.borrow(c, field=links), i)
+      let a: u64 = l.a
+      let b: u64 = l.b
+      if l.kind == way {
+        let from_here: u64 = if l.forward { a } else { b }
+        let to: u64 = if l.forward { b } else { a }
+        // Beside a tear a point may have two neighbours the same way; the second stays a link of its own.
+        if array.get(after, from_here) == none_at_all and not array.get(led, to) {
+          array.set(after, from_here, i)
+          array.set(led, to, true)
+          let held: ref<Link> = array.borrow(struct.borrow(c, field=links), i)
+          held.alone = false
+        }
+      }
+      i = i + 1
+    }
+    // Those with a beginning first; what is left are rings, such as those of a skirt, and are cut at one link.
+    var seen: array<bool> = array.repeat(false, count(c))
+    i = 0
+    loop {
+      if i == 2 * count(c) { break }
+      let start: u64 = i % count(c)
+      if (i >= count(c) or not array.get(led, start)) and array.get(after, start) != none_at_all and not array.get(seen, start) {
+        array.push(struct.borrow(c, field=threads), array.len(struct.borrow(c, field=line)))
+        var at: u64 = start
+        loop {
+          array.push(struct.borrow(c, field=line), at)
+          array.set(seen, at, true)
+          let next: u64 = array.get(after, at)
+          var ends: bool = next == none_at_all
+          if not ends {
+            let on: Link = array.get(struct.borrow(c, field=links), next)
+            if array.get(seen, if on.a == at { on.b } else { on.a }) {
+              ends = true
+              let last: ref<Link> = array.borrow(struct.borrow(c, field=links), next)
+              last.alone = true
+            }
+          }
+          if ends {
+            array.push(struct.borrow(c, field=line_rest), 0.0)
+            array.push(struct.borrow(c, field=line_give), 0.0)
+            break
+          }
+          let l: Link = array.get(struct.borrow(c, field=links), next)
+          array.push(struct.borrow(c, field=line_rest), l.rest)
+          array.push(struct.borrow(c, field=line_give), l.give)
+          at = if l.a == at { l.b } else { l.a }
+        }
+      }
+      i = i + 1
+    }
+    way = way + 1
+  }
+  array.push(struct.borrow(c, field=threads), array.len(struct.borrow(c, field=line)))
+  ()
+}
+// The corner of a triangle that is not on the side that starts at `slot`.
+fn corner_after(c: ref<Cloth>, slot: u64) -> u64 effects {} { array.get(struct.borrow(c, field=tris), slot / 3 * 3 + (slot % 3 + 2) % 3) }
+fn rest_area(c: ref<Cloth>, t: u64) -> f64 effects {} {
+  let a: space.Vec = array.get(struct.borrow(c, field=flat), t * 3)
+  let b: space.Vec = array.get(struct.borrow(c, field=flat), t * 3 + 1)
+  let d: space.Vec = array.get(struct.borrow(c, field=flat), t * 3 + 2)
+  0.5 * space.length(space.cross(space.minus(b, a), space.minus(d, a)))
+}
+// Hold a point where it is now. strength: newtons, 0 for good.
+pub fn pin(c: ref<Cloth>, point: u64, strength: f64) -> bool effects {alloc} {
+  if point >= array.len(struct.borrow(c, field=x)) { return false }
+  let at: space.Vec = array.get(struct.borrow(c, field=x), point)
+  array.push(struct.borrow(c, field=pins), Pin {point: point, from_at: at, to_at: at, strength: strength, pull: space.zero()})
+  true
+}
+// Where pin number `n` is to be at the end of the next step.
+pub fn lead(c: ref<Cloth>, n: u64, at: space.Vec) -> unit effects {} {
+  let p: ref<Pin> = array.borrow(struct.borrow(c, field=pins), n)
+  p.to_at = at
+}
+pub fn count(c: ref<Cloth>) -> u64 effects {} { array.len(struct.borrow(c, field=x)) }
+
+// ---------------------------------------------------------------- one step
+fn go(c: ref<Cloth>, i: u64, by: space.Vec) -> unit effects {} {
+  let at: space.Vec = array.get(struct.borrow(c, field=x), i)
+  array.set(struct.borrow(c, field=x), i, space.plus(at, by))
+}
+fn inv_of(c: ref<Cloth>, i: u64) -> f64 effects {} { array.get(struct.borrow(c, field=light), i) }
+fn pull_link(c: ref<Cloth>, l: Link, per: f64) -> unit effects {} {
+  let wa: f64 = inv_of(c, l.a)
+  let wb: f64 = inv_of(c, l.b)
+  let d: space.Vec = space.minus(array.get(struct.borrow(c, field=x), l.b), array.get(struct.borrow(c, field=x), l.a))
+  let long: f64 = space.length(d)
+  let sum: f64 = wa + wb + l.give * per
+  if long < 1.0e-12 or sum <= 0.0 { return () }
+  let push: space.Vec = space.times(d, (long - l.rest) / (sum * long))
+  go(c, l.a, space.times(push, wa))
+  go(c, l.b, space.times(push, -wb))
+}
+fn flatten(c: ref<Cloth>, b: Bend, per: f64) -> unit effects {} {
+  let wa: f64 = inv_of(c, b.a)
+  let wb: f64 = inv_of(c, b.b)
+  let wc: f64 = inv_of(c, b.c)
+  let wd: f64 = inv_of(c, b.d)
+  let sum: f64 = wa * b.ka * b.ka + wb * b.kb * b.kb + wc * b.kc * b.kc + wd * b.kd * b.kd + b.give * per
+  if sum <= 0.0 { return () }
+  let bent: space.Vec = bent_by(struct.borrow(c, field=x), b)
+  var share: f64 = 1.0
+  if b.rest > 0.0 {
+    let much: f64 = space.length(bent)
+    if much < 1.0e-9 { return () }
+    share = (much - b.rest) / much
+  }
+  let push: space.Vec = space.times(bent, -share / sum)
+  go(c, b.a, space.times(push, wa * b.ka))
+  go(c, b.b, space.times(push, wb * b.kb))
+  go(c, b.c, space.times(push, wc * b.kc))
+  go(c, b.d, space.times(push, wd * b.kd))
+}
+fn bent_by(x: ref<array<space.Vec>>, b: Bend) -> space.Vec effects {} {
+  space.plus(space.plus(space.times(array.get(x, b.a), b.ka), space.times(array.get(x, b.b), b.kb)), space.plus(space.times(array.get(x, b.c), b.kc), space.times(array.get(x, b.d), b.kd)))
+}
+// Take speed out of stretching and bending; moving and turning as a whole are left alone.
+fn calm(c: ref<Cloth>, h: f64) -> unit effects {} {
+  let share: f64 = 1.0 - fl.exp(-c.fabric.damping * h)
+  if share <= 0.0 and array.len(struct.borrow(c, field=ties)) == 0 { return () }
+  let foam: f64 = 1.0 - fl.exp(-FOAM_TAKES * h)
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(c, field=links)) { break }
+    let l: Link = array.get(struct.borrow(c, field=links), i)
+    i = i + 1
+    let wa: f64 = inv_of(c, l.a)
+    let wb: f64 = inv_of(c, l.b)
+    if wa + wb <= 0.0 { continue }
+    let way: space.Vec = space.unit_or(space.minus(array.get(struct.borrow(c, field=x), l.b), array.get(struct.borrow(c, field=x), l.a)), space.zero())
+    let va: space.Vec = array.get(struct.borrow(c, field=v), l.a)
+    let vb: space.Vec = array.get(struct.borrow(c, field=v), l.b)
+    let push: space.Vec = space.times(way, (if l.kind == FOAM { foam } else { share }) * space.dot(way, space.minus(vb, va)) / (wa + wb))
+    array.set(struct.borrow(c, field=v), l.a, space.plus(va, space.times(push, wa)))
+    array.set(struct.borrow(c, field=v), l.b, space.minus(vb, space.times(push, wb)))
+  }
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(c, field=bends)) { break }
+    let b: Bend = array.get(struct.borrow(c, field=bends), i)
+    i = i + 1
+    let wa: f64 = inv_of(c, b.a)
+    let wb: f64 = inv_of(c, b.b)
+    let wc: f64 = inv_of(c, b.c)
+    let wd: f64 = inv_of(c, b.d)
+    let sum: f64 = wa * b.ka * b.ka + wb * b.kb * b.kb + wc * b.kc * b.kc + wd * b.kd * b.kd
+    if sum <= 0.0 { continue }
+    let push: space.Vec = space.times(bent_by(struct.borrow(c, field=v), b), -share / sum)
+    speed_by(c, b.a, space.times(push, wa * b.ka))
+    speed_by(c, b.b, space.times(push, wb * b.kb))
+    speed_by(c, b.c, space.times(push, wc * b.kc))
+    speed_by(c, b.d, space.times(push, wd * b.kd))
+  }
+  ()
+}
+fn speed_by(c: ref<Cloth>, i: u64, by: space.Vec) -> unit effects {} {
+  let v: space.Vec = array.get(struct.borrow(c, field=v), i)
+  array.set(struct.borrow(c, field=v), i, space.plus(v, by))
+}
+// The air's push on every triangle, along its own direction, never more than takes it to the wind's speed.
+fn blow(c: ref<Cloth>, a: air.Air, time: f64, h: f64) -> unit effects {} {
+  if a.density <= 0.0 { return () }
+  var t: u64 = 0
+  loop {
+    if t == array.len(struct.borrow(c, field=tris)) { break }
+    let i: u64 = array.get(struct.borrow(c, field=tris), t)
+    let j: u64 = array.get(struct.borrow(c, field=tris), t + 1)
+    let k: u64 = array.get(struct.borrow(c, field=tris), t + 2)
+    t = t + 3
+    let p: space.Vec = array.get(struct.borrow(c, field=x), i)
+    let q: space.Vec = array.get(struct.borrow(c, field=x), j)
+    let r: space.Vec = array.get(struct.borrow(c, field=x), k)
+    let across: space.Vec = space.cross(space.minus(q, p), space.minus(r, p))
+    let size: f64 = space.length(across)
+    if size < 1.0e-14 { continue }
+    let way: space.Vec = space.times(across, 1.0 / size)
+    let speed: space.Vec = space.times(space.plus(space.plus(array.get(struct.borrow(c, field=v), i), array.get(struct.borrow(c, field=v), j)), array.get(struct.borrow(c, field=v), k)), 1.0 / 3.0)
+    let middle: space.Vec = space.times(space.plus(space.plus(p, q), r), 1.0 / 3.0)
+    let past: space.Vec = space.minus(air.wind_at(a, middle, time), speed)
+    let on: f64 = space.dot(past, way)
+    // Half density times area times 1.2 (a flat plate), and a little that rubs along.
+    let area: f64 = 0.5 * size
+    let mass: f64 = c.fabric.weight * area
+    let hard: f64 = 0.6 * a.density * area * fl.abs(on) * h / mass
+    let soft: f64 = 0.01 * a.density * area * space.length(past) * h / mass
+    let push: space.Vec = space.plus(space.times(way, on * hard / (1.0 + hard)), space.times(space.minus(past, space.times(way, on)), soft / (1.0 + soft)))
+    // A third of the triangle's share to each corner, whose mass is a third of all triangles around it.
+    speed_by(c, i, space.times(push, mass / 3.0 * array.get(struct.borrow(c, field=inv), i)))
+    speed_by(c, j, space.times(push, mass / 3.0 * array.get(struct.borrow(c, field=inv), j)))
+    speed_by(c, k, space.times(push, mass / 3.0 * array.get(struct.borrow(c, field=inv), k)))
+  }
+  ()
+}
+pub type Setting = struct { gravity: space.Vec, air: air.Air, time: f64 }
+// Make a cloth ready for a step: weights with the held points taken out, and the place it starts from.
+fn set_out(c: ref<Cloth>) -> unit effects {alloc} {
+  clear(struct.borrow(c, field=light))
+  clear(struct.borrow(c, field=start))
+  // Points that a tear has added rest on nothing yet.
+  loop {
+    if array.len(struct.borrow(c, field=rests)) >= count(c) { break }
+    array.push(struct.borrow(c, field=rests), false)
+  }
+  var i: u64 = 0
+  loop {
+    if i == count(c) { break }
+    let its: f64 = array.get(struct.borrow(c, field=inv), i)
+    array.push(struct.borrow(c, field=light), its)
+    let at: space.Vec = array.get(struct.borrow(c, field=x), i)
+    array.push(struct.borrow(c, field=start), at)
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(c, field=pins)) { break }
+    let p: ref<Pin> = array.borrow(struct.borrow(c, field=pins), i)
+    p.pull = space.zero()
+    let which: u64 = p.point
+    array.set(struct.borrow(c, field=light), which, 0.0)
+    i = i + 1
+  }
+  ()
+}
+type Extent = struct { low: space.Vec, high: space.Vec, fast: f64, good: bool }
+fn extent(c: ref<Cloth>, e: ref<Extent>) -> unit effects {} {
+  var i: u64 = 0
+  loop {
+    if i == count(c) { break }
+    let p: space.Vec = array.get(struct.borrow(c, field=x), i)
+    let v: space.Vec = array.get(struct.borrow(c, field=v), i)
+    if not (space.dot(p, p) < 1.0e14 and space.dot(v, v) < 1.0e10) { e.good = false }
+    e.low = shape.low_of(e.low, p)
+    e.high = shape.high_of(e.high, p)
+    let quick: f64 = space.length(v)
+    if quick > e.fast { e.fast = quick }
+    i = i + 1
+  }
+  ()
+}
+// One small step of a cloth by itself: air, gravity, pins, and its own threads.
+fn relax(c: ref<Cloth>, s: Setting, h: f64, dt: f64, done: f64, share: f64) -> unit effects {alloc} {
+  let points: u64 = count(c)
+  let per: f64 = c.per
+  blow(c, s.air, s.time + h * done, h)
+  var i: u64 = 0
+  loop {
+    if i == points { break }
+    let at: space.Vec = array.get(struct.borrow(c, field=x), i)
+    array.set(struct.borrow(c, field=was), i, at)
+    let v: space.Vec = space.plus(array.get(struct.borrow(c, field=v), i), space.times(s.gravity, h))
+    if array.get(struct.borrow(c, field=light), i) > 0.0 { array.set(struct.borrow(c, field=x), i, space.plus(at, space.times(v, h))) }
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(c, field=pins)) { break }
+    let p: Pin = array.get(struct.borrow(c, field=pins), i)
+    array.set(struct.borrow(c, field=x), p.point, space.between(p.from_at, p.to_at, share))
+    i = i + 1
+  }
+  // Always in the same order. Going forward and backward by turns looks fairer, and makes the net shake itself apart.
+  let pinned: bool = array.len(struct.borrow(c, field=pins)) > 0
+  let links: u64 = array.len(struct.borrow(c, field=links))
+  let bends: u64 = array.len(struct.borrow(c, field=bends))
+  i = 0
+  loop {
+    if i == bends { break }
+    flatten(c, array.get(struct.borrow(c, field=bends), i), per)
+    i = i + 1
+  }
+  fill_out(c, per)
+  // The threads, each as a whole; then the slants between them.
+  i = 0
+  loop {
+    if i + 1 >= array.len(struct.borrow(c, field=threads)) { break }
+    let first: u64 = array.get(struct.borrow(c, field=threads), i)
+    let long: u64 = array.get(struct.borrow(c, field=threads), i + 1) - first
+    thread.tighten(struct.borrow(c, field=x), struct.borrow(c, field=light), struct.borrow(c, field=line), struct.borrow(c, field=line_rest), struct.borrow(c, field=line_give), first, long, per, struct.borrow(c, field=room))
+    if pinned { thread_pull(c, first, long, h / dt * per) }
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == links { break }
+    let l: Link = array.get(struct.borrow(c, field=links), i)
+    if l.alone {
+      if pinned { note_pull(c, l, h / dt * per) }
+      pull_link(c, l, per)
+    }
+    i = i + 1
+  }
+  ()
+}
+fn speeds(c: ref<Cloth>, h: f64) -> unit effects {} {
+  var i: u64 = 0
+  loop {
+    if i == count(c) { break }
+    array.set(struct.borrow(c, field=v), i, space.times(space.minus(array.get(struct.borrow(c, field=x), i), array.get(struct.borrow(c, field=was), i)), 1.0 / h))
+    i = i + 1
+  }
+  calm(c, h)
+  if c.volume > 0.0 and c.version == 0 { soak_up(c, h) }
+}
+// One cloth on its own.
+pub fn step(c: ref<Cloth>, w: ref<rigid.World>, s: Setting, dt: f64, small: u64, pushes: ref<array<Push>>) -> result<unit, string> effects {alloc} {
+  var one: array<Cloth> = array.new()
+  array.push(one, ref.swap(c, blank(0, c.fabric)))
+  var pile: touch.Heap = touch.heap()
+  var skin: veil.Veil = veil.none()
+  let done: result<unit, Failure> = step_all(one, pile, skin, w, s, dt, small, pushes)
+  let _ = ref.swap(c, option.unwrap(array.pop(one)))
+  match done { ok(_) => result.ok(()), err(why) => result.err(string.copy(why.words)), }
+}
+// which: the cloth whose numbers ran away.
+pub type Failure = struct { which: u64, words: str }
+// What pushes a cloth goes no farther in a small step than this share of the space between its points: a quick thing that grips
+// the cloth would else tear its threads long. For that a step gets up to this many times the small steps asked for.
+const STRIDE: f64 = 0.16
+const MORE: u64 = 8
+// Crossed cloth is drawn apart at this speed, in metres a second.
+const UNTANGLE: f64 = 0.15
+// And brought out of a cushion at this one.
+const BRING_OUT: f64 = 0.5
+// Move all cloths of a scene on by dt in `small` small steps, more where something quick is near, against each other and against the solids of a world that has just
+// made the same step. pushes gets what they did to free bodies. An error means numbers ran away. pile is room to work in. skin: surfaces that move as they are told, such as
+// people (veil.ai).
+pub fn step_all(all_cloths: ref<array<Cloth>>, pile: ref<touch.Heap>, skin: ref<veil.Veil>, w: ref<rigid.World>, s: Setting, dt: f64, asked: u64, pushes: ref<array<Push>>) -> result<unit, Failure> effects {alloc} {
+  let pieces: u64 = array.len(all_cloths)
+  if pieces == 0 { return result.ok(()) }
+  var narrow: f64 = 1.0e300
+  var e: Extent = Extent {low: space.vec(1.0e300, 1.0e300, 1.0e300), high: space.vec(-1.0e300, -1.0e300, -1.0e300), fast: 0.0, good: true}
+  var thick: f64 = 0.0
+  touch.empty(pile)
+  var p: u64 = 0
+  loop {
+    if p == pieces { break }
+    let c: ref<Cloth> = array.borrow(all_cloths, p)
+    set_out(c)
+    if c.spacing < narrow { narrow = c.spacing }
+    extent(c, e)
+    if not e.good { return result.err(Failure {which: p, words: "its numbers ran away; something pulls it impossibly hard"}) }
+    let f: Fabric = c.fabric
+    if f.thickness > thick { thick = f.thickness }
+    touch.lay(pile, struct.borrow(c, field=x), struct.borrow(c, field=light), struct.borrow(c, field=tris), struct.borrow(c, field=sides), struct.borrow(c, field=wings), f.thickness, c.spacing, f.friction, c.apart, c.volume > 0.0 and c.version == 0)
+    p = p + 1
+  }
+  if pile.any {
+    // What does not come free in half a second is pulled harder; what has not after a second is laid out anew, every quarter of
+    // a second, for as long as it takes.
+    let caught: f64 = cast.float(array.borrow(all_cloths, 0).caught)
+    let harder: f64 = space.clamp(2.0 * caught * dt, 1.0, 4.0)
+    let quarter: u64 = cast.sat(fl.round(0.25 / dt))
+    pile.knotted = caught * dt > 1.0 and array.borrow(all_cloths, 0).caught % (if quarter < 1 { 1 } else { quarter }) == 0
+    var crossed: u64 = touch.untangle(pile, UNTANGLE * harder * dt)
+    if crossed > 0 or caught > 0.0 { crossed = crossed + touch.bring_out(pile, BRING_OUT * dt) }
+    p = 0
+    loop {
+      if p == pieces { break }
+      let c: ref<Cloth> = array.borrow(all_cloths, p)
+      c.crossings = crossed
+      c.caught = if crossed > 0 { c.caught + 1 } else { 0 }
+      if crossed > 0 { touch.back(pile, p, struct.borrow(c, field=x)) }
+      p = p + 1
+    }
+  }
+  // The solids that reach into all they may do in this step.
+  let more: f64 = 0.5 * thick + dt * (e.fast + dt * space.length(s.gravity)) + 0.02
+  let extra: space.Vec = space.vec(more, more, more)
+  var solids: array<bump.Solid> = bump.near(w, space.minus(e.low, extra), space.plus(e.high, extra))
+  let first_push: u64 = array.len(pushes)
+  var i: u64 = 0
+  loop {
+    if i == array.len(solids) { break }
+    array.push(pushes, Push {body: array.get(solids, i).body, push: space.zero(), twist: space.zero(), shift: space.zero(), tilt: space.zero()})
+    i = i + 1
+  }
+  var given: array<space.Vec> = array.repeat(space.zero(), array.len(solids))
+  var twisted: array<space.Vec> = array.repeat(space.zero(), array.len(solids))
+  let skinned: bool = not veil.is_empty(skin)
+  if skinned {
+    bring(all_cloths, pile)
+    var none_quiet: array<bool> = array.repeat(false, touch.count(pile))
+    veil.look(skin, struct.borrow(pile, field=x), struct.borrow(pile, field=v), none_quiet, 0.5 * thick, dt)
+  }
+  let way: f64 = bump.farthest(w, solids)
+  let skin_way: f64 = veil.farthest(skin)
+  let quick: u64 = cast.sat(fl.ceil((if way > skin_way { way } else { skin_way }) / (STRIDE * narrow)))
+  let small: u64 = if quick <= asked { asked } else if quick < asked * MORE { quick } else { asked * MORE }
+  let all: f64 = cast.float(small)
+  let h: f64 = dt / all
+  p = 0
+  loop {
+    if p == pieces { break }
+    let c: ref<Cloth> = array.borrow(all_cloths, p)
+    c.per = 1.0 / (h * h)
+    p = p + 1
+  }
+  var until: u64 = 0
+  var turn: u64 = 0
+  loop {
+    if turn == small { break }
+    // What may touch is listed again before anything could come from farther than was looked.
+    if pile.any and turn >= until {
+      bring(all_cloths, pile)
+      until = turn + touch.look_close(pile, h, small - turn)
+    }
+    let done: f64 = cast.float(turn + 1)
+    p = 0
+    loop {
+      if p == pieces { break }
+      relax(array.borrow(all_cloths, p), s, h, dt, done, done / all)
+      p = p + 1
+    }
+    if pile.any or skinned {
+      bring(all_cloths, pile)
+      if pile.any { touch.stay_apart(pile, h) }
+      if skinned {
+        veil.advance(skin, done / all)
+        // Friction is the piece's own; a scene's fabrics are near enough to each other for the first one to speak.
+        veil.keep_off(skin, struct.borrow(pile, field=x), struct.borrow(pile, field=was), struct.borrow(pile, field=light), struct.borrow(pile, field=rests), 0.5 * thick, array.borrow(all_cloths, 0).fabric.friction, h)
+      }
+      p = 0
+      loop {
+        if p == pieces { break }
+        let c: ref<Cloth> = array.borrow(all_cloths, p)
+        touch.give(pile, p, struct.borrow(c, field=x), struct.borrow(c, field=was), struct.borrow(c, field=rests))
+        p = p + 1
+      }
+    }
+    bump.advance(solids, done / all)
+    p = 0
+    loop {
+      if p == pieces { break }
+      let c: ref<Cloth> = array.borrow(all_cloths, p)
+      if not (pile.any or skinned) { forget_rests(c) }
+      keep_out(c, w, solids, 0.5 * c.fabric.thickness, h, pushes, first_push)
+      p = p + 1
+    }
+    // What was pushed gives way at once, or a light thing on a tight cloth would be thrown back harder than it came.
+    bump.drift(solids, h)
+    i = 0
+    loop {
+      if i == array.len(solids) { break }
+      let body: u64 = array.get(solids, i).body
+      let total: space.Vec = array.get(pushes, first_push + i).push
+      let new: space.Vec = space.minus(total, array.get(given, i))
+      array.set(given, i, total)
+      let force: space.Vec = array.get(pushes, first_push + i).twist
+      let turned: space.Vec = space.minus(force, array.get(twisted, i))
+      array.set(twisted, i, force)
+      if space.dot(new, new) > 0.0 and not rigid.is_asleep(w, body) { bump.give_way(solids, i, space.times(new, rigid.lightness(w, body)), rigid.turned_by(w, body, turned), h) }
+      i = i + 1
+    }
+    p = 0
+    loop {
+      if p == pieces { break }
+      speeds(array.borrow(all_cloths, p), h)
+      p = p + 1
+    }
+    turn = turn + 1
+  }
+  i = 0
+  loop {
+    if i == array.len(solids) { break }
+    // Once for a body, however many parts it has.
+    let shift: space.Vec = array.get(solids, i).shift
+    let tilt: space.Vec = array.get(solids, i).tilt
+    let body: u64 = array.get(solids, i).body
+    var first: bool = true
+    var k: u64 = 0
+    loop {
+      if k == i { break }
+      if array.get(solids, k).body == body { first = false }
+      k = k + 1
+    }
+    let mine: ref<Push> = array.borrow(pushes, first_push + i)
+    if first {
+      mine.shift = shift
+      mine.tilt = tilt
+    }
+    i = i + 1
+  }
+  p = 0
+  loop {
+    if p == pieces { break }
+    let c: ref<Cloth> = array.borrow(all_cloths, p)
+    i = 0
+    loop {
+      if i == array.len(struct.borrow(c, field=pins)) { break }
+      let held: ref<Pin> = array.borrow(struct.borrow(c, field=pins), i)
+      held.from_at = held.to_at
+      i = i + 1
+    }
+    let_go(c)
+    if c.tear > 0.0 { rip(c) }
+    p = p + 1
+  }
+  result.ok(())
+}
+// Carry the cloths' points to the heap.
+fn bring(all_cloths: ref<array<Cloth>>, pile: ref<touch.Heap>) -> unit effects {} {
+  var p: u64 = 0
+  loop {
+    if p == array.len(all_cloths) { break }
+    let c: ref<Cloth> = array.borrow(all_cloths, p)
+    touch.take(pile, p, struct.borrow(c, field=x), struct.borrow(c, field=was), struct.borrow(c, field=v), struct.borrow(c, field=rests))
+    p = p + 1
+  }
+  ()
+}
+fn thread_pull(c: ref<Cloth>, first: u64, long: u64, share: f64) -> unit effects {} {
+  var k: u64 = 0
+  loop {
+    if k + 1 >= long { break }
+    let a: u64 = array.get(struct.borrow(c, field=line), first + k)
+    let b: u64 = array.get(struct.borrow(c, field=line), first + k + 1)
+    if inv_of(c, a) == 0.0 or inv_of(c, b) == 0.0 {
+      let way: space.Vec = array.get(struct.borrow(struct.borrow(c, field=room), field=ways), k)
+      pull_pins(c, a, b, space.times(way, array.get(struct.borrow(struct.borrow(c, field=room), field=push), k) * share))
+    }
+    k = k + 1
+  }
+  ()
+}
+// How hard a link pulls at the pinned points it ends in, in newtons, as a mean over the step.
+fn note_pull(c: ref<Cloth>, l: Link, share: f64) -> unit effects {} {
+  if inv_of(c, l.a) > 0.0 and inv_of(c, l.b) > 0.0 { return () }
+  let d: space.Vec = space.minus(array.get(struct.borrow(c, field=x), l.b), array.get(struct.borrow(c, field=x), l.a))
+  let long: f64 = space.length(d)
+  let sum: f64 = inv_of(c, l.a) + inv_of(c, l.b) + l.give * c.per
+  if sum <= 0.0 or long < 1.0e-12 { return () }
+  pull_pins(c, l.a, l.b, space.times(d, (long - l.rest) / (sum * long) * share))
+}
+fn pull_pins(c: ref<Cloth>, a: u64, b: u64, force: space.Vec) -> unit effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(c, field=pins)) { break }
+    let p: ref<Pin> = array.borrow(struct.borrow(c, field=pins), i)
+    if p.point == a { p.pull = space.plus(p.pull, force) }
+    if p.point == b { p.pull = space.minus(p.pull, force) }
+    i = i + 1
+  }
+  ()
+}
+fn let_go(c: ref<Cloth>) -> unit effects {} {
+  var i: u64 = 0
+  loop {
+    if i >= array.len(struct.borrow(c, field=pins)) { break }
+    let p: Pin = array.get(struct.borrow(c, field=pins), i)
+    if p.strength > 0.0 and space.length(p.pull) > p.strength {
+      let last: Pin = option.unwrap(array.pop(struct.borrow(c, field=pins)))
+      if i < array.len(struct.borrow(c, field=pins)) { array.set(struct.borrow(c, field=pins), i, last) }
+    } else { i = i + 1 }
+  }
+  ()
+}
+
+// ---------------------------------------------------------------- against solids
+fn push_back(w: ref<rigid.World>, solids: ref<array<bump.Solid>>, i: u64, at: space.Vec, by: space.Vec, pushes: ref<array<Push>>, first: u64) -> unit effects {} {
+  let body: u64 = array.get(solids, i).body
+  if not rigid.is_free(w, body) { return () }
+  // The lever is from where the body's middle is in this small step.
+  let held: ref<Push> = array.borrow(pushes, first + i)
+  held.push = space.minus(held.push, by)
+  held.twist = space.minus(held.twist, space.cross(space.minus(at, array.get(solids, i).now.at), by))
+}
+// How fast cloth that got into something comes out of it again, in metres a second.
+const OUT: f64 = 0.5
+fn least_of(a: f64, b: f64) -> f64 effects {} { if a < b { a } else { b } }
+fn most_of(a: f64, b: f64) -> f64 effects {} { if a > b { a } else { b } }
+// Of the way back out, the part that undoes what this small step did. The rest was there before: it moves the cloth
+// but must not give it speed, or every correction would be a kick.
+fn came_in(gone: space.Vec, way: space.Vec, deep: f64) -> f64 effects {} { space.clamp(-space.dot(gone, way), 0.0, deep) }
+fn start_from(c: ref<Cloth>, i: u64, by: space.Vec) -> unit effects {} {
+  let was: space.Vec = array.get(struct.borrow(c, field=was), i)
+  array.set(struct.borrow(c, field=was), i, space.plus(was, by))
+}
+fn forget_rests(c: ref<Cloth>) -> unit effects {} {
+  var i: u64 = 0
+  loop {
+    if i == count(c) { break }
+    array.set(struct.borrow(c, field=rests), i, false)
+    i = i + 1
+  }
+  ()
+}
+fn keep_out(c: ref<Cloth>, w: ref<rigid.World>, solids: ref<array<bump.Solid>>, r: f64, h: f64, pushes: ref<array<Push>>, first: u64) -> unit effects {alloc} {
+  let points: u64 = count(c)
+  let lines: u64 = array.len(struct.borrow(c, field=sides)) / 2
+  // Taken out so that the shapes, the cloth and the room to work in can be used together.
+  var stack: array<u64> = ref.swap(struct.borrow(c, field=stack), array.new())
+  var found: array<u64> = ref.swap(struct.borrow(c, field=found), array.new())
+  var i: u64 = 0
+  loop {
+    if i == array.len(solids) { break }
+    let solid: bump.Solid = array.get(solids, i)
+    let shape_of: u64 = solid.shape
+    let rough: f64 = fl.sqrt(c.fabric.friction * solid.friction)
+    let firm: bool = not rigid.is_free(w, solid.body)
+    let near: f64 = 2.0 * r + 0.001
+    let low: space.Vec = space.minus(solid.low, space.vec(near, near, near))
+    let high: space.Vec = space.plus(solid.high, space.vec(near, near, near))
+    // Sides first, so that what is said last is that no point is inside.
+    var k: u64 = 0
+    loop {
+      if k == lines { break }
+      let a: u64 = array.get(struct.borrow(c, field=sides), 2 * k)
+      let b: u64 = array.get(struct.borrow(c, field=sides), 2 * k + 1)
+      k = k + 1
+      let p: space.Vec = array.get(struct.borrow(c, field=x), a)
+      let q: space.Vec = array.get(struct.borrow(c, field=x), b)
+      if (p.x < low.x and q.x < low.x) or (p.x > high.x and q.x > high.x) or (p.y < low.y and q.y < low.y) or (p.y > high.y and q.y > high.y) or
+        (p.z < low.z and q.z < low.z) or (p.z > high.z and q.z > high.z) { continue }
+      let wa: f64 = inv_of(c, a)
+      let wb: f64 = inv_of(c, b)
+      let p1: space.Vec = space.point(solid.undo, p)
+      let q1: space.Vec = space.point(solid.undo, q)
+      let cut: bump.Cut = bump.line(array.borrow(struct.borrow(w, field=shapes), shape_of), p1, q1, r)
+      if cut.yes {
+        let ta: f64 = 1.0 - cut.t
+        // Close to a held end the free one cannot do much; it must not be thrown far away for trying.
+        let sum: f64 = most_of(wa * ta * ta + wb * cut.t * cut.t, 0.05 * (wa + wb))
+        if sum > 0.0 {
+          let before: space.Vec = space.point(solid.undo_before, space.between(array.get(struct.borrow(c, field=was), a), array.get(struct.borrow(c, field=was), b), cut.t))
+          let gone: space.Vec = space.minus(space.between(p1, q1, cut.t), before)
+          let came: f64 = came_in(gone, cut.way, cut.deep)
+          let deep: f64 = came + least_of(cut.deep - came, OUT * h)
+          let by: space.Vec = space.along(solid.now, space.plus(space.times(cut.way, deep), bump.rub(gone, cut.way, came, rough)))
+          let lift: space.Vec = space.times(space.along(solid.now, cut.way), (deep - came) / sum)
+          start_from(c, a, space.times(lift, wa * ta))
+          start_from(c, b, space.times(lift, wb * cut.t))
+          go(c, a, space.times(by, wa * ta / sum))
+          go(c, b, space.times(by, wb * cut.t / sum))
+          push_back(w, solids, i, space.between(p, q, cut.t), space.times(by, 1.0 / (sum * h)), pushes, first)
+        }
+      }
+    }
+    k = 0
+    loop {
+      if k == points { break }
+      let which: u64 = k
+      k = k + 1
+      let p: space.Vec = array.get(struct.borrow(c, field=x), which)
+      let old: space.Vec = array.get(struct.borrow(c, field=was), which)
+      if (p.x < low.x and old.x < low.x) or (p.x > high.x and old.x > high.x) or (p.y < low.y and old.y < low.y) or (p.y > high.y and old.y > high.y) or
+        (p.z < low.z and old.z < low.z) or (p.z > high.z and old.z > high.z) or array.get(struct.borrow(c, field=light), which) == 0.0 { continue }
+      let was: space.Vec = space.point(solid.undo_before, old)
+      let hit: bump.Hit = bump.point(array.borrow(struct.borrow(w, field=shapes), shape_of), was, space.point(solid.undo, p), r, stack, found)
+      if hit.yes {
+        let came: f64 = came_in(space.minus(space.point(solid.undo, p), was), hit.way, hit.deep)
+        let late: f64 = least_of(hit.deep - came, 4.0 * OUT * h)
+        let out: space.Vec = space.minus(hit.at, space.times(hit.way, hit.deep - came - late))
+        let to: space.Vec = space.plus(out, bump.rub(space.minus(out, was), hit.way, came, rough))
+        start_from(c, which, space.times(space.along(solid.now, hit.way), late))
+        let at: space.Vec = space.point(solid.now, to)
+        array.set(struct.borrow(c, field=x), which, at)
+        if firm { array.set(struct.borrow(c, field=rests), which, true) }
+        push_back(w, solids, i, at, space.times(space.minus(at, p), 1.0 / (array.get(struct.borrow(c, field=inv), which) * h)), pushes, first)
+      }
+    }
+    i = i + 1
+  }
+  let _ = ref.swap(struct.borrow(c, field=stack), stack)
+  let _ = ref.swap(struct.borrow(c, field=found), found)
+  ()
+}
+
+// ---------------------------------------------------------------- tearing
+// Where a thread is stretched beyond what the cloth stands, the point at its end becomes two.
+fn rip(c: ref<Cloth>) -> unit effects {alloc} {
+  var torn: u64 = 0
+  var i: u64 = 0
+  var parts: array<u64> = array.new()
+  loop {
+    if i == array.len(struct.borrow(c, field=links)) or torn == 32 { break }
+    let l: Link = array.get(struct.borrow(c, field=links), i)
+    i = i + 1
+    if not l.straight { continue }
+    let long: f64 = space.distance(array.get(struct.borrow(c, field=x), l.a), array.get(struct.borrow(c, field=x), l.b))
+    if long <= l.rest * (1.0 + c.tear) or has(parts, l.a) or has(parts, l.b) { continue }
+    let one: bool = split(c, l.a, l.b) or split(c, l.b, l.a)
+    if one {
+      torn = torn + 1
+      array.push(parts, l.a)
+      array.push(parts, l.b)
+    }
+  }
+  if torn > 0 {
+    c.version = c.version + 1
+    sew(c)
+  }
+  ()
+}
+fn has(list: ref<array<u64>>, value: u64) -> bool effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { break }
+    if array.get(list, i) == value { return true }
+    i = i + 1
+  }
+  false
+}
+// The triangles of `at` on the side of `toward` get a point of their own.
+fn split(c: ref<Cloth>, at: u64, toward: u64) -> bool effects {alloc} {
+  if count(c) >= MOST_POINTS { return false }
+  let here: space.Vec = array.get(struct.borrow(c, field=rest), at)
+  let way: space.Vec = space.minus(array.get(struct.borrow(c, field=rest), toward), here)
+  var ahead: array<u64> = array.new()
+  var behind: u64 = 0
+  var t: u64 = 0
+  loop {
+    if t == array.len(struct.borrow(c, field=tris)) { break }
+    if array.get(struct.borrow(c, field=tris), t) == at {
+      let first: u64 = t / 3 * 3
+      let middle: space.Vec = space.plus(space.plus(array.get(struct.borrow(c, field=rest), array.get(struct.borrow(c, field=tris), first)), array.get(struct.borrow(c, field=rest), array.get(struct.borrow(c, field=tris), first + 1))),
+        array.get(struct.borrow(c, field=rest), array.get(struct.borrow(c, field=tris), first + 2)))
+      if space.dot(way, space.minus(middle, space.times(here, 3.0))) > 0.0 { array.push(ahead, t) } else { behind = behind + 1 }
+    }
+    t = t + 1
+  }
+  if behind == 0 or array.len(ahead) == 0 { return false }
+  let fresh: u64 = count(c)
+  let x: space.Vec = array.get(struct.borrow(c, field=x), at)
+  let v: space.Vec = array.get(struct.borrow(c, field=v), at)
+  array.push(struct.borrow(c, field=x), x)
+  array.push(struct.borrow(c, field=was), x)
+  let from: space.Vec = array.get(struct.borrow(c, field=start), at)
+  array.push(struct.borrow(c, field=start), from)
+  array.push(struct.borrow(c, field=v), v)
+  array.push(struct.borrow(c, field=rest), here)
+  var i: u64 = 0
+  loop {
+    if i == array.len(ahead) { break }
+    array.set(struct.borrow(c, field=tris), array.get(ahead, i), fresh)
+    i = i + 1
+  }
+  open_up(c, at)
+  open_up(c, fresh)
+  true
+}
+// A tear begins as a gap: with both its lips in one spot nobody could say which passed through which. Each lip draws back a
+// tenth of the way into its own triangles, and gains no speed by it.
+fn open_up(c: ref<Cloth>, at: u64) -> unit effects {} {
+  var sum: space.Vec = space.zero()
+  var many: f64 = 0.0
+  var t: u64 = 0
+  loop {
+    if t == array.len(struct.borrow(c, field=tris)) { break }
+    if array.get(struct.borrow(c, field=tris), t) == at {
+      let first: u64 = t / 3 * 3
+      let one: space.Vec = array.get(struct.borrow(c, field=x), array.get(struct.borrow(c, field=tris), first + (t % 3 + 1) % 3))
+      let two: space.Vec = array.get(struct.borrow(c, field=x), array.get(struct.borrow(c, field=tris), first + (t % 3 + 2) % 3))
+      sum = space.plus(sum, space.plus(one, two))
+      many = many + 2.0
+    }
+    t = t + 1
+  }
+  if many == 0.0 { return () }
+  let here: space.Vec = array.get(struct.borrow(c, field=x), at)
+  let by: space.Vec = space.times(space.minus(space.times(sum, 1.0 / many), here), 0.1)
+  let was: space.Vec = array.get(struct.borrow(c, field=was), at)
+  let from: space.Vec = array.get(struct.borrow(c, field=start), at)
+  array.set(struct.borrow(c, field=x), at, space.plus(here, by))
+  array.set(struct.borrow(c, field=was), at, space.plus(was, by))
+  array.set(struct.borrow(c, field=start), at, space.plus(from, by))
+}
+
+// ---------------------------------------------------------------- looking at it
+// One direction per point, the mean of its triangles.
+pub fn normals(x: ref<array<space.Vec>>, tris: ref<array<u64>>) -> array<space.Vec> effects {alloc} {
+  var out: array<space.Vec> = array.repeat(space.zero(), array.len(x))
+  var t: u64 = 0
+  loop {
+    if t == array.len(tris) { break }
+    let a: space.Vec = array.get(x, array.get(tris, t))
+    let way: space.Vec = space.cross(space.minus(array.get(x, array.get(tris, t + 1)), a), space.minus(array.get(x, array.get(tris, t + 2)), a))
+    var k: u64 = 0
+    loop {
+      if k == 3 { break }
+      let p: u64 = array.get(tris, t + k)
+      let held: space.Vec = array.get(out, p)
+      array.set(out, p, space.plus(held, way))
+      k = k + 1
+    }
+    t = t + 3
+  }
+  t = 0
+  loop {
+    if t == array.len(out) { break }
+    let n: space.Vec = array.get(out, t)
+    array.set(out, t, space.unit_or(n, space.vec(0.0, 1.0, 0.0)))
+    t = t + 1
+  }
+  out
+}
+// The most any thread is stretched, as a share of its length.
+pub fn stretched(c: ref<Cloth>) -> f64 effects {} {
+  var most: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(c, field=links)) { break }
+    let l: Link = array.get(struct.borrow(c, field=links), i)
+    let by: f64 = space.distance(array.get(struct.borrow(c, field=x), l.a), array.get(struct.borrow(c, field=x), l.b)) / l.rest - 1.0
+    if l.straight and by > most { most = by }
+    i = i + 1
+  }
+  most
+}
+// The seams that meet panel 0 or 1, the faces of a cushion, as rows of points; a row that comes back to its start ends with it.
+pub fn seams(tris: ref<array<u64>>, panel: ref<array<u64>>, points: ref<array<u64>>, starts: ref<array<u64>>) -> unit effects {alloc} {
+  var keys: array<u64> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(tris) { break }
+    let a: u64 = array.get(tris, i)
+    let b: u64 = array.get(tris, i / 3 * 3 + (i % 3 + 1) % 3)
+    array.push(keys, (if a < b { a << 21 | b } else { b << 21 | a }) << 22 | i)
+    i = i + 1
+  }
+  rigid.sort_numbers(keys)
+  // Both ways along each seam, by the point it starts from.
+  var ways: array<u64> = array.new()
+  i = 0
+  loop {
+    if i + 1 >= array.len(keys) { break }
+    let one: u64 = array.get(keys, i)
+    let two: u64 = array.get(keys, i + 1)
+    i = i + 1
+    if one >> 22 != two >> 22 { continue }
+    i = i + 1
+    let p: u64 = array.get(panel, (one & 4194303) / 3)
+    let q: u64 = array.get(panel, (two & 4194303) / 3)
+    if p == q or (p > 1 and q > 1) { continue }
+    let a: u64 = one >> 43
+    let b: u64 = one >> 22 & 2097151
+    array.push(ways, a << 21 | b)
+    array.push(ways, b << 21 | a)
+  }
+  rigid.sort_numbers(ways)
+  var used: array<bool> = array.repeat(false, array.len(ways))
+  array.push(starts, array.len(points))
+  i = 0
+  loop {
+    if i == array.len(ways) { break }
+    if not array.get(used, i) {
+      var at: u64 = i
+      array.push(points, array.get(ways, i) >> 21)
+      loop {
+        let from_here: u64 = array.get(ways, at) >> 21
+        let to: u64 = array.get(ways, at) & 2097151
+        array.set(used, at, true)
+        array.set(used, find(ways, to << 21 | from_here), true)
+        array.push(points, to)
+        // On along the first way out of there that has not been gone.
+        var next: u64 = find(ways, to << 21)
+        loop {
+          if next == array.len(ways) { break }
+          if array.get(ways, next) >> 21 != to {
+            next = array.len(ways)
+            break
+          }
+          if not array.get(used, next) { break }
+          next = next + 1
+        }
+        if next == array.len(ways) { break }
+        at = next
+      }
+      array.push(starts, array.len(points))
+    }
+    i = i + 1
+  }
+  ()
+}
+// The first place in a sorted list whose number is not less than `what`.
+fn find(list: ref<array<u64>>, what: u64) -> u64 effects {} {
+  var low: u64 = 0
+  var high: u64 = array.len(list)
+  loop {
+    if low >= high { break }
+    let mid: u64 = (low + high) / 2
+    if array.get(list, mid) < what { low = mid + 1 } else { high = mid }
+  }
+  low
+}
+// How many times a side of these cloths goes through one of their triangles: 0 when nothing has passed through anything.
+pub fn crossings_of(all_cloths: ref<array<Cloth>>) -> u64 effects {alloc} {
+  var pile: touch.Heap = touch.heap()
+  touch.empty(pile)
+  var p: u64 = 0
+  loop {
+    if p == array.len(all_cloths) { break }
+    let c: ref<Cloth> = array.borrow(all_cloths, p)
+    touch.lay(pile, struct.borrow(c, field=x), struct.borrow(c, field=inv), struct.borrow(c, field=tris), struct.borrow(c, field=sides), struct.borrow(c, field=wings), c.fabric.thickness, c.spacing, 0.0, true, false)
+    p = p + 1
+  }
+  touch.find_crossings(pile)
+}
+pub fn tangles(c: ref<Cloth>) -> u64 effects {alloc} {
+  var pile: touch.Heap = touch.heap()
+  touch.empty(pile)
+  touch.lay(pile, struct.borrow(c, field=x), struct.borrow(c, field=inv), struct.borrow(c, field=tris), struct.borrow(c, field=sides), struct.borrow(c, field=wings), c.fabric.thickness, c.spacing, 0.0, true, false)
+  touch.find_crossings(pile)
+}
+
+// ---------------------------------------------------------------- the whole state as numbers
+fn put3(out: ref<array<f64>>, v: space.Vec) -> unit effects {alloc} {
+  array.push(out, v.x)
+  array.push(out, v.y)
+  array.push(out, v.z)
+  ()
+}
+pub fn pack(c: ref<Cloth>, out: ref<array<f64>>) -> unit effects {alloc} {
+  array.push(out, cast.float(count(c)))
+  array.push(out, cast.float(c.version))
+  array.push(out, cast.float(c.caught))
+  var i: u64 = 0
+  loop {
+    if i == count(c) { break }
+    put3(out, array.get(struct.borrow(c, field=x), i))
+    put3(out, array.get(struct.borrow(c, field=v), i))
+    let rests: bool = if i < array.len(struct.borrow(c, field=rests)) { array.get(struct.borrow(c, field=rests), i) } else { false }
+    array.push(out, if rests { 1.0 } else { 0.0 })
+    i = i + 1
+  }
+  if c.version > 0 {
+    // Torn: the net itself has changed.
+    i = 0
+    loop {
+      if i == count(c) { break }
+      put3(out, array.get(struct.borrow(c, field=rest), i))
+      i = i + 1
+    }
+    i = 0
+    loop {
+      if i == array.len(struct.borrow(c, field=tris)) { break }
+      array.push(out, cast.float(array.get(struct.borrow(c, field=tris), i)))
+      i = i + 1
+    }
+  }
+  array.push(out, cast.float(array.len(struct.borrow(c, field=pins))))
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(c, field=pins)) { break }
+    let p: Pin = array.get(struct.borrow(c, field=pins), i)
+    array.push(out, cast.float(p.point))
+    put3(out, p.from_at)
+    array.push(out, p.strength)
+    i = i + 1
+  }
+  ()
+}
+// Into a cloth made the same way. false: the numbers do not fit it.
+pub fn unpack(c: ref<Cloth>, values: view<f64>, r: ref<rigid.Reader>) -> bool effects {alloc} {
+  let points: u64 = rigid.next_count(values, r, MOST_POINTS)
+  let version: u64 = rigid.next_count(values, r, 4294967295)
+  c.caught = rigid.next_count(values, r, 4294967295)
+  if not r.good or points < count(c) or (version == 0 and points != count(c)) { return false }
+  loop {
+    if count(c) == points { break }
+    array.push(struct.borrow(c, field=x), space.zero())
+    array.push(struct.borrow(c, field=was), space.zero())
+    array.push(struct.borrow(c, field=v), space.zero())
+    array.push(struct.borrow(c, field=rest), space.zero())
+  }
+  c.version = version
+  clear(struct.borrow(c, field=rests))
+  var i: u64 = 0
+  loop {
+    if i == points or not r.good { break }
+    let at: space.Vec = rigid.next_vec(values, r)
+    array.set(struct.borrow(c, field=x), i, at)
+    array.set(struct.borrow(c, field=was), i, at)
+    array.set(struct.borrow(c, field=v), i, rigid.next_vec(values, r))
+    array.push(struct.borrow(c, field=rests), rigid.next_count(values, r, 1) == 1)
+    i = i + 1
+  }
+  if version > 0 {
+    i = 0
+    loop {
+      if i == points or not r.good { break }
+      array.set(struct.borrow(c, field=rest), i, rigid.next_vec(values, r))
+      i = i + 1
+    }
+    i = 0
+    loop {
+      if i == array.len(struct.borrow(c, field=tris)) or not r.good { break }
+      array.set(struct.borrow(c, field=tris), i, rigid.next_count(values, r, points - 1))
+      i = i + 1
+    }
+    if not r.good { return false }
+    sew(c)
+  }
+  clear(struct.borrow(c, field=pins))
+  let pins: u64 = rigid.next_count(values, r, points)
+  i = 0
+  loop {
+    if i == pins or not r.good { break }
+    let point: u64 = rigid.next_count(values, r, points - 1)
+    let at: space.Vec = rigid.next_vec(values, r)
+    let strength: f64 = rigid.next_number(values, r)
+    array.push(struct.borrow(c, field=pins), Pin {point: point, from_at: at, to_at: at, strength: strength, pull: space.zero()})
+    i = i + 1
+  }
+  r.good
+}

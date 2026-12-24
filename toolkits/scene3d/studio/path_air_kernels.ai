@@ -1,0 +1,1488 @@
+// Path tracing in steps, one small kernel each, so that no launch is long and a picture can stop between any two:
+//
+//   generate   a ray per pixel of this pass: place in the pixel, on the lens and in the open time of the shutter
+//   trace      trace_air_kernels: the nearest surface
+//   scatter    the light the surface or the sky gives, one ray toward a light, and where the path goes next
+//   trace      the rays toward lights
+//   gather     the finished sample into the sums
+//
+// Paths that go on are listed in a queue. The order of a queue changes from run to run, but every path reads and
+// writes only what belongs to it, so a picture does not. The estimator is unidirectional with next-event estimation
+// and the power heuristic (Veach 1997); Russian roulette starts at the fourth surface.
+//
+// What a path keeps: rays 2 x f32x4 (origin, farthest t; direction, time); state 3 x f32x4 (throughput and the
+// chance the last direction had, -1 for the camera and for thin glass; the place that direction was chosen at and
+// the distance since; ray cone width and spread, flags); light f32x4; notes 2 x f32x4 for the first real surface
+// (colour, distance; normal, how closed in it is). Light is 3 x f32x4: all of it, with the pixel in w; the part that came by way of one surface; the
+// part seen straight.
+module toolkit.scene3d.studio.path_air_kernels
+import "vector_air_kernels.ai" as v
+import "trace_air_kernels.ai" as t
+import "surface_air_kernels.ai" as s
+import "pattern_air_kernels.ai" as pat
+import "mist_air_kernels.ai" as mist
+
+// first, count: the pixels of this pass; with listed = 1 places in a list of the pixels still worked on. ax, ay: half width and height of the view plane at distance 1, or of the
+// picture itself in metres when flat = 1. filter: half width of the pixel's tent, in pixels; 0 is the centre.
+pub type View = struct { listed: u32, width: u32, height: u32, first: u32, count: u32, sample: u32, seed: u32, flat: u32, moves: u32,
+  ax: f32, ay: f32, near: f32, far: f32, lens: f32, focus: f32, filter: f32, shutter: f32 }
+
+// ---- Lights ---------------------------------------------------------------------------------------------------------
+// Everything light comes from. Each kind can be picked for a ray toward it and each, but the lamps, can also be run
+// into, so both chances are known here.
+
+// A ray toward a light picks the sun below cut_sun, a sunlit place below cut_spot (spots: how many, side x side for every
+// window; 0: none), the sky below cut_sky, a glowing triangle below cut_glow, else a
+// lamp. near: 1 when glowing triangles and lamps are picked together by what they bring to the place (light_chance), and cut_glow is 1;
+// 0 when triangles are picked by strength and lamps evenly. sun_cone: 1 - cos of the sun's radius. plan: 0 both ways of finding light, 1 only what paths run into,
+// 2 only rays toward lights.
+pub type Lights = struct { sun_x: f32, sun_y: f32, sun_z: f32, sun_r: f32, sun_g: f32, sun_b: f32, sun_cone: f32,
+  cut_sun: f32, cut_spot: f32, cut_sky: f32, cut_glow: f32, near: u32, spots: u32, side: u32, sky_width: u32, sky_height: u32, windows: u32, glowing: u32, lamps: u32,
+  plan: u32, bounces: u32, clamp: f32 }
+
+// The sky is a picture of all directions, row 0 straight up, column 0 at +Z, going round by -X, -Z and +X. w holds the
+// chance of a cell times the number of cells / (2 pi^2); divided by the sine of its angle from the top it is the
+// chance per solid angle.
+device fn sky_place(d: f32x4) -> f32x2 effects {gpu} {
+  let u: f32 = atan2(d.x, -d.z) * 0.15915494309 + 0.5
+  f32x2(u - floor(u), acos(fmin(fmax(d.y, -1.0), 1.0)) * 0.31830988618)
+}
+pub device fn sky_light(l: Lights, sky: cptr<f32x4>, d: f32x4) -> f32x4 effects {gpu} {
+  let at: f32x2 = sky_place(d)
+  let x: f32 = at.x * f32(l.sky_width) - 0.5
+  let y: f32 = fmin(fmax(at.y * f32(l.sky_height) - 0.5, 0.0), f32(l.sky_height - 1))
+  let x0: f32 = floor(x)
+  let y0: u32 = min(u32(y), l.sky_height - 1)
+  let y1: u32 = min(y0 + 1, l.sky_height - 1)
+  let left: u32 = u32(i32(x0) + i32(l.sky_width)) % l.sky_width
+  let right: u32 = (left + 1) % l.sky_width
+  let fx: f32 = x - x0
+  let fy: f32 = y - f32(y0)
+  let a: f32x4 = v.vmix(sky[u64(y0) * u64(l.sky_width) + u64(left)], sky[u64(y0) * u64(l.sky_width) + u64(right)], fx)
+  let b: f32x4 = v.vmix(sky[u64(y1) * u64(l.sky_width) + u64(left)], sky[u64(y1) * u64(l.sky_width) + u64(right)], fx)
+  v.vmix(a, b, fy)
+}
+device fn sky_chance(l: Lights, sky: cptr<f32x4>, d: f32x4) -> f32 effects {gpu} {
+  let at: f32x2 = sky_place(d)
+  let x: u32 = min(u32(at.x * f32(l.sky_width)), l.sky_width - 1)
+  let y: u32 = min(u32(at.y * f32(l.sky_height)), l.sky_height - 1)
+  let cell: f32x4 = sky[u64(y) * u64(l.sky_width) + u64(x)]
+  cell.w / fmax(sqrt(fmax(1.0 - d.y * d.y, 0.0)), 0.00001)
+}
+// The last entry at or below x.
+pub device fn find(cdf: cptr<f32>, count: u32, x: f32) -> u32 effects {gpu} {
+  var low: u32 = 0
+  var high: u32 = count
+  loop {
+    if high - low <= 1 { break }
+    let middle: u32 = (low + high) / 2
+    if cdf[middle] <= x { low = middle } else { high = middle }
+  }
+  low
+}
+// A direction picked by how bright the sky is there. sky_cdf: the rows, then the columns of every row.
+device fn sky_pick(l: Lights, sky_cdf: cptr<f32>, a: f32, b: f32) -> f32x4 effects {gpu} {
+  let row: u32 = find(sky_cdf, l.sky_height, b)
+  let line: cptr<f32> = sky_cdf + u64(l.sky_height + 1) + u64(row) * u64(l.sky_width + 1)
+  let column: u32 = find(line, l.sky_width, a)
+  let fy: f32 = v.unit_range((b - sky_cdf[row]) / fmax(sky_cdf[row + 1] - sky_cdf[row], 0.000000000001))
+  let fx: f32 = v.unit_range((a - line[column]) / fmax(line[column + 1] - line[column], 0.000000000001))
+  let turn: f32 = ((f32(column) + fx) / f32(l.sky_width) - 0.5) * 2.0 * s.pi()
+  let down: f32 = (f32(row) + fy) / f32(l.sky_height) * s.pi()
+  v.v3(sin(down) * sin(turn), cos(down), -(sin(down) * cos(turn)))
+}
+
+// How densely those rays fall at p, per square metre across the sun's direction d.
+device fn sun_density(l: Lights, windows: cptr<f32x4>, p: f32x4, d: f32x4) -> f32 effects {gpu} {
+  var sum: f32 = 0.0
+  var i: u32 = 0
+  loop {
+    if i >= l.windows { break }
+    let a: f32x4 = windows[u64(i) * 4 + 1]
+    let b: f32x4 = windows[u64(i) * 4 + 2]
+    let c: f32 = v.vdot(v.vunit(v.vcross(a, b)), d)
+    let far: f32x4 = v.vsub(windows[u64(i) * 4], p)
+    if fabs(c) > 0.000001 {
+      let dist: f32 = v.vdot(far, v.vunit(v.vcross(a, b))) / c
+      if dist > 0.0 {
+        let on: f32x4 = v.vsub(v.vtimes(d, dist), far)
+        if fabs(v.vdot(on, a)) <= v.vdot(a, a) and fabs(v.vdot(on, b)) <= v.vdot(b, b) { sum += 1.0 / (fabs(c) * windows[u64(i) * 4 + 3].x) }
+      }
+    }
+    i += 1
+  }
+  sum / f32(l.windows)
+}
+// Where a ray toward a light is worth sending depends on the place: with windows named, the sun gets most of the rays where it
+// shines in through one and few elsewhere (not none, as there may be openings nobody named). The answer: the four cuts, sun,
+// spot, sky and glow, for a surface at p.
+device fn cuts_at(l: Lights, windows: cptr<f32x4>, p: f32x4) -> f32x4 effects {gpu} {
+  if l.spots == 0 { return f32x4(l.cut_sun, l.cut_spot, l.cut_sky, l.cut_glow) }
+  let there: bool = sun_density(l, windows, p, v.v3(l.sun_x, l.sun_y, l.sun_z)) > 0.0
+  let sun: f32 = l.cut_sun * select(there, 4.0, 0.2)
+  let all: f32 = 1.0 / (1.0 - l.cut_sun + sun)
+  let more: f32 = sun - l.cut_sun
+  f32x4(sun * all, (l.cut_spot + more) * all, (l.cut_sky + more) * all, (l.cut_glow + more) * all)
+}
+// Windows are 4 f32x4 each: middle, half side a, half side b, area. The chance per solid angle that a point chosen
+// evenly on one of them lies in direction d from p.
+device fn windows_chance(l: Lights, windows: cptr<f32x4>, p: f32x4, d: f32x4) -> f32 effects {gpu} {
+  var sum: f32 = 0.0
+  var i: u32 = 0
+  loop {
+    if i >= l.windows { break }
+    let a: f32x4 = windows[u64(i) * 4 + 1]
+    let b: f32x4 = windows[u64(i) * 4 + 2]
+    let n: f32x4 = v.vunit(v.vcross(a, b))
+    let c: f32 = v.vdot(n, d)
+    let far: f32x4 = v.vsub(windows[u64(i) * 4], p)
+    if fabs(c) > 0.000001 {
+      let dist: f32 = v.vdot(far, n) / c
+      if dist > 0.0 {
+        let on: f32x4 = v.vsub(v.vtimes(d, dist), far)
+        if fabs(v.vdot(on, a)) <= v.vdot(a, a) and fabs(v.vdot(on, b)) <= v.vdot(b, b) {
+          sum += dist * dist / (fabs(c) * windows[u64(i) * 4 + 3].x)
+        }
+      }
+    }
+    i += 1
+  }
+  sum / f32(l.windows)
+}
+// The chance per solid angle that a ray toward a light goes from p to the sky in direction d.
+device fn sky_ray_chance(l: Lights, cut: f32x4, sky: cptr<f32x4>, windows: cptr<f32x4>, p: f32x4, d: f32x4) -> f32 effects {gpu} {
+  let free: f32 = sky_chance(l, sky, d)
+  let share: f32 = cut.z - cut.y
+  if l.windows == 0 { return share * free }
+  share * (0.2 * free + 0.8 * windows_chance(l, windows, p, d))
+}
+// ---- Sunlit places
+// Most light in a room with the sun in its window comes from the small bright patch the sun makes, and a path finds that only
+// by luck. So for every sample rays are sent the other way, from places spread over the windows along the sun's
+// direction, and where they land is kept: 6 f32x4 each: place, 1 if there is one; true normal, roughness; shading
+// normal, material; colour, windows' density there; where rays leave from; direction to the sun. `arrived`: what share of
+// the sun gets there. A ray toward a light may then pick such a place, which is a path of two steps found from the
+// light's end (bidirectional path tracing with one light vertex, Veach 1997), and the ordinary way of finding the same path is
+// weighed against it.
+
+// A direction somewhere on the sun's disc.
+device fn sun_way(l: Lights, a: f32, b: f32) -> f32x4 effects {gpu} {
+  let c: f32 = l.sun_cone * a
+  let r: f32 = sqrt(fmax(c * (2.0 - c), 0.0))
+  let turn: f32 = 2.0 * s.pi() * b
+  let sun: f32x4 = v.v3(l.sun_x, l.sun_y, l.sun_z)
+  let x: f32x4 = v.side_of(sun)
+  let y: f32x4 = v.vcross(sun, x)
+  v.vunit(v.vadd(v.vtimes(sun, 1.0 - c), v.vadd(v.vtimes(x, r * cos(turn)), v.vtimes(y, r * sin(turn)))))
+}
+device fn sun_ray_chance(l: Lights, cut: f32x4) -> f32 effects {gpu} { cut.x / (2.0 * s.pi() * l.sun_cone) }
+
+// ---- Many lights
+// The tree over glowing triangles and lamps (lights.ai has its layout). How much light node i promises at p: its strength over the
+// square of the distance, less when its lights are turned away. Never 0 where one of its lights could send some.
+device fn worth(tree: cptr<f32>, i: u32, p: f32x4) -> f32 effects {gpu} {
+  let node: cptr<f32> = tree + u64(i) * 12
+  let line: f32x4 = v.vsub(p, v.v3(node[0], node[1], node[2]))
+  let square: f32 = v.vdot(line, line)
+  let ball: f32 = node[3] * node[3]
+  let strong: f32 = node[7] / fmax(fmax(square, ball), 0.000000000001)
+  if square <= ball or node[8] <= -0.99999 { return strong }
+  // The least angle between where a light in the ball is turned and p: the angle to its middle, less the two spreads.
+  let c: f32 = v.vdot(line, v.v3(node[4], node[5], node[6])) / sqrt(square)
+  let c0: f32 = node[8]
+  if c >= c0 { return strong }
+  let sine: f32 = sqrt(fmax(1.0 - c * c, 0.0))
+  let sine0: f32 = sqrt(fmax(1.0 - c0 * c0, 0.0))
+  let c1: f32 = c * c0 + sine * sine0
+  let sine1: f32 = fmax(sine * c0 - c * sine0, 0.0)
+  let far: f32 = sqrt(1.0 - ball / square)
+  if c1 >= far { return strong }
+  let least: f32 = c1 * far + sine1 * sqrt(ball / square)
+  select(least > node[9], strong * least, 0.0)
+}
+// The chance that the way down from the root ends at `light`, for a ray from p.
+device fn light_chance(l: Lights, tree: cptr<f32>, light: u32, p: f32x4) -> f32 effects {gpu} {
+  let lights: u64 = u64(l.glowing) + u64(l.lamps)
+  var i: u32 = f32_bits(tree[(lights * 2 - 1) * 12 + u64(light)])
+  var chance: f32 = 1.0
+  loop {
+    if i == 0 { break }
+    // Neighbours are 1 and 2, 3 and 4 and so on.
+    let mine: f32 = worth(tree, i, p)
+    if not (mine > 0.0) { return 0.0 }
+    chance *= mine / (mine + worth(tree, ((i - 1) ^ 1) + 1, p))
+    i = f32_bits(tree[u64(i) * 12 + 11])
+  }
+  chance
+}
+
+// Picks a light for a point at p. The answer goes to `out`, 12 f32: direction, distance, light arriving (3),
+// chance per solid angle (0: nothing there), 1 when a path could also run into it.
+device fn pick_light(l: Lights, cut: f32x4, p: f32x4, which: f32, a: f32, b: f32, time: f32, sky: cptr<f32x4>, sky_cdf: cptr<f32>,
+    windows: cptr<f32x4>, glowing: cptr<u32>, light_tree: cptr<f32>, lamps: cptr<f32x4>, copies: cptr<f32x4>, tris: cptr<f32x4>,
+    materials: cptr<f32>, spots: cptr<f32x4>, arrived: cptr<f32x4>, tables: cptr<f32>, out: ptr<f32>) effects {gpu} {
+  var to: f32x4 = v.v3(0.0, 0.0, 0.0)
+  var arrives: f32x4 = v.v3(0.0, 0.0, 0.0)
+  var chance: f32 = 0.0
+  var far: f32 = 1.0e30
+  var found: f32 = 1.0
+  if which < cut.x {
+    to = sun_way(l, a, b)
+    arrives = v.v3(l.sun_r, l.sun_g, l.sun_b)
+    chance = sun_ray_chance(l, cut)
+  } else {
+  if which < cut.y {
+    // Places next to each other in the list are next to each other in the window, so a, b spread over it evenly.
+    let set: u32 = min(u32((which - cut.x) / (cut.y - cut.x) * f32(l.windows)), l.windows - 1)
+    let number: u64 = u64(set * l.side * l.side + min(u32(b * f32(l.side)), l.side - 1) * l.side + min(u32(a * f32(l.side)), l.side - 1))
+    let spot: cptr<f32x4> = spots + number * 6
+    let place: f32x4 = spot[0]
+    let line: f32x4 = v.vsub(place, p)
+    let square: f32 = v.vdot(line, line)
+    if place.w > 0.0 and square > 0.0 {
+      let long: f32 = sqrt(square)
+      to = v.vtimes(line, 1.0 / long)
+      let ng: f32x4 = spot[1]
+      let faces: f32 = -v.vdot(ng, to)
+      if faces > 0.0 {
+        let shape: f32x4 = spot[2]
+        let back_way: f32x4 = v.vtimes(to, -1.0)
+        let ns: f32x4 = tilted(v.v3(shape.x, shape.y, shape.z), v.v3(ng.x, ng.y, ng.z), back_way)
+        let sun: f32x4 = spot[5]
+        if v.vdot(ns, sun) > 0.0 {
+          let m: cptr<f32> = materials + u64(f32_bits(shape.w)) * 48
+          let colour: f32x4 = spot[3]
+          let x: f32x4 = v.side_of(ns)
+          let y: f32x4 = v.vcross(ns, x)
+          let wo: f32x4 = v.v3(v.vdot(back_way, x), v.vdot(back_way, y), v.vdot(back_way, ns))
+          let wi: f32x4 = v.v3(v.vdot(sun, x), v.vdot(sun, y), v.vdot(sun, ns))
+          local k: [32]f32
+          let metal: f32x4 = spot[4]
+          s.prepare(k, tables, wo, v.v3(colour.x, colour.y, colour.z), ng.w, 0.0, metal.w, m[5], m[6], m[12], m[13], m[14], m[32], v.v3(m[36], m[37], m[38]), m[39], false)
+          let f: f32x4 = s.weigh(k, wo, wi)
+          let whole: f32 = 2.0 * s.pi() * l.sun_cone
+          let got: f32x4 = arrived[number * 3]
+          arrives = v.v3(f.x * l.sun_r * whole * got.x, f.y * l.sun_g * whole * got.y, f.z * l.sun_b * whole * got.z)
+          chance = (cut.y - cut.x) * colour.w * square / faces
+          far = long * 0.9999 - 0.00001
+        }
+      }
+    }
+  } else {
+    if which < cut.z {
+      let y: f32 = v.unit_range((which - cut.y) / (cut.z - cut.y))
+      if l.windows > 0 and y >= 0.2 {
+        let i: u32 = min(u32((y - 0.2) / 0.8 * f32(l.windows)), l.windows - 1)
+        let e1: f32x4 = v.vtimes(windows[u64(i) * 4 + 1], a * 2.0 - 1.0)
+        let e2: f32x4 = v.vtimes(windows[u64(i) * 4 + 2], b * 2.0 - 1.0)
+        to = v.vunit(v.vsub(v.vadd(windows[u64(i) * 4], v.vadd(e1, e2)), p))
+      } else {
+        to = sky_pick(l, sky_cdf, a, b)
+      }
+      arrives = sky_light(l, sky, to)
+      chance = sky_ray_chance(l, cut, sky, windows, p, to)
+    } else {
+      var picked: f32 = 0.0
+      var number: u32 = 0
+      if l.near != 0 {
+      picked = select(l.glowing + l.lamps > 0, cut.w - cut.z, 0.0)
+      var u: f32 = v.unit_range((which - cut.z) / fmax(cut.w - cut.z, 0.000001))
+      loop {
+        if not (picked > 0.0) { break }
+        let link: u32 = f32_bits(light_tree[u64(number) * 12 + 10])
+        if link >= 2147483648 {
+          number = link - 2147483648
+          break
+        }
+        let first: f32 = worth(light_tree, link, p)
+        let second: f32 = worth(light_tree, link + 1, p)
+        // None of them shines here.
+        if not (first + second > 0.0) {
+          picked = 0.0
+          break
+        }
+        let part: f32 = first / (first + second)
+        let left: bool = u < part
+        u = fmin(select(left, u / part, (u - part) / (1.0 - part)), 0.99999994)
+        picked *= select(left, part, second / (first + second))
+        number = select(left, link, link + 1)
+      }
+      } else {
+      if which < cut.w {
+        let share: f32 = cut.w - cut.z
+        number = find(light_tree, l.glowing, fmin((which - cut.z) / share, 0.99999994))
+        picked = share * (light_tree[u64(number) + 1] - light_tree[number])
+      } else {
+        if l.lamps > 0 {
+          let y: f32 = v.unit_range((which - cut.w) / (1.0 - cut.w))
+          number = l.glowing + min(u32(y * f32(l.lamps)), l.lamps - 1)
+          picked = (1.0 - cut.w) / f32(l.lamps)
+        }
+      }
+      }
+      if picked > 0.0 and number < l.glowing {
+        let source: cptr<f32x4> = copies + u64(glowing[u64(number) * 2]) * 16
+        let tri: cptr<f32x4> = tris + u64(glowing[u64(number) * 2 + 1]) * 3
+        let bits: u32 = f32_bits(source[9].w)
+        let when: f32 = select((bits & 1) != 0, time, 0.0)
+        let ra: f32x4 = v.row_at(source, 0, when)
+        let rb: f32x4 = v.row_at(source, 1, when)
+        let rc: f32x4 = v.row_at(source, 2, when)
+        let c0: f32x4 = v.point_by(ra, rb, rc, tri[0])
+        let e1: f32x4 = v.vsub(v.point_by(ra, rb, rc, tri[1]), c0)
+        let e2: f32x4 = v.vsub(v.point_by(ra, rb, rc, tri[2]), c0)
+        let e: f32 = sqrt(a)
+        let on: f32x4 = v.vadd(c0, v.vadd(v.vtimes(e1, e * (1.0 - b)), v.vtimes(e2, e * b)))
+        let cross: f32x4 = v.vtimes(v.vcross(e1, e2), select((bits & 2) != 0, -1.0, 1.0))
+        let area: f32 = 0.5 * sqrt(v.vdot(cross, cross))
+        let line: f32x4 = v.vsub(on, p)
+        let square: f32 = v.vdot(line, line)
+        if square > 0.0 and area > 0.0 {
+          let long: f32 = sqrt(square)
+          to = v.vtimes(line, 1.0 / long)
+          let faces: f32 = -v.vdot(cross, to) / (2.0 * area)
+          if faces > 0.0 {
+            let m: cptr<f32> = materials + u64(f32_bits(source[9].y)) * 48
+            arrives = v.v3(m[16], m[17], m[18])
+            chance = picked / area * square / faces
+            // Short of the lamp by more than rounding, so that it is not in its own way.
+            far = long * 0.9999 - 0.00001
+          }
+        }
+      } else {
+        if picked > 0.0 {
+          // A lamp is 4 f32x4: place and radius; strength in candela; the way it points; cosine at the edge of its
+          // cone and the width of the edge, 0 for a lamp that shines all round. It is a disc as wide as the bulb,
+          // turned toward the point: shadows are soft and the strength is exactly the one asked for.
+          let lamp: cptr<f32x4> = lamps + u64(number - l.glowing) * 4
+          let place: f32x4 = lamp[0]
+          let edge: f32x4 = lamp[3]
+          let middle: f32x4 = v.vsub(place, p)
+          let axis: f32x4 = v.vunit(middle)
+          let q: f32x2 = s.disc(a, b)
+          let x: f32x4 = v.side_of(axis)
+          let line: f32x4 = v.vadd(middle, v.vadd(v.vtimes(x, q.x * place.w), v.vtimes(v.vcross(axis, x), q.y * place.w)))
+          let square: f32 = v.vdot(line, line)
+          if square > 0.0 {
+            let long: f32 = sqrt(square)
+            to = v.vtimes(line, 1.0 / long)
+            let lit: f32 = select(edge.y > 0.0, v.between(edge.x, edge.x + edge.y, -v.vdot(lamp[2], axis)), 1.0)
+            arrives = v.vtimes(lamp[1], lit / square)
+            chance = picked
+            far = long * 0.9999 - 0.00001
+            found = 0.0
+          }
+        }
+      }
+    }
+  }
+  }
+  out[0] = to.x
+  out[1] = to.y
+  out[2] = to.z
+  out[3] = far
+  out[4] = arrives.x
+  out[5] = arrives.y
+  out[6] = arrives.z
+  out[7] = chance
+  out[8] = found
+}
+
+// ---- Paths ----------------------------------------------------------------------------------------------------------
+
+device fn power2(a: f32, b: f32) -> f32 effects {gpu} {
+  // a^2 / (a^2 + b^2) without overflow.
+  if a <= 0.0 { return 0.0 }
+  let r: f32 = b / a
+  1.0 / (1.0 + r * r)
+}
+device fn key_of(view: View, pixel: u32) -> u32 effects {gpu} { v.mixed2(pixel, view.seed) }
+device fn choose(c: bool, a: f32x4, b: f32x4) -> f32x4 effects {gpu} {
+  f32x4(select(c, a.x, b.x), select(c, a.y, b.y), select(c, a.z, b.z), select(c, a.w, b.w))
+}
+device fn tent(u: f32) -> f32 effects {gpu} { select(u < 0.5, sqrt(2.0 * u) - 1.0, 1.0 - sqrt(fmax(2.0 - 2.0 * u, 0.0))) }
+
+pub kernel fn generate(view: View, eye: cptr<f32x4>, rays: ptr<f32x4>, state: ptr<f32x4>, light: ptr<f32x4>, notes: ptr<f32x4>,
+    queue: ptr<u32>, todo: cptr<u32>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  if me >= view.count { return }
+  var pixel: u32 = view.first + me
+  if view.listed != 0 { pixel = todo[pixel] }
+  let key: u32 = key_of(view, pixel)
+  let a: f32x2 = v.sobol2(view.sample, key)
+  let b: f32x2 = v.sobol2(view.sample, key + 1)
+  let c: f32x2 = v.sobol2(view.sample, key + 2)
+  let px: f32 = ((f32(pixel % view.width) + 0.5 + tent(a.x) * view.filter) / f32(view.width) * 2.0 - 1.0) * view.ax
+  let py: f32 = (1.0 - (f32(pixel / view.width) + 0.5 + tent(a.y) * view.filter) / f32(view.height) * 2.0) * view.ay
+  let time: f32 = c.x * view.shutter
+  var from: f32x4 = v.v3(0.0, 0.0, 0.0)
+  var d: f32x4 = v.v3(px, py, -1.0)
+  if view.flat == 1 {
+    from = v.v3(px, py, 0.0)
+    d = v.v3(0.0, 0.0, -1.0)
+  }
+  if view.lens > 0.0 {
+    let on: f32x2 = s.disc(b.x, b.y)
+    let sharp: f32x4 = v.vadd(from, v.vtimes(d, view.focus))
+    from = v.v3(from.x + on.x * view.lens, from.y + on.y * view.lens, 0.0)
+    d = v.vtimes(v.vsub(sharp, from), 1.0 / view.focus)
+  }
+  // d.z is -1: near and far are distances along the camera's direction.
+  let long: f32 = sqrt(v.vdot(d, d))
+  let start: f32x4 = v.vadd(from, v.vtimes(d, view.near))
+  let when: f32 = select(view.moves != 0, time, 0.0)
+  let ra: f32x4 = v.row_at(eye, 0, when)
+  let rb: f32x4 = v.row_at(eye, 1, when)
+  let rc: f32x4 = v.row_at(eye, 2, when)
+  let o: f32x4 = v.point_by(ra, rb, rc, start)
+  let w: f32x4 = v.vunit(v.along_by(ra, rb, rc, d))
+  // Below 0: the camera's own ray (trace_air_kernels).
+  rays[u64(me) * 2] = f32x4(o.x, o.y, o.z, (view.near - view.far) * long)
+  rays[u64(me) * 2 + 1] = f32x4(w.x, w.y, w.z, time)
+  let pixel_size: f32 = 2.0 * view.ay / f32(view.height)
+  state[u64(me) * 3] = f32x4(1.0, 1.0, 1.0, -1.0)
+  state[u64(me) * 3 + 1] = f32x4(o.x, o.y, o.z, 0.0)
+  state[u64(me) * 3 + 2] = f32x4(select(view.flat == 1, pixel_size, pixel_size * view.near), select(view.flat == 1, 0.0, pixel_size), f32_from_bits(0), 0.0)
+  light[u64(me) * 3] = f32x4(0.0, 0.0, 0.0, f32_from_bits(pixel))
+  light[u64(me) * 3 + 1] = f32x4(0.0, 0.0, 0.0, 0.0)
+  light[u64(me) * 3 + 2] = f32x4(0.0, 0.0, 0.0, 0.0)
+  notes[u64(me) * 2] = f32x4(0.0, 0.0, 0.0, 0.0)
+  notes[u64(me) * 2 + 1] = f32x4(0.0, 0.0, 0.0, 0.0)
+  queue[me] = me
+}
+
+pub device fn longest(size: f32x4) -> u32 effects {gpu} {
+  select(size.x >= size.y and size.x >= size.z, u32(0), select(size.y >= size.z, u32(1), u32(2)))
+}
+// A normal in two 16-bit numbers (Cigolle and others, "Survey of efficient representations for independent unit
+// vectors", JCGT 2014); all ones: there is none, take the triangle's own.
+pub device fn unpacked(word: u32, otherwise: f32x4) -> f32x4 effects {gpu} {
+  if word == 4294967295 { return v.vunit(otherwise) }
+  let x: f32 = f32(word & 65535) / 65534.0 * 2.0 - 1.0
+  let y: f32 = f32(word >> 16) / 65534.0 * 2.0 - 1.0
+  let z: f32 = 1.0 - fabs(x) - fabs(y)
+  let over: f32 = fmax(-z, 0.0)
+  v.vunit(v.v3(x + select(x >= 0.0, -over, over), y + select(y >= 0.0, -over, over), z))
+}
+// met: how many surfaces the light came by way of.
+device fn add_light(light: ptr<f32x4>, path: u64, met: u32, got: f32x4, cap: f32) effects {gpu} {
+  let scale: f32 = fmin(1.0, cap / fmax(v.most(got), 0.000000000000000000001))
+  let had: f32x4 = light[path * 3]
+  light[path * 3] = f32x4(had.x + got.x * scale, had.y + got.y * scale, had.z + got.z * scale, had.w)
+  if met < 2 {
+    let place: u64 = path * 3 + select(met == 1, u64(1), u64(2))
+    let part: f32x4 = light[place]
+    light[place] = f32x4(part.x + got.x * scale, part.y + got.y * scale, part.z + got.z * scale, 0.0)
+  }
+}
+
+// A mirror seen along ns must not look into the surface: ns tilted until it looks along it at worst (the idea of Keller
+// and others, "The Iray light transport simulation and rendering system", 2017).
+pub device fn tilted(ns: f32x4, ng: f32x4, to_eye: f32x4) -> f32x4 effects {gpu} {
+  let away: f32x4 = v.vsub(v.vtimes(ns, 2.0 * v.vdot(ns, to_eye)), to_eye)
+  let dip: f32 = v.vdot(away, ng)
+  let floor_at: f32 = fmin(0.02, 0.9 * v.vdot(to_eye, ng))
+  if dip >= floor_at { return ns }
+  v.vunit(v.vadd(to_eye, v.vunit(v.vadd(away, v.vtimes(ng, floor_at - dip)))))
+}
+
+// Everything about the place a ray along d has hit, into o, 24 f32: 0-2 the place, 3 how far rounding may have moved it;
+// 4-6 the true normal on the ray's side, 7 is 1 when that is the back and -1 on the front of a triangle that stands for a round surface; 8-10 the shading normal with its bumps,
+// 11 roughness; 12-14 colour, 15 twice the triangle's area; 16-18 where rays leave from on this side; 20-22 the grain's
+// direction. cone: how wide the ray is here. Thin glass stops after the first eight and 15, and where it is curved 8-10 are its smooth normal.
+pub device fn inked(ink: u32, tint: f32x4, curve: cptr<f32>) -> f32x4 effects {gpu} {
+  if ink == 0 { return tint }
+  v.v3(curve[(ink >> 16) & 255], curve[(ink >> 8) & 255], curve[ink & 255])
+}
+// Creases of stuffed cloth, from -1 in a fold to about 0 between: wide, shallow valleys where broad noise changes its sign, few long ones and
+// some short ones that come and go.
+device fn creased(p: f32x4) -> f32 effects {gpu} {
+  let a: f32 = v.noise(p.x * 6.0 + 3.1, p.y * 3.5 + 7.3, p.z * 6.0)
+  let b: f32 = v.noise(p.x * 11.0 + 3.7, p.y * 8.0, p.z * 12.0 + 1.9)
+  let there: f32 = v.unit_range(0.5 + 1.5 * v.noise(p.x * 4.0, p.y * 4.0 + 9.4, p.z * 4.0))
+  -(0.75 * exp(-a * a * 16.0) + 0.35 * there * exp(-b * b * 14.0))
+}
+pub device fn stand(hit: f32x4, owner: u32, d: f32x4, time: f32, cone: f32, copies: cptr<f32x4>, tris: cptr<f32x4>, corners: cptr<u32x4>, materials: cptr<f32>,
+    records: cptr<u32>, texels: cptr<u32>, curve: cptr<f32>, o: ptr<f32>) effects {gpu} {
+  // Where, in the object's space and in the world's.
+  let tri: u32 = f32_bits(hit.w)
+  let copy: cptr<f32x4> = copies + u64(owner) * 16
+  let about: f32x4 = copy[9]
+  let bits: u32 = f32_bits(about.w)
+  let when: f32 = select((bits & 1) != 0, time, 0.0)
+  let ra: f32x4 = v.row_at(copy, 0, when)
+  let rb: f32x4 = v.row_at(copy, 1, when)
+  let rc: f32x4 = v.row_at(copy, 2, when)
+  let p0: f32x4 = tris[u64(tri) * 3]
+  let p1: f32x4 = tris[u64(tri) * 3 + 1]
+  let p2: f32x4 = tris[u64(tri) * 3 + 2]
+  let turned: f32 = select((bits & 2) != 0, -1.0, 1.0)
+  // Normals go by the cofactor matrix; its rows are the cross products of the others.
+  let ca: f32x4 = v.vtimes(v.vcross(rb, rc), turned)
+  let cb: f32x4 = v.vtimes(v.vcross(rc, ra), turned)
+  let cc: f32x4 = v.vtimes(v.vcross(ra, rb), turned)
+  let flat_o: f32x4 = v.vcross(v.vsub(p1, p0), v.vsub(p2, p0))
+  let raw: f32x4 = v.along_by(ca, cb, cc, flat_o)
+  let ng_front: f32x4 = v.vunit(raw)
+  let back: bool = v.vdot(ng_front, d) > 0.0
+  let ng: f32x4 = v.vtimes(ng_front, select(back, -1.0, 1.0))
+  // Everything rounding may have moved the point by, on its way here and on the next ray's way back.
+  let big: f32x4 = v.v3(fmax(fabs(p0.x), fmax(fabs(p1.x), fabs(p2.x))), fmax(fabs(p0.y), fmax(fabs(p1.y), fabs(p2.y))),
+    fmax(fabs(p0.z), fmax(fabs(p1.z), fabs(p2.z))))
+  let gap: f32 = 0.0000012 * (fabs(ng.x) * (fabs(ra.x) * big.x + fabs(ra.y) * big.y + fabs(ra.z) * big.z + fabs(ra.w)) +
+    fabs(ng.y) * (fabs(rb.x) * big.x + fabs(rb.y) * big.y + fabs(rb.z) * big.z + fabs(rb.w)) +
+    fabs(ng.z) * (fabs(rc.x) * big.x + fabs(rc.y) * big.y + fabs(rc.z) * big.z + fabs(rc.w)))
+
+  // Near an edge the same rounding could put the point beyond the next wall, and light would come in there. So it is
+  // kept that far inside its triangle: weight times height is the distance from the opposite side.
+  let twice: f32 = sqrt(v.vdot(raw, raw))
+  let e0: f32x4 = v.along_by(ra, rb, rc, v.vsub(p2, p1))
+  let e1: f32x4 = v.along_by(ra, rb, rc, v.vsub(p0, p2))
+  let e2: f32x4 = v.along_by(ra, rb, rc, v.vsub(p1, p0))
+  let room: f32 = 2.0 * gap / fmax(twice, 0.000000000000000000001)
+  let k0: f32 = fmax(1.0 - hit.y - hit.z, fmin(room * sqrt(v.vdot(e0, e0)), 0.3))
+  let k1: f32 = fmax(hit.y, fmin(room * sqrt(v.vdot(e1, e1)), 0.3))
+  let k2: f32 = fmax(hit.z, fmin(room * sqrt(v.vdot(e2, e2)), 0.3))
+  let whole: f32 = 1.0 / (k0 + k1 + k2)
+  let b0: f32 = k0 * whole
+  let b1: f32 = k1 * whole
+  let b2: f32 = k2 * whole
+  let po: f32x4 = v.v3(b0 * p0.x + b1 * p1.x + b2 * p2.x, b0 * p0.y + b1 * p1.y + b2 * p2.y, b0 * p0.z + b1 * p1.z + b2 * p2.z)
+  let p: f32x4 = v.point_by(ra, rb, rc, po)
+
+  let m: cptr<f32> = materials + u64(f32_bits(about.y)) * 48
+  let tint: f32x4 = copy[10]
+  let m_flags: u32 = f32_bits(m[11])
+  o[0] = p.x
+  o[1] = p.y
+  o[2] = p.z
+  o[3] = gap
+  o[4] = ng.x
+  o[5] = ng.y
+  o[6] = ng.z
+  o[7] = select(back, 1.0, 0.0)
+  o[15] = twice
+  o[19] = m[4]
+  let packed: u32x4 = corners[tri]
+  if (m_flags & 2) != 0 {
+    // Thin glass needs a normal of its own only where it is curved, to mirror as a round pane does and not facet by facet. A flat one has the
+    // same at all corners, and then there is none here: its triangle's is exact.
+    if packed.x != packed.y or packed.y != packed.z {
+      let c0: f32x4 = unpacked(packed.x, flat_o)
+      let c1: f32x4 = unpacked(packed.y, flat_o)
+      let c2: f32x4 = unpacked(packed.z, flat_o)
+      let round: f32x4 = v.vunit(v.along_by(ca, cb, cc, v.v3(b0 * c0.x + b1 * c1.x + b2 * c2.x, b0 * c0.y + b1 * c1.y + b2 * c2.y, b0 * c0.z + b1 * c1.z + b2 * c2.z)))
+      let side: f32 = select(v.vdot(round, ng) < 0.0, -1.0, 1.0)
+      o[8] = round.x * side
+      o[9] = round.y * side
+      o[10] = round.z * side
+    }
+    return
+  }
+
+  // The shading normal.
+  let n0: f32x4 = unpacked(packed.x, flat_o)
+  let n1: f32x4 = unpacked(packed.y, flat_o)
+  let n2: f32x4 = unpacked(packed.z, flat_o)
+  let no: f32x4 = v.v3(b0 * n0.x + b1 * n1.x + b2 * n2.x, b0 * n0.y + b1 * n1.y + b2 * n2.y, b0 * n0.z + b1 * n1.z + b2 * n2.z)
+  var ns: f32x4 = v.vunit(v.along_by(ca, cb, cc, no))
+  if v.vdot(ns, ns) < 0.5 { ns = ng_front }
+  if v.vdot(ns, ng) < 0.0 { ns = v.vtimes(ns, -1.0) }
+  // A flat triangle that stands for a piece of a round surface: its corners' normals lean away from its own by more than a fifteenth of a degree.
+  let lone: f32x4 = v.vunit(flat_o)
+  let bow: f32 = fmin(v.vdot(n0, lone), fmin(v.vdot(n1, lone), v.vdot(n2, lone)))
+  if not back and bow < 0.999999 { o[7] = -1.0 }
+
+  var base: f32x4 = v.v3(m[0], m[1], m[2])
+  if (m_flags & 1) != 0 {
+    // The colour of the thing, or of the vertices where they have one (frame.Mesh.inks), blended in linear light.
+    let i0: f32x4 = inked(f32_bits(p0.w), tint, curve)
+    let i1: f32x4 = inked(f32_bits(p1.w), tint, curve)
+    let i2: f32x4 = inked(f32_bits(p2.w), tint, curve)
+    base = v.v3(b0 * i0.x + b1 * i1.x + b2 * i2.x, b0 * i0.y + b1 * i1.y + b2 * i2.y, b0 * i0.z + b1 * i1.z + b2 * i2.z)
+  }
+  var rough: f32 = m[3]
+  let kind: u32 = f32_bits(m[20])
+  let box: f32x4 = copy[12]
+  let grain: u32 = select(m[23] > 0.0, u32(m[23]) - 1, longest(box))
+  let painted: bool = m[42] > 0.0
+  let has_pictures: bool = m[28] > 0.0 or m[29] > 0.0 or m[30] > 0.0 or m[40] > 0.0 or painted
+  let creases: f32 = m[47]
+  if kind != 0 or has_pictures or creases > 0.0 {
+    let side: u32 = pat.side_of_box(flat_o)
+    let wide: f32 = cone / fmax(fabs(v.vdot(ng, d)), 0.1)
+    // Bumps: the height here and a little to both sides, all from one piece of code.
+    let bump: f32 = m[27]
+    let reach: f32 = fmax(wide, 0.0001)
+    let up: f32x4 = v.vunit(flat_o)
+    let tx: f32x4 = v.side_of(up)
+    let ty: f32x4 = v.vcross(up, tx)
+    let tiled: bool = m[31] > 0.0
+    // Pieces that go on into each other are counted from one place (flag 32), and not each from its own.
+    let counted: bool = (bits & 32) != 0
+    let from: f32x4 = v.v3(select(counted, copy[15].y, 0.0), select(counted, copy[15].z, 0.0), select(counted, copy[15].w, 0.0))
+    // Painted: where this place lies in the pictures, how that changes along the surface, in the object's space, and how much of
+    // the picture a metre is.
+    var u0: f32 = 0.0
+    var v0: f32 = 0.0
+    var along_u: f32x4 = v.v3(0.0, 0.0, 0.0)
+    var along_v: f32x4 = v.v3(0.0, 0.0, 0.0)
+    var per: f32 = 0.0
+    var texel: f32 = 0.0001
+    if painted {
+      let c: cptr<u32> = records + u64(f32_bits(copy[15].x)) + u64(packed.w) * 6
+      let au: f32 = f32_from_bits(c[0])
+      let av: f32 = f32_from_bits(c[1])
+      let bu: f32 = f32_from_bits(c[2]) - au
+      let bv: f32 = f32_from_bits(c[3]) - av
+      let cu: f32 = f32_from_bits(c[4]) - au
+      let cv: f32 = f32_from_bits(c[5]) - av
+      u0 = au + b1 * bu + b2 * cu
+      v0 = av + b1 * bv + b2 * cv
+      let det: f32 = bu * cv - cu * bv
+      per = sqrt(fabs(det) / fmax(twice, 0.000000000000000000001))
+      if det != 0.0 {
+        let e1o: f32x4 = v.vsub(p1, p0)
+        let e2o: f32x4 = v.vsub(p2, p0)
+        along_u = v.vtimes(v.vsub(v.vtimes(e1o, cv), v.vtimes(e2o, bv)), 1.0 / det)
+        along_v = v.vtimes(v.vsub(v.vtimes(e2o, bu), v.vtimes(e1o, cu)), 1.0 / det)
+      }
+      if m[30] > 0.0 { texel = 1.0 / f32(records[u64(u32(m[30]) - 1) * 4 + 1]) }
+    }
+    let stride: f32 = select(painted, fmax(wide * per, texel), reach)
+    var h0: f32 = 0.0
+    var hx: f32 = 0.0
+    var hy: f32 = 0.0
+    var c0: f32 = 0.0
+    var cx: f32 = 0.0
+    var cy: f32 = 0.0
+    // Relief: near by, the ray goes on down into the height of the pattern until it meets it, so that threads hide what is behind them (Policarpo
+    // and others, "Real-time relief mapping on arbitrary polygonal surfaces", 2005): ten steps and four halvings. Only while the height is more
+    // than half of what the ray covers; farther away none of it is worked out. The outline stays that of the shape.
+    let near: f32 = select(m[46] > 0.0 and bump > 0.0 and not painted and not back, m[46] * v.unit_range(bump / wide - 0.5), 0.0)
+    let steps: u32 = select(near > 0.0, u32(14), u32(0))
+    var slide: f32x4 = v.v3(0.0, 0.0, 0.0)
+    if steps > 0 {
+      let into: f32x4 = v.vunit(v.along_by(copy[6], copy[7], copy[8], d))
+      let fall: f32 = -v.vdot(into, up)
+      slide = v.vtimes(v.vadd(into, v.vtimes(up, fall)), bump * near / fmax(fall, 0.25))
+    }
+    var above: f32 = 0.0
+    var below: f32 = 1.0
+    var met_: bool = false
+    var j: u32 = 0
+    loop {
+      if j >= steps + select(bump > 0.0 or creases > 0.0, u32(3), u32(1)) { break }
+      let marching: bool = j < steps
+      let i: u32 = select(marching, u32(0), j - steps)
+      // How far down, 0 at the top and 1 at the bottom of the relief.
+      let down: f32 = select(marching and j < 10, f32(j + 1) * 0.1, 0.5 * (above + below))
+      let looks: bool = not marching or j >= 10 or not met_
+      j += 1
+      if not looks { continue }
+      let q: f32x4 = v.vadd(v.vadd(po, v.vtimes(slide, select(steps > 0, down, 0.0))), v.vtimes(choose(i == 2, ty, tx), select(i == 0, 0.0, reach)))
+      let a: f32x4 = pat.pattern(kind, v.vsub(q, from), side, grain, m[21], wide)
+      var h: f32 = a.z
+      var pu: f32 = 0.0
+      var pw: f32 = 0.0
+      var width: f32 = 1.0
+      var covers: f32 = 0.0
+      if painted {
+        pu = u0 + select(i == 1, stride, 0.0)
+        pw = 1.0 - v0 - select(i == 2, stride, 0.0)
+        covers = wide * per
+      } else if has_pictures {
+        // Fitted: once over the whole side. Otherwise m[31] metres wide, from the lower left corner, repeated.
+        let on: f32x2 = pat.laid(q, side)
+        let low: f32x2 = pat.laid(copy[11], side)
+        let high: f32x2 = pat.laid(v.vadd(copy[11], box), side)
+        let r: cptr<u32> = records + u64(u32(fmax(fmax(m[28], m[40]), fmax(m[29], m[30]))) - 1) * 4
+        width = select(tiled, m[31], fmax(fabs(high.x - low.x), 0.000001))
+        let tall: f32 = select(tiled, m[31] * f32(r[2]) / f32(r[1]), fmax(fabs(high.y - low.y), 0.000001))
+        let start: f32x2 = pat.laid(from, side)
+        let moved: bool = counted and tiled
+        pu = (on.x - select(moved, start.x, fmin(low.x, high.x))) / width
+        pw = 1.0 - (on.y - select(moved, start.y, fmin(low.y, high.y))) / tall
+        covers = wide / width
+      }
+      let again: bool = tiled and not painted
+      if m[30] > 0.0 { h += pat.picture(records, texels, curve, u32(m[30]) - 1, pu, pw, covers, again, false).x }
+      // The height from 0 to 1: patterns lie around 0, pictures above it.
+      let tall_: f32 = v.unit_range(h + select(m[30] > 0.0, 0.0, 0.5))
+      if marching {
+        if 1.0 - tall_ <= down {
+          below = down
+          met_ = true
+        } else { above = down }
+        if j == 10 and not met_ {
+          above = 1.0
+          below = 1.0
+        }
+        continue
+      }
+      let fold: f32 = select(creases > 0.0, creased(q), 0.0)
+      if i == 0 { c0 = fold }
+      if i == 1 { cx = fold }
+      if i == 2 { cy = fold }
+      if i == 0 {
+        h0 = h
+        base = v.vtimes(v.vmix(base, v.v3(m[24], m[25], m[26]), a.x * m[22]), 1.0 + (a.w - 1.0) * m[22])
+        rough = v.unit_range(rough + a.y * m[22])
+        if m[28] > 0.0 {
+          let seen: f32x4 = pat.picture(records, texels, curve, u32(m[28]) - 1, pu, pw, covers, again, true)
+          base = v.vmul(choose(painted, v.v3(1.0, 1.0, 1.0), base), seen)
+        }
+        if m[29] > 0.0 { rough = pat.picture(records, texels, curve, u32(m[29]) - 1, pu, pw, covers, again, false).x }
+        if m[40] > 0.0 { o[19] = pat.picture(records, texels, curve, u32(m[40]) - 1, pu, pw, covers, again, false).x }
+        // Less light gets down between the threads; as much is given on top as is taken below.
+        if steps > 0 { base = v.vtimes(base, 1.0 + near * (0.6667 + 0.6667 * tall_ - 1.0)) }
+        if creases > 0.0 { base = v.vtimes(base, 1.0 - 0.25 * v.unit_range(-fold)) }
+      }
+      if i == 1 { hx = h }
+      if i == 2 { hy = h }
+    }
+    if creases > 0.0 {
+      let tilt: f32x4 = v.vadd(v.vtimes(tx, (cx - c0) * creases / reach), v.vtimes(ty, (cy - c0) * creases / reach))
+      let bent: f32x4 = v.vunit(v.along_by(ca, cb, cc, v.vsub(up, tilt)))
+      ns = v.vunit(v.vadd(ns, v.vsub(v.vtimes(bent, select(back, -1.0, 1.0)), ng)))
+    }
+    if bump > 0.0 {
+      // The steepest way up. Painted: from how fast it rises with u and with v.
+      var ax: f32x4 = tx
+      var ay: f32x4 = ty
+      if painted {
+        let bn: f32x4 = v.vcross(along_v, up)
+        let nt: f32x4 = v.vcross(up, along_u)
+        let x_: f32 = v.vdot(along_u, bn)
+        let y_: f32 = v.vdot(along_v, nt)
+        ax = v.vtimes(bn, select(x_ != 0.0, 1.0 / x_, 0.0))
+        ay = v.vtimes(nt, select(y_ != 0.0, 1.0 / y_, 0.0))
+      }
+      let tilt: f32x4 = v.vadd(v.vtimes(ax, (hx - h0) * bump / stride), v.vtimes(ay, (hy - h0) * bump / stride))
+      let bumped: f32x4 = v.vunit(v.along_by(ca, cb, cc, v.vsub(up, tilt)))
+      ns = v.vunit(v.vadd(ns, v.vsub(v.vtimes(bumped, select(back, -1.0, 1.0)), ng)))
+    }
+    if painted and m[41] > 0.0 {
+      // A normal picture, in the frame of growing u and v made square to the round surface's own normal. 128 is straight.
+      let t: f32x4 = pat.picture(records, texels, curve, u32(m[41]) - 1, u0, 1.0 - v0, wide * per, false, false)
+      let front: f32x4 = v.vtimes(ns, select(back, -1.0, 1.0))
+      let wu: f32x4 = v.along_by(ra, rb, rc, along_u)
+      let wv: f32x4 = v.along_by(ra, rb, rc, along_v)
+      let fu: f32x4 = v.vunit(v.vsub(wu, v.vtimes(front, v.vdot(front, wu))))
+      let square_v: f32x4 = v.vsub(wv, v.vtimes(front, v.vdot(front, wv)))
+      let fv: f32x4 = v.vunit(v.vsub(square_v, v.vtimes(fu, v.vdot(fu, square_v))))
+      let nx: f32 = (t.x * 255.0 - 128.0) / 127.0
+      let ny: f32 = (t.y * 255.0 - 128.0) / 127.0
+      let nz: f32 = fmax((t.z * 255.0 - 128.0) / 127.0, 0.01)
+      let bent: f32x4 = v.vunit(v.vadd(v.vadd(v.vtimes(fu, nx), v.vtimes(fv, ny)), v.vtimes(front, nz)))
+      if v.vdot(bent, bent) > 0.5 { ns = v.vtimes(bent, select(back, -1.0, 1.0)) }
+    }
+    base = v.v3(v.unit_range(base.x), v.unit_range(base.y), v.unit_range(base.z))
+  }
+
+  // Off the surface by the rounding bound; and for smooth meshes from the round surface the flat triangles stand for, so
+  // that their edges do not show in shadows (Hanika, "Hacking the shadow terminator", Ray Tracing Gems II, 2021).
+  var over: f32x4 = v.vadd(p, v.vtimes(ng, gap))
+  if not back {
+    let q0: f32 = fmin(v.vdot(v.vsub(po, p0), n0), 0.0) * b0
+    let q1: f32 = fmin(v.vdot(v.vsub(po, p1), n1), 0.0) * b1
+    let q2: f32 = fmin(v.vdot(v.vsub(po, p2), n2), 0.0) * b2
+    let lift: f32x4 = v.v3(-(q0 * n0.x + q1 * n1.x + q2 * n2.x), -(q0 * n0.y + q1 * n1.y + q2 * n2.y), -(q0 * n0.z + q1 * n1.z + q2 * n2.z))
+    over = v.vadd(over, v.along_by(ra, rb, rc, lift))
+  }
+  let along: f32x4 = v.along_by(ra, rb, rc, v.v3(select(grain == 0, 1.0, 0.0), select(grain == 1, 1.0, 0.0), select(grain == 2, 1.0, 0.0)))
+  o[8] = ns.x
+  o[9] = ns.y
+  o[10] = ns.z
+  o[11] = rough
+  o[12] = base.x
+  o[13] = base.y
+  o[14] = base.z
+  o[16] = over.x
+  o[17] = over.y
+  o[18] = over.z
+  o[20] = along.x
+  o[21] = along.y
+  o[22] = along.z
+}
+
+// flags: bits 0-7 surfaces met, 8-19 steps taken, 20 the first surface is noted, 21 the path is under a skin, 22 the last surface looked for the sun
+// through clear things (trace_air_kernels, flag 64), 23 the path has gone through one since, so the sun it runs into is counted already.
+//
+// ---- Under the skin
+// Light that is not mirrored by skin, wax or milk goes in and wanders until it comes out somewhere near. The walk is followed
+// step by step (Chiang, Kutz and Burley, "Practical and controllable subsurface scattering for production path tracing", 2016):
+// from the colour the skin should have and how far light gets on average, for each of the three colours, follow how thick the
+// inside is and how much of the light each scattering keeps. The inside is the space inside all copies of that material
+// together, so parts of a body that reach into each other are one body: `depth` counts how many the path is in.
+//
+// While walking, state 1 holds the skin's colour and the depth, and the last word of state 2 the material; the ray ends
+// where the light scatters next.
+
+// How thick for each colour (per metre), and how much of the light a scattering keeps.
+device fn skin_thick(a: f32, reach: f32) -> f32 effects {gpu} { 1.0 / (fmax(reach, 0.0000001) * (1.9 - a + 3.5 * (a - 0.8) * (a - 0.8))) }
+device fn skin_keeps(a: f32) -> f32 effects {gpu} { 1.0 - exp(-5.09406 * a + 2.61188 * a * a - 4.31805 * a * a * a) }
+device fn ball(a: f32, b: f32) -> f32x4 effects {gpu} {
+  let z: f32 = 1.0 - 2.0 * a
+  let r: f32 = sqrt(fmax(1.0 - z * z, 0.0))
+  v.v3(r * cos(2.0 * s.pi() * b), r * sin(2.0 * s.pi() * b), z)
+}
+// The next stretch of the way: a colour is picked by how much of it is carried, and its thickness gives the length.
+device fn skin_stretch(carried: f32x4, thick: f32x4, a: f32, b: f32) -> f32 effects {gpu} {
+  let sum: f32 = carried.x + carried.y + carried.z
+  let x: f32 = a * sum
+  let t: f32 = select(x < carried.x, thick.x, select(x < carried.x + carried.y, thick.y, thick.z))
+  -log(fmax(1.0 - b, 0.00000001)) / t
+}
+
+// What every path of the list has met: `stand` for each, 6 f32x4 per path. A launch of its own between the search and `scatter`: patterns,
+// pictures and paint need many registers, and so does the light; together they did not fit.
+pub kernel fn face(count: u32, queue: cptr<u32>, rays: cptr<f32x4>, state: cptr<f32x4>, hits: cptr<f32x4>, owners: cptr<u32>, copies: cptr<f32x4>, tris: cptr<f32x4>,
+    corners: cptr<u32x4>, materials: cptr<f32>, records: cptr<u32>, texels: cptr<u32>, tables: cptr<f32>, faces: ptr<f32x4>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  if me >= count { return }
+  let path: u64 = u64(queue[me])
+  let owner: u32 = owners[path]
+  if owner == 4294967295 { return }
+  let hit: f32x4 = hits[path]
+  let along: f32x4 = rays[path * 2 + 1]
+  let s2: f32x4 = state[path * 3 + 2]
+  local o: [24]f32
+  comptime for n in range(0, 24) { o[n] = 0.0 }
+  stand(hit, owner, v.v3(along.x, along.y, along.z), along.w, s2.x + s2.y * hit.x, copies, tris, corners, materials, records, texels, tables + 198656, o)
+  comptime for n in range(0, 6) { faces[path * 6 + u64(n)] = f32x4(o[n * 4], o[n * 4 + 1], o[n * 4 + 2], o[n * 4 + 3]) }
+}
+pub kernel fn scatter(view: View, l: Lights, count: u32, queue: cptr<u32>, next: ptr<u32>, counters: ptr<u32>, rays: ptr<f32x4>,
+    state: ptr<f32x4>, light: ptr<f32x4>, notes: ptr<f32x4>, hits: cptr<f32x4>, owners: cptr<u32>, toward: ptr<f32x4>,
+    tris: cptr<f32x4>, faces: cptr<f32x4>, copies: cptr<f32x4>, materials: cptr<f32>, sky: cptr<f32x4>, sky_cdf: cptr<f32>,
+    windows: cptr<f32x4>, glowing: cptr<u32>, light_tree: cptr<f32>, lamps: cptr<f32x4>,
+    tables: cptr<f32>, spots: cptr<f32x4>, arrived: cptr<f32x4>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  if me >= count { return }
+  let path: u64 = u64(queue[me])
+  let ray_d: f32x4 = rays[path * 2 + 1]
+  let time: f32 = ray_d.w
+  let d: f32x4 = v.v3(ray_d.x, ray_d.y, ray_d.z)
+  let s0: f32x4 = state[path * 3]
+  let s1: f32x4 = state[path * 3 + 1]
+  let s2: f32x4 = state[path * 3 + 2]
+  var carried: f32x4 = v.v3(s0.x, s0.y, s0.z)
+  let last: f32 = s0.w
+  let origin: f32x4 = v.v3(s1.x, s1.y, s1.z)
+  var flags: u32 = f32_bits(s2.z)
+  let met: u32 = flags & 255
+  let step: u32 = (flags >> 8) & 4095
+  let key: u32 = key_of(view, f32_bits(light[path * 3].w)) + 16 + step * 4
+  let hit: f32x4 = hits[path]
+  let owner: u32 = owners[path]
+  let walks: bool = (flags & 2097152) != 0
+  let cap: f32 = select(met >= 1 and l.clamp > 0.0, l.clamp, 1.0e30)
+  // Whether what a path runs into could have been picked by a ray toward a light as well.
+  let shared_with: bool = last >= 0.0 and l.plan != 1
+  let cut_there: f32x4 = cuts_at(l, windows, origin)
+
+  if walks {
+    let m: cptr<f32> = materials + u64(f32_bits(s2.w)) * 48
+    let thick: f32x4 = v.v3(skin_thick(s1.x, m[33]), skin_thick(s1.y, m[34]), skin_thick(s1.z, m[35]))
+    let sum: f32 = carried.x + carried.y + carried.z
+    let went: f32 = hit.x
+    let left: f32x4 = v.v3(exp(-thick.x * went), exp(-thick.y * went), exp(-thick.z * went))
+    let u: f32x2 = v.sobol2(view.sample, key)
+    let w: f32x2 = v.sobol2(view.sample, key + 1)
+    if owner == 4294967295 {
+      // It scatters here, evenly to all sides.
+      let here: f32x4 = v.vadd(rays[path * 2], v.vtimes(d, went))
+      let chance: f32 = (carried.x * thick.x * left.x + carried.y * thick.y * left.y + carried.z * thick.z * left.z) / sum
+      var on: f32x4 = v.v3(carried.x * thick.x * left.x * skin_keeps(s1.x), carried.y * thick.y * left.y * skin_keeps(s1.y), carried.z * thick.z * left.z * skin_keeps(s1.z))
+      on = v.vtimes(on, 1.0 / fmax(chance, 0.000000000000000000000000000001))
+      let strong: f32 = v.most(on)
+      if not (strong > 0.0) or step >= 2000 { return }
+      if strong < 0.2 {
+        let more: f32x2 = v.sobol2(view.sample, key + 2)
+        if more.x >= strong * 5.0 { return }
+        on = v.vtimes(on, 0.2 / strong)
+      }
+      let way: f32x4 = ball(u.x, u.y)
+      state[path * 3] = f32x4(on.x, on.y, on.z, -1.0)
+      state[path * 3 + 2] = f32x4(s2.x, s2.y, f32_from_bits(flags + 256), s2.w)
+      rays[path * 2] = f32x4(here.x, here.y, here.z, skin_stretch(on, thick, w.x, w.y))
+      rays[path * 2 + 1] = f32x4(way.x, way.y, way.z, time)
+      next[atomic_add(counters[0], u32(1))] = u32(path)
+      return
+    }
+    // A boundary: what got this far, over the chance to get this far.
+    let chance: f32 = (carried.x * left.x + carried.y * left.y + carried.z * left.z) / sum
+    carried = v.vtimes(v.vmul(carried, left), 1.0 / fmax(chance, 0.000000000000000000000000000001))
+  }
+
+  if owner == 4294967295 {
+    // Out into the sky.
+    var glow: f32x4 = v.v3(0.0, 0.0, 0.0)
+    if l.sky_width > 0 {
+      var w: f32 = 1.0
+      if shared_with { w = select(l.plan == 2, 0.0, power2(last, sky_ray_chance(l, cut_there, sky, windows, origin, d))) }
+      glow = v.vtimes(sky_light(l, sky, d), w)
+    }
+    if l.sun_cone > 0.0 and (flags & 8388608) == 0 {
+      // The distance between unit vectors tells small angles apart, which their product in f32 does not.
+      let off: f32x4 = v.vsub(d, v.v3(l.sun_x, l.sun_y, l.sun_z))
+      if v.vdot(off, off) < 2.0 * l.sun_cone {
+        var w: f32 = 1.0
+        if shared_with { w = select(l.plan == 2, 0.0, power2(last, sun_ray_chance(l, cut_there))) }
+        glow = v.vadd(glow, v.vtimes(v.v3(l.sun_r, l.sun_g, l.sun_b), w))
+      }
+    }
+    add_light(light, path, met, v.vmul(carried, glow), cap)
+    return
+  }
+
+  let tri: u32 = f32_bits(hit.w)
+  let copy: cptr<f32x4> = copies + u64(owner) * 16
+  let about: f32x4 = copy[9]
+  let travelled: f32 = s1.w + hit.x
+  let cone: f32 = s2.x + s2.y * hit.x
+  // The surface, as `face` has worked it out.
+  local o: [24]f32
+  comptime for n in range(0, 6) {
+    let four: f32x4 = faces[path * 6 + u64(n)]
+    o[n * 4] = four.x
+    o[n * 4 + 1] = four.y
+    o[n * 4 + 2] = four.z
+    o[n * 4 + 3] = four.w
+  }
+  let p: f32x4 = v.v3(o[0], o[1], o[2])
+  let gap: f32 = o[3]
+  var ng: f32x4 = v.v3(o[4], o[5], o[6])
+  let back: bool = o[7] > 0.0
+
+  if met == 1 and (flags & 3145728) == 1048576 {
+    // How near the first surface is to what stands around it: 1 touching, 0 in the open. Tells the cleaner the soft darkening
+    // of a corner from noise.
+    let first: f32x4 = notes[path * 2 + 1]
+    notes[path * 2 + 1] = f32x4(first.x, first.y, first.z, exp(-travelled / 0.35))
+  }
+
+  // A material worked out for this very path has a record of its own (live_air_kernels.take).
+  let record: u32 = f32_bits(o[23])
+  let made_of: u32 = select(record != 0 and not walks, record - 1, f32_bits(about.y))
+  let m: cptr<f32> = materials + u64(made_of) * 48
+  if walks {
+    // Out of one part, into another, or past a thing that only stands in the body.
+    let source: u32 = f32_bits(materials[u64(f32_bits(s2.w)) * 48 + 44])
+    let ours: bool = f32_bits(about.y) == select(source != 0, source - 1, f32_bits(s2.w))
+    let depth: f32 = s1.w + select(ours, select(back, -1.0, 1.0), 0.0)
+    if depth > 0.5 {
+      if step >= 2000 { return }
+      let w: f32x2 = v.sobol2(view.sample, key + 1)
+      let far_side: f32x4 = v.vsub(p, v.vtimes(ng, gap))
+      let full: cptr<f32> = materials + u64(f32_bits(s2.w)) * 48
+      let thick: f32x4 = v.v3(skin_thick(s1.x, full[33]), skin_thick(s1.y, full[34]), skin_thick(s1.z, full[35]))
+      state[path * 3] = f32x4(carried.x, carried.y, carried.z, -1.0)
+      state[path * 3 + 1] = f32x4(s1.x, s1.y, s1.z, depth)
+      state[path * 3 + 2] = f32x4(s2.x, s2.y, f32_from_bits(flags + 256), s2.w)
+      rays[path * 2] = f32x4(far_side.x, far_side.y, far_side.z, skin_stretch(carried, thick, w.x, w.y))
+      rays[path * 2 + 1] = f32x4(d.x, d.y, d.z, time)
+      next[atomic_add(counters[0], u32(1))] = u32(path)
+      return
+    }
+  }
+  let tint: f32x4 = copy[10]
+  let m_flags: u32 = f32_bits(m[11])
+
+  // Light the surface gives itself, from its front.
+  let glow: f32x4 = v.v3(m[16], m[17], m[18])
+  if not back and not walks and v.most(glow) > 0.0 {
+    var w: f32 = 1.0
+    let number: u32 = f32_bits(tint.w)
+    if shared_with and number != 4294967295 {
+      let which: u32 = number + (tri - f32_bits(copy[11].w))
+      let area: f32 = 0.5 * o[15]
+      var picked: f32 = 0.0
+      if l.near != 0 { picked = light_chance(l, light_tree, which, origin) } else { picked = light_tree[u64(which) + 1] - light_tree[which] }
+      let chance: f32 = (cut_there.w - cut_there.z) * picked / area *
+        travelled * travelled / fmax(fabs(v.vdot(ng, d)), 0.0000001)
+      w = select(l.plan == 2, 0.0, power2(last, chance))
+    }
+    add_light(light, path, met, v.vtimes(v.vmul(carried, glow), w), cap)
+  }
+  if step >= 2000 { return }
+
+  // Thin glass: a mirror for its share, and nothing but a tint to the rest. The rest goes on as if the glass had
+  // not been met, which is why lights can be found through it.
+  if (m_flags & 2) != 0 and not walks {
+    let u: f32x2 = v.sobol2(view.sample, key)
+    flags += 256
+    var out: f32x4 = d
+    var start: f32x4 = v.vsub(p, v.vtimes(ng, gap))
+    // Straight through, the camera's ray stays the camera's.
+    let was: f32x4 = rays[path * 2]
+    var length: f32 = select(was.w < 0.0, -1.0e30, 1.0e30)
+    if u.x < t.sheet(fabs(v.vdot(ng, d)), m[6]) {
+      if met + 1 > l.bounces { return }
+      var pane: f32x4 = ng
+      let round: f32x4 = v.v3(o[8], o[9], o[10])
+      if v.vdot(round, round) > 0.5 { pane = tilted(round, ng, v.vtimes(d, -1.0)) }
+      let c: f32 = 2.0 * v.vdot(pane, d)
+      out = v.vunit(v.vsub(d, v.vtimes(pane, c)))
+      start = v.vadd(p, v.vtimes(ng, gap))
+      length = 1.0e30
+      flags = (flags & ~u32(12582912)) + 1
+      state[path * 3] = f32x4(carried.x, carried.y, carried.z, -1.0)
+      state[path * 3 + 1] = f32x4(start.x, start.y, start.z, 0.0)
+    } else {
+      state[path * 3] = f32x4(carried.x * m[0], carried.y * m[1], carried.z * m[2], last)
+      state[path * 3 + 1] = f32x4(s1.x, s1.y, s1.z, travelled)
+    }
+    state[path * 3 + 2] = f32x4(cone, s2.y, f32_from_bits(flags), 0.0)
+    rays[path * 2] = f32x4(start.x, start.y, start.z, length)
+    rays[path * 2 + 1] = f32x4(out.x, out.y, out.z, time)
+    next[atomic_add(counters[0], u32(1))] = u32(path)
+    return
+  }
+
+  let base: f32x4 = v.v3(o[12], o[13], o[14])
+  let rough: f32 = o[11]
+  // Coming out from under the skin: from here on it is a white matte surface seen from straight above, on the outside.
+  if walks { ng = v.vtimes(ng, -1.0) }
+  let to_eye: f32x4 = choose(walks, ng, v.vtimes(d, -1.0))
+  let ns: f32x4 = choose(walks, ng, tilted(v.v3(o[8], o[9], o[10]), ng, to_eye))
+
+  let glass: f32 = m[5]
+  let inside: bool = back and glass > 0.0 and not walks
+  if inside {
+    // Colour taken on the way through the glass.
+    carried = v.v3(carried.x * exp(-m[8] * hit.x), carried.y * exp(-m[9] * hit.x), carried.z * exp(-m[10] * hit.x))
+  }
+  var fx: f32x4 = v.side_of(ns)
+  if m[7] > 0.0 {
+    // Brushing scatters light across the grain, so the wide axis is the one across.
+    let g: f32x4 = v.v3(o[20], o[21], o[22])
+    let flat_g: f32x4 = v.vsub(g, v.vtimes(ns, v.vdot(g, ns)))
+    if v.vdot(flat_g, flat_g) > 0.0001 { fx = v.vcross(ns, v.vunit(flat_g)) }
+  }
+  let fy: f32x4 = v.vcross(ns, fx)
+  let wo: f32x4 = v.v3(v.vdot(to_eye, fx), v.vdot(to_eye, fy), v.vdot(to_eye, ns))
+  local k: [32]f32
+  s.prepare(k, tables, wo, base, rough, m[7], o[19], glass, m[6], m[12], m[13], m[14], select(back, 0.0, m[32]), v.v3(m[36], m[37], m[38]), m[39], inside)
+  if walks {
+    var i: u32 = 0
+    loop {
+      if i == 32 { break }
+      k[i] = 0.0
+      i += 1
+    }
+    k[0] = 1.0
+    k[1] = 1.0
+    k[2] = 1.0
+    k[3] = 1.5
+    k[4] = 1.5
+    k[13] = 1.0
+    k[14] = 1.0
+    k[15] = 1.0
+    k[20] = 1.0
+    k[22] = 1.0
+  }
+
+  // What is seen in clear glass or in a mirror is behind it: the cleaner is told of the first surface that is neither, or it would
+  // take a carpet under a glass table for one smooth pane. Its colour is what comes back through the glass.
+  let clear_view: bool = met < 6 and not walks and rough < 0.05 and (glass > 0.5 or o[19] > 0.9)
+  if (flags & 1048576) == 0 and not clear_view {
+    flags += 1048576
+    // What the surface returns of white light, about: tells texture from light when noise is cleaned.
+    let clear: f32 = k[29]
+    let under: f32 = k[23] * k[24]
+    notes[path * 2] = f32x4(v.unit_range(carried.x * (k[13] + (o[19] + under) * base.x + clear + k[25])),
+      v.unit_range(carried.y * (k[14] + (o[19] + under) * base.y + clear + k[26])),
+      v.unit_range(carried.z * (k[15] + (o[19] + under) * base.z + clear + k[27])), travelled)
+    notes[path * 2 + 1] = f32x4(ns.x, ns.y, ns.z, 0.0)
+  }
+  if met >= l.bounces { return }
+
+  let over: f32x4 = choose(walks, v.vadd(p, v.vtimes(ng, gap)), v.v3(o[16], o[17], o[18]))
+  let under: f32x4 = v.vsub(p, v.vtimes(ng, gap))
+
+  let u0: f32x2 = v.sobol2(view.sample, key)
+  let u1: f32x2 = v.sobol2(view.sample, key + 1)
+  let u2: f32x2 = v.sobol2(view.sample, key + 2)
+  let u3: f32x2 = v.sobol2(view.sample, key + 3)
+  local lit: [12]f32
+  // The last surface this path may meet cannot send light on to a place that is one more.
+  let cut: f32x4 = cuts_at(l, windows, over)
+  let which: f32 = select(l.spots > 0 and met + 1 >= l.bounces and u0.x >= cut.x and u0.x < cut.y, 2.0, u0.x)
+  if l.plan != 1 and which < 2.0 {
+    pick_light(l, cut, over, u0.x, u1.x, u1.y, time, sky, sky_cdf, windows, glowing, light_tree, lamps, copies, tris, materials, spots, arrived, tables, lit)
+  }
+  let to: f32x4 = v.v3(lit[0], lit[1], lit[2])
+  let arrives: f32x4 = v.v3(lit[4], lit[5], lit[6])
+  let goes_under: bool = u0.y < k[23]
+  let way: f32x4 = choose(goes_under, v.v3(0.0, 0.0, 0.0), s.pick(k, wo, u0.y - k[23], u2.x, u2.y))
+  if goes_under and not back {
+    // In, like light through a matte pane; its colour is made by the walk.
+    let q: f32x2 = s.disc(u2.x, u2.y)
+    let down: f32 = sqrt(fmax(1.0 - q.x * q.x - q.y * q.y, 0.000000000001))
+    let in_way: f32x4 = v.vsub(v.vadd(v.vtimes(fx, q.x), v.vtimes(fy, q.y)), v.vtimes(ns, down))
+    let on: f32x4 = v.vtimes(carried, k[24])
+    if v.vdot(in_way, ng) < 0.0 and v.most(on) > 0.0 {
+      let thick: f32x4 = v.v3(skin_thick(base.x, m[33]), skin_thick(base.y, m[34]), skin_thick(base.z, m[35]))
+      state[path * 3] = f32x4(on.x, on.y, on.z, -1.0)
+      state[path * 3 + 1] = f32x4(base.x, base.y, base.z, 1.0)
+      state[path * 3 + 2] = f32x4(cone, 0.1, f32_from_bits((flags | 2097152) + 256), f32_from_bits(made_of))
+      rays[path * 2] = f32x4(under.x, under.y, under.z, skin_stretch(on, thick, u3.x, u3.y))
+      rays[path * 2 + 1] = f32x4(in_way.x, in_way.y, in_way.z, time)
+      next[atomic_add(counters[0], u32(1))] = u32(path)
+    }
+  }
+
+  // Both directions through one piece of code: first the light's, then the path's.
+  var turn: u32 = 0
+  loop {
+    if turn == 2 { break }
+    let first: bool = turn == 0
+    turn += 1
+    let wi: f32x4 = choose(first, v.v3(v.vdot(to, fx), v.vdot(to, fy), v.vdot(to, ns)), way)
+    let world: f32x4 = choose(first, to, v.vadd(v.vadd(v.vtimes(fx, way.x), v.vtimes(fy, way.y)), v.vtimes(ns, way.z)))
+    if first and (lit[7] <= 0.0 or v.most(arrives) <= 0.0) { continue }
+    // The true surface decides which side a direction is on; what the bent normal says must agree.
+    // But a triangle that stands for a round surface ends the light where that surface turns away, not where it does itself: else whole triangles
+    // go dark at the edge of the light. Such a ray starts on the round surface (`over`), outside the solid, and what is closed still shades it.
+    if not (v.vdot(world, ng) * wi.z > 0.0) and not (o[7] < 0.0 and not walks and wi.z > 0.0 and glass <= 0.0) { continue }
+    var f: f32x4 = s.weigh(k, wo, wi)
+    let from: f32x4 = choose(wi.z > 0.0, over, under)
+    if first {
+      let w: f32 = select(lit[8] > 0.0 and l.plan == 0, power2(lit[7], f.w), 1.0)
+      if l.spots > 0 and u0.x < cut.x and last >= 0.0 and not walks and not back and m[7] <= 0.0 and wi.z > 0.0 {
+        // The surface before could have picked this very place: the light is shared with that way.
+        let theirs: f32 = (cut_there.y - cut_there.x) * sun_density(l, windows, p, to) * fabs(v.vdot(ng, to)) * travelled * travelled / fmax(fabs(v.vdot(ng, d)), 0.0000001)
+        // w also weighs this ray against running into the sun by itself, so only the light is made less, not the chance.
+        let ours: f32 = power2(last, theirs)
+        f = f32x4(f.x * ours, f.y * ours, f.z * ours, f.w)
+      }
+      let got: f32x4 = v.vtimes(v.vmul(v.vmul(carried, f), arrives), w / lit[7])
+      let top: f32 = v.most(got)
+      if top > 0.0 and lit[3] > 0.0 {
+        let scale: f32 = fmin(1.0, cap / top)
+        let place: u64 = u64(atomic_add(counters[1], u32(1))) * 3
+        toward[place] = f32x4(from.x, from.y, from.z, lit[3])
+        toward[place + 1] = f32x4(to.x, to.y, to.z, time)
+        toward[place + 2] = f32x4(got.x * scale, got.y * scale, got.z * scale, f32_from_bits(u32(path) | select(met == 0, u32(2147483648), u32(0)) |
+          select((u0.x < cut.x or lit[8] <= 0.0) and (m_flags & 4) == 0, u32(1073741824), u32(0))))
+      }
+      continue
+    }
+    if not (f.w > 0.0) { continue }
+    var on: f32x4 = v.vtimes(v.vmul(carried, f), 1.0 / f.w)
+    let strong: f32 = v.most(on)
+    if not (strong > 0.0) { continue }
+    if met >= 3 {
+      // Weak paths stop by chance, and those that stay carry more to make up for it.
+      let keep: f32 = fmin(fmax(strong, 0.05), 0.98)
+      if u3.x >= keep { continue }
+      on = v.vtimes(on, 1.0 / keep)
+    }
+    if (m_flags & 4) != 0 and not walks {
+      flags = select(wi.z < 0.0, flags | ((flags & 4194304) << 1), flags & ~u32(12582912))
+    } else {
+      // Where the surface is so smooth that it finds the sun better by itself, it is left to that.
+      flags = (flags & ~u32(12582912)) | select(l.plan != 1 and l.sun_cone > 0.0 and f.w < sun_ray_chance(l, cut), u32(4194304), u32(0))
+    }
+    flags = (flags & ~u32(2097152)) + 257
+    state[path * 3] = f32x4(on.x, on.y, on.z, f.w)
+    state[path * 3 + 1] = f32x4(from.x, from.y, from.z, 0.0)
+    // Rough surfaces spread the cone, so what they show is read from coarser pictures.
+    state[path * 3 + 2] = f32x4(cone, fmax(s2.y, fmin(0.3, 0.1 / sqrt(f.w))), f32_from_bits(flags), 0.0)
+    rays[path * 2] = f32x4(from.x, from.y, from.z, 1.0e30)
+    rays[path * 2 + 1] = f32x4(world.x, world.y, world.z, time)
+    next[atomic_add(counters[0], u32(1))] = u32(path)
+  }
+}
+
+// Rays from the windows along the sunlight: side x side cells per window, one place in each.
+pub kernel fn aim(view: View, l: Lights, windows: cptr<f32x4>, rays: ptr<f32x4>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  if me >= l.spots { return }
+  let each: u32 = l.side * l.side
+  let window: cptr<f32x4> = windows + u64(me / each) * 4
+  let cell: u32 = me % each
+  let key: u32 = v.mixed2(me, view.seed ^ 1540483477)
+  let a: f32x2 = v.sobol2(view.sample, key)
+  let b: f32x2 = v.sobol2(view.sample, key + 1)
+  let c: f32x2 = v.sobol2(view.sample, key + 2)
+  let x: f32 = (f32(cell % l.side) + a.x) / f32(l.side) * 2.0 - 1.0
+  let y: f32 = (f32(cell / l.side) + a.y) / f32(l.side) * 2.0 - 1.0
+  let from: f32x4 = v.vadd(window[0], v.vadd(v.vtimes(window[1], x), v.vtimes(window[2], y)))
+  let d: f32x4 = sun_way(l, b.x, b.y)
+  rays[u64(me) * 2] = f32x4(from.x, from.y, from.z, 1.0e30)
+  rays[u64(me) * 2 + 1] = f32x4(-d.x, -d.y, -d.z, c.x * view.shutter)
+}
+// Where they landed, and a ray back to the sun from each place to see what share of it arrives.
+pub kernel fn land(view: View, l: Lights, rays: cptr<f32x4>, hits: cptr<f32x4>, owners: cptr<u32>, copies: cptr<f32x4>, tris: cptr<f32x4>, corners: cptr<u32x4>,
+    materials: cptr<f32>, records: cptr<u32>, texels: cptr<u32>, tables: cptr<f32>, windows: cptr<f32x4>, spots: ptr<f32x4>, arrived: ptr<f32x4>,
+    toward: ptr<f32x4>, counters: ptr<u32>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  if me >= l.spots { return }
+  let spot: ptr<f32x4> = spots + u64(me) * 6
+  spot[0] = f32x4(0.0, 0.0, 0.0, 0.0)
+  arrived[u64(me) * 3] = f32x4(0.0, 0.0, 0.0, 0.0)
+  let owner: u32 = owners[me]
+  if owner == 4294967295 { return }
+  let along: f32x4 = rays[u64(me) * 2 + 1]
+  let d: f32x4 = v.v3(along.x, along.y, along.z)
+  local o: [24]f32
+  stand(hits[me], owner, d, along.w, 0.002, copies, tris, corners, materials, records, texels, tables + 198656, o)
+  let m: cptr<f32> = materials + u64(f32_bits(copies[u64(owner) * 16 + 9].y)) * 48
+  // Seen from behind there is nothing but glass; stretched shine would need its direction.
+  if m[7] > 0.0 or o[7] > 0.0 { return }
+  let ng: f32x4 = v.v3(o[4], o[5], o[6])
+  let sun: f32x4 = v.vtimes(d, -1.0)
+  let p: f32x4 = v.v3(o[0], o[1], o[2])
+  spot[0] = f32x4(p.x, p.y, p.z, 1.0)
+  spot[1] = f32x4(ng.x, ng.y, ng.z, o[11])
+  spot[2] = f32x4(o[8], o[9], o[10], copies[u64(owner) * 16 + 9].y)
+  spot[3] = f32x4(o[12], o[13], o[14], sun_density(l, windows, p, sun) * fabs(v.vdot(ng, sun)))
+  spot[4] = f32x4(o[16], o[17], o[18], o[19])
+  spot[5] = f32x4(sun.x, sun.y, sun.z, 0.0)
+  let place: u64 = u64(atomic_add(counters[1], u32(1))) * 3
+  toward[place] = f32x4(o[16], o[17], o[18], 1.0e30)
+  toward[place + 1] = f32x4(sun.x, sun.y, sun.z, along.w)
+  toward[place + 2] = f32x4(1.0, 1.0, 1.0, f32_from_bits(me | 1073741824))
+}
+
+// ---- Sums ------------------------------------------------------------------------------------------------------------
+// Per pixel 7 f32x4: colour of the even samples and their number, the same of the odd ones, squares of the colour and
+// the sum of distances, first-surface colour and how many samples met one, first-surface normal and how closed in it is, light by way of one
+// surface, light seen straight.
+
+pub kernel fn gather(view: View, light: cptr<f32x4>, notes: cptr<f32x4>, sums: ptr<f32x4>, counters: ptr<u32>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  if me >= view.count { return }
+  var c: f32x4 = light[u64(me) * 3]
+  let at: u64 = u64(f32_bits(c.w)) * 7
+  // Must not happen; counted, so that a test or a user hears of it, and kept out of the picture.
+  if not (isfinite(c.x) and isfinite(c.y) and isfinite(c.z)) {
+    c = f32x4(0.0, 0.0, 0.0, 0.0)
+    atomic_add(counters[2], u32(1))
+  } else {
+    let one: f32x4 = light[u64(me) * 3 + 1]
+    let straight: f32x4 = light[u64(me) * 3 + 2]
+    sums[at + 5] = v.vadd(sums[at + 5], one)
+    sums[at + 6] = v.vadd(sums[at + 6], straight)
+  }
+  let half: u64 = at + u64(view.sample & 1)
+  let a: f32x4 = sums[half]
+  sums[half] = f32x4(a.x + c.x, a.y + c.y, a.z + c.z, a.w + 1.0)
+  let n0: f32x4 = notes[u64(me) * 2]
+  let n1: f32x4 = notes[u64(me) * 2 + 1]
+  let q: f32x4 = sums[at + 2]
+  sums[at + 2] = f32x4(q.x + c.x * c.x, q.y + c.y * c.y, q.z + c.z * c.z, q.w + n0.w)
+  let b: f32x4 = sums[at + 3]
+  sums[at + 3] = f32x4(b.x + n0.x, b.y + n0.y, b.z + n0.z, b.w + select(n0.w > 0.0, 1.0, 0.0))
+  let e: f32x4 = sums[at + 4]
+  sums[at + 4] = f32x4(e.x + n1.x, e.y + n1.y, e.z + n1.z, e.w + n1.w)
+}
+
+// About what a screen shows for an exposed value, 0 to 1; the steps an eye sees are even in it.
+device fn on_screen(x: f32) -> f32 effects {gpu} {
+  let a: f32 = pow(fmax(x, 0.0) / 0.18, 1.3)
+  pow(a / (a + 4.55555556), 0.45)
+}
+// Lists the pixels that need more samples, in blocks of 8 x 8, of 64 threads (after Dammertz and others, "A hierarchical automatic
+// stopping condition for Monte Carlo global illumination", 2010): how far the pictures of the two halves are apart as a
+// screen shows them, 1 from black to white. A block goes on while it or a neighbour is above `limit`, so that a small bright
+// thing just beside it is not missed. Pass 0 fills `apart`, one number per block; pass 1 lists.
+pub kernel fn weigh_up<PASS: u32>(width: u32, height: u32, scale: f32, limit: f32, sums: cptr<f32x4>, apart: ptr<f32>, todo: ptr<u32>, counters: ptr<u32>)
+    effects {gpu} {
+  shared off: [64]f32
+  let across: u32 = (width + 7) / 8
+  let down: u32 = (height + 7) / 8
+  let block: u32 = block_idx.x
+  if block >= across * down { return }
+  let x: u32 = block % across * 8 + thread_idx.x % 8
+  let y: u32 = block / across * 8 + thread_idx.x / 8
+  if PASS == 0 {
+    off[thread_idx.x] = 0.0
+    if x < width and y < height {
+      let s0: cptr<f32x4> = sums + (u64(y) * u64(width) + u64(x)) * 7
+      let a: f32x4 = v.vtimes(s0[0], scale / fmax(s0[0].w, 1.0))
+      let b: f32x4 = v.vtimes(s0[1], scale / fmax(s0[1].w, 1.0))
+      off[thread_idx.x] = (fabs(on_screen(a.x) - on_screen(b.x)) + fabs(on_screen(a.y) - on_screen(b.y)) + fabs(on_screen(a.z) - on_screen(b.z))) / 6.0
+    }
+    barrier()
+    if thread_idx.x == 0 {
+      var sum: f32 = 0.0
+      var i: u32 = 0
+      loop {
+        if i == 64 { break }
+        sum += off[i]
+        i += 1
+      }
+      apart[block] = sum / 64.0
+    }
+  } else {
+    if x >= width or y >= height { return }
+    var most: f32 = 0.0
+    var i: i32 = 0
+    loop {
+      if i == 9 { break }
+      let bx: i32 = i32(block % across) + i % 3 - 1
+      let by: i32 = i32(block / across) + i / 3 - 1
+      if bx >= 0 and by >= 0 and bx < i32(across) and by < i32(down) { most = fmax(most, apart[u32(by) * across + u32(bx)]) }
+      i += 1
+    }
+    if most > limit { todo[atomic_add(counters[3], u32(1))] = y * width + x }
+  }
+}
+
+// The object at each pixel's centre and its distance along the camera's direction, as the block renderer gives them. With
+// known = 1 also where that spot was in the picture before (its copies and camera are `before` and `old_eye`; old_ax and
+// old_ay are its View's ax and ay): motion is the place there in pixels, how far a ray to it travelled, and 1 if in front.
+pub kernel fn identify(view: View, known: u32, old_ax: f32, old_ay: f32, eye: cptr<f32x4>, rays: cptr<f32x4>, hits: cptr<f32x4>, owners: cptr<u32>, copies: cptr<f32x4>,
+    tris: cptr<f32x4>, old_eye: cptr<f32x4>, before: cptr<f32x4>, ids: ptr<u32>, distance: ptr<f32>, motion: ptr<f32x4>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  if me >= view.count { return }
+  let pixel: u64 = u64(view.first + me)
+  let owner: u32 = owners[me]
+  let d: f32x4 = rays[u64(me) * 2 + 1]
+  // Sky is so far away that only the camera's turn moves it.
+  var old: f32x4 = v.v3(d.x * 1.0e9, d.y * 1.0e9, d.z * 1.0e9)
+  if owner == 4294967295 {
+    ids[pixel] = 0
+    distance[pixel] = 0.0
+  } else {
+    ids[pixel] = f32_bits(copies[u64(owner) * 16 + 9].z)
+    let along: f32 = -(eye[0].z * d.x + eye[1].z * d.y + eye[2].z * d.z)
+    distance[pixel] = view.near + hits[me].x * along
+    if known == 1 {
+      let hit: f32x4 = hits[me]
+      let tri: cptr<f32x4> = tris + u64(f32_bits(hit.w)) * 3
+      let po: f32x4 = v.vadd(v.vtimes(tri[0], 1.0 - hit.y - hit.z), v.vadd(v.vtimes(tri[1], hit.y), v.vtimes(tri[2], hit.z)))
+      let m: cptr<f32x4> = before + u64(owner) * 16
+      old = v.point_by(m[0], m[1], m[2], po)
+    }
+  }
+  if known == 1 {
+    // Into the old camera's space: its turn is undone by its transpose, and it stands at the old world's middle.
+    let x: f32 = old_eye[0].x * old.x + old_eye[1].x * old.y + old_eye[2].x * old.z
+    let y: f32 = old_eye[0].y * old.x + old_eye[1].y * old.y + old_eye[2].y * old.z
+    let deep: f32 = -(old_eye[0].z * old.x + old_eye[1].z * old.y + old_eye[2].z * old.z)
+    let front: bool = deep > view.near
+    let by: f32 = select(view.flat == 1, 1.0, 1.0 / fmax(deep, 0.000001))
+    let long: f32 = select(view.flat == 1, 1.0, sqrt(x * x + y * y + deep * deep) * by)
+    motion[pixel] = f32x4((x * by / old_ax + 1.0) * 0.5 * f32(view.width), (1.0 - y * by / old_ay) * 0.5 * f32(view.height), (deep - view.near) * long,
+      select(front, 1.0, 0.0))
+  } else { motion[pixel] = f32x4(0.0, 0.0, 0.0, 0.0) }
+}
+
+pub kernel fn clear(words: ptr<u32>, count: u64) effects {gpu} {
+  let i: u64 = u64(block_idx.x) * u64(block_dim.x) + u64(thread_idx.x)
+  if i >= count { return }
+  words[i] = 0
+}
+
+// ---- Smoke and fire ---------------------------------------------------------------------------------------------------
+// Smoke before the next surface (mist_air_kernels.ai has the grids and how rays go through them). seed_, sample: of the picture; home: what places
+// are counted from.
+// kept: the paths that met no smoke, met[0] of them. The others stand in `next` and `toward` as if a surface had sent them on.
+pub kernel fn drift(l: Lights, volumes: u32, seed_: u32, sample: u32, home_x: f64, home_y: f64, home_z: f64, count: u32, queue: cptr<u32>, kept: ptr<u32>, met_: ptr<u32>, next: ptr<u32>, counters: ptr<u32>, rays: ptr<f32x4>,
+    state: ptr<f32x4>, light: ptr<f32x4>, notes: ptr<f32x4>, hits: cptr<f32x4>, owners: cptr<u32>, toward: ptr<f32x4>, clouds: cptr<f32x4>, cells: cptr<f32x2>, tops: cptr<f32>,
+    tris: cptr<f32x4>, copies: cptr<f32x4>, materials: cptr<f32>, sky: cptr<f32x4>, sky_cdf: cptr<f32>, windows: cptr<f32x4>, glowing_: cptr<u32>, light_tree: cptr<f32>,
+    lamps: cptr<f32x4>, tables: cptr<f32>, spots: cptr<f32x4>, arrived: cptr<f32x4>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  if me >= count { return }
+  let number: u32 = queue[me]
+  let way: u64 = u64(number)
+  let s2: f32x4 = state[way * 3 + 2]
+  var flags: u32 = f32_bits(s2.z)
+  let ray_d: f32x4 = rays[way * 2 + 1]
+  let p: f32x4 = rays[way * 2]
+  let d: f32x4 = v.v3(ray_d.x, ray_d.y, ray_d.z)
+  let step: u32 = (flags >> 8) & 4095
+  let key: u32 = v.mixed2(f32_bits(light[way * 3].w), seed_) + 16 + step * 4
+  let seed: u32 = v.mixed2(key, sample ^ seed_)
+  // Under the skin there is no smoke.
+  let walks: bool = (flags & 2097152) != 0
+  var far: f32 = select(owners[way] == 4294967295, 1.0e30, hits[way].x)
+  var found: f32x4 = f32x4(-1.0, 0.0, 0.0, 0.0)
+  var which_cloud: u32 = 0
+  if not walks {
+    var i: u32 = 0
+    loop {
+      if i >= volumes { break }
+      let it: f32x4 = mist.through(true, home_x, home_y, home_z, clouds + u64(i) * 4, cells, tops, p, d, far, v.mixed2(seed, i + 11))
+      if it.x >= 0.0 {
+        found = it
+        far = it.x
+        which_cloud = i
+      }
+      i += 1
+    }
+  }
+  if found.x < 0.0 or step >= 2000 {
+    kept[atomic_add(met_[0], u32(1))] = number
+    return
+  }
+  let c: cptr<f32x4> = clouds + u64(which_cloud) * 4
+  let s0: f32x4 = state[way * 3]
+  let carried: f32x4 = v.v3(s0.x, s0.y, s0.z)
+  let met: u32 = flags & 255
+  let cap: f32 = select(met >= 1 and l.clamp > 0.0, l.clamp, 1.0e30)
+  let q: f32x4 = v.vadd(p, v.vtimes(d, found.x))
+  let u0: f32 = mist.chance(seed, 900001)
+  let u1: f32 = mist.chance(seed, 900002)
+  let u2: f32 = mist.chance(seed, 900003)
+  let u3: f32 = mist.chance(seed, 900004)
+  let u4: f32 = mist.chance(seed, 900005)
+  let u5: f32 = mist.chance(seed, 900006)
+  // What it stops it sends on or takes, and what takes light gives its own: so no fire outshines a black body as hot. Glowing soot is dark.
+  let burns: bool = c[3].x > 0.5 and found.z > 500.0
+  let here: f32 = select(burns, fmin(c[3].z, c[3].z + (0.15 - c[3].z) * v.between(500.0, 900.0, found.z)), c[3].z)
+  // Fire is a few lamps as well (mist.ai): what could have aimed at them has their light already.
+  if burns and (s0.w < 0.0 or l.plan == 1 or l.lamps == 0) { add_light(light, way, met, v.vtimes(v.vmul(carried, mist.glowing(found.z + 295.0)), 1.0 - here), cap) }
+  if (flags & 1048576) == 0 {
+    // The cleaner is told of something as light as the smoke that faces nowhere.
+    flags += 1048576
+    notes[way * 2] = f32x4(v.unit_range(carried.x * here), v.unit_range(carried.y * here), v.unit_range(carried.z * here), state[way * 3 + 1].w + found.x)
+    notes[way * 2 + 1] = f32x4(-d.x, -d.y, -d.z, 0.0)
+  }
+  if met >= l.bounces { return }
+  let sent: f32x4 = v.vtimes(carried, here)
+
+  // A ray toward a light, weighed against running into that light by itself.
+  let cut: f32x4 = cuts_at(l, windows, q)
+  let which: f32 = select(l.spots > 0 and met + 1 >= l.bounces and u0 >= cut.x and u0 < cut.y, 2.0, u0)
+  local lit: [12]f32
+  comptime for n in range(0, 12) { lit[n] = 0.0 }
+  if l.plan != 1 and which < 2.0 {
+    pick_light(l, cut, q, u0, u1, u2, ray_d.w, sky, sky_cdf, windows, glowing_, light_tree, lamps, copies, tris, materials, spots, arrived, tables, lit)
+  }
+  if lit[7] > 0.0 and lit[3] > 0.0 {
+    let to: f32x4 = v.v3(lit[0], lit[1], lit[2])
+    let f: f32 = mist.onward(v.vdot(d, to))
+    let w: f32 = select(lit[8] > 0.0 and l.plan == 0, power2(lit[7], f), 1.0)
+    let got: f32x4 = v.vtimes(v.vmul(sent, v.v3(lit[4], lit[5], lit[6])), f * w / lit[7])
+    let top: f32 = v.most(got)
+    if top > 0.0 {
+      let scale: f32 = fmin(1.0, cap / top)
+      let place: u64 = u64(atomic_add(counters[1], u32(1))) * 3
+      toward[place] = f32x4(q.x, q.y, q.z, lit[3])
+      toward[place + 1] = f32x4(to.x, to.y, to.z, ray_d.w)
+      toward[place + 2] = f32x4(got.x * scale, got.y * scale, got.z * scale, f32_from_bits(number | select(met == 0, u32(2147483648), u32(0))))
+    }
+  }
+
+  // And on.
+  var on: f32x4 = sent
+  let strong: f32 = v.most(on)
+  if not (strong > 0.0) { return }
+  if met >= 3 {
+    let keep: f32 = fmin(fmax(strong, 0.05), 0.98)
+    if u5 >= keep { return }
+    on = v.vtimes(on, 1.0 / keep)
+  }
+  let out: f32x4 = mist.turned(d, u3, u4)
+  state[way * 3] = f32x4(on.x, on.y, on.z, mist.onward(v.vdot(d, out)))
+  state[way * 3 + 1] = f32x4(q.x, q.y, q.z, 0.0)
+  state[way * 3 + 2] = f32x4(s2.x + s2.y * found.x, fmax(s2.y, 0.3), f32_from_bits(flags + 257), 0.0)
+  rays[way * 2] = f32x4(q.x, q.y, q.z, 1.0e30)
+  rays[way * 2 + 1] = f32x4(out.x, out.y, out.z, ray_d.w)
+  next[atomic_add(counters[0], u32(1))] = number
+}

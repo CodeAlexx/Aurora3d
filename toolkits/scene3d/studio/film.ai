@@ -1,0 +1,430 @@
+// A scene file's shots through the studio renderer: stills as PNG, clips as MP4 through clip.ai's safe export.
+//
+//   let windows: array<u64> = try film.fit(world, a_look)      // names in the look become ids of this scene
+//   try film.still(context, s, world, lib, slot, 0, film.Dressed { look: a_look, windows: windows }, wanted, "out.png", state, keep_going)
+//   try film.clip(context, s, world, lib, slot, dressed, wanted, 0, 48, "out.mp4", state, keep_going)
+//
+// lib holds the shapes of modelled and imported things (gltf/store.ai fills one; library.empty() when there are none).
+// keep_going is asked about ten times a second with the pictures done, their number, and how far the present one is; returning
+// false cancels, and nothing is left on disk. A window that has a loop of its own uses begin_still or begin_clip, then `step`
+// again and again, then `finish`, or `abandon` at any time.
+module toolkit.scene3d.studio.film
+import std.codec as codec
+import std.draw as draw
+import std.files as files
+import std.image.png_tools as png
+import std.media.video_gpu as video
+import std.text as text
+import "../clip.ai" as clips
+import "../frame.ai" as frame
+import "../gltf/library.ai" as library
+import "../motion.ai" as motion
+import "../sample.ai" as sample
+import "../cars/coat.ai" as sports_coat
+import "../buildings/views.ai" as views
+import "../camerawork/optics.ai" as optics
+import "../scene.ai" as scene
+import "exr.ai" as exr
+import "look.ai" as look
+import "studio.ai" as studio
+
+// settle, lights: see studio.Settings. seconds: the longest one picture may take, 0 for no limit; what it has by then is used. people: false leaves them out.
+pub type Wanted = struct { width: u32, height: u32, samples: u64, bounces: u64, clamp: f64, clean: bool, seconds: f64 = 0.0, seed: u32 = 1, people: bool = true, settle: f64 = 0.0, lights: u32 = 0 }
+pub type Progress = struct { done: u64, all: u64, samples: u64, of_samples: u64 }
+
+/// A quality from look.ai at a picture size.
+pub fn wanted(q: ref<look.Quality>, width: u32, height: u32) -> Wanted effects {} {
+  Wanted { width: width, height: height, samples: q.samples, bounces: q.bounces, clamp: q.clamp, clean: q.clean, settle: q.settle }
+}
+
+fn joined(a: str, b: str) -> string effects {alloc} {
+  var out: string = string.copy(a)
+  string.append(out, b)
+  out
+}
+fn told(problem: codec.Error own) -> string effects {alloc} {
+  var held: codec.Error = problem
+  codec.message(held)
+}
+
+// Adds the ids of everything drawn that is, or is inside, the thing with this id.
+fn members(world: ref<scene.Scene>, id: u64, out: ref<array<u64>>) -> unit effects {alloc} {
+  if option.is_some(scene.slot_of(world, scene.ACTORS, id)) {
+    array.push(out, id)
+    return ()
+  }
+  var i: u64 = 0
+  loop {
+    if i == scene.count(world, scene.OBJECTS) { break }
+    if scene.is_within(world, i, id) { array.push(out, scene.id_at(world, scene.OBJECTS, i)) }
+    i = i + 1
+  }
+  ()
+}
+
+/// Turns the names in a look into ids of this scene, a group or room into everything in it. Gives the ids of the look's
+/// windows. The look can be used with this scene only from then on; keep the original for saving.
+pub fn fit(world: ref<scene.Scene>, a_look: ref<look.Look>) -> result<array<u64>, string> effects {alloc} {
+  var old: array<look.Use> = struct.replace(a_look, array.new(), field=objects)
+  var i: u64 = 0
+  loop {
+    if i == array.len(old) { break }
+    let one: ref<look.Use> = array.borrow(old, i)
+    let name: string = string.copy(str.view(struct.borrow(one, field=object)))
+    let material: string = string.copy(str.view(struct.borrow(one, field=material)))
+    let shape: string = string.copy(str.view(struct.borrow(one, field=shape)))
+    let from_: string = string.copy(str.view(struct.borrow(one, field=pattern_from)))
+    var ids: array<u64> = array.new()
+    if str.len(str.view(name)) == 0 { members(world, one.id, ids) } else {
+      match scene.named(world, str.view(name)) {
+        ok(id) => members(world, id, ids),
+        err(problem) => { return result.err(joined("The look's objects: ", str.view(told(problem)))) },
+      }
+    }
+    var k: u64 = 0
+    loop {
+      if k == array.len(ids) { break }
+      array.push(struct.borrow(a_look, field=objects), look.Use { object: string.copy(str.view(name)), id: array.get(ids, k), material: string.copy(str.view(material)), shape: string.copy(str.view(shape)),
+        pattern_from: string.copy(str.view(from_)) })
+      k = k + 1
+    }
+    i = i + 1
+  }
+  var windows: array<u64> = array.new()
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(a_look, field=windows)) { break }
+    match scene.named(world, str.view(array.borrow(struct.borrow(a_look, field=windows), i))) {
+      ok(id) => members(world, id, windows),
+      err(problem) => { return result.err(joined("The look's windows: ", str.view(told(problem)))) },
+    }
+    i = i + 1
+  }
+  result.ok(windows)
+}
+
+/// A look and the ids of its windows for one moment, as `fit` or a program's own rules make them.
+pub type Dressed = struct { look: look.Look, windows: array<u64> }
+
+/// Pictures being made step by step: `first` is the shot's frame of picture 0, `done` how many of `all` are finished.
+pub type Take = struct { want: Wanted, slot: u64, first: u64, all: u64, done: u64, path: string, clip: option<clips.Clip>, begun: bool, began: u64 }
+
+/// One frame as a PNG, or with its layers as an EXR, at `path`, which must not exist yet.
+pub fn begin_still(slot: u64, number: u64, want: Wanted, path: str) -> result<Take, string> effects {alloc, fs.meta} {
+  match files.symlink_metadata(path) { ok(_) => { return result.err(string.copy("A file with that name already exists; it was left as it is.")) }, err(_) => {}, }
+  result.ok(Take { want: want, slot: slot, first: number, all: 1, done: 0, path: string.copy(path), clip: option.none(), begun: false, began: 0 })
+}
+/// `count` frames from `first` on as an MP4 at `path`, which must not exist yet. The exposure of the first frame is kept for
+/// the whole clip, and every picture is steadied by the one before.
+pub fn begin_clip(context: ref<GpuContext>, s: ref<studio.Studio>, world: ref<scene.Scene>, slot: u64, first: u64, count: u64, want: Wanted, path: str) -> result<Take, string>
+    effects {alloc, env, fs.meta, fs.write, gpu, io.write, process, time} {
+  let fps: f64 = array.borrow(struct.borrow(world, field=shots), slot).fps
+  if count == 0 or first + count > sample.frame_count(world, slot) { return result.err(string.copy("The shot does not have that many frames.")) }
+  var settings: clips.Settings = clips.settings(want.width, want.height, 24, count)
+  clips.set_rate(settings, fps)
+  let c: clips.Clip = match clips.begin(context, path, settings) { ok(value) => value, err(problem) => { return result.err(clip_words(problem)) }, }
+  studio.forget_exposure(s)
+  result.ok(Take { want: want, slot: slot, first: first, all: count, done: 0, path: string.copy(path), clip: option.some(c), begun: false, began: 0 })
+}
+/// How far the present picture is.
+pub fn progress(s: ref<studio.Studio>, t: ref<Take>) -> Progress effects {} {
+  Progress { done: t.done, all: t.all, samples: if t.begun { cast.wrap(s.samples) } else { 0 }, of_samples: t.want.samples }
+}
+/// When the shutter opens and closes for the picture being made, in the scene's seconds.
+pub type Moment = struct { open: f64, close: f64 }
+pub fn moment(t: ref<Take>, world: ref<scene.Scene>, dressed: ref<Dressed>) -> Moment effects {} {
+  let shot: ref<scene.Shot> = array.borrow(struct.borrow(world, field=shots), t.slot)
+  let at: f64 = scene.shot_time(shot, t.first + t.done)
+  Moment { open: at, close: at + dressed.look.camera.shutter / 360.0 / shot.fps }
+}
+/// Work for about so many milliseconds. dressed: the look for frame first + done of the shot; it may be another one for every
+/// frame. True when every picture is made: then call `finish`. After an error only `abandon` is left. Beginning and ending a
+/// picture are not divided and may take longer than asked.
+pub fn step(context: ref<GpuContext>, s: ref<studio.Studio>, t: ref<Take>, world: ref<scene.Scene>, dressed: ref<Dressed>, milliseconds: u64) -> result<bool, string>
+    effects {alloc, fs.read, gpu, process, thread, time} {
+  var none: library.Library = library.empty()
+  step_with(context, s, t, world, none, dressed, milliseconds)
+}
+/// The same for a scene with modelled or imported things, whose shapes are in `lib` (gltf/store.ai fills one).
+pub fn step_with(context: ref<GpuContext>, s: ref<studio.Studio>, t: ref<Take>, world: ref<scene.Scene>, lib: ref<library.Library>, dressed: ref<Dressed>, milliseconds: u64) -> result<bool, string>
+    effects {alloc, fs.read, gpu, process, thread, time} {
+  if t.begun or t.done >= t.all { return go_on(context, s, t, milliseconds) }
+  let when: Moment = moment(t, world, dressed)
+  let aside: Aside = put_back(world, t.slot)
+  sports_coat.looks_through(struct.borrow(lib, field=sports), true)
+  var picture: frame.Frame = sample.at_time_with(world, lib, t.slot, when.open, t.want.people, false)
+  var later: frame.Frame = sample.at_time_with(world, lib, t.slot, when.close, t.want.people, false)
+  sports_coat.looks_through(struct.borrow(lib, field=sports), false)
+  studio.unseen(s, take_away(world, t.slot, aside))
+  begin_seen(context, s, t, world, when.open, picture, later, dressed)
+}
+/// begin_picture with the focus and the stop the shot's camera has at `time` in the scene (camerawork/optics.ai). A camera that says
+/// nothing about them leaves it to the look. The look itself is afterwards as before, so that no frame inherits from the last.
+pub fn begin_seen(context: ref<GpuContext>, s: ref<studio.Studio>, t: ref<Take>, world: ref<scene.Scene>, time_: f64, picture: ref<frame.Frame>, later: ref<frame.Frame>, dressed: ref<Dressed>)
+    -> result<bool, string> effects {alloc, fs.read, gpu, process, thread, time} {
+  let camera: u64 = array.borrow(struct.borrow(world, field=shots), t.slot).camera
+  let focus: f64 = dressed.look.camera.focus
+  let stop: f64 = dressed.look.camera.f_stop
+  optics.dress(world, camera, time_, cast.float(t.want.width), cast.float(t.want.height), struct.borrow(dressed, field=look))
+  let begun: result<bool, string> = begin_picture(context, s, t, picture, later, dressed)
+  dressed.look.camera.focus = focus
+  dressed.look.camera.f_stop = stop
+  begun
+}
+/// Walls a shot leaves out only because they stand in the camera's way (buildings/views.ai) belong in the frame all the same, for the
+/// light: `put_back` takes them off the shot's list of hidden things and gives their ids, for studio.unseen; after the frames are made
+/// `take_away` gives the shot its own list again.
+pub type Aside = struct { ids: array<u64>, hide: array<u64> }
+pub fn put_back(world: ref<scene.Scene>, slot: u64) -> Aside effects {alloc} {
+  let shot_id: u64 = array.borrow(struct.borrow(world, field=shots), slot).id
+  var ids: array<u64> = views.unseen_of(world, shot_id)
+  let shot: ref<scene.Shot> = array.borrow(struct.borrow(world, field=shots), slot)
+  var kept: array<u64> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(shot, field=hide)) { break }
+    let id: u64 = array.get(struct.borrow(shot, field=hide), i)
+    if not listed(ids, id) { array.push(kept, id) }
+    i = i + 1
+  }
+  let own_list: array<u64> = ref.swap(struct.borrow(shot, field=hide), kept)
+  Aside { ids: ids, hide: own_list }
+}
+/// The ids, for studio.unseen; the shot's list is as before.
+pub fn take_away(world: ref<scene.Scene>, slot: u64, aside: Aside own) -> array<u64> effects {alloc} {
+  var held: Aside = aside
+  let own_list: array<u64> = struct.replace(held, [], field=hide)
+  let shot: ref<scene.Shot> = array.borrow(struct.borrow(world, field=shots), slot)
+  let _ = ref.swap(struct.borrow(shot, field=hide), own_list)
+  struct.replace(held, [], field=ids)
+}
+fn listed(ids: ref<array<u64>>, id: u64) -> bool effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(ids) { break }
+    if array.get(ids, i) == id { return true }
+    i = i + 1
+  }
+  false
+}
+/// The two halves of `step` for a program that makes the frames itself, from imported models for instance: while t.begun is
+/// false, give the frames of `moment` to begin_picture (the same meshes and the same instances in the same order, for one
+/// picture and through a clip); while it is true, call go_on.
+pub fn begin_picture(context: ref<GpuContext>, s: ref<studio.Studio>, t: ref<Take>, picture: ref<frame.Frame>, later: ref<frame.Frame>, dressed: ref<Dressed>) -> result<bool, string>
+    effects {alloc, fs.read, gpu, process, thread, time} {
+  if t.done >= t.all { return result.ok(true) }
+  let want: Wanted = t.want
+  let settings: studio.Settings = studio.Settings { width: want.width, height: want.height, seed: want.seed + cast.wrap(t.first + t.done), bounces: cast.sat(want.bounces),
+    clamp: want.clamp, follow: t.done > 0, settle: want.settle, lights: want.lights }
+  t.began = time.monotonic_ns()
+  try studio.start(context, s, picture, later, struct.borrow(dressed, field=look), array.view(struct.borrow(dressed, field=windows)), settings)
+  t.begun = true
+  result.ok(false)
+}
+pub fn go_on(context: ref<GpuContext>, s: ref<studio.Studio>, t: ref<Take>, milliseconds: u64) -> result<bool, string> effects {alloc, gpu, process, time} {
+  if t.done >= t.all { return result.ok(true) }
+  if not t.begun { return result.err(string.copy("The picture has not been begun.")) }
+  let want: Wanted = t.want
+  let made: u64 = cast.wrap(try studio.work(context, s, milliseconds, cast.sat(want.samples)))
+  let late: bool = want.seconds > 0.0 and made > 0 and time.monotonic_ns() - t.began >= cast.sat(want.seconds * 1000000000.0)
+  if made < want.samples and not late and not s.done { return result.ok(false) }
+  try studio.develop(context, s, want.clean)
+  match struct.borrow(t, field=clip) {
+    some(c) => { let _ = try append(context, s, c) },
+    none => {},
+  }
+  t.done = t.done + 1
+  t.begun = false
+  result.ok(t.done >= t.all)
+}
+/// Gives the finished file its name; on an error nothing is left on disk.
+pub fn finish(context: ref<GpuContext>, s: ref<studio.Studio>, take: Take own) -> result<unit, string>
+    effects {alloc, env, fs.meta, fs.write, gpu, io.write, process, time} {
+  var t: Take = take
+  match ref.swap(struct.borrow(t, field=clip), option.none()) {
+    some(c) => match clips.finish(c) { ok(_) => result.ok(()), err(problem) => result.err(clip_words(problem)), },
+    none => {
+      if t.done < t.all { return result.err(string.copy("The picture is not made yet.")) }
+      let path: str = str.view(t.path)
+      if str.len(path) > 4 and text.ends_with(path, ".exr") { save_exr(context, s, path) } else { save_png(context, s, path) }
+    },
+  }
+}
+/// Give up; nothing is left on disk.
+pub fn abandon(take: Take own) -> unit effects {alloc, fs.write, gpu, process, time} {
+  var t: Take = take
+  match ref.swap(struct.borrow(t, field=clip), option.none()) { some(c) => { clips.abandon(c) }, none => {}, }
+  ()
+}
+
+fn run<S>(context: ref<GpuContext>, s: ref<studio.Studio>, world: ref<scene.Scene>, lib: ref<library.Library>, take: Take own, first: Dressed own, state: ref<S>,
+    dress: fn(ref<S>, u64) -> result<option<Dressed>, string> effects {alloc},
+    keep_going: fn(ref<S>, Progress) -> bool effects {alloc, fs.meta, fs.read, io.write, sync, thread, time}) -> result<bool, string>
+    effects {alloc, env, fs.meta, fs.read, fs.write, gpu, io.write, process, sync, thread, time} {
+  var t: Take = take
+  var dressed: Dressed = first
+  loop {
+    if not t.begun {
+      match dress(state, t.first + t.done) {
+        ok(some(other)) => { dressed = other },
+        ok(none) => {},
+        err(why) => {
+          abandon(t)
+          return result.err(why)
+        },
+      }
+    }
+    match step_with(context, s, t, world, lib, dressed, 100) {
+      ok(true) => { break },
+      ok(_) => {},
+      err(why) => {
+        abandon(t)
+        return result.err(why)
+      },
+    }
+    if t.begun and not keep_going(state, progress(s, t)) {
+      abandon(t)
+      return result.ok(false)
+    }
+  }
+  match finish(context, s, t) { ok(_) => result.ok(true), err(why) => result.err(why), }
+}
+fn unchanged<S>(state: ref<S>, number: u64) -> result<option<Dressed>, string> effects {alloc} { result.ok(option.none()) }
+
+/// One frame of a shot as a PNG, or with its layers as an EXR, at `path`, which must not exist yet. false: cancelled.
+pub fn still<S>(context: ref<GpuContext>, s: ref<studio.Studio>, world: ref<scene.Scene>, lib: ref<library.Library>, slot: u64, number: u64, dressed: Dressed own,
+    want: Wanted, path: str, state: ref<S>,
+    keep_going: fn(ref<S>, Progress) -> bool effects {alloc, fs.meta, fs.read, io.write, sync, thread, time}) -> result<bool, string>
+    effects {alloc, env, fs.meta, fs.read, fs.write, gpu, io.write, process, sync, thread, time} {
+  run(context, s, world, lib, try begin_still(slot, number, want, path), dressed, state, unchanged, keep_going)
+}
+/// `count` frames of a shot from `first` on as an MP4 at `path`, all in one look. false: cancelled.
+pub fn clip<S>(context: ref<GpuContext>, s: ref<studio.Studio>, world: ref<scene.Scene>, lib: ref<library.Library>, slot: u64, dressed: Dressed own, want: Wanted,
+    first: u64, count: u64, path: str, state: ref<S>,
+    keep_going: fn(ref<S>, Progress) -> bool effects {alloc, fs.meta, fs.read, io.write, sync, thread, time}) -> result<bool, string>
+    effects {alloc, env, fs.meta, fs.read, fs.write, gpu, io.write, process, sync, thread, time} {
+  run(context, s, world, lib, try begin_clip(context, s, world, slot, first, count, want, path), dressed, state, unchanged, keep_going)
+}
+/// The same with a look for every frame: `dress` gets the shot's frame number and gives the look for it, or none to keep the one
+/// before. It must give one for the first frame.
+pub fn clip_dressed<S>(context: ref<GpuContext>, s: ref<studio.Studio>, world: ref<scene.Scene>, lib: ref<library.Library>, slot: u64, want: Wanted,
+    first: u64, count: u64, path: str, state: ref<S>,
+    dress: fn(ref<S>, u64) -> result<option<Dressed>, string> effects {alloc},
+    keep_going: fn(ref<S>, Progress) -> bool effects {alloc, fs.meta, fs.read, io.write, sync, thread, time}) -> result<bool, string>
+    effects {alloc, env, fs.meta, fs.read, fs.write, gpu, io.write, process, sync, thread, time} {
+  run(context, s, world, lib, try begin_clip(context, s, world, slot, first, count, want, path), Dressed { look: look.plain(), windows: array.new() }, state, dress, keep_going)
+}
+/// The studio's last developed picture as a PNG at `path`, which must not exist yet.
+pub fn save_png(context: ref<GpuContext>, s: ref<studio.Studio>, path: str) -> result<unit, string> effects {alloc, fs.write, gpu, time} {
+  var picture: draw.Surface = try studio.surface(context, s)
+  let entries: array<png.TextEntry> = []
+  let encoded: bytes = match png.encode_rgba_compressed(picture, entries) {
+    ok(data) => data, err(problem) => { return result.err(joined("Cannot write the picture: ", str.view(png.message(problem)))) },
+  }
+  publish(path, bytes.view(encoded))
+}
+fn publish(path: str, data: view<byte>) -> result<unit, string> effects {alloc, fs.write, time} {
+  // Under a private name first, so that a half-written picture never has the asked name.
+  var partial: string = string.copy(path)
+  string.append(partial, ".")
+  string.append(partial, str.view(string.from_int(time.monotonic_ns())))
+  string.append(partial, ".part")
+  match files.write_new_bytes(str.view(partial), data) { ok(_) => {}, err(problem) => { return result.err(joined("Cannot write the picture: ", str.view(files.error_text(problem)))) }, }
+  match files.rename_new(str.view(partial), path) {
+    ok(_) => result.ok(()),
+    err(problem) => {
+      let _ = files.remove(str.view(partial))
+      result.err(joined("Cannot name the picture: ", str.view(files.error_text(problem))))
+    },
+  }
+}
+
+
+fn layer_name(c: u64) -> str effects {} {
+  if c < 9 {
+    if c == 0 { return "R" }
+    if c == 1 { return "G" }
+    if c == 2 { return "B" }
+    if c == 3 { return "albedo.R" }
+    if c == 4 { return "albedo.G" }
+    if c == 5 { return "albedo.B" }
+    if c == 6 { return "normal.X" }
+    if c == 7 { return "normal.Y" }
+    return "normal.Z"
+  }
+  if c == 9 { return "direct.R" }
+  if c == 10 { return "direct.G" }
+  if c == 11 { return "direct.B" }
+  if c == 12 { return "indirect.R" }
+  if c == 13 { return "indirect.G" }
+  if c == 14 { return "indirect.B" }
+  if c == 15 { return "seen.R" }
+  if c == 16 { return "seen.G" }
+  "seen.B"
+}
+/// The studio's last developed picture as an EXR in full float at `path`, which must not exist yet. R, G, B are linear light
+/// after exposure, before the view transform; albedo and normal are means over the pixel (normals in the world's
+/// directions); direct is light that came by way of one surface, indirect by way of more, seen what is seen of lights and sky
+/// themselves: together they are the picture before cleaning; depth.Z is the distance along the camera's direction and id.Y the object, both at the pixel's centre.
+pub fn save_exr(context: ref<GpuContext>, s: ref<studio.Studio>, path: str) -> result<unit, string> effects {alloc, fs.write, gpu, time} {
+  var light: array<f32> = try studio.light_of(context, s)
+  var sums: array<f32> = try studio.sums_of(context, s)
+  let ids: array<u32> = try studio.object_ids(context, s)
+  let pixels: u64 = array.len(ids)
+  let scale: f32 = cast.float(s.scale)
+  var list: array<exr.Channel> = array.new()
+  var c: u64 = 0
+  loop {
+    if c == 18 { break }
+    var values: array<f32> = array.new()
+    array.reserve(values, pixels)
+    var i: u64 = 0
+    loop {
+      if i == pixels { break }
+      let at: u64 = i * 28
+      let met: f32 = array.get(sums, at + 15)
+      let count: f32 = array.get(sums, at + 3) + array.get(sums, at + 7)
+      let k: u64 = c % 3
+      if c < 3 { array.push(values, array.get(light, i * 4 + k) * scale) }
+      else if c < 6 { array.push(values, if met > 0.0 { array.get(sums, at + 12 + k) / met } else { 0.0 }) }
+      else if c < 9 { array.push(values, if met > 0.0 { array.get(sums, at + 16 + k) / met } else { 0.0 }) }
+      else {
+        let direct: f32 = array.get(sums, at + 20 + k)
+        let seen: f32 = array.get(sums, at + 24 + k)
+        let all: f32 = array.get(sums, at + k) + array.get(sums, at + 4 + k)
+        let part: f32 = if c < 12 { direct } else if c < 15 { all - direct - seen } else { seen }
+        array.push(values, if count > 0.0 { part / count * scale } else { 0.0 })
+      }
+      i = i + 1
+    }
+    array.push(list, exr.channel(layer_name(c), values, false))
+    c = c + 1
+  }
+  array.push(list, exr.channel("depth.Z", try studio.distances(context, s), false))
+  var bits: array<f32> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == pixels { break }
+    array.push(bits, cast.bits(array.get(ids, i)))
+    i = i + 1
+  }
+  array.push(list, exr.channel("id.Y", bits, true))
+  let data: array<byte> = try exr.encode(s.view.width, s.view.height, list, 1.0 / s.scale)
+  publish(path, array.view(data))
+}
+
+fn append(context: ref<GpuContext>, s: ref<studio.Studio>, c: ref<clips.Clip>) -> result<unit, string> effects {alloc, gpu, process, time} {
+  let sent: result<unit, string> = match struct.borrow(c, field=writer) {
+    some(writer) => match video.write_frame(context, struct.borrow(s, field=stream), writer, struct.borrow(s, field=bgr), 0, video.bgr()) {
+      ok(_) => result.ok(()), err(detail) => result.err(joined("Cannot write the video: ", str.view(detail))), },
+    none => result.err(string.copy("The video is closed")),
+  }
+  try sent
+  c.added = c.added + 1
+  result.ok(())
+}
+
+fn clip_words(problem: clips.Problem own) -> string effects {alloc} {
+  var held: clips.Problem = problem
+  clips.message(held)
+}

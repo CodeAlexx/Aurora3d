@@ -1,0 +1,624 @@
+// The surface that is painted: a body as triangles that know where they lie on the picture and who is beside them, a tree to find them
+// with, and for each texel the triangle it belongs to.
+//
+// Texels round an island, up to `margin` away, belong to the nearest triangle as well and stand for the nearest point on it. Whatever
+// asks "where on the body is this texel" gets an answer there too, so paint runs past the rim of an island by itself and a picture
+// that is filtered shows no line along a seam.
+//
+// Nothing here changes once it is made; several tasks may read one surface at a time. Lists called todo are room to work in.
+module toolkit.scene3d.paint.surface
+import "../frame.ai" as frame
+import "../space.ai" as space
+import "../model/body.ai" as body
+import "../model/move.ai" as move
+import "../model/show.ai" as show
+import "../model/tree.ai" as tree
+import std.float as fl
+
+pub const NONE: u32 = 4294967295
+// A tile is a square of 64 texels a side.
+pub const TILE: u64 = 64
+pub const TEXELS: u64 = 4096
+pub const LEAST_SIZE: u64 = 64
+pub const MOST_SIZE: u64 = 8192
+
+// The three corners of each triangle as corners of the body, and its face.
+pub type Triangles = struct { corners: array<u32>, faces: array<u32> }
+pub fn triangles(b: ref<body.Body>) -> Triangles effects {alloc} {
+  var out: Triangles = Triangles {corners: array.new(), faces: array.new()}
+  var c: show.Cutter = show.cutter()
+  var f: u64 = 0
+  loop {
+    if f == body.face_count(b) { break }
+    let start: u64 = body.first(b, f)
+    show.cut(b, f, c)
+    var j: u64 = 0
+    loop {
+      if j == array.len(c.out) { break }
+      array.push(out.corners, body.slim(start + body.at32(c.out, j)))
+      if j % 3 == 0 { array.push(out.faces, body.slim(f)) }
+      j += 1
+    }
+    f += 1
+  }
+  out
+}
+// For each side of each triangle (the one from its corner k to the next is number triangle * 3 + k) the side of the triangle beyond it,
+// NONE at a border and where more than two faces meet.
+pub fn beside(b: ref<body.Body>, corners: ref<array<u32>>) -> array<u32> effects {alloc} {
+  let n: u64 = array.len(corners)
+  var held: body.Pairs = body.pairs(n)
+  var i: u64 = 0
+  loop {
+    if i == n { break }
+    let key: u64 = side_key(b, corners, i, false)
+    body.put_key(held, key, if option.is_some(body.find_key(held, key)) { body.wide(NONE) } else { i })
+    i += 1
+  }
+  var out: array<u32> = array.repeat(NONE, n)
+  i = 0
+  loop {
+    if i == n { break }
+    match body.find_key(held, side_key(b, corners, i, true)) {
+      some(other) => {
+        // Both must be the only one that way.
+        if other != body.wide(NONE) { match body.find_key(held, side_key(b, corners, i, false)) { some(own_side) => { if own_side == i { array.set(out, i, body.slim(other)) } }, none => {}, } } },
+      none => {},
+    }
+    i += 1
+  }
+  out
+}
+pub fn next_of(side: u64) -> u64 effects {} { if side % 3 == 2 { side - 2 } else { side + 1 } }
+pub fn last_of(side: u64) -> u64 effects {} { if side % 3 == 0 { side + 2 } else { side - 1 } }
+fn side_key(b: ref<body.Body>, corners: ref<array<u32>>, side: u64, back: bool) -> u64 effects {} {
+  let p: u64 = body.vert_of(b, body.at32(corners, side))
+  let q: u64 = body.vert_of(b, body.at32(corners, next_of(side)))
+  if back { (q << 32) | p } else { (p << 32) | q }
+}
+
+// at, normal: three places and shading normals a triangle. flat: the triangle's own normal. px, py: where its corners lie on the picture,
+// in texels from the upper left corner, y down. beside: as above. across: how many tiles a side of the picture has. tile_at: where the
+// texels of a tile stand in `owner`, in tiles; NONE for a tile without any. owner: the triangle of each texel, or NONE.
+// per_metre: texels to a metre of surface, on the whole. area: square metres.
+pub type Surface = struct { size: u64, margin: u64, across: u64, at: array<space.Vec>, normal: array<space.Vec>, flat: array<space.Vec>, px: array<f64>, py: array<f64>,
+  beside: array<u32>, corners: array<u32>, faces: array<u32>, boxes: tree.Tree, tile_at: array<u32>, owner: array<u32>, low: space.Vec, high: space.Vec,
+  per_metre: f64, area: f64 }
+
+pub fn count(s: ref<Surface>) -> u64 effects {} { array.len(s.flat) }
+pub fn fits_size(size: u64) -> bool effects {} { size >= LEAST_SIZE and size <= MOST_SIZE and size & (size - 1) == 0 }
+
+// uvs: a place on the picture for each corner of the body, u to the right and v up, 0 to 1.
+pub fn make(b: ref<body.Body>, uvs: ref<array<body.Uv>>, size: u64, margin: u64) -> result<Surface, string> effects {alloc} {
+  if not fits_size(size) { return result.err("a picture is 64, 128, 256, 512, 1024, 2048, 4096 or 8192 texels wide") }
+  if array.len(uvs) != body.corner_count(b) { return result.err("the unwrapping is for another body") }
+  if body.face_count(b) == 0 { return result.err("there is no surface to paint on") }
+  let side: f64 = body.count_f(size)
+  var drawn: show.Shown = show.meshes(b)
+  var t: Triangles = triangles(b)
+  let n: u64 = array.len(t.faces)
+  var s: Surface = Surface {size: size, margin: margin, across: size / TILE, at: array.new(), normal: array.repeat(space.zero(), n * 3), flat: array.new(), px: array.new(), py: array.new(),
+    beside: beside(b, struct.borrow(t, field=corners)), corners: array.new(), faces: array.new(), boxes: tree.build(array.new(), array.new()), tile_at: array.repeat(NONE, (size / TILE) * (size / TILE)),
+    owner: array.new(), low: space.zero(), high: space.zero(), per_metre: 0.0, area: 0.0}
+  var low: array<space.Vec> = array.new()
+  var high: array<space.Vec> = array.new()
+  var covered: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == n * 3 { break }
+    let c: u64 = body.at32(t.corners, i)
+    let uv: body.Uv = array.get(uvs, c)
+    let u: f64 = cast.float(uv.u)
+    let v: f64 = cast.float(uv.v)
+    if not (u >= -0.000001 and u <= 1.000001 and v >= -0.000001 and v <= 1.000001) { return result.err("the unwrapping goes past the rim of the picture") }
+    array.push(s.at, body.point_of(b, c))
+    array.push(s.px, u * side)
+    array.push(s.py, (1.0 - v) * side)
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == n { break }
+    let p: space.Vec = array.get(s.at, i * 3)
+    let q: space.Vec = array.get(s.at, i * 3 + 1)
+    let r: space.Vec = array.get(s.at, i * 3 + 2)
+    let twice: space.Vec = space.cross(space.minus(q, p), space.minus(r, p))
+    array.push(s.flat, body.direction(twice, body.face_normal(b, body.at32(t.faces, i))))
+    array.push(low, body.low_of(p, body.low_of(q, r)))
+    array.push(high, body.high_of(p, body.high_of(q, r)))
+    s.area += space.length(twice) * 0.5
+    covered += fl.abs(turn_of(s, i)) * 0.5
+    i += 1
+  }
+  s.per_metre = if s.area > 0.0 { fl.sqrt(covered / s.area) } else { 0.0 }
+  s.boxes = tree.build(low, high)
+  s.low = array.get(s.boxes.node_low, 1)
+  s.high = array.get(s.boxes.node_high, 1)
+  // The drawing meshes hold the shading normals, in the same order of triangles within each face.
+  var first: array<u32> = array.repeat(0, body.face_count(b) + 1)
+  i = 0
+  loop {
+    if i == body.face_count(b) { break }
+    array.set(first, i + 1, array.get(first, i) + array.get(b.faces, i).count - 2)
+    i += 1
+  }
+  var m: u64 = 0
+  loop {
+    if m == array.len(drawn.meshes) { break }
+    let mesh: ref<frame.Mesh> = array.borrow(drawn.meshes, m)
+    let from_faces: ref<array<u32>> = array.borrow(drawn.faces, m)
+    i = 0
+    loop {
+      if i == array.len(from_faces) { break }
+      let f: u64 = body.at32(from_faces, i)
+      let to: u32 = array.get(first, f)
+      array.set(first, f, to + 1)
+      var k: u64 = 0
+      loop {
+        if k == 3 { break }
+        let v: u64 = body.at32(mesh.indices, i * 3 + k) * 3
+        array.set(s.normal, body.wide(to) * 3 + k, space.vec(cast.float(array.get(mesh.normals, v)), cast.float(array.get(mesh.normals, v + 1)), cast.float(array.get(mesh.normals, v + 2))))
+        k += 1
+      }
+      i += 1
+    }
+    m += 1
+  }
+  s.corners = struct.replace(t, array.new(), field=corners)
+  s.faces = struct.replace(t, array.new(), field=faces)
+  give_owners(s)
+  result.ok(s)
+}
+// Twice the area on the picture; above 0 when it is not mirrored there (y is down, so the sign is turned).
+pub fn turn_of(s: ref<Surface>, t: u64) -> f64 effects {} {
+  let i: u64 = t * 3
+  let ax: f64 = array.get(s.px, i)
+  let ay: f64 = array.get(s.py, i)
+  (array.get(s.px, i + 2) - ax) * (array.get(s.py, i + 1) - ay) - (array.get(s.px, i + 1) - ax) * (array.get(s.py, i + 2) - ay)
+}
+
+// ---------------------------------------------------------------- texels
+pub fn tile_of(s: ref<Surface>, x: u64, y: u64) -> u64 effects {} { (y / TILE) * s.across + x / TILE }
+pub fn in_tile(x: u64, y: u64) -> u64 effects {} { (y % TILE) * TILE + x % TILE }
+pub fn owner_of(s: ref<Surface>, x: u64, y: u64) -> u32 effects {} {
+  if x >= s.size or y >= s.size { return NONE }
+  let slot: u32 = array.get(s.tile_at, tile_of(s, x, y))
+  if (slot == NONE) { return NONE }
+  array.get(s.owner, body.wide(slot) * TEXELS + in_tile(x, y))
+}
+fn own_it(s: ref<Surface>, x: u64, y: u64, t: u32) -> unit effects {alloc} {
+  let tile: u64 = tile_of(s, x, y)
+  if (array.get(s.tile_at, tile) == NONE) {
+    array.set(s.tile_at, tile, body.slim(array.len(s.owner) / TEXELS))
+    var i: u64 = 0
+    loop {
+      if i == TEXELS { break }
+      array.push(s.owner, NONE)
+      i += 1
+    }
+  }
+  array.set(s.owner, body.at32(s.tile_at, tile) * TEXELS + in_tile(x, y), t)
+}
+pub fn at_least_0(x: f64) -> u64 effects {} { cast.sat(fl.floor(x)) }
+// The part of a row where a share that is `first` at its beginning and grows by `each` is not below 0. sure: false when that hangs on a rounding.
+type Span = struct { from_x: f64, to_x: f64, sure: bool }
+fn narrow(p: ref<Span>, first: f64, each: f64) -> unit effects {} {
+  if fl.abs(each) < 1.0e-9 {
+    p.sure = false
+    return ()
+  }
+  let zero: f64 = -first / each
+  if each > 0.0 { p.from_x = body.greater(p.from_x, zero) } else { p.to_x = body.lesser(p.to_x, zero) }
+}
+fn give_owners(s: ref<Surface>) -> unit effects {alloc} {
+  // First whoever covers the middle of a texel.
+  var ring: array<u64> = array.new()
+  let last: u64 = s.size - 1
+  var t: u64 = 0
+  loop {
+    if t == count(s) { break }
+    let r: Rect = rect_of(s, t)
+    if r.low_x < r.high_x and r.low_y < r.high_y and turn_of(s, t) != 0.0 {
+      var y: u64 = at_least_0(r.low_y)
+      let y1: u64 = if at_least_0(r.high_y) < last { at_least_0(r.high_y) } else { last }
+      let x1: u64 = if at_least_0(r.high_x) < last { at_least_0(r.high_x) } else { last }
+      // The shares grow evenly along a row; so its first and last texel are known but for a rounding, and only those near them are looked at closely.
+      let x0: u64 = at_least_0(r.low_x)
+      let one: Share = share(s, t, 0.5, body.count_f(y) + 0.5)
+      let two: Share = share(s, t, body.count_f(s.size) + 0.5, body.count_f(y) + 0.5)
+      let da: f64 = (two.a - one.a) / body.count_f(s.size)
+      let db: f64 = (two.b - one.b) / body.count_f(s.size)
+      let dc: f64 = (two.c - one.c) / body.count_f(s.size)
+      loop {
+        if y > y1 { break }
+        let row: Share = share(s, t, 0.5, body.count_f(y) + 0.5)
+        var span: Span = Span {from_x: body.count_f(x0), to_x: body.count_f(x1), sure: true}
+        narrow(span, row.a, da)
+        narrow(span, row.b, db)
+        narrow(span, row.c, dc)
+        var x: u64 = at_least_0(body.greater(span.from_x - 2.0, body.count_f(x0)))
+        loop {
+          if x > x1 or body.count_f(x) > span.to_x + 2.0 { break }
+          let at_x: f64 = body.count_f(x)
+          var inside: bool = span.sure and at_x > span.from_x + 2.0 and at_x < span.to_x - 2.0
+          if not inside {
+            let w: Share = share(s, t, at_x + 0.5, body.count_f(y) + 0.5)
+            inside = w.a >= 0.0 and w.b >= 0.0 and w.c >= 0.0
+          }
+          // The rim between two belongs to the first.
+          if inside { if (owner_of(s, x, y) == NONE) { own_it(s, x, y, body.slim(t)) } }
+          x += 1
+        }
+        y += 1
+      }
+    }
+    t += 1
+  }
+  // A triangle too thin to cover any middle still gets the texel its own middle is in, when that is free: nothing of the body is without paint.
+  t = 0
+  loop {
+    if t == count(s) { break }
+    let x: u64 = at_least_0((array.get(s.px, t * 3) + array.get(s.px, t * 3 + 1) + array.get(s.px, t * 3 + 2)) / 3.0)
+    let y: u64 = at_least_0((array.get(s.py, t * 3) + array.get(s.py, t * 3 + 1) + array.get(s.py, t * 3 + 2)) / 3.0)
+    if x <= last and y <= last { if (owner_of(s, x, y) == NONE) { own_it(s, x, y, body.slim(t)) } }
+    t += 1
+  }
+  // Then outward ring by ring, from the triangles of the neighbours the nearest.
+  var slot: u64 = 0
+  loop {
+    if slot == s.across * s.across { break }
+    if (array.get(s.tile_at, slot) != NONE) {
+      let x0: u64 = slot % s.across * TILE
+      let y0: u64 = slot / s.across * TILE
+      let start: u64 = body.at32(s.tile_at, slot) * TEXELS
+      var gaps: bool = false
+      var i: u64 = 0
+      loop {
+        if i == TEXELS or gaps { break }
+        gaps = array.get(s.owner, start + i) == NONE
+        i += 1
+      }
+      i = 0
+      loop {
+        if i == TEXELS { break }
+        let x: u64 = x0 + i % TILE
+        let y: u64 = y0 + i / TILE
+        // In a tile without gaps only the texels at its sides can have one beside them.
+        let side: bool = i < TILE or i + TILE >= TEXELS or i % TILE == 0 or i % TILE == TILE - 1
+        if gaps or side { if (array.get(s.owner, start + i) != NONE) { if on_rim(s, x, y) { array.push(ring, (y << 32) | x) } } }
+        i += 1
+      }
+    }
+    slot += 1
+  }
+  var step: u64 = 0
+  loop {
+    if step == s.margin or array.len(ring) == 0 { break }
+    var fresh: array<u64> = array.new()
+    var given: array<u32> = array.new()
+    var i: u64 = 0
+    loop {
+      if i == array.len(ring) { break }
+      let x: u64 = array.get(ring, i) & 4294967295
+      let y: u64 = array.get(ring, i) >> 32
+      var k: u64 = 0
+      loop {
+        if k == 9 { break }
+        // Beyond 0 the sum wraps to something huge, which the size turns away.
+        let nx: u64 = sub.wrap(x + k % 3, 1)
+        let ny: u64 = sub.wrap(y + k / 3, 1)
+        if nx < s.size and ny < s.size { if (owner_of(s, nx, ny) == NONE) {
+          array.push(fresh, (ny << 32) | nx)
+          array.push(given, nearest_round(s, nx, ny))
+          own_it(s, nx, ny, NONE - 1)
+        } }
+        k += 1
+      }
+      i += 1
+    }
+    i = 0
+    loop {
+      if i == array.len(fresh) { break }
+      own_it(s, array.get(fresh, i) & 4294967295, array.get(fresh, i) >> 32, array.get(given, i))
+      i += 1
+    }
+    ring = fresh
+    step += 1
+  }
+}
+fn on_rim(s: ref<Surface>, x: u64, y: u64) -> bool effects {} {
+  var k: u64 = 0
+  loop {
+    if k == 9 { return false }
+    let nx: u64 = sub.wrap(x + k % 3, 1)
+    let ny: u64 = sub.wrap(y + k / 3, 1)
+    if nx < s.size and ny < s.size { if (owner_of(s, nx, ny) == NONE) { return true } }
+    k += 1
+  }
+  false
+}
+fn nearest_round(s: ref<Surface>, x: u64, y: u64) -> u32 effects {} {
+  var best: u32 = NONE
+  var least: f64 = 1.0e300
+  var k: u64 = 0
+  loop {
+    if k == 9 { break }
+    let t: u32 = owner_of(s, sub.wrap(x + k % 3, 1), sub.wrap(y + k / 3, 1))
+    if t < NONE - 1 {
+      let far: f64 = held_in(s, body.wide(t), body.count_f(x) + 0.5, body.count_f(y) + 0.5).far
+      if far < least {
+        least = far
+        best = t
+      }
+    }
+    k += 1
+  }
+  best
+}
+pub type Rect = struct { low_x: f64, low_y: f64, high_x: f64, high_y: f64 }
+pub fn rect_of(s: ref<Surface>, t: u64) -> Rect effects {} {
+  let i: u64 = t * 3
+  Rect {low_x: body.lesser(array.get(s.px, i), body.lesser(array.get(s.px, i + 1), array.get(s.px, i + 2))),
+    low_y: body.lesser(array.get(s.py, i), body.lesser(array.get(s.py, i + 1), array.get(s.py, i + 2))),
+    high_x: body.greater(array.get(s.px, i), body.greater(array.get(s.px, i + 1), array.get(s.px, i + 2))),
+    high_y: body.greater(array.get(s.py, i), body.greater(array.get(s.py, i + 1), array.get(s.py, i + 2)))}
+}
+// How much of each corner there is at a place, together 1. far: how far outside the triangle the place was, in texels squared.
+pub type Share = struct { a: f64, b: f64, c: f64, far: f64 = 0.0 }
+pub fn share(s: ref<Surface>, t: u64, x: f64, y: f64) -> Share effects {} {
+  let i: u64 = t * 3
+  let ax: f64 = array.get(s.px, i)
+  let ay: f64 = array.get(s.py, i)
+  let bx: f64 = array.get(s.px, i + 1) - ax
+  let by: f64 = array.get(s.py, i + 1) - ay
+  let cx: f64 = array.get(s.px, i + 2) - ax
+  let cy: f64 = array.get(s.py, i + 2) - ay
+  let whole: f64 = bx * cy - cx * by
+  if whole == 0.0 { return Share {a: 1.0, b: 0.0, c: 0.0} }
+  let b: f64 = ((x - ax) * cy - cx * (y - ay)) / whole
+  let c: f64 = (bx * (y - ay) - (x - ax) * by) / whole
+  Share {a: 1.0 - b - c, b: b, c: c}
+}
+// The same for the nearest place in the triangle.
+pub fn held_in(s: ref<Surface>, t: u64, x: f64, y: f64) -> Share effects {} {
+  let w: Share = share(s, t, x, y)
+  if w.a >= 0.0 and w.b >= 0.0 and w.c >= 0.0 and turn_of(s, t) != 0.0 { return w }
+  var best: Share = Share {a: 1.0, b: 0.0, c: 0.0, far: 1.0e300}
+  var k: u64 = 0
+  loop {
+    if k == 3 { break }
+    let i: u64 = t * 3 + k
+    let j: u64 = t * 3 + (k + 1) % 3
+    let px: f64 = array.get(s.px, i)
+    let py: f64 = array.get(s.py, i)
+    let dx: f64 = array.get(s.px, j) - px
+    let dy: f64 = array.get(s.py, j) - py
+    let long: f64 = dx * dx + dy * dy
+    let along: f64 = if long > 0.0 { space.clamp(((x - px) * dx + (y - py) * dy) / long, 0.0, 1.0) } else { 0.0 }
+    let ex: f64 = x - px - along * dx
+    let ey: f64 = y - py - along * dy
+    let far: f64 = ex * ex + ey * ey
+    if far < best.far {
+      best = if k == 0 { Share {a: 1.0 - along, b: along, c: 0.0, far: far} } else if k == 1 { Share {a: 0.0, b: 1.0 - along, c: along, far: far} } else { Share {a: along, b: 0.0, c: 1.0 - along, far: far} }
+    }
+    k += 1
+  }
+  best
+}
+fn blend(xs: ref<array<space.Vec>>, i: u64, w: Share) -> space.Vec effects {} {
+  let a: space.Vec = array.get(xs, i)
+  let b: space.Vec = array.get(xs, i + 1)
+  let c: space.Vec = array.get(xs, i + 2)
+  space.vec(a.x * w.a + b.x * w.b + c.x * w.c, a.y * w.a + b.y * w.b + c.y * w.c, a.z * w.a + b.z * w.b + c.z * w.c)
+}
+pub fn place(s: ref<Surface>, t: u64, w: Share) -> space.Vec effects {} { blend(struct.borrow(s, field=at), t * 3, w) }
+pub fn facing(s: ref<Surface>, t: u64, w: Share) -> space.Vec effects {} { body.direction(blend(struct.borrow(s, field=normal), t * 3, w), array.get(s.flat, t)) }
+// A place on the picture from a place in a triangle.
+pub type Spot = struct { x: f64, y: f64 }
+pub fn spot(s: ref<Surface>, t: u64, w: Share) -> Spot effects {} {
+  let i: u64 = t * 3
+  Spot {x: array.get(s.px, i) * w.a + array.get(s.px, i + 1) * w.b + array.get(s.px, i + 2) * w.c,
+    y: array.get(s.py, i) * w.a + array.get(s.py, i + 1) * w.b + array.get(s.py, i + 2) * w.c}
+}
+// Where on the body a texel is. there is false for a texel that belongs to nothing.
+pub type Point = struct { there: bool, tri: u64, share: Share, at: space.Vec, normal: space.Vec }
+pub fn point(s: ref<Surface>, x: u64, y: u64) -> Point effects {} {
+  let t: u32 = owner_of(s, x, y)
+  if (t == NONE) { return Point {there: false, tri: 0, share: Share {a: 1.0, b: 0.0, c: 0.0}, at: space.zero(), normal: space.zero()} }
+  let tri: u64 = body.wide(t)
+  let w: Share = held_in(s, tri, body.count_f(x) + 0.5, body.count_f(y) + 0.5)
+  Point {there: true, tri: tri, share: w, at: place(s, tri, w), normal: facing(s, tri, w)}
+}
+// How u and v (in texels, y down) grow over the body at a triangle: the change of x and of y for a metre along each direction in it.
+pub type Slope = struct { x: space.Vec, y: space.Vec }
+pub fn slope(s: ref<Surface>, t: u64) -> Slope effects {} {
+  let i: u64 = t * 3
+  let p: space.Vec = array.get(s.at, i)
+  let e: space.Vec = space.minus(array.get(s.at, i + 1), p)
+  let f: space.Vec = space.minus(array.get(s.at, i + 2), p)
+  let n: space.Vec = space.cross(e, f)
+  let long: f64 = space.dot(n, n)
+  if not (long > 1.0e-200) { return Slope {x: space.zero(), y: space.zero()} }
+  // The two vectors that give 1 along one side and 0 along the other.
+  let g: space.Vec = space.times(space.cross(f, n), 1.0 / long)
+  let h: space.Vec = space.times(space.cross(n, e), 1.0 / long)
+  let x0: f64 = array.get(s.px, i)
+  let y0: f64 = array.get(s.py, i)
+  Slope {x: space.plus(space.times(g, array.get(s.px, i + 1) - x0), space.times(h, array.get(s.px, i + 2) - x0)),
+    y: space.plus(space.times(g, array.get(s.py, i + 1) - y0), space.times(h, array.get(s.py, i + 2) - y0))}
+}
+
+// ---------------------------------------------------------------- finding the surface
+pub type Hit = struct { tri: u64, share: Share, at: space.Vec, normal: space.Vec, distance: f64 }
+fn share_in_space(s: ref<Surface>, t: u64, p: space.Vec) -> Share effects {} {
+  let a: space.Vec = array.get(s.at, t * 3)
+  let e: space.Vec = space.minus(array.get(s.at, t * 3 + 1), a)
+  let f: space.Vec = space.minus(array.get(s.at, t * 3 + 2), a)
+  let g: space.Vec = space.minus(p, a)
+  let ee: f64 = space.dot(e, e)
+  let ef: f64 = space.dot(e, f)
+  let ff: f64 = space.dot(f, f)
+  let whole: f64 = ee * ff - ef * ef
+  if not (whole > ee * ff * 1.0e-14) {
+    // No area: along its longer side.
+    if ee >= ff { let k: f64 = if ee > 0.0 { space.clamp(space.dot(g, e) / ee, 0.0, 1.0) } else { 0.0 }
+      return Share {a: 1.0 - k, b: k, c: 0.0} }
+    let k: f64 = space.clamp(space.dot(g, f) / ff, 0.0, 1.0)
+    return Share {a: 1.0 - k, b: 0.0, c: k}
+  }
+  let ge: f64 = space.dot(g, e)
+  let gf: f64 = space.dot(g, f)
+  let b: f64 = body.greater((ff * ge - ef * gf) / whole, 0.0)
+  let c: f64 = body.greater((ee * gf - ef * ge) / whole, 0.0)
+  let over: f64 = b + c
+  if over > 1.0 { return Share {a: 0.0, b: b / over, c: c / over} }
+  Share {a: 1.0 - over, b: b, c: c}
+}
+fn beyond(x: f64, low: f64, high: f64) -> f64 effects {} { if x < low { low - x } else if x > high { x - high } else { 0.0 } }
+fn away(low: space.Vec, high: space.Vec, p: space.Vec) -> f64 effects {} {
+  if low.x > high.x { return 1.0e300 }
+  let x: f64 = beyond(p.x, low.x, high.x)
+  let y: f64 = beyond(p.y, low.y, high.y)
+  let z: f64 = beyond(p.z, low.z, high.z)
+  x * x + y * y + z * z
+}
+// The nearest place on the body, not farther than `within`. With a normal, only where the surface looks the same way within
+// about 80 degrees; a zero vector takes any.
+pub fn nearest(s: ref<Surface>, to: space.Vec, normal: space.Vec, within: f64, todo: ref<array<u32>>) -> option<Hit> effects {alloc} {
+  let any: bool = space.dot(normal, normal) == 0.0
+  var best: f64 = within * within
+  var found: u64 = body.wide(NONE)
+  var where: space.Vec = to
+  body.shorten(todo, 0)
+  array.push(todo, 1)
+  loop {
+    let node: u64 = match array.pop(todo) { some(value) => body.wide(value), none => { break }, }
+    if away(array.get(s.boxes.node_low, node), array.get(s.boxes.node_high, node), to) > best { continue }
+    if node >= s.boxes.leaves {
+      var i: u64 = (node - s.boxes.leaves) * tree.HOLD
+      let stop: u64 = if i + tree.HOLD < array.len(s.boxes.order) { i + tree.HOLD } else { array.len(s.boxes.order) }
+      loop {
+        if i >= stop { break }
+        let t: u64 = body.at32(s.boxes.order, i)
+        i += 1
+        if not any { if space.dot(array.get(s.flat, t), normal) < 0.17 { continue } }
+        let p: space.Vec = move.on_triangle(array.get(s.at, t * 3), array.get(s.at, t * 3 + 1), array.get(s.at, t * 3 + 2), to)
+        let d: space.Vec = space.minus(p, to)
+        let far: f64 = space.dot(d, d)
+        if far < best or (far == best and found == body.wide(NONE)) {
+          best = far
+          found = t
+          where = p
+        }
+      }
+      continue
+    }
+    let one: f64 = away(array.get(s.boxes.node_low, node * 2), array.get(s.boxes.node_high, node * 2), to)
+    let two: f64 = away(array.get(s.boxes.node_low, node * 2 + 1), array.get(s.boxes.node_high, node * 2 + 1), to)
+    array.push(todo, body.slim(if one <= two { node * 2 + 1 } else { node * 2 }))
+    array.push(todo, body.slim(if one <= two { node * 2 } else { node * 2 + 1 }))
+  }
+  if found == body.wide(NONE) { return option.none() }
+  let w: Share = share_in_space(s, found, where)
+  option.some(Hit {tri: found, share: w, at: where, normal: facing(s, found, w), distance: fl.sqrt(best)})
+}
+fn gate(low: space.Vec, high: space.Vec, from_here: space.Vec, k: space.Vec, near: f64, far: f64) -> bool effects {} {
+  if low.x > high.x { return false }
+  // k is one over the direction; endless where that is 0, and 0 times endless (not a number) never makes a comparison true.
+  let x0: f64 = (low.x - from_here.x) * k.x
+  let x1: f64 = (high.x - from_here.x) * k.x
+  let y0: f64 = (low.y - from_here.y) * k.y
+  let y1: f64 = (high.y - from_here.y) * k.y
+  let z0: f64 = (low.z - from_here.z) * k.z
+  let z1: f64 = (high.z - from_here.z) * k.z
+  let a: f64 = body.greater(body.greater(body.lesser(x0, x1), body.lesser(y0, y1)), body.greater(body.lesser(z0, z1), near))
+  let b: f64 = body.lesser(body.lesser(body.greater(x0, x1), body.greater(y0, y1)), body.lesser(body.greater(z0, z1), far))
+  not (a > b * 1.0000000001)
+}
+fn over_1(x: f64) -> f64 effects {} { if fl.abs(x) < 1.0e-150 { if x < 0.0 { -1.0e150 } else { 1.0e150 } } else { 1.0 / x } }
+pub const FIRST: u64 = 0
+pub const ANY: u64 = 1
+// The first place a line meets, between near and far lengths of `along`. how ANY: any place at all, sooner found.
+pub fn meet(s: ref<Surface>, ray: space.Ray, near: f64, far: f64, how: u64, todo: ref<array<u32>>) -> option<Hit> effects {alloc} {
+  let k: space.Vec = space.vec(over_1(ray.along.x), over_1(ray.along.y), over_1(ray.along.z))
+  var best: f64 = far
+  var found: u64 = body.wide(NONE)
+  var wb: f64 = 0.0
+  var wc: f64 = 0.0
+  body.shorten(todo, 0)
+  array.push(todo, 1)
+  loop {
+    let node: u64 = match array.pop(todo) { some(value) => body.wide(value), none => { break }, }
+    if not gate(array.get(s.boxes.node_low, node), array.get(s.boxes.node_high, node), ray.from_point, k, near, best) { continue }
+    if node >= s.boxes.leaves {
+      var i: u64 = (node - s.boxes.leaves) * tree.HOLD
+      let stop: u64 = if i + tree.HOLD < array.len(s.boxes.order) { i + tree.HOLD } else { array.len(s.boxes.order) }
+      loop {
+        if i >= stop { break }
+        let t: u64 = body.at32(s.boxes.order, i)
+        i += 1
+        // Moeller and Trumbore, 1997.
+        let a: space.Vec = array.get(s.at, t * 3)
+        let e: space.Vec = space.minus(array.get(s.at, t * 3 + 1), a)
+        let f: space.Vec = space.minus(array.get(s.at, t * 3 + 2), a)
+        let p: space.Vec = space.cross(ray.along, f)
+        let whole: f64 = space.dot(e, p)
+        if whole == 0.0 { continue }
+        let g: space.Vec = space.minus(ray.from_point, a)
+        let b: f64 = space.dot(g, p) / whole
+        if not (b >= -1.0e-12 and b <= 1.000000000001) { continue }
+        let q: space.Vec = space.cross(g, e)
+        let c: f64 = space.dot(ray.along, q) / whole
+        if not (c >= -1.0e-12 and b + c <= 1.000000000001) { continue }
+        let d: f64 = space.dot(f, q) / whole
+        if d >= near and d < best {
+          best = d
+          found = t
+          wb = b
+          wc = c
+          if (how == ANY) { return option.some(Hit {tri: t, share: Share {a: 1.0 - b - c, b: b, c: c}, at: space.plus(ray.from_point, space.times(ray.along, d)), normal: array.get(s.flat, t), distance: d}) }
+        }
+      }
+      continue
+    }
+    // The child on the side the line comes from last, so that it is looked at first.
+    let one: space.Vec = space.plus(array.get(s.boxes.node_low, node * 2), array.get(s.boxes.node_high, node * 2))
+    let two: space.Vec = space.plus(array.get(s.boxes.node_low, node * 2 + 1), array.get(s.boxes.node_high, node * 2 + 1))
+    let first_one: bool = space.dot(one, ray.along) <= space.dot(two, ray.along)
+    array.push(todo, body.slim(if first_one { node * 2 + 1 } else { node * 2 }))
+    array.push(todo, body.slim(if first_one { node * 2 } else { node * 2 + 1 }))
+  }
+  if found == body.wide(NONE) { return option.none() }
+  let w: Share = Share {a: 1.0 - wb - wc, b: wb, c: wc}
+  option.some(Hit {tri: found, share: w, at: space.plus(ray.from_point, space.times(ray.along, best)), normal: facing(s, found, w), distance: best})
+}
+// No surface at all, to stand in while another is moved.
+pub fn nothing() -> Surface effects {alloc} {
+  Surface {size: 64, margin: 1, across: 1, at: array.new(), normal: array.new(), flat: array.new(), px: array.new(), py: array.new(), beside: array.new(), corners: array.new(), faces: array.new(),
+    boxes: tree.build(array.new(), array.new()), tile_at: array.repeat(NONE, 1), owner: array.new(), low: space.zero(), high: space.zero(), per_metre: 0.0, area: 0.0}
+}
+// Once more the same, for a second painting on the same body.
+pub fn copy_of(s: ref<Surface>) -> Surface effects {alloc} {
+  Surface {size: s.size, margin: s.margin, across: s.across, at: array.copy(array.view(s.at)), normal: array.copy(array.view(s.normal)), flat: array.copy(array.view(s.flat)), px: array.copy(array.view(s.px)), py: array.copy(array.view(s.py)),
+    beside: array.copy(array.view(s.beside)), corners: array.copy(array.view(s.corners)), faces: array.copy(array.view(s.faces)),
+    boxes: tree.Tree {order: array.copy(array.view(s.boxes.order)), low: array.copy(array.view(s.boxes.low)), high: array.copy(array.view(s.boxes.high)), node_low: array.copy(array.view(s.boxes.node_low)), node_high: array.copy(array.view(s.boxes.node_high)),
+      leaves: s.boxes.leaves, todo: array.new()},
+    tile_at: array.copy(array.view(s.tile_at)), owner: array.copy(array.view(s.owner)), low: s.low, high: s.high, per_metre: s.per_metre, area: s.area}
+}
+// A number for who owns every texel, for tests.
+pub fn print(s: ref<Surface>) -> u64 effects {} {
+  var sum: u64 = 1469598103934665603
+  var i: u64 = 0
+  loop {
+    if i == array.len(s.owner) { break }
+    sum = mul.wrap(sum ^ body.wide(array.get(s.owner, i)), 1099511628211)
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == array.len(s.tile_at) { break }
+    sum = mul.wrap(sum ^ body.wide(array.get(s.tile_at, i)), 1099511628211)
+    i += 1
+  }
+  sum
+}

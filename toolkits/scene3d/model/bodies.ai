@@ -1,0 +1,502 @@
+// The bodies of a scene's objects: held in memory by name, worked out with their modifiers, and put into a frame.
+//
+// A scene holds only the name of a body, which is the hash of what is in it, so a body never changes: an edit makes another body
+// and gives the object its name. Copying a scene for undo therefore costs nothing extra, and going back finds the old body still
+// here. `fill` reads the bodies a scene needs from beside its file, `save` writes the ones that are not there yet.
+//
+// To draw: make the frame as always (sample.ai puts a box where a body is) and call `dress` on it.
+module toolkit.scene3d.model.bodies
+import "../frame.ai" as frame
+import "../motion.ai" as motion
+import "../scene.ai" as scene
+import "../space.ai" as space
+import "body.ai" as body
+import "list.ai" as list
+import "make.ai" as make
+import "modify.ai" as modify
+import "move.ai" as move
+import "show.ai" as show
+import "store.ai" as store
+import std.codec as codec
+import std.float_format as float_format
+import std.text as text
+
+type Held = struct { name: string, made: body.Body, kept: bool = false }
+// What one object was last drawn as. print says everything it was worked out from; only when that changes is it worked out again.
+type Shown = struct { id: u64, print: string, meshes: array<frame.Mesh>, inks: array<u32>, low: space.Vec, high: space.Vec, problem: string }
+// worked: how often anything was worked out, for tests and curiosity.
+// blend: whether the renderer blends colours inside a face (frame.Mesh.inks); without it such a face gets one colour. Set it before
+// anything is drawn.
+pub type Bodies = struct { held: array<Held>, shown: array<Shown>, worked: u64, blend: bool = false }
+pub fn empty() -> Bodies effects {alloc} { Bodies {held: array.new(), shown: array.new(), worked: 0} }
+
+pub fn slot_of(b: ref<Bodies>, name: str) -> option<u64> effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(b.held) { break }
+    if str.eq(str.view(struct.borrow(array.borrow(b.held, i), field=name)), name) { return option.some(i) }
+    i += 1
+  }
+  option.none()
+}
+// A copy of a body to work on.
+pub fn copy_of(b: ref<Bodies>, name: str) -> option<body.Body> effects {alloc} {
+  match slot_of(b, name) { some(i) => option.some(body.copy(struct.borrow(array.borrow(b.held, i), field=made))), none => option.none(), }
+}
+// Hold a body. Its name comes back.
+pub fn put(b: ref<Bodies>, made: body.Body own) -> result<string, string> effects {alloc} {
+  var held: body.Body = made
+  let p: store.Packed = try store.pack(held)
+  let name: string = string.copy(str.view(p.name))
+  if not option.is_some(slot_of(b, name)) { array.push(b.held, Held {name: string.copy(str.view(name)), made: held}) }
+  result.ok(name)
+}
+// Let go of every body that none of these scenes names: the one that is edited and those kept for undo.
+pub fn forget(b: ref<Bodies>, worlds: ref<array<scene.Scene>>) -> u64 effects {alloc} {
+  var gone: u64 = 0
+  var i: u64 = array.len(b.held)
+  loop {
+    if i == 0 { break }
+    i -= 1
+    let name: string = string.copy(str.view(struct.borrow(array.borrow(b.held, i), field=name)))
+    var used: bool = false
+    var w: u64 = 0
+    loop {
+      if w == array.len(worlds) { break }
+      if names(array.borrow(worlds, w), name) { used = true }
+      w += 1
+    }
+    if not used {
+      array.swap(b.held, i, array.len(b.held) - 1)
+      let _ = array.pop(b.held)
+      gone += 1
+    }
+  }
+  gone
+}
+fn names(world: ref<scene.Scene>, name: str) -> bool effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(world.objects) { break }
+    if str.eq(str.view(struct.borrow(array.borrow(world.objects, i), field=body)), name) { return true }
+    i += 1
+  }
+  false
+}
+fn named(world: ref<scene.Scene>, slot: u64, words: str) -> string effects {alloc} {
+  var out: string = scene.name_at(world, scene.OBJECTS, slot)
+  string.append(out, " (id ")
+  string.append(out, string.from_int(scene.id_at(world, scene.OBJECTS, slot)))
+  string.append(out, "): ")
+  string.append(out, words)
+  out
+}
+// Read what the scene names and is not held yet. What cannot be read is told and stays a box.
+pub fn fill(b: ref<Bodies>, world: ref<scene.Scene>, scene_file: str) -> array<string> effects {alloc, fs.read} {
+  var problems: array<string> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(world.objects) { break }
+    let name: string = string.copy(str.view(struct.borrow(array.borrow(world.objects, i), field=body)))
+    if str.len(str.view(name)) > 0 and not option.is_some(slot_of(b, name)) {
+      match store.load(scene_file, name) {
+        ok(made) => { array.push(b.held, Held {name: name, made: made, kept: true}) },
+        err(words) => { array.push(problems, named(world, i, words)) },
+      }
+    }
+    i += 1
+  }
+  problems
+}
+// Write the bodies the scene names beside its file; call it before the scene itself is written, so that a scene never names a body
+// that is not there.
+pub fn save(b: ref<Bodies>, world: ref<scene.Scene>, scene_file: str) -> result<unit, string> effects {alloc, fs.meta, fs.read, fs.write} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(world.objects) { break }
+    let name: string = string.copy(str.view(struct.borrow(array.borrow(world.objects, i), field=body)))
+    if str.len(str.view(name)) > 0 {
+      match slot_of(b, name) {
+        some(slot) => {
+          // One that came from a file, or went to one, needs no second look; for a new one the file under its name may be damaged.
+          if not array.borrow(b.held, slot).kept or not store.is_there(scene_file, name) {
+            var p: store.Packed = try store.pack(struct.borrow(array.borrow(b.held, slot), field=made))
+            let _ = try store.save(scene_file, p)
+            let it: ref<Held> = array.borrow(b.held, slot)
+            it.kept = true
+          } },
+        none => { if not store.is_there(scene_file, name) { return result.err(named(world, i, "its body is neither held nor beside the scene")) } },
+      }
+    }
+    i += 1
+  }
+  result.ok(())
+}
+
+// For a scene that is saved in another folder: every body it names from beside the old file to beside the new one.
+pub fn carry(world: ref<scene.Scene>, from_scene: str, to_scene: str) -> result<unit, string> effects {alloc, fs.meta, fs.read, fs.write} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(world.objects) { break }
+    let name: string = string.copy(str.view(struct.borrow(array.borrow(world.objects, i), field=body)))
+    if str.len(str.view(name)) > 0 { let _ = try store.carry(name, from_scene, to_scene) }
+    i += 1
+  }
+  result.ok(())
+}
+// What cannot be worked out as the list of modifiers says, one sentence for each object.
+pub fn problems(b: ref<Bodies>, world: ref<scene.Scene>, time: f64) -> array<string> effects {alloc} {
+  var out: array<string> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(world.objects) { break }
+    if scene.is_body(array.borrow(world.objects, i)) {
+      if option.is_some(slot_of(b, str.view(struct.borrow(array.borrow(world.objects, i), field=body)))) {
+        let at: u64 = show_now(b, world, i, time)
+        let words: str = str.view(struct.borrow(array.borrow(b.shown, at), field=problem))
+        if str.len(words) > 0 { array.push(out, named(world, i, words)) }
+      }
+    }
+    i += 1
+  }
+  out
+}
+
+// ---------------------------------------------------------------- where a body is
+// From the body's own space into its object's: the box the scene names fills the object's box.
+pub fn fitted(entry: ref<scene.Object>) -> space.Place effects {} {
+  let low: space.Vec = entry.body_low
+  let high: space.Vec = entry.body_high
+  let size: space.Vec = entry.size
+  let wide: space.Vec = space.minus(high, low)
+  let k: space.Vec = space.vec(size.x / wide.x, size.y / wide.y, size.z / wide.z)
+  let middle: space.Vec = space.between(low, high, 0.5)
+  let turned: space.Place = space.scaled(space.here(), k)
+  place_at(turned, space.vec(-middle.x * k.x, -middle.y * k.y, -middle.z * k.z))
+}
+fn place_at(m: space.Place, at: space.Vec) -> space.Place effects {} { space.Place {x: m.x, y: m.y, z: m.z, at: at} }
+// From the body's own space into the scene.
+pub fn into_scene(world: ref<scene.Scene>, slot: u64, time: f64) -> space.Place effects {alloc} {
+  let entry: ref<scene.Object> = array.borrow(world.objects, slot)
+  let is: bool = scene.is_body(entry)
+  let own_place: space.Place = if is { fitted(entry) } else { space.here() }
+  space.inside(motion.object_place(world, slot, time), own_place)
+}
+// Where another object's body is, seen from this one's own space; none when this one is flat.
+fn seen_from(world: ref<scene.Scene>, slot: u64, other: u64, time: f64) -> option<space.Place> effects {alloc} {
+  let there: space.Place = into_scene(world, other, time)
+  match space.inverse(into_scene(world, slot, time)) { some(back) => option.some(space.inside(back, there)), none => option.none(), }
+}
+
+// ---------------------------------------------------------------- working out
+const DEEPEST: u64 = 16
+fn numbers(out: ref<string>, m: space.Place) -> unit effects {alloc} {
+  let parts: array<f64> = [m.x.x, m.x.y, m.x.z, m.y.x, m.y.y, m.y.z, m.z.x, m.z.y, m.z.z, m.at.x, m.at.y, m.at.z]
+  var i: u64 = 0
+  loop {
+    if i == 12 { break }
+    string.append(out, " ")
+    string.append(out, float_format.repr(array.get(parts, i)))
+    i += 1
+  }
+}
+fn modifiers_of(world: ref<scene.Scene>, slot: u64) -> array<list.Modifier> effects {alloc} {
+  match list.read(str.view(struct.borrow(array.borrow(world.objects, slot), field=modifiers))) { ok(found) => found, err(_) => array.new(), }
+}
+// Everything a body is worked out from, as one text: the same text, the same result.
+fn print_of(world: ref<scene.Scene>, slot: u64, time: f64, depth: u64) -> string effects {alloc} {
+  let entry: ref<scene.Object> = array.borrow(world.objects, slot)
+  var out: string = if scene.is_body(entry) { string.copy(str.view(struct.borrow(entry, field=body))) } else { string.copy(str.view(struct.borrow(entry, field=kind))) }
+  if not scene.is_body(entry) {
+    let size: space.Vec = entry.size
+    numbers(out, space.scaled(space.here(), size))
+    return out
+  }
+  string.append(out, "|")
+  string.append(out, str.view(struct.borrow(entry, field=modifiers)))
+  if (depth == DEEPEST) { return out }
+  var found: array<list.Modifier> = modifiers_of(world, slot)
+  var i: u64 = 0
+  loop {
+    if i == array.len(found) { break }
+    let id: u64 = list.thing_of(array.borrow(found, i))
+    if id != 0 and array.borrow(found, i).on {
+      match scene.slot_of(world, scene.OBJECTS, id) {
+        some(other) => {
+          string.append(out, "[")
+          string.append(out, print_of(world, other, time, depth + 1))
+          match seen_from(world, slot, other, time) { some(m) => { numbers(out, m) }, none => {}, }
+          string.append(out, "]") },
+        none => {},
+      }
+    }
+    i += 1
+  }
+  out
+}
+// The same for whoever keeps something made for a shape: another text, perhaps another shape.
+pub fn made_from(world: ref<scene.Scene>, slot: u64) -> string effects {alloc} { print_of(world, slot, 0.0, 0) }
+// An object's body with all its modifiers, in the body's own space. With an error the body is what the modifiers before the one that
+// failed made of it. Ordinary shapes have bodies too, so anything solid in a scene can cut a body.
+pub type Outcome = struct { made: body.Body, problem: string }
+pub fn worked_out(b: ref<Bodies>, world: ref<scene.Scene>, slot: u64, time: f64) -> Outcome effects {alloc} { work(b, world, slot, time, 0) }
+fn failed(words: str) -> Outcome effects {alloc} { Outcome {made: body.empty(), problem: string.copy(words)} }
+fn work(b: ref<Bodies>, world: ref<scene.Scene>, slot: u64, time: f64, depth: u64) -> Outcome effects {alloc} {
+  let entry: ref<scene.Object> = array.borrow(world.objects, slot)
+  if not scene.is_body(entry) {
+    if scene.is_model(entry) { return failed("an imported model cannot be combined with") }
+    return match make.shape(str.view(struct.borrow(entry, field=kind)), entry.size) { some(made) => Outcome {made: made, problem: string.new()},
+      none => failed("only solid shapes and bodies can be combined with"), }
+  }
+  if (depth == DEEPEST) { return failed("objects are combined with each other in a ring") }
+  var made: body.Body = match copy_of(b, str.view(struct.borrow(entry, field=body))) { some(value) => value, none => { return failed("its body could not be read") }, }
+  var found: array<list.Modifier> = modifiers_of(world, slot)
+  if array.len(found) == 0 { return Outcome {made: made, problem: string.new()} }
+  b.worked += 1
+  var others: modify.Others = modify.no_others()
+  var i: u64 = 0
+  loop {
+    if i == array.len(found) { break }
+    let id: u64 = list.thing_of(array.borrow(found, i))
+    if id != 0 and array.borrow(found, i).on {
+      match scene.slot_of(world, scene.OBJECTS, id) {
+        some(other) => {
+          var out: Outcome = work(b, world, other, time, depth + 1)
+          if str.len(str.view(struct.borrow(out, field=problem))) > 0 {
+            return Outcome {made: made, problem: named(world, other, str.view(struct.borrow(out, field=problem)))}
+          }
+          match seen_from(world, slot, other, time) {
+            some(m) => {
+              body.placed(struct.borrow(out, field=made), m)
+              array.push(others.ids, id)
+              array.push(others.bodies, struct.replace(out, body.empty(), field=made)) },
+            none => { return Outcome {made: made, problem: string.copy("an object squashed flat cannot be combined")} },
+          } },
+        none => {},
+      }
+    }
+    i += 1
+  }
+  match modify.apply(made, found, others) { ok(_) => Outcome {made: made, problem: string.new()}, err(words) => Outcome {made: made, problem: words}, }
+}
+
+// ---------------------------------------------------------------- drawing
+fn short_hash(words: str) -> u64 effects {alloc} {
+  let digest: bytes = hash.sha256(str.bytes(words))
+  view.read_u64_le(bytes.view(digest), 0)
+}
+fn show_now(b: ref<Bodies>, world: ref<scene.Scene>, slot: u64, time: f64) -> u64 effects {alloc} {
+  let id: u64 = scene.id_at(world, scene.OBJECTS, slot)
+  let print: string = print_of(world, slot, time, 0)
+  var i: u64 = 0
+  loop {
+    if i == array.len(b.shown) { break }
+    if array.borrow(b.shown, i).id == id { break }
+    i += 1
+  }
+  if i < array.len(b.shown) {
+    if str.eq(str.view(struct.borrow(array.borrow(b.shown, i), field=print)), str.view(print)) { return i }
+  }
+  var out: Outcome = work(b, world, slot, time, 0)
+  var drawn: show.Shown = if b.blend { show.blended(struct.borrow(out, field=made)) } else { show.meshes(struct.borrow(out, field=made)) }
+  let is: body.State = body.state(struct.borrow(out, field=made))
+  // The key names the object and the colour, the version what it was made from: the same numbers whenever both are the same, in any
+  // program and after any undo.
+  let version: u64 = short_hash(str.view(print)) | 1
+  var meshes: array<frame.Mesh> = struct.replace(drawn, array.new(), field=meshes)
+  var m: u64 = 0
+  loop {
+    if m == array.len(meshes) { break }
+    let mesh: ref<frame.Mesh> = array.borrow(meshes, m)
+    mesh.key = (KEYS << 48) | (id << 12) | m
+    mesh.version = version
+    m += 1
+  }
+  let made: Shown = Shown {id: id, print: print, meshes: meshes, inks: struct.replace(drawn, array.new(), field=inks), low: is.low, high: is.high,
+    problem: struct.replace(out, string.new(), field=problem)}
+  if i == array.len(b.shown) { array.push(b.shown, made) } else { let _ = ref.swap(array.borrow(b.shown, i), made) }
+  i
+}
+// The first part of all keys given out here, "BO": keys must be unique in everything one renderer draws.
+const KEYS: u64 = 0x424F
+fn tone_of(entry: ref<scene.Object>, ink: u32) -> scene.Tone effects {} {
+  if ink == 0 { return scene.drawn(entry) }
+  let own_tone: scene.Tone = scene.Tone {r: cast.wrap((ink >> 16) & 255), g: cast.wrap((ink >> 8) & 255), b: cast.wrap(ink & 255)}
+  if entry.colored { own_tone } else { scene.greyed(own_tone) }
+}
+// A copy of a mesh whose own colours look as the object's do now: grey unless the object is shown in colour. That is not in the
+// version of the mesh, so it gets another one.
+fn tinted(entry: ref<scene.Object>, mesh: ref<frame.Mesh>) -> frame.Mesh effects {alloc} {
+  var out: frame.Mesh = frame.copy_of(mesh)
+  if entry.colored or array.len(out.inks) == 0 { return out }
+  var i: u64 = 0
+  loop {
+    if i == array.len(out.inks) { break }
+    if array.get(out.inks, i) != 0 {
+      let tone: scene.Tone = tone_of(entry, array.get(out.inks, i))
+      array.set(out.inks, i, move.ink(tone.r, tone.g, tone.b))
+    }
+    i += 1
+  }
+  out.version = body.spread(out.version) | 1
+  out
+}
+// What an object's body is drawn as, in the body's own space, with the colour of each mesh: for a program that writes scenes in another
+// form. none when the object has no body, or it is not held.
+pub type Drawn = struct { meshes: array<frame.Mesh>, tones: array<scene.Tone> }
+pub fn drawn(b: ref<Bodies>, world: ref<scene.Scene>, slot: u64, time: f64) -> option<Drawn> effects {alloc} {
+  if not scene.is_body(array.borrow(world.objects, slot)) { return option.none() }
+  if not option.is_some(slot_of(b, str.view(struct.borrow(array.borrow(world.objects, slot), field=body)))) { return option.none() }
+  let at: u64 = show_now(b, world, slot, time)
+  let shown: ref<Shown> = array.borrow(b.shown, at)
+  let entry: ref<scene.Object> = array.borrow(world.objects, slot)
+  var out: Drawn = Drawn {meshes: array.new(), tones: array.new()}
+  var m: u64 = 0
+  loop {
+    if m == array.len(shown.meshes) { break }
+    let mesh: ref<frame.Mesh> = array.borrow(shown.meshes, m)
+    array.push(out.meshes, frame.named(tinted(entry, mesh), 0, 0))
+    array.push(out.tones, tone_of(entry, array.get(shown.inks, m)))
+    m += 1
+  }
+  option.some(out)
+}
+// Put the bodies into a frame made by sample.ai for the same scene and time: wherever it has the box of an object with a body. An object
+// whose body is not held keeps its box. Returns what went wrong with any of them.
+pub fn dress(b: ref<Bodies>, world: ref<scene.Scene>, time: f64, picture: ref<frame.Frame>) -> array<string> effects {alloc} {
+  var problems: array<string> = array.new()
+  var instances: array<frame.Instance> = array.new()
+  var any: bool = false
+  var i: u64 = 0
+  loop {
+    if i == array.len(world.objects) { break }
+    if scene.is_body(array.borrow(world.objects, i)) { any = true }
+    i += 1
+  }
+  if not any { return problems }
+  let count: u64 = array.len(picture.instances)
+  i = 0
+  loop {
+    if i == count { break }
+    var one: frame.Instance = ref.swap(array.borrow(picture.instances, i), frame.Instance {mesh: 0, model: array.new(), r: 0, g: 0, b: 0, object_id: 0, lit: false})
+    let id: u64 = body.wide(one.object_id)
+    let slot: u64 = match scene.slot_of(world, scene.OBJECTS, id) { some(value) => value, none => array.len(world.objects), }
+    var done: bool = false
+    if slot < array.len(world.objects) {
+      if scene.is_body(array.borrow(world.objects, slot)) {
+        if option.is_some(slot_of(b, str.view(struct.borrow(array.borrow(world.objects, slot), field=body)))) {
+          let at: u64 = show_now(b, world, slot, time)
+          let place: space.Place = into_scene(world, slot, time)
+          let entry: ref<scene.Object> = array.borrow(world.objects, slot)
+          let shown: ref<Shown> = array.borrow(b.shown, at)
+          var m: u64 = 0
+          loop {
+            if m == array.len(shown.meshes) { break }
+            let mesh: ref<frame.Mesh> = array.borrow(shown.meshes, m)
+            let tone: scene.Tone = tone_of(entry, array.get(shown.inks, m))
+            array.push(instances, frame.Instance {mesh: body.slim(array.len(picture.meshes)), model: space.matrix(place), r: tone.r, g: tone.g, b: tone.b,
+              object_id: one.object_id, lit: one.lit})
+            array.push(picture.meshes, tinted(entry, mesh))
+            m += 1
+          }
+          if str.len(str.view(struct.borrow(shown, field=problem))) > 0 { array.push(problems, named(world, slot, str.view(struct.borrow(shown, field=problem)))) }
+          done = true
+        } else { array.push(problems, named(world, slot, "its body could not be read; it is drawn as a box")) }
+      }
+    }
+    if not done { array.push(instances, one) }
+    i += 1
+  }
+  picture.instances = instances
+  problems
+}
+
+// ---------------------------------------------------------------- into the scene
+// Give an object a body and make its box fit. The body lies where its own numbers say, seen from where the origin of the old body or
+// shape was: nothing that is not changed moves in the scene.
+pub fn give(b: ref<Bodies>, world: ref<scene.Scene>, slot: u64, made: body.Body own) -> result<unit, string> effects {alloc} {
+  var held: body.Body = made
+  if body.face_count(held) == 0 and body.vert_count(held) == 0 { return result.err("nothing would be left of it") }
+  let is: body.State = body.state(held)
+  let first: bool = not scene.is_body(array.borrow(world.objects, slot))
+  let name: string = try put(b, held)
+  let entry: ref<scene.Object> = array.borrow(world.objects, slot)
+  entry.body = name
+  if first {
+    // A plain shape stands round its origin at its real size; so the body's space is the object's.
+    let size: space.Vec = entry.size
+    entry.kind = string.copy("box")
+    entry.checker = 0.0
+    entry.body_low = space.times(size, -0.5)
+    entry.body_high = space.times(size, 0.5)
+  }
+  let _ = is
+  fit(b, world, slot)
+  result.ok(())
+}
+// Make an object's box as large as what it shows, all modifiers worked out at time 0, without moving anything. With things inside it, or
+// moved by keyframes, its middle has to stay, and the box grows evenly about it instead.
+pub fn fit(b: ref<Bodies>, world: ref<scene.Scene>, slot: u64) -> unit effects {alloc} {
+  if not scene.is_body(array.borrow(world.objects, slot)) { return () }
+  let at: u64 = show_now(b, world, slot, 0.0)
+  let shown: ref<Shown> = array.borrow(b.shown, at)
+  var low: space.Vec = shown.low
+  var high: space.Vec = shown.high
+  let id: u64 = scene.id_at(world, scene.OBJECTS, slot)
+  var held: bool = false
+  var i: u64 = 0
+  loop {
+    if i == array.len(world.objects) { break }
+    if array.borrow(world.objects, i).parent == id { held = true }
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == array.len(world.tracks) { break }
+    if array.borrow(world.tracks, i).target == id { held = true }
+    i += 1
+  }
+  let entry: ref<scene.Object> = array.borrow(world.objects, slot)
+  let old_low: space.Vec = entry.body_low
+  let old_high: space.Vec = entry.body_high
+  let old_wide: space.Vec = space.minus(old_high, old_low)
+  let size: space.Vec = entry.size
+  let k: space.Vec = space.vec(size.x / old_wide.x, size.y / old_wide.y, size.z / old_wide.z)
+  let old_middle: space.Vec = space.between(old_low, old_high, 0.5)
+  if held {
+    let a: space.Vec = space.minus(high, old_middle)
+    let c: space.Vec = space.minus(old_middle, low)
+    let reach: space.Vec = body.high_of(body.high_of(a, c), space.zero())
+    low = space.minus(old_middle, reach)
+    high = space.plus(old_middle, reach)
+  }
+  // A box is never flatter than a tenth of a millimetre, as drawn.
+  let middle: space.Vec = space.between(low, high, 0.5)
+  let least: space.Vec = space.vec(0.0001 / k.x, 0.0001 / k.y, 0.0001 / k.z)
+  let half: space.Vec = space.times(body.high_of(space.minus(high, low), body.high_of(least, space.vec(0.0001, 0.0001, 0.0001))), 0.5)
+  let shift: space.Vec = space.minus(middle, old_middle)
+  entry.body_low = space.minus(middle, half)
+  entry.body_high = space.plus(middle, half)
+  entry.size = space.vec(half.x * 2.0 * k.x, half.y * 2.0 * k.y, half.z * 2.0 * k.z)
+  if not held { entry.at = space.plus(entry.at, space.turned(entry.turn, space.vec(shift.x * k.x, shift.y * k.y, shift.z * k.z))) }
+}
+// A new object with this body, whose own origin stands at `at`.
+pub fn add(b: ref<Bodies>, world: ref<scene.Scene>, title: str, made: body.Body own, at: space.Vec) -> result<u64, string> effects {alloc} {
+  let id: u64 = match scene.add_object(world, scene.object(title, "box", space.vec(1.0, 1.0, 1.0), at)) { ok(value) => value, err(problem) => { return result.err(codec.message(problem)) }, }
+  let slot: u64 = option.unwrap(scene.slot_of(world, scene.OBJECTS, id))
+  match give(b, world, slot, made) {
+    ok(_) => result.ok(id),
+    err(words) => {
+      let _ = scene.remove(world, id)
+      result.err(words) },
+  }
+}
+// The body of an object to work on: its own, or one made from its plain shape.
+pub fn open(b: ref<Bodies>, world: ref<scene.Scene>, slot: u64) -> result<body.Body, string> effects {alloc} {
+  let entry: ref<scene.Object> = array.borrow(world.objects, slot)
+  if scene.is_body(entry) {
+    return match copy_of(b, str.view(struct.borrow(entry, field=body))) { some(made) => result.ok(made), none => result.err("its body could not be read"), }
+  }
+  if scene.is_model(entry) { return result.err("an imported model cannot be shaped here") }
+  match make.shape(str.view(struct.borrow(entry, field=kind)), entry.size) { some(made) => result.ok(made), none => result.err("a group or a room has no shape of its own"), }
+}

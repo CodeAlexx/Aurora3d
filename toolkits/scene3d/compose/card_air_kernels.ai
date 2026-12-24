@@ -1,0 +1,525 @@
+// The steps of compositing on a graphics card. Each does what the function of the same purpose in steps.ai, place.ai and layers.ai does, with
+// the same formulas; a picture is four floats a pixel, colours multiplied by cover. Everything runs over all pixels in groups of 256.
+module toolkit.scene3d.compose.card_air_kernels
+
+device fn turn() -> u32 effects {gpu} { block_idx.x * block_dim.x + thread_idx.x }
+device fn v4(r: f32, g: f32, b: f32, a: f32) -> f32x4 effects {gpu} { f32x4(r, g, b, a) }
+device fn held(v: f32) -> f32 effects {gpu} { fmin(fmax(v, 0.0), 1.0) }
+device fn smooth(v: f32) -> f32 effects {gpu} {
+  let t: f32 = held(v)
+  t * t * (3.0 - 2.0 * t)
+}
+device fn light(v: f32) -> f32 effects {gpu} {
+  let a: f32 = fabs(v)
+  let l: f32 = select(a <= 0.04045, a / 12.92, pow((a + 0.055) / 1.055, 2.4))
+  select(v < 0.0, -l, l)
+}
+device fn shown(v: f32) -> f32 effects {gpu} {
+  let a: f32 = fabs(v)
+  let s: f32 = select(a <= 0.0031308, a * 12.92, 1.055 * pow(a, 0.4166666667) - 0.055)
+  select(v < 0.0, -s, s)
+}
+// No number becomes 0, light stays below a trillion.
+device fn sane(v: f32) -> f32 effects {gpu} { select(v >= -1.0e12 and v <= 1.0e12, v, select(v > 1.0e12, 1.0e12, select(v < -1.0e12, -1.0e12, 0.0))) }
+device fn tidy(p: f32x4) -> f32x4 effects {gpu} { v4(sane(p.x), sane(p.y), sane(p.z), select(p.w >= 0.0 and p.w <= 1.0, p.w, select(p.w > 1.0, 1.0, 0.0))) }
+device fn full(a: f32) -> f32 effects {gpu} { select(a > 0.999999, 1.0, a) }
+
+pub kernel fn fill(count: u32, r: f32, g: f32, b: f32, a: f32, px: ptr<f32x4>) effects {gpu} {
+  let me: u32 = turn()
+  if me >= count { return }
+  px[me] = v4(r, g, b, a)
+}
+pub kernel fn copy(count: u32, from: cptr<f32x4>, to: ptr<f32x4>) effects {gpu} {
+  let me: u32 = turn()
+  if me >= count { return }
+  to[me] = from[me]
+}
+// Two values of 16 bits in each word; table: what each of them is as light.
+device fn deep(raw: cptr<u32>, at: u64) -> u32 effects {gpu} { (raw[at / 2] >> (16 * u32(at % 2))) & 65535 }
+pub kernel fn unpack(count: u32, raw: cptr<u32>, table: cptr<f32>, px: ptr<f32x4>) effects {gpu} {
+  let me: u32 = turn()
+  if me >= count { return }
+  let at: u64 = u64(me) * 3
+  px[me] = v4(table[deep(raw, at)], table[deep(raw, at + 1)], table[deep(raw, at + 2)], 1.0)
+}
+device fn whole(v: f32) -> u32 effects {gpu} { u32(floor(held(select(v > 0.0, v, 0.0)) * 65535.0 + 0.5)) }
+device fn part_of(px: cptr<f32x4>, count: u32, value: u64, coded: u32) -> u32 effects {gpu} {
+  let pixel: u64 = value / 3
+  if pixel >= u64(count) { return 0 }
+  let p: f32x4 = px[pixel]
+  let k: u32 = u32(value % 3)
+  let v: f32 = select(k == 0, p.x, select(k == 1, p.y, p.z))
+  whole(select(coded == 1, v, shown(v)))
+}
+// Over black, 16 bits for red, green and blue, two in a word. words: count * 3 / 2, rounded up.
+pub kernel fn pack(words: u32, count: u32, coded: u32, px: cptr<f32x4>, out: ptr<u32>) effects {gpu} {
+  let me: u32 = turn()
+  if me >= words { return }
+  out[me] = part_of(px, count, u64(me) * 2, coded) | (part_of(px, count, u64(me) * 2 + 1, coded) << 16)
+}
+pub kernel fn recode(count: u32, want: u32, px: ptr<f32x4>) effects {gpu} {
+  let me: u32 = turn()
+  if me >= count { return }
+  let p: f32x4 = px[me]
+  if p.w <= 0.0 { return }
+  let r: f32 = p.x / p.w
+  let g: f32 = p.y / p.w
+  let b: f32 = p.z / p.w
+  if want == 1 { px[me] = v4(shown(r) * p.w, shown(g) * p.w, shown(b) * p.w, p.w) } else { px[me] = v4(light(r) * p.w, light(g) * p.w, light(b) * p.w, p.w) }
+}
+
+// ---------------------------------------------------------------- one pixel after another
+// set: stops, contrast, saturation, middle grey, coded, then red green blue of gain, gamma, lift.
+device fn graded(u: f32, set: cptr<f32>, k: u32) -> f32 effects {gpu} {
+  let lift: f32 = set[11 + k]
+  let gamma: f32 = set[8 + k]
+  let contrast: f32 = set[1]
+  let grey: f32 = set[3]
+  var v: f32 = sane(u * set[0] * set[5 + k])
+  if lift != 0.0 { v = v + lift * (1.0 - v) }
+  if gamma != 1.0 and v > 0.0 { v = sane(pow(v, 1.0 / gamma)) }
+  if contrast != 1.0 {
+    if set[4] > 0.5 { v = grey + (v - grey) * contrast } else if v > 0.0 { v = grey * pow(v / grey, contrast) }
+  }
+  sane(v)
+}
+pub kernel fn grade(count: u32, set: cptr<f32>, px: ptr<f32x4>) effects {gpu} {
+  let me: u32 = turn()
+  if me >= count { return }
+  let p: f32x4 = px[me]
+  if p.w <= 0.0 { return }
+  let r: f32 = graded(p.x / p.w, set, 0)
+  let g: f32 = graded(p.y / p.w, set, 1)
+  let b: f32 = graded(p.z / p.w, set, 2)
+  let l: f32 = 0.2126 * r + 0.7152 * g + 0.0722 * b
+  let s: f32 = set[2]
+  px[me] = tidy(v4((l + (r - l) * s) * p.w, (l + (g - l) * s) * p.w, (l + (b - l) * s) * p.w, p.w))
+}
+// set: for each of four curves where its points begin and how many there are, then x, y and slope of every point.
+device fn bent(v: f32, set: cptr<f32>, curve: u32) -> f32 effects {gpu} {
+  let at: u32 = u32(set[curve * 2])
+  let n: u32 = u32(set[curve * 2 + 1])
+  let end: u32 = at + (n - 1) * 3
+  if v <= set[at] { return set[at + 1] + (v - set[at]) * set[at + 2] }
+  if v >= set[end] { return set[end + 1] + (v - set[end]) * set[end + 2] }
+  var i: u32 = at
+  loop {
+    if v < set[i + 3] { break }
+    i += 3
+  }
+  let h: f32 = set[i + 3] - set[i]
+  let t: f32 = (v - set[i]) / h
+  let u: f32 = t * t
+  let w: f32 = u * t
+  set[i + 1] * (2.0 * w - 3.0 * u + 1.0) + set[i + 2] * h * (w - 2.0 * u + t) + set[i + 4] * (3.0 * u - 2.0 * w) + set[i + 5] * h * (w - u)
+}
+pub kernel fn curve(count: u32, set: cptr<f32>, px: ptr<f32x4>) effects {gpu} {
+  let me: u32 = turn()
+  if me >= count { return }
+  let p: f32x4 = px[me]
+  if p.w <= 0.0 { return }
+  px[me] = tidy(v4(bent(bent(p.x / p.w, set, 0), set, 1) * p.w, bent(bent(p.y / p.w, set, 0), set, 2) * p.w, bent(bent(p.z / p.w, set, 0), set, 3) * p.w, p.w))
+}
+pub kernel fn times(count: u32, by: f32, px: ptr<f32x4>) effects {gpu} {
+  let me: u32 = turn()
+  if me >= count { return }
+  let p: f32x4 = px[me]
+  px[me] = tidy(v4(p.x * by, p.y * by, p.z * by, p.w))
+}
+pub kernel fn limit(count: u32, px: ptr<f32x4>) effects {gpu} {
+  let me: u32 = turn()
+  if me >= count { return }
+  let p: f32x4 = px[me]
+  px[me] = tidy(v4(select(p.x > 0.0, fmin(p.x, p.w), 0.0), select(p.y > 0.0, fmin(p.y, p.w), 0.0), select(p.z > 0.0, fmin(p.z, p.w), 0.0), p.w))
+}
+pub kernel fn vignette(width: u32, height: u32, strength: f32, from: f32, round: f32, px: ptr<f32x4>) effects {gpu} {
+  let me: u32 = turn()
+  if me >= width * height { return }
+  let w: f32 = f32(width) * 0.5
+  let h: f32 = f32(height) * 0.5
+  let x: f32 = f32(me % width) + 0.5 - w
+  let y: f32 = f32(me / width) + 0.5 - h
+  let circle: f32 = sqrt(x * x + y * y) / sqrt(w * w + h * h)
+  let u: f32 = x / w
+  let v: f32 = y / h
+  let oval: f32 = sqrt((u * u + v * v) * 0.5)
+  let r: f32 = oval + (circle - oval) * round
+  let dark: f32 = select(from < 1.0, smooth((r - from) / (1.0 - from)), 0.0)
+  let m: f32 = 1.0 - strength * dark
+  let p: f32x4 = px[me]
+  px[me] = tidy(v4(p.x * m, p.y * m, p.z * m, p.w))
+}
+pub kernel fn key(count: u32, r: f32, g: f32, b: f32, within: f32, soft: f32, spill: f32, px: ptr<f32x4>) effects {gpu} {
+  let me: u32 = turn()
+  if me >= count { return }
+  let p: f32x4 = px[me]
+  if p.w <= 0.0 { return }
+  let dr: f32 = p.x / p.w - r
+  let dg: f32 = p.y / p.w - g
+  let db: f32 = p.z / p.w - b
+  let off: f32 = sqrt((dr * dr + dg * dg + db * db) / 3.0) - within
+  let stays: f32 = select(off <= 0.0, 0.0, select(soft > 0.0, smooth(off / fmax(soft, 0.0000001)), 1.0))
+  var x: f32 = p.x
+  var y: f32 = p.y
+  var z: f32 = p.z
+  if g >= r and g >= b { y = select(y > fmax(x, z), y - (y - fmax(x, z)) * spill, y) } else if b >= r { z = select(z > fmax(x, y), z - (z - fmax(x, y)) * spill, z) } else { x = select(x > fmax(y, z), x - (x - fmax(y, z)) * spill, x) }
+  px[me] = tidy(v4(x * stays, y * stays, z * stays, p.w * stays))
+}
+
+// ---------------------------------------------------------------- grain
+device fn scramble(a: u64) -> u64 effects {gpu} {
+  var v: u64 = (a ^ (a >> 30)) * 13787848793156543929
+  v = (v ^ (v >> 27)) * 10723151780598845931
+  v ^ (v >> 31)
+}
+device fn throw_at(x: u32, y: u32, frame: u32, salt: u64) -> f32 effects {gpu} {
+  let base: u64 = u64(x) * 11400714819323198485 + u64(y) * 14029467366897019727 + u64(frame) * 1609587929392839161
+  var sum: f32 = 0.0
+  var i: u32 = 0
+  loop {
+    if i == 4 { break }
+    let v: u64 = scramble(base + (salt * 8 + u64(i)) * 9650029242287828579)
+    sum += f32(u32(v >> 32)) / 4294967296.0
+    i += 1
+  }
+  (sum - 2.0) * 1.7320508
+}
+device fn between_four(x: u32, y: u32, frame: u32, salt: u64, w: f32x4) -> f32 effects {gpu} {
+  w.x * throw_at(x, y, frame, salt) + w.y * throw_at(x + 1, y, frame, salt) + w.z * throw_at(x, y + 1, frame, salt) + w.w * throw_at(x + 1, y + 1, frame, salt)
+}
+pub kernel fn grain(width: u32, height: u32, frame: u32, seed: u32, strength: f32, size: f32, each: f32, px: ptr<f32x4>) effects {gpu} {
+  let me: u32 = turn()
+  if me >= width * height { return }
+  let p: f32x4 = px[me]
+  if p.w <= 0.0 { return }
+  let u: f32 = f32(me % width) / size
+  let v: f32 = f32(me / width) / size
+  let x: u32 = u32(floor(u))
+  let y: u32 = u32(floor(v))
+  let s: f32 = u - f32(x)
+  let t: f32 = v - f32(y)
+  let w: f32x4 = v4((1.0 - s) * (1.0 - t), s * (1.0 - t), (1.0 - s) * t, s * t)
+  let even: f32 = 1.0 / sqrt(w.x * w.x + w.y * w.y + w.z * w.z + w.w * w.w)
+  let l: f32 = held((0.2126 * p.x + 0.7152 * p.y + 0.0722 * p.z) / p.w)
+  let tone: f32 = strength * (0.35 + 2.6 * l * (1.0 - l)) * p.w * even
+  let base: u64 = u64(seed) * 4
+  let grey: f32 = (1.0 - each) * between_four(x, y, frame, base, w)
+  px[me] = tidy(v4(p.x + tone * (grey + each * between_four(x, y, frame, base + 1, w)), p.y + tone * (grey + each * between_four(x, y, frame, base + 2, w)), p.z + tone * (grey + each * between_four(x, y, frame, base + 3, w)), p.w))
+}
+
+// ---------------------------------------------------------------- blur and what is made of it
+// part: the bell curve from the middle outward, reach + 1 numbers.
+pub kernel fn blur(width: u32, height: u32, across: u32, reach: u32, part: cptr<f32>, from: cptr<f32x4>, out: ptr<f32x4>) effects {gpu} {
+  let me: u32 = turn()
+  if me >= width * height { return }
+  let at: u32 = select(across == 1, me % width, me / width)
+  let last: u32 = select(across == 1, width, height) - 1
+  let step: u32 = select(across == 1, 1, width)
+  let base: u32 = me - at * step
+  let c: f32x4 = from[me]
+  let m0: f32 = part[0]
+  var r: f32 = c.x * m0
+  var g: f32 = c.y * m0
+  var b: f32 = c.z * m0
+  var a: f32 = c.w * m0
+  var k: u32 = 1
+  loop {
+    if k > reach { break }
+    let m: f32 = part[k]
+    let l: f32x4 = from[base + select(at >= k, at - k, 0) * step]
+    let h: f32x4 = from[base + min(at + k, last) * step]
+    r += m * (l.x + h.x)
+    g += m * (l.y + h.y)
+    b += m * (l.z + h.z)
+    a += m * (l.w + h.w)
+    k += 1
+  }
+  out[me] = v4(r, g, b, full(a))
+}
+pub kernel fn halve(width: u32, height: u32, from: cptr<f32x4>, out: ptr<f32x4>) effects {gpu} {
+  let w: u32 = (width + 1) / 2
+  let me: u32 = turn()
+  if me >= w * ((height + 1) / 2) { return }
+  let x: u32 = (me % w) * 2
+  let y: u32 = (me / w) * 2
+  let x1: u32 = min(x + 1, width - 1)
+  let y1: u32 = min(y + 1, height - 1)
+  let a: f32x4 = from[y * width + x]
+  let b: f32x4 = from[y * width + x1]
+  let c: f32x4 = from[y1 * width + x]
+  let d: f32x4 = from[y1 * width + x1]
+  out[me] = v4((a.x + b.x + c.x + d.x) * 0.25, (a.y + b.y + c.y + d.y) * 0.25, (a.z + b.z + c.z + d.z) * 0.25, (a.w + b.w + c.w + d.w) * 0.25)
+}
+pub kernel fn halve_far(width: u32, height: u32, from: cptr<f32>, out: ptr<f32>) effects {gpu} {
+  let w: u32 = (width + 1) / 2
+  let me: u32 = turn()
+  if me >= w * ((height + 1) / 2) { return }
+  out[me] = from[(me / w) * 2 * width + (me % w) * 2]
+}
+device fn mixed4(a: f32x4, b: f32x4, t: f32) -> f32x4 effects {gpu} { v4(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t, a.w + (b.w - a.w) * t) }
+pub kernel fn double(width: u32, height: u32, to_width: u32, to_height: u32, from: cptr<f32x4>, out: ptr<f32x4>) effects {gpu} {
+  let me: u32 = turn()
+  if me >= to_width * to_height { return }
+  let u: f32 = fmax(0.0, (f32(me % to_width) + 0.5) * 0.5 - 0.5)
+  let v: f32 = fmax(0.0, (f32(me / to_width) + 0.5) * 0.5 - 0.5)
+  let x: u32 = u32(floor(u))
+  let y: u32 = u32(floor(v))
+  let x1: u32 = min(x + 1, width - 1)
+  let y1: u32 = min(y + 1, height - 1)
+  let s: f32 = u - f32(x)
+  let t: f32 = v - f32(y)
+  out[me] = mixed4(mixed4(from[y * width + x], from[y * width + x1], s), mixed4(from[y1 * width + x], from[y1 * width + x1], s), t)
+}
+pub kernel fn bright(count: u32, from: f32, px: cptr<f32x4>, out: ptr<f32x4>) effects {gpu} {
+  let me: u32 = turn()
+  if me >= count { return }
+  let p: f32x4 = px[me]
+  let top: f32 = fmax(p.x, fmax(p.y, p.z))
+  let knee: f32 = from * 0.2
+  let over: f32 = select(top <= from - knee, 0.0, select(top >= from + knee, top - from, (top - from + knee) * (top - from + knee) / (4.0 * fmax(knee, 0.000001))))
+  let share: f32 = select(top > 0.0, over / fmax(top, 1.0e-30), 0.0)
+  out[me] = v4(p.x * share, p.y * share, p.z * share, 0.0)
+}
+pub kernel fn shine(count: u32, r: f32, g: f32, b: f32, soft: cptr<f32x4>, px: ptr<f32x4>) effects {gpu} {
+  let me: u32 = turn()
+  if me >= count { return }
+  let p: f32x4 = px[me]
+  let s: f32x4 = soft[me]
+  px[me] = tidy(v4(p.x + s.x * r, p.y + s.y * g, p.z + s.z * b, p.w))
+}
+pub kernel fn sharpen(count: u32, amount: f32, soft: cptr<f32x4>, px: ptr<f32x4>) effects {gpu} {
+  let me: u32 = turn()
+  if me >= count { return }
+  let p: f32x4 = px[me]
+  let s: f32x4 = soft[me]
+  px[me] = tidy(v4(p.x + (p.x - s.x) * amount, p.y + (p.y - s.y) * amount, p.z + (p.z - s.z) * amount, p.w))
+}
+// Only where the mask says.
+pub kernel fn masked(count: u32, m: cptr<f32>, old: cptr<f32x4>, px: ptr<f32x4>) effects {gpu} {
+  let me: u32 = turn()
+  if me >= count { return }
+  let s: f32 = m[me]
+  if s < 1.0 { px[me] = mixed4(old[me], px[me], s) }
+}
+
+// ---------------------------------------------------------------- lens
+device fn radius_of(d: f32, focus: f32, size: f32, most: f32) -> f32 effects {gpu} { select(d <= 0.0, most, fmin(most, size * fabs(1.0 - focus / fmax(d, 1.0e-30)))) }
+// there, ways: colours and distances of the picture made smaller `level` times, width2 x height2, each of its pixels `step` wide. reach: the
+// largest disc and a half. In stretches of pixels from `first` on, so that no launch holds the card long.
+pub kernel fn lens(first: u32, count: u32, width: u32, height: u32, width2: u32, height2: u32, level: u32, step: f32, reach: f32, focus: f32, size: f32, most: f32,
+    px: cptr<f32x4>, far: cptr<f32>, there: cptr<f32x4>, ways: cptr<f32>, out: ptr<f32x4>) effects {gpu} {
+  let turn_now: u32 = turn()
+  if turn_now >= count { return }
+  let me: u32 = first + turn_now
+  let x_here: f32 = f32(me % width) + 0.5
+  let y_here: f32 = f32(me / width) + 0.5
+  let d: f32 = far[me]
+  let mine: f32 = radius_of(d, focus, size, most)
+  let p: f32x4 = px[me]
+  let sharp: f32 = select(level == 0, 0.0, 1.0 / fmax(1.0, 3.14159265 * mine * mine))
+  var r: f32 = sharp * p.x
+  var g: f32 = sharp * p.y
+  var b: f32 = sharp * p.z
+  var a: f32 = sharp * p.w
+  var total: f32 = sharp
+  let x0: u32 = u32(floor(fmax(0.0, (x_here - reach) / step)))
+  let y0: u32 = u32(floor(fmax(0.0, (y_here - reach) / step)))
+  let x1: u32 = min(width2, u32(floor((x_here + reach) / step)) + 1)
+  let y1: u32 = min(height2, u32(floor((y_here + reach) / step)) + 1)
+  var y: u32 = y0
+  loop {
+    if y >= y1 { break }
+    let dy: f32 = (f32(y) + 0.5) * step - y_here
+    var x: u32 = x0
+    loop {
+      if x >= x1 { break }
+      let dx: f32 = (f32(x) + 0.5) * step - x_here
+      let way: f32 = sqrt(dx * dx + dy * dy)
+      let j: u32 = y * width2 + x
+      x += 1
+      if way <= reach and not (level > 0 and way < step and mine < step) {
+        let their_far: f32 = ways[j]
+        let theirs: f32 = radius_of(their_far, focus, size, most)
+        let disc: f32 = select(their_far > d * 1.01, fmin(theirs, mine), theirs)
+        let seen: f32 = held(disc - way + 0.5)
+        if seen > 0.0 {
+          let m: f32 = seen * step * step / fmax(1.0, 3.14159265 * disc * disc)
+          let c: f32x4 = there[j]
+          r += m * c.x
+          g += m * c.y
+          b += m * c.z
+          a += m * c.w
+          total += m
+        }
+      }
+    }
+    y += 1
+  }
+  if total <= 0.0 { out[me] = p } else {
+    let k: f32 = 1.0 / total
+    out[me] = tidy(v4(r * k, g * k, b * k, select(a * k > 0.99999, 1.0, a * k)))
+  }
+}
+
+// ---------------------------------------------------------------- places
+// rows: for each new pixel of a side the first old one, how many, and where their shares begin; cover: how much of it lies in the picture.
+pub kernel fn lay_across(width: u32, high: u32, top: u32, old_width: u32, rows: cptr<u32>, share: cptr<f32>, from: cptr<f32x4>, out: ptr<f32x4>) effects {gpu} {
+  let me: u32 = turn()
+  if me >= width * high { return }
+  let x: u32 = me % width
+  let n: u32 = rows[x * 3 + 1]
+  var at: u32 = (top + me / width) * old_width + rows[x * 3]
+  var s: u32 = rows[x * 3 + 2]
+  var r: f32 = 0.0
+  var g: f32 = 0.0
+  var b: f32 = 0.0
+  var a: f32 = 0.0
+  var k: u32 = 0
+  loop {
+    if k >= n { break }
+    let m: f32 = share[s + k]
+    let c: f32x4 = from[at + k]
+    r += m * c.x
+    g += m * c.y
+    b += m * c.z
+    a += m * c.w
+    k += 1
+  }
+  out[me] = v4(r, g, b, a)
+}
+pub kernel fn lay_down(width: u32, high: u32, top: u32, rows: cptr<u32>, share: cptr<f32>, cover_x: cptr<f32>, cover_y: cptr<f32>, from: cptr<f32x4>, out: ptr<f32x4>) effects {gpu} {
+  let me: u32 = turn()
+  if me >= width * high { return }
+  let x: u32 = me % width
+  let y: u32 = me / width
+  let seen: f32 = cover_x[x] * cover_y[y]
+  let n: u32 = rows[y * 3 + 1]
+  if seen <= 0.0 or n == 0 {
+    out[me] = v4(0.0, 0.0, 0.0, 0.0)
+    return
+  }
+  let at: u32 = (rows[y * 3] - top) * width + x
+  let s: u32 = rows[y * 3 + 2]
+  var r: f32 = 0.0
+  var g: f32 = 0.0
+  var b: f32 = 0.0
+  var a: f32 = 0.0
+  var k: u32 = 0
+  loop {
+    if k >= n { break }
+    let m: f32 = share[s + k]
+    let c: f32x4 = from[at + k * width]
+    r += m * c.x
+    g += m * c.y
+    b += m * c.z
+    a += m * c.w
+    k += 1
+  }
+  out[me] = v4(r * seen, g * seen, b * seen, select(a > 0.99999, 1.0, select(a < 0.00001, 0.0, a)) * seen)
+}
+// way: crop x y w h, at x y, wide, high, cosine, sine, then the first and last pixel that may be read across and down. share: six weights for
+// each of 256 places between two pixels.
+// columns, rows: what a column and what a row add to the place in the old picture: x whole, x part, y whole, y part. As one number each they
+// would lose the digits that decide which pixel is meant.
+pub kernel fn lay_turned(width: u32, height: u32, old_width: u32, plain: u32, way: cptr<f32>, columns: cptr<f32x4>, rows: cptr<f32x4>, share: cptr<f32>, from: cptr<f32x4>, out: ptr<f32x4>) effects {gpu} {
+  let me: u32 = turn()
+  if me >= width * height { return }
+  let dx: f32 = f32(me % width) + 0.5 - way[4]
+  let dy: f32 = f32(me / width) + 0.5 - way[5]
+  let c: f32 = way[8]
+  let s: f32 = way[9]
+  let along: f32 = dx * c + dy * s
+  let across: f32 = dy * c - dx * s
+  let soft: f32 = fabs(c) + fabs(s)
+  let seen: f32 = held((way[6] * 0.5 - fabs(along)) / soft + 0.5) * held((way[7] * 0.5 - fabs(across)) / soft + 0.5)
+  if seen <= 0.0 {
+    out[me] = v4(0.0, 0.0, 0.0, 0.0)
+    return
+  }
+  let p0: f32x4 = columns[me % width]
+  let q0: f32x4 = rows[me / width]
+  // Less than two pixels, and the whole pixels beside them.
+  let x: f32 = p0.y + q0.y
+  let y: f32 = p0.w + q0.w
+  let wx: i32 = i32(p0.x + q0.x)
+  let wy: i32 = i32(p0.z + q0.z)
+  let x0: i32 = i32(way[10])
+  let x1: i32 = i32(way[11])
+  let y0: i32 = i32(way[12])
+  let y1: i32 = i32(way[13])
+  if plain == 1 {
+    let p: f32x4 = from[u32(min(max(wy + i32(floor(y)), y0), y1)) * old_width + u32(min(max(wx + i32(floor(x)), x0), x1))]
+    out[me] = v4(p.x * seen, p.y * seen, p.z * seen, p.w * seen)
+    return
+  }
+  let bx: f32 = floor(x - 0.5)
+  let by: f32 = floor(y - 0.5)
+  let kx: u32 = min(4095, u32(floor((x - 0.5 - bx) * 4096.0)))
+  let ky: u32 = min(4095, u32(floor((y - 0.5 - by) * 4096.0)))
+  var r: f32 = 0.0
+  var g: f32 = 0.0
+  var b: f32 = 0.0
+  var a: f32 = 0.0
+  var i: u32 = 0
+  loop {
+    if i == 36 { break }
+    let row: u32 = i / 6
+    let column: u32 = i % 6
+    let m: f32 = share[ky * 6 + row] * share[kx * 6 + column]
+    if m != 0.0 {
+      let p: f32x4 = from[u32(min(max(wy + i32(by) + i32(row) - 2, y0), y1)) * old_width + u32(min(max(wx + i32(bx) + i32(column) - 2, x0), x1))]
+      r += m * p.x
+      g += m * p.y
+      b += m * p.z
+      a += m * p.w
+    }
+    i += 1
+  }
+  out[me] = v4(r * seen, g * seen, b * seen, select(a > 0.9999, 1.0, select(a < 0.00001, 0.0, a)) * seen)
+}
+
+// ---------------------------------------------------------------- one over the other
+device fn meet(kind: u32, b: f32, s: f32) -> f32 effects {gpu} {
+  if kind == 3 { return b * s }
+  if kind == 4 { return b + s - b * s }
+  if kind == 5 { return select(b <= 0.5, 2.0 * b * s, 1.0 - 2.0 * (1.0 - b) * (1.0 - s)) }
+  if kind == 6 {
+    if s <= 0.5 { return b - (1.0 - 2.0 * s) * b * (1.0 - b) }
+    let d: f32 = select(b <= 0.25, ((16.0 * b - 12.0) * b + 4.0) * b, sqrt(fmax(b, 0.0)))
+    return b + (2.0 * s - 1.0) * (d - b)
+  }
+  if kind == 7 { return select(s <= 0.5, 2.0 * b * s, 1.0 - 2.0 * (1.0 - b) * (1.0 - s)) }
+  if kind == 8 { return fmax(b, s) }
+  if kind == 9 { return fmin(b, s) }
+  if kind == 10 { return fabs(b - s) }
+  if kind == 11 { return select(s > 0.000001, b / fmax(s, 1.0e-30), b) }
+  s
+}
+device fn met(kind: u32, s: f32, d: f32, a: f32, b: f32) -> f32 effects {gpu} {
+  if kind == 0 { return s + d * (1.0 - a) }
+  if kind == 1 { return d + s }
+  if kind == 2 { return fmax(0.0, d - s * b) + s * (1.0 - b) }
+  let cs: f32 = s / a
+  let cb: f32 = select(b > 0.0, d / fmax(b, 1.0e-30), 0.0)
+  s * (1.0 - b) + d * (1.0 - a) + a * b * meet(kind, cb, cs)
+}
+// masks: 1 when `m` holds a number for every pixel.
+pub kernel fn over(count: u32, kind: u32, opacity: f32, masks: u32, m: cptr<f32>, above: cptr<f32x4>, below: ptr<f32x4>) effects {gpu} {
+  let me: u32 = turn()
+  if me >= count { return }
+  let part: f32 = opacity * select(masks == 1, m[select(masks == 1, me, 0)], 1.0)
+  if part <= 0.0 { return }
+  let s: f32x4 = above[me]
+  let d: f32x4 = below[me]
+  let a: f32 = s.w * part
+  if a <= 0.0 and kind != 1 { return }
+  let all: f32 = a + d.w - a * d.w
+  below[me] = tidy(v4(met(kind, s.x * part, d.x, a, d.w), met(kind, s.y * part, d.y, a, d.w), met(kind, s.z * part, d.z, a, d.w), full(all)))
+}
+// What lies below was changed as a whole and takes its own place.
+pub kernel fn instead(count: u32, opacity: f32, masks: u32, m: cptr<f32>, now: cptr<f32x4>, canvas: ptr<f32x4>) effects {gpu} {
+  let me: u32 = turn()
+  if me >= count { return }
+  let part: f32 = opacity * select(masks == 1, m[select(masks == 1, me, 0)], 1.0)
+  canvas[me] = select(part == 1.0, now[me], mixed4(canvas[me], now[me], part))
+}

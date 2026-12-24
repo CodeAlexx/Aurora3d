@@ -1,0 +1,250 @@
+// From one body to another: what a detailed body looks like, written onto the unwrapping of a simple one that stands in the same place.
+//
+//     let high: frozen<bake.Source> = bake.source(detailed_body, 0xC0C0C0)
+//     var made: bake.Baked = try bake.bake(e, high, bake.HEIGHT, bake.settings(0.02))
+//     let id: u64 = try bake.as_layer(e, made, "Detail")
+//
+// From every texel a line goes inward from `reach` above the surface to `reach` below it; the first of the detailed body it meets is what
+// is seen there. CORNERS and THICKNESS look from that place about in all directions; both also work on the painted body itself.
+module toolkit.scene3d.paint.bake
+import "../space.ai" as space
+import "../model/body.ai" as body
+import "easel.ai" as easel
+import "layers.ai" as layers
+import "noise.ai" as noise
+import "out.ai" as out
+import "sheet.ai" as sheet
+import "surface.ai" as surface
+import std.draw as draw
+import std.float as fl
+import std.parallel as parallel
+import std.tasks as tasks
+
+pub const NORMAL: u64 = 0
+pub const HEIGHT: u64 = 1
+pub const CORNERS: u64 = 2
+pub const THICKNESS: u64 = 3
+pub const COLOUR: u64 = 4
+pub fn kind_of(name: str) -> option<u64> effects {} {
+  if str.eq(name, "normals") { option.some(NORMAL) } else if str.eq(name, "height") { option.some(HEIGHT) } else if str.eq(name, "corners") { option.some(CORNERS) } else if str.eq(name, "thickness") { option.some(THICKNESS) } else if str.eq(name, "color") { option.some(COLOUR) } else { option.none() }
+}
+// reach: metres the detailed body may lie above or below. far: how far corners and thickness look. rays: how many ways they look.
+// samples: 1 or 4 places to a texel.
+pub type Settings = struct { reach: f64, far: f64, rays: u64, samples: u64 }
+pub fn settings(reach: f64) -> Settings effects {} { Settings {reach: reach, far: reach * 5.0, rays: 64, samples: 1} }
+// The detailed body. It has no picture of its own; its colours are those of its corners.
+pub type Source = struct { floor: surface.Surface, tones: array<u32>, curve: sheet.Curve }
+pub fn source(b: ref<body.Body>, object_ink: u32) -> result<frozen<Source>, string> effects {alloc} {
+  if body.face_count(b) == 0 { return result.err("the detailed body has no surface") }
+  // Every corner in one place on the smallest picture: only the shape is asked for.
+  var uvs: array<body.Uv> = array.repeat(body.no_uv(), body.corner_count(b))
+  let f: surface.Surface = try surface.make(b, uvs, surface.LEAST_SIZE, 0)
+  result.ok(frozen.new(Source {floor: f, tones: easel.tones_of(b, object_ink), curve: sheet.curve()}))
+}
+// kind; sheet: inks for NORMAL (in the frame of the picture, out.ai) and COLOUR, numbers for the rest. missed: texels that met nothing.
+pub type Baked = struct { kind: u64, sheet: sheet.Sheet, missed: u64, texels: u64 }
+type Work = struct { kind: u64, how: Settings, bump: f64, at: array<space.Vec>, normal: array<space.Vec>, right: array<space.Vec>, up: array<space.Vec>, texel: array<u32>, seed: u64 }
+type Done = struct { data: array<u32>, missed: u64 }
+fn work_for(e: ref<easel.Easel>, tile: u64, kind: u64, how: Settings) -> Work effects {alloc} {
+  let f: ref<surface.Surface> = struct.borrow(e, field=floor)
+  var w: Work = Work {kind: kind, how: how, bump: e.doc.bump, at: array.new(), normal: array.new(), right: array.new(), up: array.new(), texel: array.new(), seed: tile}
+  let x0: u64 = tile % f.across * surface.TILE
+  let y0: u64 = tile / f.across * surface.TILE
+  var i: u64 = 0
+  loop {
+    if (i == surface.TEXELS) { break }
+    let x: u64 = x0 + i % surface.TILE
+    let y: u64 = y0 + i / surface.TILE
+    let t: u32 = surface.owner_of(f, x, y)
+    if (t != surface.NONE) {
+      let tri: u64 = body.wide(t)
+      var j: u64 = 0
+      loop {
+        if j == how.samples { break }
+        let dx: f64 = if how.samples == 1 { 0.5 } else { 0.25 + 0.5 * body.count_f(j % 2) }
+        let dy: f64 = if how.samples == 1 { 0.5 } else { 0.25 + 0.5 * body.count_f(j / 2) }
+        let share: surface.Share = surface.held_in(f, tri, body.count_f(x) + dx, body.count_f(y) + dy)
+        let n: space.Vec = surface.facing(f, tri, share)
+        let s: surface.Slope = surface.slope(f, tri)
+        array.push(w.at, surface.place(f, tri, share))
+        array.push(w.normal, n)
+        array.push(w.right, body.direction(space.minus(s.x, space.times(n, space.dot(s.x, n))), space.zero()))
+        array.push(w.up, body.direction(space.minus(space.times(n, space.dot(s.y, n)), s.y), space.zero()))
+        array.push(w.texel, body.slim(i))
+        j += 1
+      }
+    }
+    i += 1
+  }
+  w
+}
+fn bake_tile(high: frozen<Source> own, w: Work own) -> Done effects {alloc} {
+  var held: Work = w
+  frozen.with(high, held, fn=bake_in)
+}
+fn bake_in(s: ref<Source>, w: ref<Work>) -> Done effects {alloc} {
+  var done: Done = Done {data: array.repeat(0, surface.TEXELS), missed: 0}
+  var todo: array<u32> = array.new()
+  let f: ref<surface.Surface> = struct.borrow(s, field=floor)
+  var i: u64 = 0
+  loop {
+    if i == array.len(w.at) { break }
+    var sum: space.Vec = space.zero()
+    var met: f64 = 0.0
+    let texel: u64 = body.at32(w.texel, i)
+    var j: u64 = 0
+    loop {
+      if j == w.how.samples { break }
+      let p: space.Vec = array.get(w.at, i + j)
+      let n: space.Vec = array.get(w.normal, i + j)
+      let ray: space.Ray = space.Ray {from_point: space.plus(p, space.times(n, w.how.reach)), along: space.times(n, -1.0)}
+      let straight: option<surface.Hit> = surface.meet(f, ray, 0.0, w.how.reach * 2.0, surface.FIRST, todo)
+      // On the very rim of an open body, and in cracks, a line may just miss; then the nearest place.
+      let seen: option<surface.Hit> = if option.is_some(straight) { straight } else {
+        match surface.nearest(f, p, n, w.how.reach * 0.1, todo) {
+          some(hit) => option.some(surface.Hit {tri: hit.tri, share: hit.share, at: hit.at, normal: hit.normal, distance: w.how.reach - space.dot(space.minus(hit.at, p), n)}),
+          none => option.none(),
+        }
+      }
+      match seen {
+        some(hit) => {
+          met += 1.0
+          let v: space.Vec = if (w.kind == HEIGHT) { space.vec((w.how.reach - hit.distance) / (w.bump * 0.5), 0.0, 0.0) } else if (w.kind == NORMAL) {
+            space.vec(space.dot(hit.normal, array.get(w.right, i + j)), space.dot(hit.normal, array.get(w.up, i + j)), space.dot(hit.normal, n))
+          } else if (w.kind == COLOUR) { colour_at(s, hit) } else { space.vec(around(f, hit, w, noise.mixed(w.seed * 65536 + i + j), todo), 0.0, 0.0) }
+          sum = space.plus(sum, v) },
+        none => {},
+      }
+      j += 1
+    }
+    if met == 0.0 { done.missed += 1 } else {
+      let mean: space.Vec = space.times(sum, 1.0 / met)
+      let v: u32 = if (w.kind == NORMAL) { out.normal_ink(body.direction(mean, space.vec(0.0, 0.0, 1.0))) } else if (w.kind == COLOUR) { sheet.ink_with(struct.borrow(s, field=curve), sheet.Tone {r: mean.x, g: mean.y, b: mean.z}, 1.0) }
+        else if (w.kind == HEIGHT) { sheet.number_with(space.clamp(mean.x, -1.0, 1.0) * 0.5 + 0.5, 1.0) } else { sheet.number_with(mean.x, 1.0) }
+      array.set(done.data, texel, v)
+    }
+    i += w.how.samples
+  }
+  done
+}
+fn colour_at(s: ref<Source>, hit: surface.Hit) -> space.Vec effects {} {
+  let c: ref<sheet.Curve> = struct.borrow(s, field=curve)
+  let x: sheet.Tone = sheet.light_of(c, array.get(s.tones, body.at32(s.floor.corners, hit.tri * 3)))
+  let y: sheet.Tone = sheet.light_of(c, array.get(s.tones, body.at32(s.floor.corners, hit.tri * 3 + 1)))
+  let z: sheet.Tone = sheet.light_of(c, array.get(s.tones, body.at32(s.floor.corners, hit.tri * 3 + 2)))
+  let w: surface.Share = hit.share
+  space.vec(x.r * w.a + y.r * w.b + z.r * w.c, x.g * w.a + y.g * w.b + z.g * w.c, x.b * w.a + y.b * w.b + z.b * w.c)
+}
+// CORNERS: which part of the sky above a place is open within `far`. THICKNESS: how far it is through the body inward, over `far`.
+// Directions stand evenly and denser toward the middle, by the cosine, turned round by chance from place to place.
+fn around(f: ref<surface.Surface>, hit: surface.Hit, w: ref<Work>, seed: u64, todo: ref<array<u32>>) -> f64 effects {alloc} {
+  let inward: bool = w.kind == THICKNESS
+  let n: space.Vec = if inward { space.times(hit.normal, -1.0) } else { hit.normal }
+  let flat: space.Vec = array.get(f.flat, hit.tri)
+  let a: space.Vec = body.direction(space.cross(if fl.abs(n.y) < 0.9 { space.vec(0.0, 1.0, 0.0) } else { space.vec(1.0, 0.0, 0.0) }, n), space.vec(1.0, 0.0, 0.0))
+  let b: space.Vec = space.cross(n, a)
+  let turn: f64 = noise.part(seed, 0) * 6.283185307179586
+  let lift: f64 = w.how.far * 0.0005
+  let start: space.Vec = space.plus(hit.at, space.times(flat, if inward { -lift } else { lift }))
+  var sum: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == w.how.rays { break }
+    let r: f64 = fl.sqrt((body.count_f(i) + 0.5) / body.count_f(w.how.rays))
+    let round: f64 = turn + body.count_f(i) * 2.399963229728653
+    let d: space.Vec = space.plus(space.plus(space.times(a, r * fl.cos(round)), space.times(b, r * fl.sin(round))), space.times(n, fl.sqrt(1.0 - r * r)))
+    match surface.meet(f, space.Ray {from_point: start, along: d}, 0.0, w.how.far, if inward { surface.FIRST } else { surface.ANY }, todo) {
+      some(there) => { if inward { sum += there.distance / w.how.far } },
+      none => { sum += 1.0 },
+    }
+    i += 1
+  }
+  sum / body.count_f(w.how.rays)
+}
+pub fn bake(e: ref<easel.Easel>, high: ref<frozen<Source>>, kind: u64, how: Settings) -> result<Baked, string> effects {alloc, thread} {
+  if kind > COLOUR { return result.err("baked are normals, height, corners, thickness and color") }
+  if not (how.reach > 0.0 and how.reach < 10000.0) or not (how.far > 0.0 and how.far < 100000.0) { return result.err("how far it reaches must be more than 0 metres") }
+  if how.rays < 1 or how.rays > 4096 or not (how.samples == 1 or how.samples == 4) { return result.err("rays go from 1 to 4096, samples are 1 or 4") }
+  var made: Baked = Baked {kind: kind, sheet: sheet.empty(e.doc.size), missed: 0, texels: 0}
+  var list: array<u32> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(e.floor.tile_at) { break }
+    if (array.get(e.floor.tile_at, i) != surface.NONE) { array.push(list, body.slim(i)) }
+    i += 1
+  }
+  let jobs: u64 = if (parallel.default_jobs() < easel.JOBS) { parallel.default_jobs() } else { easel.JOBS }
+  task.scope {
+    var handles: array<task<Done>> = array.new()
+    var tags: array<u64> = array.new()
+    var window: parallel.JobWindow = parallel.window(array.len(list), jobs, jobs * 2)
+    var slots: parallel.Slots<Done> = parallel.slots<Done>(array.len(list))
+    var n: u64 = 0
+    loop {
+      if n >= array.len(list) { break }
+      loop {
+        match parallel.next_start(window, n) {
+          some(at) => {
+            array.push(handles, task.spawn(frozen.share(high), work_for(e, body.at32(list, at), kind, how), fn=bake_tile))
+            array.push(tags, at) },
+          none => { break },
+        }
+      }
+      if not parallel.fill_until<Done>(handles, tags, slots, window, n) { break }
+      var one: Done = option.unwrap(parallel.take<Done>(slots, n))
+      if not sheet.all_0(struct.borrow(one, field=data)) { sheet.put_tile(struct.borrow(made, field=sheet), body.at32(list, n), struct.borrow(one, field=data)) }
+      made.missed += one.missed
+      n += 1
+    }
+    let _ = tasks.reclaim<Done>(handles)
+  }
+  i = 0
+  loop {
+    if i == array.len(e.floor.owner) { break }
+    if (array.get(e.floor.owner, i) != surface.NONE) { made.texels += 1 }
+    i += 1
+  }
+  result.ok(made)
+}
+// What was baked as a new layer: colour and height as paint; corners and thickness as the mask of a layer, black where they are dark,
+// that darkens (multiplies) what is under it. Normals are a picture of their own: `picture` below.
+pub fn as_layer(e: ref<easel.Easel>, made: ref<Baked>, name: str) -> result<u64, string> effects {alloc} {
+  if made.sheet.across * sheet.TILE != e.doc.size { return result.err("this was baked for a picture of another size") }
+  if (made.kind == NORMAL) { return result.err("baked normals are a picture of their own, not a layer; bake the height to have them in the painting") }
+  let shade: bool = (made.kind == CORNERS) or (made.kind == THICKNESS)
+  var l: layers.Layer = layers.layer(0, name, if shade { "fill" } else { "paint" })
+  if shade {
+    let u: ref<layers.Use> = array.borrow(struct.borrow(l, field=uses), layers.COLOUR)
+    u.ink = 0
+    u.blend = string.copy("multiply")
+    l.mask_invert = true
+  }
+  let id: u64 = try easel.add_made(e, l)
+  let c: u64 = if shade { layers.MASK } else if (made.kind == HEIGHT) { layers.HEIGHT } else { layers.COLOUR }
+  let _ = ref.swap(easel.sheet_of(e, id, c), sheet.copy(struct.borrow(made, field=sheet)))
+  easel.mark_all(e)
+  result.ok(id)
+}
+// A bake as a picture: normals as they are, numbers in grey.
+pub fn picture(e: ref<easel.Easel>, made: ref<Baked>) -> draw.Surface effects {alloc} {
+  let size: u64 = e.doc.size
+  var pixels: array<byte> = array.new()
+  array.reserve(pixels, size * size * 4)
+  let inks: bool = (made.kind == NORMAL) or (made.kind == COLOUR)
+  let full: u8 = 255
+  var i: u64 = 0
+  loop {
+    if i == size * size { break }
+    let v: u32 = sheet.at_texel(struct.borrow(made, field=sheet), i % size, i / size)
+    let ink: u32 = if v == 0 { if (made.kind == NORMAL) { 0x8080FF } else { 0 } } else if inks { v } else { ((v & 65535) >> 8) * 65793 }
+    let r: u8 = cast.wrap(ink >> 16)
+    let g: u8 = cast.wrap(ink >> 8)
+    let b: u8 = cast.wrap(ink)
+    array.push(pixels, cast.bits(r))
+    array.push(pixels, cast.bits(g))
+    array.push(pixels, cast.bits(b))
+    array.push(pixels, cast.bits(full))
+    i += 1
+  }
+  draw.Surface {width: cast.wrap(size), height: cast.wrap(size), pixels: pixels}
+}

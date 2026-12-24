@@ -1,0 +1,1016 @@
+// Where two shapes touch, and when they first will.
+//
+// `touch` finds contacts between two placed shapes that overlap or are closer than a margin: a direction from the
+// first to the second, and up to four points with the gap at each (negative: how deep they are in each other).
+// Flat-faced shapes are compared by separating axes: their faces, and pairs of their edges, of which only those
+// that meet on the sphere of directions can matter (D. Gregorius, "The separating axis test between convex
+// polyhedra", GDC 2013); the faces that meet are then clipped against each other. Round shapes use the distance
+// between their cores (E. G. Gilbert, D. W. Johnson and S. S. Keerthi, 1988).
+//
+// `sweep` moves both shapes through a step and finds the first moment they come within a small distance, by
+// advancing only as far as nothing can have been hit yet (B. Mirtich, 1996), so nothing passes through unseen.
+//
+// Nothing here depends on the order of anything but its arguments: the same input gives the same bits.
+module toolkit.scene3d.sim.collide
+import "../space.ai" as space
+import "shape.ai" as shape
+import std.float as fl
+
+// A shape's corners and faces where it stands.
+pub type Posed = struct { points: array<space.Vec>, ways: array<space.Vec>, offs: array<f64>, middle: space.Vec }
+// Contacts found: direction n goes from the first shape to the second and owns `counts[n]` spots from `firsts[n]`.
+// A spot lies half way between the two surfaces.
+pub type Found = struct { ways: array<space.Vec>, firsts: array<u64>, counts: array<u64>, spots: array<space.Vec>, gaps: array<f64> }
+// Room to work in, kept between calls. w, pa, pb: the simplex of the distance search and where it comes from.
+pub type Kit = struct { w: array<space.Vec>, pa: array<space.Vec>, pb: array<space.Vec>, lam: array<f64>, n: u64,
+  poly: array<space.Vec>, next: array<space.Vec>, spots: array<space.Vec>, gaps: array<f64>, way: space.Vec }
+pub type Bench = struct { kit: Kit, tri: shape.Shape, tri_posed: Posed, other: Posed, stack: array<u64>, tris: array<u64>, raw: Found }
+// The distance between two cores, the nearest points and the direction from the first to the second.
+pub type Near = struct { apart: f64, on_a: space.Vec, on_b: space.Vec, way: space.Vec, touching: bool }
+
+pub fn posed() -> Posed effects {alloc} { Posed {points: array.new(), ways: array.new(), offs: array.new(), middle: space.zero()} }
+pub fn found() -> Found effects {alloc} { Found {ways: array.new(), firsts: array.new(), counts: array.new(), spots: array.new(), gaps: array.new()} }
+pub fn kit() -> Kit effects {alloc} {
+  Kit {w: array.repeat(space.zero(), 4), pa: array.repeat(space.zero(), 4), pb: array.repeat(space.zero(), 4), lam: array.repeat(0.0, 4), n: 0,
+    poly: array.new(), next: array.new(), spots: array.new(), gaps: array.new(), way: space.zero()}
+}
+pub fn bench() -> Bench effects {alloc} {
+  // A triangle as a flat solid with two faces; its corners are filled in for each use.
+  var tri: shape.Shape = shape.ball(0.0, space.zero())
+  let points: ref<array<space.Vec>> = struct.borrow(tri, field=points)
+  array.push(points, space.zero())
+  array.push(points, space.zero())
+  let loops: ref<array<u64>> = struct.borrow(tri, field=loops)
+  array.push(loops, 0)
+  array.push(loops, 1)
+  array.push(loops, 2)
+  array.push(loops, 0)
+  array.push(loops, 2)
+  array.push(loops, 1)
+  array.push(struct.borrow(tri, field=faces), shape.Face {way: space.zero(), off: 0.0, first: 0, count: 3})
+  array.push(struct.borrow(tri, field=faces), shape.Face {way: space.zero(), off: 0.0, first: 3, count: 3})
+  array.push(struct.borrow(tri, field=edges), shape.Edge {a: 0, b: 1, left: 0, right: 1})
+  array.push(struct.borrow(tri, field=edges), shape.Edge {a: 1, b: 2, left: 0, right: 1})
+  array.push(struct.borrow(tri, field=edges), shape.Edge {a: 2, b: 0, left: 0, right: 1})
+  Bench {kit: kit(), tri: tri, tri_posed: posed(), other: posed(), stack: array.new(), tris: array.new(), raw: found()}
+}
+fn wipe<T>(list: ref<array<T>>) -> unit effects {} {
+  loop { match array.pop(list) { some(_) => {}, none => { break }, } }
+  ()
+}
+pub fn forget(f: ref<Found>) -> unit effects {} {
+  wipe(struct.borrow(f, field=ways))
+  wipe(struct.borrow(f, field=firsts))
+  wipe(struct.borrow(f, field=counts))
+  wipe(struct.borrow(f, field=spots))
+  wipe(struct.borrow(f, field=gaps))
+}
+// Place a shape; a mesh has no use for it, its triangles are placed one by one.
+pub fn put(s: ref<shape.Shape>, m: space.Place, out: ref<Posed>) -> unit effects {alloc} {
+  wipe(struct.borrow(out, field=points))
+  wipe(struct.borrow(out, field=ways))
+  wipe(struct.borrow(out, field=offs))
+  out.middle = m.at
+  if shape.is_mesh(s) { return () }
+  var sum: space.Vec = space.zero()
+  let count: u64 = array.len(struct.borrow(s, field=points))
+  var i: u64 = 0
+  loop {
+    if i == count { break }
+    let p: space.Vec = space.point(m, array.get(struct.borrow(s, field=points), i))
+    sum = space.plus(sum, p)
+    array.push(struct.borrow(out, field=points), p)
+    i = i + 1
+  }
+  let all: f64 = cast.float(count)
+  out.middle = space.times(sum, 1.0 / all)
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(s, field=faces)) { break }
+    let face: shape.Face = array.get(struct.borrow(s, field=faces), i)
+    let way: space.Vec = space.along(m, face.way)
+    array.push(struct.borrow(out, field=ways), way)
+    array.push(struct.borrow(out, field=offs), face.off + space.dot(way, m.at))
+    i = i + 1
+  }
+  ()
+}
+// The box around a placed shape.
+pub type Reach = struct { low: space.Vec, high: space.Vec }
+pub fn around(s: ref<shape.Shape>, m: space.Place) -> Reach effects {} {
+  let middle: space.Vec = space.point(m, space.between(s.low, s.high, 0.5))
+  let h: space.Vec = space.times(space.minus(s.high, s.low), 0.5)
+  if array.len(struct.borrow(s, field=points)) == 1 { return Reach {low: space.minus(middle, h), high: space.plus(middle, h)} }
+  let out: space.Vec = space.vec(fl.abs(m.x.x) * h.x + fl.abs(m.y.x) * h.y + fl.abs(m.z.x) * h.z,
+    fl.abs(m.x.y) * h.x + fl.abs(m.y.y) * h.y + fl.abs(m.z.y) * h.z, fl.abs(m.x.z) * h.x + fl.abs(m.y.z) * h.y + fl.abs(m.z.z) * h.z)
+  Reach {low: space.minus(middle, out), high: space.plus(middle, out)}
+}
+
+// ---------------------------------------------------------------- distance between cores
+fn farthest(points: ref<array<space.Vec>>, way: space.Vec) -> u64 effects {} {
+  var best: u64 = 0
+  var most: f64 = space.dot(array.get(points, 0), way)
+  var i: u64 = 1
+  loop {
+    if i >= array.len(points) { break }
+    let d: f64 = space.dot(array.get(points, i), way)
+    if d > most {
+      most = d
+      best = i
+    }
+    i = i + 1
+  }
+  best
+}
+fn keep(k: ref<Kit>, to: u64, source: u64) -> unit effects {} {
+  if to != source {
+    let w: space.Vec = array.get(struct.borrow(k, field=w), source)
+    let pa: space.Vec = array.get(struct.borrow(k, field=pa), source)
+    let pb: space.Vec = array.get(struct.borrow(k, field=pb), source)
+    array.set(struct.borrow(k, field=w), to, w)
+    array.set(struct.borrow(k, field=pa), to, pa)
+    array.set(struct.borrow(k, field=pb), to, pb)
+  }
+  ()
+}
+pub type Three = struct { a: f64, b: f64, c: f64, at: space.Vec }
+// The point of a triangle nearest the origin, with its weights (C. Ericson, Real-Time Collision Detection, 5.1.5).
+pub fn on_triangle(a: space.Vec, b: space.Vec, c: space.Vec) -> Three effects {} {
+  let ab: space.Vec = space.minus(b, a)
+  let ac: space.Vec = space.minus(c, a)
+  let d1: f64 = -space.dot(ab, a)
+  let d2: f64 = -space.dot(ac, a)
+  if d1 <= 0.0 and d2 <= 0.0 { return Three {a: 1.0, b: 0.0, c: 0.0, at: a} }
+  let d3: f64 = -space.dot(ab, b)
+  let d4: f64 = -space.dot(ac, b)
+  if d3 >= 0.0 and d4 <= d3 { return Three {a: 0.0, b: 1.0, c: 0.0, at: b} }
+  let vc: f64 = d1 * d4 - d3 * d2
+  if vc <= 0.0 and d1 >= 0.0 and d3 <= 0.0 {
+    let t: f64 = d1 / (d1 - d3)
+    return Three {a: 1.0 - t, b: t, c: 0.0, at: space.plus(a, space.times(ab, t))}
+  }
+  let d5: f64 = -space.dot(ab, c)
+  let d6: f64 = -space.dot(ac, c)
+  if d6 >= 0.0 and d5 <= d6 { return Three {a: 0.0, b: 0.0, c: 1.0, at: c} }
+  let vb: f64 = d5 * d2 - d1 * d6
+  if vb <= 0.0 and d2 >= 0.0 and d6 <= 0.0 {
+    let t: f64 = d2 / (d2 - d6)
+    return Three {a: 1.0 - t, b: 0.0, c: t, at: space.plus(a, space.times(ac, t))}
+  }
+  let va: f64 = d3 * d6 - d5 * d4
+  if va <= 0.0 and d4 - d3 >= 0.0 and d5 - d6 >= 0.0 {
+    let t: f64 = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+    return Three {a: 0.0, b: 1.0 - t, c: t, at: space.between(b, c, t)}
+  }
+  let k: f64 = 1.0 / (va + vb + vc)
+  let v: f64 = vb * k
+  let w: f64 = vc * k
+  Three {a: 1.0 - v - w, b: v, c: w, at: space.plus(a, space.plus(space.times(ab, v), space.times(ac, w)))}
+}
+fn shrink_three(k: ref<Kit>, i: u64, j: u64, l: u64, t: Three) -> space.Vec effects {} {
+  var n: u64 = 0
+  if t.a > 0.0 {
+    keep(k, n, i)
+    array.set(struct.borrow(k, field=lam), n, t.a)
+    n = n + 1
+  }
+  if t.b > 0.0 {
+    keep(k, n, j)
+    array.set(struct.borrow(k, field=lam), n, t.b)
+    n = n + 1
+  }
+  if t.c > 0.0 {
+    keep(k, n, l)
+    array.set(struct.borrow(k, field=lam), n, t.c)
+    n = n + 1
+  }
+  k.n = n
+  t.at
+}
+// The nearest point of the simplex to the origin; the corners it does not need are dropped. n 4: the origin is inside.
+fn nearest(k: ref<Kit>) -> space.Vec effects {} {
+  let a: space.Vec = array.get(struct.borrow(k, field=w), 0)
+  if k.n == 1 {
+    array.set(struct.borrow(k, field=lam), 0, 1.0)
+    return a
+  }
+  let b: space.Vec = array.get(struct.borrow(k, field=w), 1)
+  if k.n == 2 {
+    let ab: space.Vec = space.minus(b, a)
+    let size: f64 = space.dot(ab, ab)
+    let t: f64 = if size > 0.0 { space.clamp(-space.dot(a, ab) / size, 0.0, 1.0) } else { 0.0 }
+    return shrink_three(k, 0, 1, 1, Three {a: 1.0 - t, b: t, c: 0.0, at: space.plus(a, space.times(ab, t))})
+  }
+  let c: space.Vec = array.get(struct.borrow(k, field=w), 2)
+  if k.n == 3 { return shrink_three(k, 0, 1, 2, on_triangle(a, b, c)) }
+  let d: space.Vec = array.get(struct.borrow(k, field=w), 3)
+  var best: Three = Three {a: 0.0, b: 0.0, c: 0.0, at: space.zero()}
+  var least: f64 = 1.0e300
+  var side: u64 = 4
+  var s: u64 = 0
+  loop {
+    if s == 4 { break }
+    let p: space.Vec = if s == 1 { a } else if s == 3 { b } else { a }
+    let q: space.Vec = if s == 0 { b } else if s == 1 { c } else if s == 2 { d } else { d }
+    let r: space.Vec = if s == 0 { c } else if s == 1 { d } else if s == 2 { b } else { c }
+    let last: space.Vec = if s == 0 { d } else if s == 1 { b } else if s == 2 { c } else { a }
+    let n: space.Vec = space.cross(space.minus(q, p), space.minus(r, p))
+    let origin_side: f64 = -space.dot(p, n)
+    let last_side: f64 = space.dot(space.minus(last, p), n)
+    // Outside this face, or too flat a tetrahedron to say.
+    if origin_side * last_side <= 0.0 or fl.abs(last_side) < 1.0e-13 * space.length(n) {
+      let t: Three = on_triangle(p, q, r)
+      let far: f64 = space.dot(t.at, t.at)
+      if far < least {
+        least = far
+        best = t
+        side = s
+      }
+    }
+    s = s + 1
+  }
+  if side == 4 { return space.zero() }
+  // Corner numbers of the side, moved in an order that never overwrites one still needed.
+  if side == 0 { return shrink_three(k, 0, 1, 2, best) }
+  if side == 1 { return shrink_three(k, 0, 2, 3, best) }
+  if side == 2 {
+    // a d b: as a b d.
+    return shrink_three(k, 0, 1, 3, Three {a: best.a, b: best.c, c: best.b, at: best.at})
+  }
+  // b d c: as b c d.
+  shrink_three(k, 1, 2, 3, Three {a: best.a, b: best.c, c: best.b, at: best.at})
+}
+pub fn distance(a: ref<Posed>, b: ref<Posed>, k: ref<Kit>) -> Near effects {} {
+  k.n = 0
+  var v: space.Vec = space.minus(array.get(struct.borrow(a, field=points), 0), array.get(struct.borrow(b, field=points), 0))
+  var touching: bool = false
+  var before: f64 = 1.0e300
+  var turn: u64 = 0
+  loop {
+    if turn == 100 { break }
+    turn = turn + 1
+    let size: f64 = space.dot(v, v)
+    if size < 1.0e-22 {
+      touching = true
+      break
+    }
+    let ia: u64 = farthest(struct.borrow(a, field=points), space.times(v, -1.0))
+    let ib: u64 = farthest(struct.borrow(b, field=points), v)
+    let pa: space.Vec = array.get(struct.borrow(a, field=points), ia)
+    let pb: space.Vec = array.get(struct.borrow(b, field=points), ib)
+    let w: space.Vec = space.minus(pa, pb)
+    if k.n > 0 {
+      if size - space.dot(v, w) <= size * 1.0e-13 { break }
+      var known: bool = false
+      var i: u64 = 0
+      loop {
+        if i == k.n { break }
+        let held: space.Vec = array.get(struct.borrow(k, field=w), i)
+        if held.x == w.x and held.y == w.y and held.z == w.z { known = true }
+        i = i + 1
+      }
+      if known or size >= before { break }
+      before = size
+    }
+    array.set(struct.borrow(k, field=w), k.n, w)
+    array.set(struct.borrow(k, field=pa), k.n, pa)
+    array.set(struct.borrow(k, field=pb), k.n, pb)
+    k.n = k.n + 1
+    v = nearest(k)
+    if k.n == 4 {
+      touching = true
+      break
+    }
+  }
+  var on_a: space.Vec = space.zero()
+  var on_b: space.Vec = space.zero()
+  var i: u64 = 0
+  loop {
+    if i == k.n { break }
+    let l: f64 = array.get(struct.borrow(k, field=lam), i)
+    on_a = space.plus(on_a, space.times(array.get(struct.borrow(k, field=pa), i), l))
+    on_b = space.plus(on_b, space.times(array.get(struct.borrow(k, field=pb), i), l))
+    i = i + 1
+  }
+  let apart: f64 = if touching { 0.0 } else { space.length(v) }
+  Near {apart: apart, on_a: on_a, on_b: on_b, way: if touching { space.vec(0.0, 1.0, 0.0) } else { space.times(v, -1.0 / apart) }, touching: touching}
+}
+
+// ---------------------------------------------------------------- separating axes
+type Axis = struct { gap: f64, way: space.Vec, one: u64, two: u64 }
+fn lowest(points: ref<array<space.Vec>>, way: space.Vec) -> f64 effects {} {
+  var least: f64 = space.dot(array.get(points, 0), way)
+  var i: u64 = 1
+  loop {
+    if i >= array.len(points) { break }
+    let d: f64 = space.dot(array.get(points, i), way)
+    if d < least { least = d }
+    i = i + 1
+  }
+  least
+}
+// The face of a that keeps b farthest away.
+fn by_faces(a: ref<Posed>, b: ref<Posed>, stop: f64) -> Axis effects {} {
+  var best: Axis = Axis {gap: -1.0e300, way: space.zero(), one: 0, two: 0}
+  var f: u64 = 0
+  loop {
+    if f == array.len(struct.borrow(a, field=ways)) { break }
+    let way: space.Vec = array.get(struct.borrow(a, field=ways), f)
+    let gap: f64 = lowest(struct.borrow(b, field=points), way) - array.get(struct.borrow(a, field=offs), f)
+    if gap > best.gap {
+      best = Axis {gap: gap, way: way, one: f, two: 0}
+      if gap > stop { break }
+    }
+    f = f + 1
+  }
+  best
+}
+fn by_edges(sa: ref<shape.Shape>, a: ref<Posed>, sb: ref<shape.Shape>, b: ref<Posed>, stop: f64) -> Axis effects {} {
+  var best: Axis = Axis {gap: -1.0e300, way: space.zero(), one: 0, two: 0}
+  let a_flat: bool = array.len(struct.borrow(a, field=ways)) > 0
+  let b_flat: bool = array.len(struct.borrow(b, field=ways)) > 0
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(sa, field=edges)) { break }
+    let ea: shape.Edge = array.get(struct.borrow(sa, field=edges), i)
+    let p: space.Vec = array.get(struct.borrow(a, field=points), ea.a)
+    let along_a: space.Vec = space.minus(array.get(struct.borrow(a, field=points), ea.b), p)
+    let a1: space.Vec = if a_flat { array.get(struct.borrow(a, field=ways), ea.left) } else { space.zero() }
+    let a2: space.Vec = if a_flat { array.get(struct.borrow(a, field=ways), ea.right) } else { space.zero() }
+    // A triangle's two faces look opposite ways, and its edges' arcs could go round either side.
+    let thin_a: bool = space.dot(a1, a2) < -0.999999
+    var j: u64 = 0
+    loop {
+      if j == array.len(struct.borrow(sb, field=edges)) { break }
+      let eb: shape.Edge = array.get(struct.borrow(sb, field=edges), j)
+      let q: space.Vec = array.get(struct.borrow(b, field=points), eb.a)
+      let along_b: space.Vec = space.minus(array.get(struct.borrow(b, field=points), eb.b), q)
+      var facing: bool = true
+      if a_flat and b_flat and not thin_a {
+        // Do the arcs of the two edges cross on the sphere of directions?
+        let b1: space.Vec = array.get(struct.borrow(b, field=ways), eb.left)
+        let b2: space.Vec = array.get(struct.borrow(b, field=ways), eb.right)
+        let c1: f64 = -space.dot(b1, along_a)
+        let c2: f64 = -space.dot(b2, along_a)
+        let d1: f64 = space.dot(a1, along_b)
+        let d2: f64 = space.dot(a2, along_b)
+        facing = c1 * c2 < 0.0 and d1 * d2 < 0.0
+        if facing {
+          // On the same half of the sphere, not on opposite ones.
+          let bend: space.Vec = space.cross(b2, b1)
+          let turn: space.Vec = space.cross(a2, a1)
+          facing = space.dot(a1, bend) * space.dot(b2, turn) < 0.0
+        }
+      }
+      if facing {
+        let across: space.Vec = space.cross(along_a, along_b)
+        let size: f64 = space.length(across)
+        if size > 0.000001 * space.length(along_a) * space.length(along_b) {
+          var way: space.Vec = space.times(across, 1.0 / size)
+          var gap: f64 = 0.0
+          if a_flat and b_flat and not thin_a {
+            if space.dot(way, space.minus(p, a.middle)) < 0.0 { way = space.times(way, -1.0) }
+            gap = space.dot(way, space.minus(q, p))
+          } else {
+            let up: f64 = lowest(struct.borrow(b, field=points), way) + lowest(struct.borrow(a, field=points), space.times(way, -1.0))
+            let down: f64 = lowest(struct.borrow(b, field=points), space.times(way, -1.0)) + lowest(struct.borrow(a, field=points), way)
+            gap = if up >= down { up } else { down }
+            if up < down { way = space.times(way, -1.0) }
+          }
+          if gap > best.gap {
+            best = Axis {gap: gap, way: way, one: i, two: j}
+            if gap > stop { return best }
+          }
+        }
+      }
+      j = j + 1
+    }
+    i = i + 1
+  }
+  best
+}
+
+// ---------------------------------------------------------------- contacts
+fn start(k: ref<Kit>, way: space.Vec) -> unit effects {} {
+  wipe(struct.borrow(k, field=spots))
+  wipe(struct.borrow(k, field=gaps))
+  k.way = way
+}
+fn spot(k: ref<Kit>, at: space.Vec, gap: f64) -> unit effects {alloc} {
+  array.push(struct.borrow(k, field=spots), at)
+  array.push(struct.borrow(k, field=gaps), gap)
+  ()
+}
+// Cut the outline in `poly` against the sides of a face; what is left stays in `poly`.
+fn clip(s: ref<shape.Shape>, a: ref<Posed>, face: u64, k: ref<Kit>, open: bool) -> unit effects {alloc} {
+  let f: shape.Face = array.get(struct.borrow(s, field=faces), face)
+  let way: space.Vec = array.get(struct.borrow(a, field=ways), face)
+  var side: u64 = 0
+  loop {
+    if side == f.count { break }
+    let p: space.Vec = array.get(struct.borrow(a, field=points), array.get(struct.borrow(s, field=loops), f.first + side))
+    let q: space.Vec = array.get(struct.borrow(a, field=points), array.get(struct.borrow(s, field=loops), f.first + (side + 1) % f.count))
+    let out: space.Vec = space.cross(space.minus(q, p), way)
+    let limit: f64 = space.dot(out, p)
+    wipe(struct.borrow(k, field=next))
+    let count: u64 = array.len(struct.borrow(k, field=poly))
+    var i: u64 = 0
+    loop {
+      if i == count { break }
+      let one: space.Vec = array.get(struct.borrow(k, field=poly), i)
+      let two: space.Vec = array.get(struct.borrow(k, field=poly), (i + 1) % count)
+      let d1: f64 = space.dot(out, one) - limit
+      let d2: f64 = space.dot(out, two) - limit
+      if d1 <= 0.0 { array.push(struct.borrow(k, field=next), one) }
+      // An open line has no side from its last point back to its first.
+      if ((d1 < 0.0 and d2 > 0.0) or (d1 > 0.0 and d2 < 0.0)) and not (open and i + 1 == count) {
+        array.push(struct.borrow(k, field=next), space.between(one, two, d1 / (d1 - d2)))
+      }
+      i = i + 1
+    }
+    let held: array<space.Vec> = ref.swap(struct.borrow(k, field=poly), array.new())
+    let fresh: array<space.Vec> = ref.swap(struct.borrow(k, field=next), held)
+    let _ = ref.swap(struct.borrow(k, field=poly), fresh)
+    side = side + 1
+  }
+  ()
+}
+// A face of `a` against the face of `b` that looks at it most. flip: a is the second shape.
+fn by_clipping(sa: ref<shape.Shape>, a: ref<Posed>, face: u64, sb: ref<shape.Shape>, b: ref<Posed>, margin: f64, flip: bool, k: ref<Kit>) -> unit effects {alloc} {
+  let way: space.Vec = array.get(struct.borrow(a, field=ways), face)
+  let off: f64 = array.get(struct.borrow(a, field=offs), face)
+  start(k, if flip { space.times(way, -1.0) } else { way })
+  wipe(struct.borrow(k, field=poly))
+  var most: f64 = 2.0
+  var which: u64 = 0
+  var f: u64 = 0
+  loop {
+    if f == array.len(struct.borrow(b, field=ways)) { break }
+    let d: f64 = space.dot(way, array.get(struct.borrow(b, field=ways), f))
+    if d < most {
+      most = d
+      which = f
+    }
+    f = f + 1
+  }
+  let other: shape.Face = array.get(struct.borrow(sb, field=faces), which)
+  var i: u64 = 0
+  loop {
+    if i == other.count { break }
+    array.push(struct.borrow(k, field=poly), array.get(struct.borrow(b, field=points), array.get(struct.borrow(sb, field=loops), other.first + i)))
+    i = i + 1
+  }
+  clip(sa, a, face, k, false)
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(k, field=poly)) { break }
+    let p: space.Vec = array.get(struct.borrow(k, field=poly), i)
+    let gap: f64 = space.dot(way, p) - off
+    if gap <= margin { spot(k, space.minus(p, space.times(way, 0.5 * gap)), gap) }
+    i = i + 1
+  }
+  // The face that looks at it most need not have the corner that is farthest in: beside it there may be a small face, tilted a little,
+  // with one that reaches deeper. Left out, it would sink until its own face had its turn.
+  var least: f64 = 1.0e300
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(k, field=gaps)) { break }
+    if array.get(struct.borrow(k, field=gaps), i) < least { least = array.get(struct.borrow(k, field=gaps), i) }
+    i = i + 1
+  }
+  let tip: space.Vec = corner_in(struct.borrow(b, field=points), way)
+  let deep: f64 = space.dot(way, tip) - off
+  if deep <= margin and deep < least - tolerance(sa, sb) and over_face(sa, a, face, tip) { spot(k, space.minus(tip, space.times(way, 0.5 * deep)), deep) }
+}
+// Is a point over a face, not beside it?
+fn over_face(s: ref<shape.Shape>, a: ref<Posed>, face: u64, at: space.Vec) -> bool effects {} {
+  let f: shape.Face = array.get(struct.borrow(s, field=faces), face)
+  let way: space.Vec = array.get(struct.borrow(a, field=ways), face)
+  var side: u64 = 0
+  loop {
+    if side == f.count { return true }
+    let p: space.Vec = array.get(struct.borrow(a, field=points), array.get(struct.borrow(s, field=loops), f.first + side))
+    let q: space.Vec = array.get(struct.borrow(a, field=points), array.get(struct.borrow(s, field=loops), f.first + (side + 1) % f.count))
+    if space.dot(space.cross(space.minus(q, p), way), space.minus(at, p)) > 0.0 { return false }
+    side = side + 1
+  }
+  true
+}
+type Pair = struct { a: space.Vec, b: space.Vec }
+// The nearest points of two lines through p and q.
+fn between_lines(p: space.Vec, d: space.Vec, q: space.Vec, e: space.Vec) -> Pair effects {} {
+  let r: space.Vec = space.minus(p, q)
+  let a: f64 = space.dot(d, d)
+  let b: f64 = space.dot(d, e)
+  let c: f64 = space.dot(d, r)
+  let g: f64 = space.dot(e, e)
+  let f: f64 = space.dot(e, r)
+  let size: f64 = a * g - b * b
+  let s: f64 = if size > 1.0e-14 * a * g { space.clamp((b * f - c * g) / size, 0.0, 1.0) } else { 0.5 }
+  let t: f64 = space.clamp((b * s + f) / g, 0.0, 1.0)
+  Pair {a: space.plus(p, space.times(d, s)), b: space.plus(q, space.times(e, t))}
+}
+fn edge_vector(s: ref<shape.Shape>, a: ref<Posed>, e: u64) -> Pair effects {} {
+  let edge: shape.Edge = array.get(struct.borrow(s, field=edges), e)
+  let p: space.Vec = array.get(struct.borrow(a, field=points), edge.a)
+  Pair {a: p, b: space.minus(array.get(struct.borrow(a, field=points), edge.b), p)}
+}
+fn tolerance(sa: ref<shape.Shape>, sb: ref<shape.Shape>) -> f64 effects {} {
+  let thin: f64 = if sa.thin < sb.thin { sa.thin } else { sb.thin }
+  space.clamp(0.02 * thin, 0.0000001, 0.003)
+}
+// The corner that is farthest against a direction.
+fn corner_in(points: ref<array<space.Vec>>, way: space.Vec) -> space.Vec effects {} { array.get(points, farthest(points, space.times(way, -1.0))) }
+fn solid_solid(sa: ref<shape.Shape>, a: ref<Posed>, sb: ref<shape.Shape>, b: ref<Posed>, margin: f64, k: ref<Kit>) -> bool effects {alloc} {
+  let fa: Axis = by_faces(a, b, margin)
+  if fa.gap > margin { return false }
+  let fb: Axis = by_faces(b, a, margin)
+  if fb.gap > margin { return false }
+  let e: Axis = by_edges(sa, a, sb, b, margin)
+  if e.gap > margin { return false }
+  let slack: f64 = tolerance(sa, sb)
+  let face: f64 = if fa.gap > fb.gap { fa.gap } else { fb.gap }
+  if e.gap <= face + slack {
+    if fb.gap > fa.gap + slack { by_clipping(sb, b, fb.one, sa, a, margin, true, k) } else { by_clipping(sa, a, fa.one, sb, b, margin, false, k) }
+    if array.len(struct.borrow(k, field=spots)) > 0 { return true }
+    // The two do not overlap where the face is, as at a corner. The face's way out is still the shortest: the edges' may be metres
+    // longer, or none at all. The other solid's corner that is farthest in stands for the contact.
+    if e.gap < face - slack {
+      let on_b: bool = fb.gap > fa.gap
+      let way: space.Vec = if on_b { fb.way } else { fa.way }
+      let tip: space.Vec = if on_b { corner_in(struct.borrow(a, field=points), way) } else { corner_in(struct.borrow(b, field=points), way) }
+      start(k, if on_b { space.times(way, -1.0) } else { way })
+      spot(k, space.minus(tip, space.times(way, 0.5 * face)), face)
+      return true
+    }
+  }
+  if e.gap < -1.0e200 { return false }
+  let ea: Pair = edge_vector(sa, a, e.one)
+  let eb: Pair = edge_vector(sb, b, e.two)
+  let at: Pair = between_lines(ea.a, ea.b, eb.a, eb.b)
+  start(k, e.way)
+  spot(k, space.between(at.a, at.b, 0.5), e.gap)
+  true
+}
+// A round shape's core line laid on the face it nearly lies flat on.
+fn line_on_face(s: ref<shape.Shape>, a: ref<Posed>, face: u64, b: ref<Posed>, round: f64, margin: f64, flip: bool, k: ref<Kit>) -> bool effects {alloc} {
+  let way: space.Vec = array.get(struct.borrow(a, field=ways), face)
+  let off: f64 = array.get(struct.borrow(a, field=offs), face)
+  start(k, if flip { space.times(way, -1.0) } else { way })
+  wipe(struct.borrow(k, field=poly))
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(b, field=points)) { break }
+    array.push(struct.borrow(k, field=poly), array.get(struct.borrow(b, field=points), i))
+    i = i + 1
+  }
+  clip(s, a, face, k, true)
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(k, field=poly)) { break }
+    let p: space.Vec = array.get(struct.borrow(k, field=poly), i)
+    let high: f64 = space.dot(way, p) - off
+    let gap: f64 = high - round
+    if gap <= margin { spot(k, space.minus(p, space.times(way, 0.5 * (high + round))), gap) }
+    i = i + 1
+  }
+  array.len(struct.borrow(k, field=spots)) > 0
+}
+fn facing(a: ref<Posed>, way: space.Vec) -> u64 effects {} {
+  var most: f64 = -2.0
+  var which: u64 = 0
+  var f: u64 = 0
+  loop {
+    if f == array.len(struct.borrow(a, field=ways)) { break }
+    let d: f64 = space.dot(way, array.get(struct.borrow(a, field=ways), f))
+    if d > most {
+      most = d
+      which = f
+    }
+    f = f + 1
+  }
+  which
+}
+// How parallel a line must lie to a face to rest on it with both ends: about two and a half degrees.
+const FLAT: f64 = 0.999
+fn round_any(sa: ref<shape.Shape>, a: ref<Posed>, sb: ref<shape.Shape>, b: ref<Posed>, margin: f64, k: ref<Kit>) -> bool effects {alloc} {
+  let near: Near = distance(a, b, k)
+  let radii: f64 = sa.round + sb.round
+  let gap: f64 = near.apart - radii
+  if gap > margin { return false }
+  let a_faces: bool = array.len(struct.borrow(a, field=ways)) > 0
+  let b_faces: bool = array.len(struct.borrow(b, field=ways)) > 0
+  if not near.touching and near.apart > 1.0e-9 {
+    let way: space.Vec = near.way
+    if a_faces and array.len(struct.borrow(b, field=points)) == 2 {
+      let f: u64 = facing(a, way)
+      if space.dot(way, array.get(struct.borrow(a, field=ways), f)) > FLAT and line_on_face(sa, a, f, b, sb.round, margin, false, k) { return true }
+    }
+    if b_faces and array.len(struct.borrow(a, field=points)) == 2 {
+      let f: u64 = facing(b, space.times(way, -1.0))
+      if -space.dot(way, array.get(struct.borrow(b, field=ways), f)) > FLAT and line_on_face(sb, b, f, a, sa.round, margin, true, k) { return true }
+    }
+    if not a_faces and not b_faces and array.len(struct.borrow(a, field=points)) == 2 and array.len(struct.borrow(b, field=points)) == 2 {
+      if line_line(sa, a, sb, b, way, margin, k) { return true }
+    }
+    start(k, way)
+    // Half way between the surfaces.
+    spot(k, space.plus(near.on_a, space.times(way, sa.round + 0.5 * gap)), gap)
+    return true
+  }
+  // The cores overlap: out by the shortest way.
+  if not a_faces and not b_faces {
+    var way: space.Vec = space.vec(0.0, 1.0, 0.0)
+    if array.len(struct.borrow(sa, field=edges)) > 0 and array.len(struct.borrow(sb, field=edges)) > 0 {
+      way = space.unit_or(space.cross(edge_vector(sa, a, 0).b, edge_vector(sb, b, 0).b), way)
+    }
+    if space.dot(way, space.minus(b.middle, a.middle)) < 0.0 { way = space.times(way, -1.0) }
+    start(k, way)
+    spot(k, near.on_a, -radii)
+    return true
+  }
+  let edges: Axis = by_edges(sa, a, sb, b, 1.0e300)
+  let faces: Axis = if a_faces { by_faces(a, b, 1.0e300) } else { by_faces(b, a, 1.0e300) }
+  if faces.gap + tolerance(sa, sb) >= edges.gap {
+    if a_faces {
+      if line_on_face(sa, a, faces.one, b, sb.round, margin, false, k) { return true }
+    } else { if line_on_face(sb, b, faces.one, a, sa.round, margin, true, k) { return true } }
+  }
+  let way: space.Vec = if faces.gap >= edges.gap { if a_faces { faces.way } else { space.times(faces.way, -1.0) } } else { edges.way }
+  let deep: f64 = (if faces.gap >= edges.gap { faces.gap } else { edges.gap }) - radii
+  start(k, way)
+  spot(k, near.on_a, deep)
+  true
+}
+// Two lines side by side touch at the two ends of the stretch they share.
+fn line_line(sa: ref<shape.Shape>, a: ref<Posed>, sb: ref<shape.Shape>, b: ref<Posed>, way: space.Vec, margin: f64, k: ref<Kit>) -> bool effects {alloc} {
+  let p: space.Vec = array.get(struct.borrow(a, field=points), 0)
+  let d: space.Vec = space.minus(array.get(struct.borrow(a, field=points), 1), p)
+  let long: f64 = space.length(d)
+  let along: space.Vec = space.times(d, 1.0 / long)
+  let q0: space.Vec = array.get(struct.borrow(b, field=points), 0)
+  let q1: space.Vec = array.get(struct.borrow(b, field=points), 1)
+  if space.length(space.cross(along, space.unit_or(space.minus(q1, q0), along))) > 0.045 { return false }
+  let t0: f64 = space.dot(space.minus(q0, p), along)
+  let t1: f64 = space.dot(space.minus(q1, p), along)
+  if fl.abs(t1 - t0) < 1.0e-12 { return false }
+  let low: f64 = space.clamp(if t0 < t1 { t0 } else { t1 }, 0.0, long)
+  let high: f64 = space.clamp(if t0 < t1 { t1 } else { t0 }, 0.0, long)
+  if high - low < 0.02 * long { return false }
+  start(k, way)
+  var i: u64 = 0
+  loop {
+    if i == 2 { break }
+    let t: f64 = if i == 0 { low } else { high }
+    let on_a: space.Vec = space.plus(p, space.times(along, t))
+    let on_b: space.Vec = space.between(q0, q1, (t - t0) / (t1 - t0))
+    let gap: f64 = space.dot(way, space.minus(on_b, on_a)) - sa.round - sb.round
+    if gap <= margin { spot(k, space.plus(on_a, space.times(way, sa.round + 0.5 * gap)), gap) }
+    i = i + 1
+  }
+  array.len(struct.borrow(k, field=spots)) > 0
+}
+
+// ---------------------------------------------------------------- four points are enough
+fn swap_spot(k: ref<Kit>, i: u64, j: u64) -> unit effects {} {
+  if i != j {
+    array.swap(struct.borrow(k, field=spots), i, j)
+    array.swap(struct.borrow(k, field=gaps), i, j)
+  }
+  ()
+}
+// Keep the deepest point, the one farthest from it, and the two that make the widest support.
+fn four(k: ref<Kit>) -> unit effects {} {
+  let count: u64 = array.len(struct.borrow(k, field=spots))
+  if count <= 4 { return () }
+  var best: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i == count { break }
+    if array.get(struct.borrow(k, field=gaps), i) < array.get(struct.borrow(k, field=gaps), best) { best = i }
+    i = i + 1
+  }
+  swap_spot(k, 0, best)
+  let a: space.Vec = array.get(struct.borrow(k, field=spots), 0)
+  var most: f64 = -1.0
+  best = 1
+  i = 1
+  loop {
+    if i == count { break }
+    let d: f64 = space.distance(array.get(struct.borrow(k, field=spots), i), a)
+    if d > most {
+      most = d
+      best = i
+    }
+    i = i + 1
+  }
+  swap_spot(k, 1, best)
+  let ab: space.Vec = space.minus(array.get(struct.borrow(k, field=spots), 1), a)
+  let side: space.Vec = space.cross(k.way, ab)
+  most = 0.0
+  best = 2
+  i = 2
+  loop {
+    if i == count { break }
+    let d: f64 = fl.abs(space.dot(side, space.minus(array.get(struct.borrow(k, field=spots), i), a)))
+    if d > most {
+      most = d
+      best = i
+    }
+    i = i + 1
+  }
+  swap_spot(k, 2, best)
+  let turn: f64 = if space.dot(side, space.minus(array.get(struct.borrow(k, field=spots), 2), a)) > 0.0 { -1.0 } else { 1.0 }
+  most = 0.0
+  best = 0
+  i = 3
+  loop {
+    if i == count { break }
+    let d: f64 = turn * space.dot(side, space.minus(array.get(struct.borrow(k, field=spots), i), a))
+    if d > most {
+      most = d
+      best = i
+    }
+    i = i + 1
+  }
+  var left: u64 = 3
+  if best != 0 {
+    swap_spot(k, 3, best)
+    left = 4
+  }
+  loop {
+    if array.len(struct.borrow(k, field=spots)) == left { break }
+    let _ = array.pop(struct.borrow(k, field=spots))
+    let _ = array.pop(struct.borrow(k, field=gaps))
+  }
+  ()
+}
+fn give(k: ref<Kit>, out: ref<Found>) -> unit effects {alloc} {
+  let count: u64 = array.len(struct.borrow(k, field=spots))
+  if count == 0 { return () }
+  array.push(struct.borrow(out, field=ways), k.way)
+  array.push(struct.borrow(out, field=firsts), array.len(struct.borrow(out, field=spots)))
+  array.push(struct.borrow(out, field=counts), count)
+  var i: u64 = 0
+  loop {
+    if i == count { break }
+    array.push(struct.borrow(out, field=spots), array.get(struct.borrow(k, field=spots), i))
+    array.push(struct.borrow(out, field=gaps), array.get(struct.borrow(k, field=gaps), i))
+    i = i + 1
+  }
+  ()
+}
+fn simple(sa: ref<shape.Shape>, a: ref<Posed>, sb: ref<shape.Shape>, b: ref<Posed>, margin: f64, k: ref<Kit>) -> bool effects {alloc} {
+  if array.len(struct.borrow(a, field=ways)) > 0 and array.len(struct.borrow(b, field=ways)) > 0 { return solid_solid(sa, a, sb, b, margin, k) }
+  round_any(sa, a, sb, b, margin, k)
+}
+
+// ---------------------------------------------------------------- one triangle of a mesh
+fn set_triangle(w: ref<Bench>, mesh: ref<shape.Shape>, t: u64) -> unit effects {alloc} {
+  let a: space.Vec = shape.tri_point(mesh, t, 0)
+  let b: space.Vec = shape.tri_point(mesh, t, 1)
+  let c: space.Vec = shape.tri_point(mesh, t, 2)
+  let way: space.Vec = shape.tri_way(mesh, t)
+  let points: ref<array<space.Vec>> = struct.borrow(struct.borrow(w, field=tri_posed), field=points)
+  if array.len(points) != 3 {
+    wipe(points)
+    array.push(points, a)
+    array.push(points, b)
+    array.push(points, c)
+  }
+  array.set(points, 0, a)
+  array.set(points, 1, b)
+  array.set(points, 2, c)
+  let ways: ref<array<space.Vec>> = struct.borrow(struct.borrow(w, field=tri_posed), field=ways)
+  if array.len(ways) != 2 {
+    wipe(ways)
+    array.push(ways, way)
+    array.push(ways, way)
+  }
+  array.set(ways, 0, way)
+  array.set(ways, 1, space.times(way, -1.0))
+  let offs: ref<array<f64>> = struct.borrow(struct.borrow(w, field=tri_posed), field=offs)
+  if array.len(offs) != 2 {
+    wipe(offs)
+    array.push(offs, 0.0)
+    array.push(offs, 0.0)
+  }
+  array.set(offs, 0, space.dot(way, a))
+  array.set(offs, 1, -space.dot(way, a))
+  let spot_on: ref<Posed> = struct.borrow(w, field=tri_posed)
+  spot_on.middle = space.times(space.plus(space.plus(a, b), c), 1.0 / 3.0)
+  let tri: ref<shape.Shape> = struct.borrow(w, field=tri)
+  tri.thin = 1.0
+}
+// Contacts of one triangle with a solid, both in the mesh's own space. The surface has an outer side only. On a
+// side where the surface goes on flat or hollow nothing can catch: the push is along the triangle itself.
+fn triangle_touch(w: ref<Bench>, mesh: ref<shape.Shape>, t: u64, sb: ref<shape.Shape>, margin: f64) -> bool effects {alloc} {
+  set_triangle(w, mesh, t)
+  let way: space.Vec = shape.tri_way(mesh, t)
+  let corner: space.Vec = shape.tri_point(mesh, t, 0)
+  let b: ref<Posed> = struct.borrow(w, field=other)
+  if space.dot(way, space.minus(b.middle, corner)) < 0.0 { return false }
+  let tri: ref<shape.Shape> = struct.borrow(w, field=tri)
+  let a: ref<Posed> = struct.borrow(w, field=tri_posed)
+  let k: ref<Kit> = struct.borrow(w, field=kit)
+  if not simple(tri, a, sb, b, margin, k) { return false }
+  let got: space.Vec = k.way
+  if space.dot(got, way) > 0.9999 { return true }
+  var blocked: bool = space.dot(got, way) < 0.0
+  var e: u64 = 0
+  loop {
+    if e == 3 { break }
+    if array.get(struct.borrow(mesh, field=smooth), t * 3 + e) {
+      let p: space.Vec = shape.tri_point(mesh, t, e)
+      let q: space.Vec = shape.tri_point(mesh, t, (e + 1) % 3)
+      let out: space.Vec = space.unit_or(space.cross(space.minus(q, p), way), space.zero())
+      if space.dot(got, out) > 0.001 { blocked = true }
+    }
+    e = e + 1
+  }
+  if not blocked { return true }
+  // Along the triangle's own direction instead, if there is anything above it.
+  if array.len(struct.borrow(b, field=ways)) > 0 {
+    by_clipping(tri, a, 0, sb, b, margin, false, k)
+    return array.len(struct.borrow(k, field=spots)) > 0
+  }
+  line_on_face(tri, a, 0, b, sb.round, margin, false, k)
+}
+
+// Contacts between two placed shapes closer than `margin`, added to `out`. pa and pb hold `put` of each.
+pub fn touch(sa: ref<shape.Shape>, ma: space.Place, a: ref<Posed>, sb: ref<shape.Shape>, mb: space.Place, b: ref<Posed>, margin: f64, w: ref<Bench>, out: ref<Found>) -> unit effects {alloc} {
+  if shape.is_mesh(sa) {
+    if not shape.is_mesh(sb) { mesh_touch(sa, ma, sb, mb, margin, false, w, out) }
+    return ()
+  }
+  if shape.is_mesh(sb) {
+    mesh_touch(sb, mb, sa, ma, margin, true, w, out)
+    return ()
+  }
+  if simple(sa, a, sb, b, margin, struct.borrow(w, field=kit)) {
+    four(struct.borrow(w, field=kit))
+    give(struct.borrow(w, field=kit), out)
+  }
+  ()
+}
+fn mesh_touch(mesh: ref<shape.Shape>, m: space.Place, sb: ref<shape.Shape>, mb: space.Place, margin: f64, flip: bool, w: ref<Bench>, out: ref<Found>) -> unit effects {alloc} {
+  let undo: space.Place = space.view_of(m)
+  let inside: space.Place = space.inside(undo, mb)
+  put(sb, inside, struct.borrow(w, field=other))
+  let box: Reach = around(sb, inside)
+  let more: space.Vec = space.vec(margin, margin, margin)
+  shape.find_tris(mesh, space.minus(box.low, more), space.plus(box.high, more), struct.borrow(w, field=stack), struct.borrow(w, field=tris))
+  forget(struct.borrow(w, field=raw))
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(w, field=tris)) { break }
+    if triangle_touch(w, mesh, array.get(struct.borrow(w, field=tris), i), sb, margin) { give(struct.borrow(w, field=kit), struct.borrow(w, field=raw)) }
+    i = i + 1
+  }
+  // Triangles that push the same way are one contact.
+  let count: u64 = array.len(struct.borrow(struct.borrow(w, field=raw), field=ways))
+  var used: array<bool> = array.repeat(false, count)
+  i = 0
+  loop {
+    if i == count { break }
+    if not array.get(used, i) {
+      let way: space.Vec = array.get(struct.borrow(struct.borrow(w, field=raw), field=ways), i)
+      let way_out: space.Vec = space.along(m, way)
+      let k: ref<Kit> = struct.borrow(w, field=kit)
+      start(k, if flip { space.times(way_out, -1.0) } else { way_out })
+      var j: u64 = i
+      loop {
+        if j == count { break }
+        if not array.get(used, j) and space.dot(way, array.get(struct.borrow(struct.borrow(w, field=raw), field=ways), j)) > 0.99995 {
+          array.set(used, j, true)
+          let first: u64 = array.get(struct.borrow(struct.borrow(w, field=raw), field=firsts), j)
+          let last: u64 = first + array.get(struct.borrow(struct.borrow(w, field=raw), field=counts), j)
+          var n: u64 = first
+          loop {
+            if n == last { break }
+            let at: space.Vec = array.get(struct.borrow(struct.borrow(w, field=raw), field=spots), n)
+            let gap: f64 = array.get(struct.borrow(struct.borrow(w, field=raw), field=gaps), n)
+            spot(struct.borrow(w, field=kit), space.point(m, at), gap)
+            n = n + 1
+          }
+        }
+        j = j + 1
+      }
+      four(struct.borrow(w, field=kit))
+      give(struct.borrow(w, field=kit), out)
+    }
+    i = i + 1
+  }
+  ()
+}
+
+// ---------------------------------------------------------------- when they first touch
+// A placement on its way: the middle of mass moves from `from_at` to `to_at` while turning.
+pub type Path = struct { from_at: space.Vec, to_at: space.Vec, from_turn: space.Quat, to_turn: space.Quat }
+pub fn path_place(p: Path, t: f64) -> space.Place effects {} {
+  space.place(space.slerp(p.from_turn, p.to_turn, t), space.between(p.from_at, p.to_at, t))
+}
+fn turned_by(p: Path) -> f64 effects {} { space.radians(space.apart(p.from_turn, p.to_turn)) }
+// The first moment, 0 to 1, when the shapes are within `close` of each other; none when they never are.
+pub fn sweep(sa: ref<shape.Shape>, pa: Path, sb: ref<shape.Shape>, pb: Path, close: f64, w: ref<Bench>) -> option<f64> effects {alloc} {
+  if shape.is_mesh(sa) { return if shape.is_mesh(sb) { option.none() } else { mesh_sweep(sa, pa, sb, pb, close, w) } }
+  if shape.is_mesh(sb) { return mesh_sweep(sb, pb, sa, pa, close, w) }
+  var a: Posed = posed()
+  var b: Posed = posed()
+  advance(sa, pa, a, sb, pb, b, close, struct.borrow(w, field=kit))
+}
+fn advance(sa: ref<shape.Shape>, pa: Path, a: ref<Posed>, sb: ref<shape.Shape>, pb: Path, b: ref<Posed>, close: f64, k: ref<Kit>) -> option<f64> effects {alloc} {
+  let moved: space.Vec = space.minus(space.minus(pb.to_at, pb.from_at), space.minus(pa.to_at, pa.from_at))
+  let turning: f64 = turned_by(pa) * sa.reach + turned_by(pb) * sb.reach
+  var t: f64 = 0.0
+  var turn: u64 = 0
+  loop {
+    if turn == 60 { break }
+    put(sa, path_place(pa, t), a)
+    put(sb, path_place(pb, t), b)
+    let near: Near = distance(a, b, k)
+    let gap: f64 = near.apart - sa.round - sb.round
+    if gap <= close { return option.some(t) }
+    // Nothing of b can come nearer along the gap's direction faster than this.
+    let speed: f64 = -space.dot(moved, near.way) + turning
+    if speed <= 0.0 { return option.none() }
+    t = t + (gap - 0.5 * close) / speed
+    if t > 1.0 { return option.none() }
+    turn = turn + 1
+  }
+  // Creeping along each other: near enough to be watched.
+  option.some(t)
+}
+fn mesh_sweep(mesh: ref<shape.Shape>, pm: Path, sb: ref<shape.Shape>, pb: Path, close: f64, w: ref<Bench>) -> option<f64> effects {alloc} {
+  // The solid's way as the mesh sees it, and the box around all of it.
+  let first: space.Place = space.inside(space.view_of(path_place(pm, 0.0)), path_place(pb, 0.0))
+  let last: space.Place = space.inside(space.view_of(path_place(pm, 1.0)), path_place(pb, 1.0))
+  let one: Reach = around(sb, first)
+  let two: Reach = around(sb, last)
+  let turned: f64 = turned_by(pm)
+  let bow: f64 = close + (turned + turned_by(pb)) * sb.reach + turned * space.distance(pb.from_at, pm.from_at)
+  let more: space.Vec = space.vec(bow, bow, bow)
+  shape.find_tris(mesh, space.minus(shape.low_of(one.low, two.low), more), space.plus(shape.high_of(one.high, two.high), more), struct.borrow(w, field=stack), struct.borrow(w, field=tris))
+  var best: option<f64> = option.none()
+  var b: Posed = posed()
+  var tri: shape.Shape = shape.ball(0.0, space.zero())
+  array.push(struct.borrow(tri, field=points), space.zero())
+  array.push(struct.borrow(tri, field=points), space.zero())
+  var a: Posed = posed()
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(w, field=tris)) { break }
+    let t: u64 = array.get(struct.borrow(w, field=tris), i)
+    i = i + 1
+    // Coming from behind is no hit.
+    let way: space.Vec = shape.tri_way(mesh, t)
+    let corner: space.Vec = shape.tri_point(mesh, t, 0)
+    if space.dot(way, space.minus(space.point(first, space.between(sb.low, sb.high, 0.5)), corner)) < 0.0 { continue }
+    var reach: f64 = 0.0
+    var c: u64 = 0
+    loop {
+      if c == 3 { break }
+      let p: space.Vec = shape.tri_point(mesh, t, c)
+      array.set(struct.borrow(tri, field=points), c, p)
+      if space.length(p) > reach { reach = space.length(p) }
+      c = c + 1
+    }
+    tri.reach = reach
+    match advance(tri, pm, a, sb, pb, b, close, struct.borrow(w, field=kit)) {
+      some(at) => { match best { some(held) => { if at < held { best = option.some(at) } }, none => { best = option.some(at) }, } },
+      none => {},
+    }
+  }
+  best
+}
+
+// Sort numbers, smallest first; always the same way, without extra memory.
+pub fn sort_numbers(list: ref<array<u64>>) -> unit effects {} {
+  let size: u64 = array.len(list)
+  var start: u64 = size / 2
+  loop {
+    if start == 0 { break }
+    start = start - 1
+    sink(list, start, size)
+  }
+  var last: u64 = size
+  loop {
+    if last < 2 { break }
+    last = last - 1
+    array.swap(list, 0, last)
+    sink(list, 0, last)
+  }
+  ()
+}
+fn sink(list: ref<array<u64>>, from_here: u64, size: u64) -> unit effects {} {
+  var at: u64 = from_here
+  loop {
+    var big: u64 = at * 2 + 1
+    if big >= size { break }
+    if big + 1 < size and array.get(list, big) < array.get(list, big + 1) { big = big + 1 }
+    if array.get(list, at) >= array.get(list, big) { break }
+    array.swap(list, at, big)
+    at = big
+  }
+  ()
+}

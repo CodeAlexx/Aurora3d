@@ -1,0 +1,566 @@
+// A body as a file. The numbers are laid out so that they pack well and are then deflated; a body of plain shapes takes a few
+// hundred bytes, one of a million faces some ten to twenty megabytes. Every file says its version and carries the SHA-256 of what
+// is in it, so a damaged file is always noticed, and what is read is checked in full (body.problem) before anyone gets it.
+//
+// The first half of that hash is the body's name: the same body has the same name on every machine. Beside a scene the bodies of its
+// objects lie in the folder scene3d-models as NAME.body. A file never changes once it is there.
+//
+// Layout: "AIRBODY" and a zero byte, version (4 bytes), length of what is packed (8), its hash (32), the deflated bytes. Inside,
+// whole numbers take 7 bits to a byte, lowest first, and are kept as differences from the one before where neighbours are alike.
+module toolkit.scene3d.model.store
+import "../space.ai" as space
+import "body.ai" as body
+import "squeeze.ai" as squeeze
+import std.files as files
+import std.path as path
+import std.text as text
+
+pub const VERSION: u64 = 1
+pub const FOLDER: str = "scene3d-models"
+const HEAD: u64 = 52
+pub const MOST_BYTES: u64 = 4000000000
+
+// ---------------------------------------------------------------- numbers to bytes
+fn put(out: ref<array<byte>>, value: u64) -> unit effects {alloc} {
+  var left: u64 = value
+  loop {
+    let low: u8 = cast.wrap(left & 127)
+    left = left >> 7
+    array.push(out, cast.bits(if left != 0 { low | 128 } else { low }))
+    if left == 0 { break }
+  }
+}
+// A difference, small either way.
+fn put_step(out: ref<array<byte>>, value: u64, last: u64) -> unit effects {alloc} {
+  put(out, if value >= last { (value - last) << 1 } else { ((last - value) << 1) - 1 })
+}
+fn put_fixed(out: ref<array<byte>>, value: u64, size: u64) -> unit effects {alloc} {
+  var i: u64 = 0
+  loop {
+    if i == size { break }
+    let one: u8 = cast.wrap(value >> (i * 8))
+    array.push(out, cast.bits(one))
+    i += 1
+  }
+}
+// The same byte of all numbers together, then the next: signs and exponents repeat, so they pack to almost nothing.
+fn put_planes(out: ref<array<byte>>, values: ref<array<u64>>, size: u64) -> unit effects {alloc} {
+  var plane: u64 = size
+  loop {
+    if plane == 0 { break }
+    plane -= 1
+    var i: u64 = 0
+    loop {
+      if i == array.len(values) { break }
+      let one: u8 = cast.wrap(array.get(values, i) >> (plane * 8))
+      array.push(out, cast.bits(one))
+      i += 1
+    }
+  }
+}
+fn put_runs(out: ref<array<byte>>, values: ref<array<u32>>) -> unit effects {alloc} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(values) { break }
+    var stop: u64 = i + 1
+    loop {
+      if stop == array.len(values) { break }
+      if array.get(values, stop) != array.get(values, i) { break }
+      stop += 1
+    }
+    put(out, body.at32(values, i))
+    put(out, stop - i)
+    i = stop
+  }
+}
+fn whole_f32(x: f64) -> bool effects {} {
+  let narrow: f32 = cast.float(x)
+  let again: f64 = cast.float(narrow)
+  again == x
+}
+
+pub type Packed = struct { name: string, data: bytes }
+// The body must be whole.
+pub fn pack(b: ref<body.Body>) -> result<Packed, string> effects {alloc} {
+  try body.problem(b)
+  var out: array<byte> = array.new()
+  let verts: u64 = body.vert_count(b)
+  let edges: u64 = body.edge_count(b)
+  let faces: u64 = body.face_count(b)
+  let corners: u64 = body.corner_count(b)
+  put(out, verts)
+  put(out, edges)
+  put(out, faces)
+  put(out, corners)
+  put(out, body.wide(b.next_vert))
+  put(out, body.wide(b.next_edge))
+  put(out, body.wide(b.next_face))
+  var marks: array<u32> = array.new()
+  var last: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i == verts { break }
+    let v: body.Vertex = array.get(b.verts, i)
+    put_step(out, body.wide(v.id), last)
+    last = body.wide(v.id)
+    array.push(marks, v.marks)
+    i += 1
+  }
+  put_runs(out, marks)
+  var axis: u64 = 0
+  loop {
+    if axis == 3 { break }
+    // Four bytes each where that loses nothing, else eight.
+    var narrow: bool = true
+    var bits: array<u64> = array.new()
+    i = 0
+    loop {
+      if i == verts { break }
+      if not whole_f32(body.axis_of(body.where(b, i), axis)) { narrow = false }
+      i += 1
+    }
+    i = 0
+    loop {
+      if i == verts { break }
+      let x: f64 = body.axis_of(body.where(b, i), axis)
+      if narrow {
+        let y: f32 = cast.float(x)
+        let four: u32 = cast.bits(y)
+        array.push(bits, body.wide(four))
+      } else { array.push(bits, cast.bits(x)) }
+      i += 1
+    }
+    put(out, if narrow { 4 } else { 8 })
+    put_planes(out, bits, if narrow { 4 } else { 8 })
+    axis += 1
+  }
+  body.shorten(marks, 0)
+  var last_a: u64 = 0
+  last = 0
+  i = 0
+  loop {
+    if i == edges { break }
+    let e: body.Edge = array.get(b.edges, i)
+    put_step(out, body.wide(e.a), last_a)
+    put_step(out, body.wide(e.b), body.wide(e.a))
+    put_step(out, body.wide(e.id), last)
+    last_a = body.wide(e.a)
+    last = body.wide(e.id)
+    array.push(marks, e.marks)
+    i += 1
+  }
+  put_runs(out, marks)
+  body.shorten(marks, 0)
+  i = 0
+  loop {
+    if i == edges { break }
+    array.push(marks, cast.bits(array.get(b.edges, i).crease))
+    i += 1
+  }
+  put_runs(out, marks)
+  body.shorten(marks, 0)
+  var sizes: array<u32> = array.new()
+  last = 0
+  i = 0
+  loop {
+    if i == faces { break }
+    let f: body.Face = array.get(b.faces, i)
+    put_step(out, body.wide(f.id), last)
+    last = body.wide(f.id)
+    array.push(marks, f.marks)
+    array.push(sizes, f.count)
+    i += 1
+  }
+  put_runs(out, marks)
+  put_runs(out, sizes)
+  last = 0
+  var mapped: bool = false
+  i = 0
+  loop {
+    if i == corners { break }
+    let v: u64 = body.vert_of(b, i)
+    put_step(out, v, last)
+    last = v
+    let uv: body.Uv = array.get(b.uvs, i)
+    let u_bits: u32 = cast.bits(uv.u)
+    let v_bits: u32 = cast.bits(uv.v)
+    if u_bits != 0 or v_bits != 0 { mapped = true }
+    i += 1
+  }
+  put_runs(out, struct.borrow(b, field=inks))
+  put(out, if mapped { 1 } else { 0 })
+  if mapped {
+    var bits: array<u64> = array.new()
+    var part: u64 = 0
+    loop {
+      if part == 2 { break }
+      i = 0
+      loop {
+        if i == corners { break }
+        let uv: body.Uv = array.get(b.uvs, i)
+        let one: u32 = cast.bits(if part == 0 { uv.u } else { uv.v })
+        array.push(bits, body.wide(one))
+        i += 1
+      }
+      part += 1
+    }
+    put_planes(out, bits, 4)
+  }
+  let raw: bytes = bytes.from_array(out)
+  let digest: bytes = hash.sha256(bytes.view(raw))
+  let small: bytes = squeeze.pack(bytes.view(raw))
+  var head: array<byte> = array.new()
+  var i2: u64 = 0
+  loop {
+    if i2 == 8 { break }
+    array.push(head, view.get(b"AIRBODY\x{00}", i2))
+    i2 += 1
+  }
+  put_fixed(head, VERSION, 4)
+  put_fixed(head, view.len(bytes.view(raw)), 8)
+  var data: bytes = bytes.from_array(head)
+  bytes.append(data, bytes.view(digest))
+  bytes.append(data, bytes.view(small))
+  result.ok(Packed {name: bytes.hex(view.slice(bytes.view(digest), 0, 16)), data: data})
+}
+
+// ---------------------------------------------------------------- bytes to numbers
+// good turns false at the first number that is not there or too large; reading goes on with zeros and the end is refused.
+type Reader = struct { at: u64, good: bool }
+fn take(data: view<byte>, r: ref<Reader>) -> u64 effects {} {
+  var value: u64 = 0
+  var shift: u64 = 0
+  loop {
+    if r.at >= view.len(data) or shift > 56 {
+      r.good = false
+      return 0
+    }
+    let one: u8 = cast.bits(view.get(data, r.at))
+    r.at += 1
+    let low: u64 = cast.wrap(one & 127)
+    value |= low << shift
+    if one & 128 == 0 { break }
+    shift += 7
+  }
+  value
+}
+fn take_step(data: view<byte>, r: ref<Reader>, last: u64) -> u64 effects {} {
+  let x: u64 = take(data, r)
+  if x & 1 == 0 { last + (x >> 1) } else {
+    let less: u64 = (x >> 1) + 1
+    if less > last {
+      r.good = false
+      return 0
+    }
+    last - less
+  }
+}
+fn as_slot(r: ref<Reader>, x: u64) -> u32 effects {} {
+  if x > 4294967295 {
+    r.good = false
+    return 0
+  }
+  body.slim(x)
+}
+fn take_runs(data: view<byte>, r: ref<Reader>, count: u64) -> array<u32> effects {alloc} {
+  var out: array<u32> = array.new()
+  loop {
+    if array.len(out) == count or not r.good { break }
+    let value: u32 = as_slot(r, take(data, r))
+    let many: u64 = take(data, r)
+    if many == 0 or many > count - array.len(out) {
+      r.good = false
+      break
+    }
+    var i: u64 = 0
+    loop {
+      if i == many { break }
+      array.push(out, value)
+      i += 1
+    }
+  }
+  loop {
+    if array.len(out) == count { break }
+    array.push(out, 0)
+  }
+  out
+}
+fn take_planes(data: view<byte>, r: ref<Reader>, count: u64, size: u64) -> array<u64> effects {alloc} {
+  if not r.good or count * size > view.len(data) - r.at {
+    r.good = false
+    return array.repeat(0, count)
+  }
+  var out: array<u64> = array.repeat(0, count)
+  var plane: u64 = size
+  loop {
+    if plane == 0 { break }
+    plane -= 1
+    var i: u64 = 0
+    loop {
+      if i == count { break }
+      let one: u8 = cast.bits(view.get(data, r.at + i))
+      let part: u64 = cast.wrap(one)
+      array.set(out, i, array.get(out, i) | (part << (plane * 8)))
+      i += 1
+    }
+    r.at += count
+  }
+  out
+}
+fn fixed(data: view<byte>, at: u64, size: u64) -> u64 effects {} {
+  var out: u64 = 0
+  var i: u64 = size
+  loop {
+    if i == 0 { break }
+    i -= 1
+    let one: u8 = cast.bits(view.get(data, at + i))
+    let part: u64 = cast.wrap(one)
+    out = (out << 8) | part
+  }
+  out
+}
+fn same_bytes(a: view<byte>, b: view<byte>) -> bool effects {} {
+  if view.len(a) != view.len(b) { return false }
+  var i: u64 = 0
+  loop {
+    if i == view.len(a) { break }
+    if view.get(a, i) != view.get(b, i) { return false }
+    i += 1
+  }
+  true
+}
+// name: what the file is called, to be compared with what is in it; empty compares nothing.
+pub fn unpack(data: view<byte>, name: str) -> result<body.Body, string> effects {alloc} {
+  if (view.len(data) < HEAD) { return result.err("this is not a body file: it is too short") }
+  if not same_bytes(view.slice(data, 0, 8), b"AIRBODY\x{00}") { return result.err("this is not a body file") }
+  let version: u64 = fixed(data, 8, 4)
+  if (version != VERSION) {
+    var words: string = string.copy("the body file has version ")
+    string.append(words, string.from_int(version))
+    string.append(words, "; this program reads version 1")
+    return result.err(words)
+  }
+  let size: u64 = fixed(data, 12, 8)
+  if (size > MOST_BYTES) { return result.err("the body file is damaged: it claims to hold more than 4 gigabytes") }
+  // Deflate cannot make more than about 1032 bytes out of one, so a false length is found before room is made for it.
+  if size / 1040 > view.len(data) { return result.err("the body file is damaged: it is too short for what it says it holds") }
+  let raw: bytes = match squeeze.unpack(view.slice(data, HEAD, view.len(data)), size) { ok(value) => value,
+    err(failure) => {
+      var words: string = string.copy("the body file is damaged: ")
+      string.append(words, failure)
+      return result.err(words) }, }
+  if view.len(bytes.view(raw)) != size { return result.err("the body file is damaged: a part of it is missing") }
+  let digest: bytes = hash.sha256(bytes.view(raw))
+  if not same_bytes(bytes.view(digest), view.slice(data, 20, HEAD)) { return result.err("the body file is damaged: its content is not what it was") }
+  if str.len(name) > 0 and not str.eq(bytes.hex(view.slice(bytes.view(digest), 0, 16)), name) { return result.err("this is another body than its name says") }
+  read(bytes.view(raw))
+}
+fn read(data: view<byte>) -> result<body.Body, string> effects {alloc} {
+  var r: Reader = Reader {at: 0, good: true}
+  let verts: u64 = take(data, r)
+  let edges: u64 = take(data, r)
+  let faces: u64 = take(data, r)
+  let corners: u64 = take(data, r)
+  // Every vertex takes at least 13 bytes, every edge 3, every face and corner 1.
+  let size: u64 = view.len(data)
+  if not r.good or verts > size / 13 or edges > size / 3 or faces > size or corners > size { return result.err("the body file does not make sense: it names more than it holds") }
+  var b: body.Body = body.empty()
+  b.next_vert = as_slot(r, take(data, r))
+  b.next_edge = as_slot(r, take(data, r))
+  b.next_face = as_slot(r, take(data, r))
+  var ids: array<u32> = array.new()
+  var last: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i == verts { break }
+    last = take_step(data, r, last)
+    array.push(ids, as_slot(r, last))
+    i += 1
+  }
+  var marks: array<u32> = take_runs(data, r, verts)
+  i = 0
+  loop {
+    if i == verts { break }
+    array.push(b.verts, body.Vertex {id: array.get(ids, i), marks: array.get(marks, i)})
+    array.push(b.at, space.zero())
+    i += 1
+  }
+  var axis: u64 = 0
+  loop {
+    if axis == 3 { break }
+    let bytes_each: u64 = take(data, r)
+    if bytes_each != 4 and bytes_each != 8 { return result.err("the body file does not make sense: places of an unknown size") }
+    var bits: array<u64> = take_planes(data, r, verts, bytes_each)
+    i = 0
+    loop {
+      if i == verts { break }
+      let whole: u64 = array.get(bits, i)
+      let narrow: f32 = cast.bits(body.slim(whole))
+      let from_narrow: f64 = cast.float(narrow)
+      let x: f64 = if bytes_each == 4 { from_narrow } else { cast.bits(whole) }
+      let p: ref<space.Vec> = array.borrow(b.at, i)
+      if axis == 0 { p.x = x } else if axis == 1 { p.y = x } else { p.z = x }
+      i += 1
+    }
+    axis += 1
+  }
+  var last_a: u64 = 0
+  last = 0
+  i = 0
+  loop {
+    if i == edges { break }
+    last_a = take_step(data, r, last_a)
+    let other: u64 = take_step(data, r, last_a)
+    last = take_step(data, r, last)
+    array.push(b.edges, body.Edge {a: as_slot(r, last_a), b: as_slot(r, other), id: as_slot(r, last), marks: 0, crease: 0.0})
+    i += 1
+  }
+  marks = take_runs(data, r, edges)
+  var creases: array<u32> = take_runs(data, r, edges)
+  var held: body.Pairs = body.pairs(edges)
+  i = 0
+  loop {
+    if i == edges { break }
+    let e: ref<body.Edge> = array.borrow(b.edges, i)
+    e.marks = array.get(marks, i)
+    e.crease = cast.bits(array.get(creases, i))
+    let key: u64 = body.key_of(body.wide(e.a), body.wide(e.b))
+    body.put_key(held, key, i)
+    i += 1
+  }
+  body.shorten(ids, 0)
+  last = 0
+  i = 0
+  loop {
+    if i == faces { break }
+    last = take_step(data, r, last)
+    array.push(ids, as_slot(r, last))
+    i += 1
+  }
+  marks = take_runs(data, r, faces)
+  var sizes: array<u32> = take_runs(data, r, faces)
+  var total: u64 = 0
+  i = 0
+  loop {
+    if i == faces { break }
+    array.push(b.faces, body.Face {first: body.slim(total), count: array.get(sizes, i), id: array.get(ids, i), marks: array.get(marks, i)})
+    total += body.at32(sizes, i)
+    i += 1
+  }
+  if total != corners { return result.err("the body file does not make sense: its faces need another number of corners") }
+  last = 0
+  i = 0
+  loop {
+    if i == corners { break }
+    last = take_step(data, r, last)
+    array.push(b.corners, body.Corner {v: as_slot(r, last), e: body.NONE})
+    array.push(b.uvs, body.no_uv())
+    i += 1
+  }
+  b.inks = take_runs(data, r, corners)
+  let mapped: u64 = take(data, r)
+  if mapped > 1 { return result.err("the body file does not make sense: an unknown kind of map") }
+  if mapped == 1 {
+    var bits: array<u64> = take_planes(data, r, corners * 2, 4)
+    i = 0
+    loop {
+      if i == corners { break }
+      array.set(b.uvs, i, body.Uv {u: cast.bits(body.slim(array.get(bits, i))), v: cast.bits(body.slim(array.get(bits, corners + i)))})
+      i += 1
+    }
+  }
+  if not r.good or r.at != size { return result.err("the body file does not make sense: its numbers do not come out even") }
+  // Which edge follows each corner is not in the file; it can only be one.
+  i = 0
+  loop {
+    if i == faces { break }
+    let f: body.Face = array.get(b.faces, i)
+    var c: u64 = body.wide(f.first)
+    let stop: u64 = c + body.wide(f.count)
+    loop {
+      if c == stop { break }
+      let v: u64 = body.vert_of(b, c)
+      match body.find_key(held, body.key_of(v, body.vert_of(b, body.after(f, c)))) {
+        some(e) => { array.set(b.corners, c, body.Corner {v: body.slim(v), e: body.slim(e)}) },
+        none => { return result.err("the body file does not make sense: a face has a side that is no edge") },
+      }
+      c += 1
+    }
+    i += 1
+  }
+  match body.problem(b) { ok(_) => {}, err(words) => {
+    var out: string = string.copy("the body file does not make sense: ")
+    string.append(out, words)
+    return result.err(out) }, }
+  result.ok(b)
+}
+
+// ---------------------------------------------------------------- beside a scene
+// How a sentence about a file that is not there begins; gltf/store.fill makes one line of many.
+pub const NO_FILE: str = "there is no file "
+pub const NOT_THERE: i32 = 1
+pub fn folder_of(scene_file: str) -> string effects {alloc} { path.join(path.dirname(text.replace(scene_file, "\\", "/")), FOLDER) }
+pub fn file_of(scene_file: str, name: str) -> string effects {alloc} { path.join(folder_of(scene_file), text.concat(name, ".body")) }
+fn failed(words: str, where: str, failure: fs.error) -> string effects {alloc} {
+  var out: string = string.copy(words)
+  string.append(out, " ")
+  string.append(out, where)
+  string.append(out, ": ")
+  string.append(out, files.error_text(failure))
+  out
+}
+pub fn is_there(scene_file: str, name: str) -> bool effects {alloc, fs.meta} { match files.is_file(file_of(scene_file, name)) { ok(there) => there, err(_) => false, } }
+// Keep a packed body beside a scene. A whole file that is there already under its name holds the same and stays.
+pub fn save(scene_file: str, p: ref<Packed>) -> result<unit, string> effects {alloc, fs.meta, fs.read, fs.write} {
+  let to: string = file_of(scene_file, p.name)
+  // One that was cut short or damaged meanwhile is written anew: saying that it is kept would lose the body.
+  if is_there(scene_file, p.name) { match load_as(to, p.name) { ok(_) => { return result.ok(()) }, err(_) => {}, } }
+  match files.mkdirs(folder_of(scene_file)) { ok(_) => {}, err(failure) => { return result.err(failed("cannot make the folder", folder_of(scene_file), failure)) }, }
+  save_as(to, bytes.view(p.data))
+}
+// Under any name: written beside it first and given the name when all of it is there.
+pub fn save_as(to: str, data: view<byte>) -> result<unit, string> effects {alloc, fs.read, fs.write} {
+  var attempt: u64 = 0
+  loop {
+    var temporary: string = string.copy(to)
+    string.append(temporary, ".new")
+    string.append(temporary, string.from_int(attempt))
+    match files.sink_create(to, temporary) {
+      ok(made) => {
+        var sink: files.Sink = made
+        match files.sink_write(sink, data) {
+          ok(_) => {},
+          err(failure) => {
+            let _ = files.sink_discard(sink)
+            return result.err(failed("cannot write", to, failure)) },
+        }
+        return match files.sink_publish(sink, true) { ok(_) => result.ok(()), err(failure) => result.err(failed("cannot write", to, failure)), } },
+      err(failure) => {
+        attempt += 1
+        if attempt == 10 { return result.err(failed("cannot write", to, failure)) } },
+    }
+  }
+  result.ok(())
+}
+pub fn load(scene_file: str, name: str) -> result<body.Body, string> effects {alloc, fs.read} { load_as(file_of(scene_file, name), name) }
+pub fn load_as(from_file: str, name: str) -> result<body.Body, string> effects {alloc, fs.read} {
+  match files.read_limited(from_file, MOST_BYTES) {
+    ok(data) => match unpack(bytes.view(data), name) { ok(b) => result.ok(b), err(words) => {
+      var out: string = string.copy(from_file)
+      string.append(out, ": ")
+      string.append(out, words)
+      result.err(out) }, },
+    err(failure) => match failure {
+      Io(cause) => result.err(if (cause.code == NOT_THERE) { text.concat(NO_FILE, from_file) } else { failed("cannot read", from_file, cause) }),
+      _ => result.err(text.concat("too large to be a body file: ", from_file)),
+    },
+  }
+}
+// The file of a body from beside one scene to beside another, checked on the way.
+pub fn carry(name: str, from_scene: str, to_scene: str) -> result<unit, string> effects {alloc, fs.meta, fs.read, fs.write} {
+  if is_there(to_scene, name) { match load(to_scene, name) { ok(_) => { return result.ok(()) }, err(_) => {}, } }
+  let data: bytes = match files.read_limited(file_of(from_scene, name), MOST_BYTES) { ok(value) => value, err(_) => { return result.err(text.concat("cannot read ", str.view(file_of(from_scene, name)))) }, }
+  let _ = try unpack(bytes.view(data), name)
+  var p: Packed = Packed {name: string.copy(name), data: data}
+  save(to_scene, p)
+}

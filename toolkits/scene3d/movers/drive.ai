@@ -1,0 +1,439 @@
+// Driving. The back axle keeps to the road and the front wheels are turned so that every wheel rolls where it points (Ackermann
+// steering): nothing slips unless it is told to skid. Bodies lean on springs, two-wheelers lean into bends, trailers follow their
+// hitch, trains stay on their rails. Worked out 96 times a second and written as few plain keyframes.
+module toolkit.scene3d.movers.drive
+import "../space.ai" as space
+import "../scene.ai" as scene
+import "../motion.ai" as motion
+import "../file.ai" as file
+import "frame.ai" as frame
+import "road.ai" as road
+import "pace.ai" as pace
+import "keys.ai" as keys
+import std.codec as codec
+import std.float as fl
+
+pub const RATE: f64 = 96.0
+const G: f64 = 9.81
+// One moment of a vehicle in the world. way: where its nose points, in radians. pitch: nose down above 0; roll: over to its own right
+// below 0. steer, steer_back: the turn of the front wheels, and of the back ones of a tram. speed: ahead above 0. locked: the back wheels stand.
+pub type Moment = struct { time: f64, at: space.Vec, way: f64, pitch: f64, roll: f64, steer: f64, steer_back: f64, speed: f64, locked: bool }
+// back: backward. skid: how far round it slides at the end, in degrees. drift: how far the tail hangs out in bends, in degrees.
+// rough: how rough the ground is, from 0 to 1. settle: how long the body goes on rocking at the end.
+pub type Style = struct { back: bool, skid: f64, drift: f64, rough: f64, seed: u64, settle: f64 }
+pub fn plain() -> Style effects {} { Style {back: false, skid: 0.0, drift: 0.0, rough: 0.0, seed: 1, settle: 1.2} }
+
+// ---------------------------------------------------------------- how it stands
+pub type Standing = struct { at: space.Vec, way: f64, speed: f64 }
+pub fn standing(world: ref<scene.Scene>, f: ref<frame.Frame>, time: f64) -> result<Standing, codec.Error> effects {alloc} {
+  let slot: u64 = try keys.slot_of(world, f.root)
+  let here: space.Place = motion.object_place(world, slot, time)
+  let way: f64 = fl.atan2(here.z.x, here.z.z)
+  var speed: f64 = 0.0
+  if time > 0.02 and motion.is_animated(world, f.root, "position") {
+    let before: space.Place = motion.object_place(world, slot, time - 0.02)
+    speed = space.dot(space.minus(here.at, before.at), here.z) / 0.02
+    if fl.abs(speed) < 0.05 { speed = 0.0 }
+  }
+  result.ok(Standing {at: here.at, way: way, speed: speed})
+}
+// The turn of a wheel about the upright line and how far it has rolled, out of its rotation.
+type Turned = struct { steer: f64, roll: f64 }
+fn turned(q: space.Quat) -> Turned effects {} {
+  let m: space.Place = space.place(q, space.zero())
+  let steer: f64 = fl.atan2(-m.x.z, m.x.x)
+  let y: space.Vec = space.turned(space.about(space.vec(0.0, 1.0, 0.0), -steer), m.y)
+  Turned {steer: steer, roll: fl.atan2(y.z, y.y)}
+}
+fn turn_now(world: ref<scene.Scene>, id: u64, time: f64) -> space.Quat effects {} {
+  match scene.slot_of(world, scene.OBJECTS, id) { some(slot) => motion.quat_value(world, id, "rotation", time, space.quat_unit(array.borrow(world.objects, slot).turn)), none => space.still(), }
+}
+
+// ---------------------------------------------------------------- the way
+// The road of the back axle on which the middle of the vehicle goes through these places and ends on the last one.
+pub fn way_through(f: ref<frame.Frame>, here: Standing, places: ref<array<space.Vec>>, face: option<f64>, back: bool) -> result<road.Road, codec.Error> effects {alloc} {
+  let sign: f64 = if back { -1.0 } else { 1.0 }
+  let behind: f64 = -f.back
+  let first: space.Vec = space.minus(here.at, space.times(road.heading(here.way), behind))
+  let from: f64 = space.degrees(here.way) + (if back { 180.0 } else { 0.0 })
+  let to: option<f64> = match face { some(yaw) => option.some(yaw + (if back { 180.0 } else { 0.0 })), none => option.none(), }
+  var made: road.Road = road.empty()
+  var turn: u64 = 0
+  loop {
+    if turn == 8 { break }
+    var axle: array<space.Vec> = array.new()
+    array.push(axle, first)
+    var i: u64 = 0
+    loop {
+      if i == array.len(places) { break }
+      let p: space.Vec = array.get(places, i)
+      i += 1
+      let last: bool = i == array.len(places)
+      let before: space.Vec = array.get(axle, array.len(axle) - 1)
+      var way: f64 = if turn > 0 { road.spot(made, if last { made.long } else { road.nearest(made, p) }).way } else { fl.atan2(p.x - before.x, p.z - before.z) }
+      if last { match to { some(yaw) => { way = space.radians(yaw) }, none => {}, } }
+      array.push(axle, space.minus(space.vec(p.x, here.at.y, p.z), space.times(road.heading(way), sign * behind)))
+    }
+    made = match road.through(axle, option.some(from), to, 0.05) { some(value) => value, none => { return result.err(keys.no("somewhere else to go than where it stands", "the same place")) }, }
+    turn += 1
+  }
+  result.ok(made)
+}
+// Can it be driven? The front wheels only turn so far.
+pub fn drivable(f: ref<frame.Frame>, r: ref<road.Road>) -> result<unit, codec.Error> effects {alloc} {
+  let long: f64 = f.front - f.back
+  if f.kind.lock >= 89.0 or long < 0.05 or f.kind.lock <= 0.0 { return result.ok(()) }
+  let most: f64 = fl.tan(space.radians(f.kind.lock)) / long
+  let bend: f64 = road.tightest(r)
+  if bend <= most * 1.02 { return result.ok(()) }
+  var want: string = string.copy("a way whose bends have a radius of at least ")
+  string.append(want, file.spelled(fl.ceil(10.0 / most) / 10.0))
+  string.append(want, " metres, which is as far as its wheels turn (more room, --through places that make the bend wider, or a turn)")
+  result.err(keys.no(str.view(want), file.spelled(fl.round(100.0 / bend) / 100.0)))
+}
+
+// ---------------------------------------------------------------- moments
+pub fn wave(seed: u64, which: u64, x: f64) -> f64 effects {} {
+  var sum: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == 3 { return sum }
+    let a: f64 = chance(seed, which * 8 + i * 2)
+    let b: f64 = chance(seed, which * 8 + i * 2 + 1)
+    let speed: f64 = (0.6 + 0.8 * a) * (if i == 0 { 1.0 } else if i == 1 { 2.3 } else { 4.1 })
+    sum += (if i == 0 { 0.5 } else if i == 1 { 0.3 } else { 0.2 }) * fl.sin(speed * x + 2.0 * space.pi() * b)
+    i += 1
+  }
+  sum
+}
+// A steady number from 0 to 1 for a seed and a count (splitmix64).
+pub fn chance(seed: u64, index: u64) -> f64 effects {} {
+  var z: u64 = add.wrap(mul.wrap(add.wrap(seed, 1), 0x9E3779B97F4A7C15), mul.wrap(add.wrap(index, 1), 0xBF58476D1CE4E5B9))
+  z = mul.wrap(z ^ (z >> 30), 0xBF58476D1CE4E5B9)
+  z = mul.wrap(z ^ (z >> 27), 0x94D049BB133111EB)
+  z = z ^ (z >> 31)
+  let top: f64 = cast.float(z >> 11)
+  top / 9007199254740992.0
+}
+// All moments of one run along a road, `behind` metres further back on it for the later cars of a train.
+pub fn moments(f: ref<frame.Frame>, r: ref<road.Road>, run: ref<pace.Run>, start: f64, style: Style, behind: f64) -> array<Moment> effects {alloc} {
+  var out: array<Moment> = array.new()
+  let long: f64 = pace.long_of(run)
+  let steps: u64 = cast.sat(fl.ceil(long * RATE - 1.0e-6))
+  let base: f64 = f.front - f.back
+  let rail: bool = frame.is_rail(f)
+  let lock: f64 = space.radians(f.kind.lock)
+  let sharpest: f64 = road.most_of(road.tightest(r), 0.02)
+  // It begins to slide where it begins to brake for the mark.
+  var slide_from: f64 = r.long
+  if style.skid != 0.0 {
+    var i: u64 = array.len(run.times) - 1
+    loop {
+      if i == 0 { break }
+      if array.get(run.speed, i - 1) <= array.get(run.speed, i) { break }
+      i -= 1
+    }
+    slide_from = array.get(run.gone, i)
+  }
+  var i: u64 = 0
+  loop {
+    if i > steps { break }
+    let time: f64 = if i == steps { long } else { cast.float(i) / RATE }
+    let now: pace.Now = pace.at(run, time)
+    let s: road.Spot = road.spot(r, now.gone - behind)
+    var m: Moment = Moment {time: start + time, at: s.at, way: s.way, pitch: 0.0, roll: 0.0, steer: 0.0, steer_back: 0.0, speed: now.speed, locked: false}
+    if rail {
+      // Both ends on the rails: the place ahead that is as far off as the two bogies are apart.
+      var ahead: f64 = now.gone - behind + base
+      var turn: u64 = 0
+      loop {
+        if turn == 6 { break }
+        ahead += base - space.distance(road.spot(r, ahead).at, s.at)
+        turn += 1
+      }
+      let front: road.Spot = road.spot(r, ahead)
+      m.way = s.way + space.radians(space.wrap_degrees(space.degrees(fl.atan2(front.at.x - s.at.x, front.at.z - s.at.z) - s.way)))
+      m.steer = front.way - m.way
+      m.steer_back = s.way - m.way
+      m.pitch = -fl.atan2(front.at.y - s.at.y, base)
+    } else {
+      if style.back {
+        m.way = s.way + space.pi()
+        m.speed = -now.speed
+      }
+      m.steer = fl.atan(base * (if style.back { -s.bend } else { s.bend }))
+      if s.climb != 0.0 { m.pitch = -fl.atan(if style.back { -s.climb } else { s.climb }) }
+    }
+    m.at = space.minus(m.at, space.times(road.heading(m.way), f.back))
+    if m.pitch != 0.0 { m.at.y = m.at.y + f.back * fl.tan(m.pitch) }
+    var slip: f64 = 0.0
+    if style.skid != 0.0 and now.gone > slide_from {
+      slip = space.radians(style.skid) * space.smooth((now.gone - slide_from) / (r.long - slide_from))
+      m.locked = true
+    }
+    if style.drift != 0.0 { slip += space.radians(style.drift) * space.clamp(s.bend / sharpest, -1.0, 1.0) * space.smooth(now.speed / 5.0) }
+    m.way += slip
+    m.steer = space.clamp(m.steer - slip, -lock, lock)
+    array.push(out, m)
+    i += 1
+  }
+  // The body goes on rocking for a while.
+  let last: Moment = array.get(out, array.len(out) - 1)
+  let more: u64 = cast.sat(fl.round(style.settle * RATE))
+  i = 1
+  loop {
+    if i > more or last.speed != 0.0 { break }
+    var m: Moment = last
+    m.time = last.time + cast.float(i) / RATE
+    array.push(out, m)
+    i += 1
+  }
+  if frame.is_bike(f) {
+    lean_in(out, 0.25)
+    // At rest it leans a little to the left, on its stand or its rider's foot.
+    i = 0
+    loop {
+      if i == array.len(out) { break }
+      let m: ref<Moment> = array.borrow(out, i)
+      m.roll -= 0.13 * (1.0 - space.smooth(fl.abs(m.speed) / 1.2))
+      i += 1
+    }
+  }
+  out
+}
+// A two-wheeler leans as far as the bend pushes; it begins `ahead` seconds before the bend, as its rider
+// does. The same holds for what flies.
+pub fn lean_in(list: ref<array<Moment>>, ahead: f64) -> unit effects {alloc} {
+  var push: array<f64> = array.new()
+  var i: u64 = 0
+  let n: u64 = array.len(list)
+  loop {
+    if i == n { break }
+    let a: Moment = array.get(list, if i == 0 { 0 } else { i - 1 })
+    let b: Moment = array.get(list, if i + 1 == n { i } else { i + 1 })
+    let dt: f64 = b.time - a.time
+    array.push(push, if dt > 1.0e-6 { array.get(list, i).speed * (b.way - a.way) / dt } else { 0.0 })
+    i += 1
+  }
+  let half: u64 = cast.sat(ahead * RATE)
+  i = 0
+  loop {
+    if i == n { return () }
+    var sum: f64 = 0.0
+    var all: f64 = 0.0
+    var k: u64 = 0
+    loop {
+      if k > 2 * half { break }
+      let share: f64 = 1.0 - fl.abs(cast.float(k) - cast.float(half)) / cast.float(half + 1)
+      let j: u64 = if i + k < half { 0 } else if i + k - half >= n { n - 1 } else { i + k - half }
+      sum += share * array.get(push, j)
+      all += share
+      k += 1
+    }
+    let m: ref<Moment> = array.borrow(list, i)
+    m.roll = space.clamp(-fl.atan(sum / all / G), -0.9, 0.9)
+    i += 1
+  }
+  ()
+}
+pub fn hitch_of(f: ref<frame.Frame>, m: Moment) -> space.Vec effects {} { space.plus(m.at, space.times(road.heading(m.way), f.low.z)) }
+// The moments of what hangs on the hitch of a vehicle: its wheels follow the hitch and never slide sideways.
+pub fn towed(puller: ref<frame.Frame>, list: ref<array<Moment>>, f: ref<frame.Frame>, first_way: f64) -> result<array<Moment>, codec.Error> effects {alloc} {
+  var out: array<Moment> = array.new()
+  let long: f64 = f.high.z - f.back
+  if not (long > 0.2) { return result.err(keys.no("a trailer with wheels behind its hitch", "one without")) }
+  var axle: space.Vec = space.minus(hitch_of(puller, array.get(list, 0)), space.times(road.heading(first_way), long))
+  var way: f64 = first_way
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { return result.ok(out) }
+    let m: Moment = array.get(list, i)
+    let hitch: space.Vec = hitch_of(puller, m)
+    // Four small steps between two moments; the hitch goes straight in so short a time.
+    let from: space.Vec = if i == 0 { hitch } else { hitch_of(puller, array.get(list, i - 1)) }
+    var k: u64 = 1
+    loop {
+      if k > 4 { break }
+      let h: space.Vec = space.between(from, hitch, cast.float(k) / 4.0)
+      let to: space.Vec = space.flat(space.minus(h, axle))
+      way += space.radians(space.wrap_degrees(space.degrees(fl.atan2(to.x, to.z) - way)))
+      axle = space.minus(h, space.times(road.heading(way), long))
+      k += 1
+    }
+    if fl.abs(space.wrap_degrees(space.degrees(way - m.way))) > 80.0 { return result.err(keys.no("a way on which the trailer stays behind (shorter backward, or wider bends)", "one on which it folds up")) }
+    let mid: space.Vec = space.minus(axle, space.times(road.heading(way), f.back))
+    array.push(out, Moment {time: m.time, at: space.vec(mid.x, m.at.y, mid.z), way: way, pitch: 0.0, roll: 0.0, steer: 0.0, steer_back: 0.0, speed: m.speed * fl.cos(way - m.way), locked: false})
+    i += 1
+  }
+  result.ok(out)
+}
+
+// ---------------------------------------------------------------- writing it down
+// How a wheel stands for a turn of the front wheels: each one points across the line to the middle of the bend.
+pub fn wheel_steer(f: ref<frame.Frame>, w: frame.Wheel, m: Moment) -> f64 effects {} {
+  if frame.is_rail(f) { return if w.at.z > (f.front + f.back) * 0.5 { m.steer } else { m.steer_back } }
+  if not w.steers { return 0.0 }
+  let bend: f64 = fl.tan(m.steer) / (f.front - f.back)
+  fl.atan2(bend * (w.at.z - f.back), 1.0 - bend * w.at.x)
+}
+fn wheel_at(w: frame.Wheel, m: Moment) -> space.Vec effects {} { space.plus(m.at, space.turned(space.about(space.vec(0.0, 1.0, 0.0), m.way), space.vec(w.at.x, 0.0, w.at.z))) }
+pub fn attitude(m: Moment) -> space.Quat effects {} {
+  space.then_by(space.then_by(space.about(space.vec(0.0, 1.0, 0.0), m.way), space.about(space.vec(1.0, 0.0, 0.0), m.pitch)), space.about(space.vec(0.0, 0.0, 1.0), m.roll))
+}
+pub fn times_of(list: ref<array<Moment>>) -> array<f64> effects {alloc} {
+  var times: array<f64> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { return times }
+    array.push(times, array.get(list, i).time)
+    i += 1
+  }
+  times
+}
+// Only the thing as a whole, for what has no wheels.
+pub fn write_root(world: ref<scene.Scene>, f: ref<frame.Frame>, list: ref<array<Moment>>) -> result<unit, codec.Error> effects {alloc} {
+  let undo: space.Place = match space.inverse(f.above) { some(value) => value, none => { return result.err(keys.no("a vehicle in a room that is not squashed flat", "one that is")) }, }
+  let undo_turn: space.Quat = space.rotation(undo)
+  var times: array<f64> = times_of(list)
+  var places: array<space.Vec> = array.new()
+  var turns: array<space.Quat> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { break }
+    let m: Moment = array.get(list, i)
+    array.push(places, space.point(undo, m.at))
+    array.push(turns, space.then_by(undo_turn, attitude(m)))
+    i += 1
+  }
+  let e: ref<scene.Object> = array.borrow(world.objects, try keys.slot_of(world, f.root))
+  let at: space.Vec = e.at
+  let q: space.Quat = space.quat_unit(e.turn)
+  try keys.put_place(world, f.root, keys.of_places(times, places, 0.001), at)
+  keys.put_turn(world, f.root, keys.of_turns(times, turns, 0.001, 1.5), q)
+}
+pub fn write(world: ref<scene.Scene>, f: ref<frame.Frame>, list: ref<array<Moment>>, style: Style) -> result<unit, codec.Error> effects {alloc} {
+  let n: u64 = array.len(list)
+  let first: Moment = array.get(list, 0)
+  var times: array<f64> = times_of(list)
+  try write_root(world, f, list)
+  // Wheels, by what the ground under each of them does.
+  var pedalled: array<f64> = array.new()
+  var w: u64 = 0
+  loop {
+    if w == array.len(f.wheels) { break }
+    let wheel: frame.Wheel = array.get(f.wheels, w)
+    var roll: f64 = turned(turn_now(world, wheel.id, first.time)).roll
+    var spins: array<space.Quat> = array.new()
+    let pedals: bool = wheel.at.z < f.back + 0.01 and array.len(pedalled) == 0
+    var i: u64 = 0
+    loop {
+      if i == n { break }
+      let m: Moment = array.get(list, i)
+      let steer: f64 = wheel_steer(f, wheel, m)
+      if i > 0 {
+        let before: Moment = array.get(list, i - 1)
+        let gone: space.Vec = space.minus(wheel_at(wheel, m), wheel_at(wheel, before))
+        let along: space.Vec = road.heading(0.5 * (m.way + before.way + steer + wheel_steer(f, wheel, before)))
+        if not m.locked or wheel.steers { roll += (gone.x * along.x + gone.z * along.z) / (wheel.radius * fl.cos(m.pitch)) }
+      }
+      if pedals { array.push(pedalled, roll) }
+      array.push(spins, space.then_by(space.about(space.vec(0.0, 1.0, 0.0), steer), space.about(space.vec(1.0, 0.0, 0.0), roll)))
+      i += 1
+    }
+    try keys.put_turn(world, wheel.id, keys.of_turns(times, spins, 0.004, 2.4), space.still())
+    if wheel.knuckle != 0 {
+      var steers: array<space.Quat> = array.new()
+      i = 0
+      loop {
+        if i == n { break }
+        array.push(steers, space.about(space.vec(0.0, 1.0, 0.0), wheel_steer(f, wheel, array.get(list, i))))
+        i += 1
+      }
+      let _ = try keys.put_turn(world, wheel.knuckle, keys.of_turns(times, steers, 0.004, 2.4), space.still())
+    }
+    w += 1
+  }
+  if f.steering != 0 {
+    var bars: array<space.Quat> = array.new()
+    var i: u64 = 0
+    loop {
+      if i == n { break }
+      array.push(bars, space.about(space.vec(0.0, 1.0, 0.0), array.get(list, i).steer))
+      i += 1
+    }
+    let _ = try keys.put_turn(world, f.steering, keys.of_turns(times, bars, 0.004, 2.0), space.still())
+  }
+  if f.helm != 0 {
+    // Turned with the front wheels; its rest is what the library gave it, so a second drive does not add to the first.
+    let held: space.Quat = space.quat_unit(array.borrow(world.objects, try keys.slot_of(world, f.helm)).turn)
+    var helm: array<space.Quat> = array.new()
+    var i: u64 = 0
+    loop {
+      if i == n { break }
+      array.push(helm, space.then_by(held, space.about(space.vec(0.0, 0.0, 1.0), -8.0 * array.get(list, i).steer)))
+      i += 1
+    }
+    let _ = try keys.put_turn(world, f.helm, keys.of_turns(times, helm, 0.03, 2.0), held)
+  }
+  if f.crank != 0 and array.len(pedalled) == n {
+    // Pedalling while it does not slow down; 2.6 turns of the wheel for one of the feet.
+    var angle: f64 = turned(turn_now(world, f.crank, first.time)).roll
+    var cranks: array<space.Quat> = array.new()
+    var i: u64 = 0
+    loop {
+      if i == n { break }
+      if i > 0 {
+        let push: f64 = (array.get(list, i).speed - array.get(list, i - 1).speed) * RATE
+        let turn: f64 = (array.get(pedalled, i) - array.get(pedalled, i - 1)) / 2.6
+        if turn > 0.0 { angle += turn * space.smooth((push + 1.2) / 0.8) }
+      }
+      array.push(cranks, space.about(space.vec(1.0, 0.0, 0.0), angle))
+      i += 1
+    }
+    let _ = try keys.put_turn(world, f.crank, keys.of_turns(times, cranks, 0.02, 2.0), space.still())
+  }
+  if f.sprung != 0 { let _ = try springs(world, f, list, times, style) }
+  result.ok(())
+}
+// The body on its springs: pushed back by speeding up, forward by braking, outward by bends, shaken by rough ground.
+fn springs(world: ref<scene.Scene>, f: ref<frame.Frame>, list: ref<array<Moment>>, times: ref<array<f64>>, style: Style) -> result<unit, codec.Error> effects {alloc} {
+  let n: u64 = array.len(list)
+  let high: f64 = 0.35 * (f.high.y - f.low.y)
+  let now: space.Turn = space.to_turn(turn_now(world, f.sprung, array.get(list, 0).time))
+  var dip: f64 = space.radians(now.bend)
+  var roll: f64 = space.radians(now.side)
+  var dip_speed: f64 = 0.0
+  var roll_speed: f64 = 0.0
+  var places: array<space.Vec> = array.new()
+  var turns: array<space.Quat> = array.new()
+  var gone: f64 = 0.0
+  let stiff: f64 = 2.0 * space.pi() * 1.35
+  let up: space.Vec = space.vec(0.0, high, 0.0)
+  var i: u64 = 0
+  loop {
+    if i == n { break }
+    let m: Moment = array.get(list, i)
+    if i > 0 {
+      let before: Moment = array.get(list, i - 1)
+      let dt: f64 = m.time - before.time
+      if dt > 1.0e-4 {
+        let push: f64 = space.clamp((m.speed - before.speed) / dt, -15.0, 15.0)
+        let side: f64 = space.clamp(m.speed * (m.way - before.way) / dt, -15.0, 15.0)
+        gone += fl.abs(m.speed) * dt
+        let shake: f64 = style.rough * road.least(1.0, fl.abs(m.speed) / 6.0)
+        let to_dip: f64 = space.radians(-push / G * f.kind.dip + 1.6 * shake * wave(style.seed, 1, gone * 1.1))
+        let to_roll: f64 = space.radians(side / G * f.kind.roll + 2.2 * shake * wave(style.seed, 2, gone * 0.9))
+        dip_speed += dt * (stiff * stiff * (to_dip - dip) - 0.9 * stiff * dip_speed)
+        dip += dt * dip_speed
+        roll_speed += dt * (stiff * stiff * (to_roll - roll) - 0.9 * stiff * roll_speed)
+        roll += dt * roll_speed
+      }
+    }
+    let q: space.Quat = space.then_by(space.about(space.vec(1.0, 0.0, 0.0), dip), space.about(space.vec(0.0, 0.0, 1.0), roll))
+    array.push(turns, q)
+    array.push(places, space.minus(up, space.turned(q, up)))
+    i += 1
+  }
+  try keys.put_place(world, f.sprung, keys.of_places(times, places, 0.0015), space.zero())
+  keys.put_turn(world, f.sprung, keys.of_turns(times, turns, 0.0012, 1.0), space.still())
+}

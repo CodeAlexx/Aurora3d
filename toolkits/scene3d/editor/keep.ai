@@ -1,0 +1,214 @@
+// What the editor keeps on disk for itself: settings, and a copy of work that is not saved yet. The copy is
+// written whole and swapped in, so a crash or a power cut at any moment leaves a good one behind.
+module toolkit.scene3d.editor.keep
+import "../file.ai" as file
+import "document.ai" as document
+import std.codec as codec
+import std.files as files
+import std.json as json
+import std.path as path
+import std.system as system
+import std.text as text
+
+// The folder for all of it: AIR_SCENE_DIRECTOR_HOME, else the usual place of the system.
+pub fn home() -> string effects {alloc, env} {
+  match env.get("AIR_SCENE_DIRECTOR_HOME") { some(value) => { if str.len(value) > 0 { return text.replace(value, "\\", "/") } }, none => {}, }
+  if str.eq(system.platform(), "windows") {
+    match env.get("LOCALAPPDATA") { some(value) => { return path.join(text.replace(value, "\\", "/"), "AIR Scene Director") }, none => {}, }
+  }
+  match env.get("XDG_CONFIG_HOME") { some(value) => { if str.len(value) > 0 { return path.join(value, "air-scene-director") } }, none => {}, }
+  match env.get("HOME") { some(value) => path.join(value, ".config/air-scene-director"), none => string.copy("air-scene-director"), }
+}
+
+// ---------------------------------------------------------------- settings
+pub type Settings = struct { text_size: u64, dark: bool, snap_metres: f64, snap_degrees: f64, profile: string, packages: string, folder: string,
+  keys: string, autosave_seconds: u64, renders: string, extras: array<string> }
+// extras: "name=value" of the pages of other areas (app.setting).
+pub fn usual() -> Settings effects {alloc} {
+  Settings {text_size: 100, dark: true, snap_metres: 0.1, snap_degrees: 15.0, profile: string.copy("MiniMax H3 reference"), packages: string.new(), folder: string.new(),
+    keys: string.new(), autosave_seconds: 15, renders: string.new(), extras: array.new()}
+}
+fn read_settings(source: str) -> result<Settings, codec.Error> effects {alloc} {
+  var d: json.Document = match json.parse(source) { ok(value) => value, err(problem) => { return result.err(codec.error(codec.Code.Invalid, "", "valid JSON", json.message(problem))) }, }
+  var r: codec.Reader = codec.root_reader(codec.lenient())
+  let u: Settings = usual()
+  var out: Settings = usual()
+  out.text_size = try codec.u64_or(d, r, "text_size", u.text_size)
+  out.dark = try codec.bool_or(d, r, "dark", u.dark)
+  out.snap_metres = try codec.f64_or(d, r, "snap_metres", u.snap_metres)
+  out.snap_degrees = try codec.f64_or(d, r, "snap_degrees", u.snap_degrees)
+  out.profile = try codec.text_or(d, r, "profile", "MiniMax H3 reference")
+  out.packages = try codec.text_or(d, r, "packages", "")
+  out.folder = try codec.text_or(d, r, "folder", "")
+  out.renders = try codec.text_or(d, r, "renders", "")
+  out.keys = try codec.text_or(d, r, "keys", "")
+  var lines: array<string> = text.split(str.view(try codec.text_or(d, r, "extras", "")), "\n")
+  var i: u64 = 0
+  loop {
+    if i == array.len(lines) { break }
+    if text.contains(array.borrow(lines, i), "=") { array.push(struct.borrow(out, field=extras), string.copy(array.borrow(lines, i))) }
+    i = i + 1
+  }
+  out.autosave_seconds = try codec.u64_or(d, r, "autosave_seconds", u.autosave_seconds)
+  if out.text_size < 50 or out.text_size > 300 { out.text_size = 100 }
+  if out.autosave_seconds < 2 { out.autosave_seconds = 2 }
+  result.ok(out)
+}
+// Settings that cannot be read are the usual ones; nothing here may keep the editor from opening.
+pub fn load_settings(root: str) -> Settings effects {alloc, fs.read} {
+  match files.read_text(path.join(root, "settings.json")) {
+    ok(source) => match read_settings(source) { ok(value) => value, err(_) => usual(), },
+    err(_) => usual(),
+  }
+}
+pub fn save_settings(root: str, s: ref<Settings>) -> bool effects {alloc, fs.write} {
+  var w: codec.Writer = codec.writer()
+  codec.begin_object(w)
+  codec.field_u64(w, "text_size", s.text_size)
+  codec.field_bool(w, "dark", s.dark)
+  codec.field_text(w, "renders", str.view(struct.borrow(s, field=renders)))
+  codec.field_f64(w, "snap_metres", s.snap_metres)
+  codec.field_f64(w, "snap_degrees", s.snap_degrees)
+  codec.field_text(w, "profile", struct.borrow(s, field=profile))
+  codec.field_text(w, "packages", struct.borrow(s, field=packages))
+  codec.field_text(w, "folder", struct.borrow(s, field=folder))
+  codec.field_text(w, "keys", struct.borrow(s, field=keys))
+  var lines: string = string.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(s, field=extras)) { break }
+    if i > 0 { string.append(lines, "\n") }
+    string.append(lines, text.replace(array.borrow(struct.borrow(s, field=extras), i), "\n", " "))
+    i = i + 1
+  }
+  codec.field_text(w, "extras", lines)
+  codec.field_u64(w, "autosave_seconds", s.autosave_seconds)
+  codec.end_object(w)
+  let words: string = match codec.finish(w) { ok(value) => value, err(_) => { return false }, }
+  let _ = files.mkdirs(root)
+  match files.write_atomic(path.join(root, "settings.json"), path.join(root, "settings.part"), words) { ok(_) => true, err(_) => false, }
+}
+
+// ---------------------------------------------------------------- unsaved work
+// Each running editor holds a lock of its own; a copy whose lock is free was left behind by one that did not
+// close. mark: the state of the document that is in the copy.
+pub type Copy = struct { root: string, name: string, lock: option<File>, mark: u64, last_ns: u64 }
+// No copy at all.
+pub fn nothing() -> Copy effects {alloc} { Copy {root: string.new(), name: string.new(), lock: option.none(), mark: 0, last_ns: 0} }
+pub fn begin(root: str) -> Copy effects {alloc, fs.write, time} {
+  let folder: string = path.join(root, "unsaved")
+  let _ = files.mkdirs(folder)
+  let first: u64 = time.now_ms()
+  var out: Copy = Copy {root: string.copy(folder), name: string.new(), lock: option.none(), mark: 0, last_ns: 0}
+  var i: u64 = 0
+  loop {
+    if i == 100 { break }
+    let name: string = string.from_int(first + i)
+    match files.lock(path.join(folder, text.concat(name, ".lock"))) {
+      ok(held) => {
+        let _ = struct.replace(out, option.some(held), field=lock)
+        let _ = struct.replace(out, name, field=name)
+        break },
+      err(_) => {},
+    }
+    i = i + 1
+  }
+  out
+}
+fn copy_path(c: ref<Copy>, tail: str) -> string effects {alloc} { path.join(struct.borrow(c, field=root), text.concat(str.view(struct.borrow(c, field=name)), tail)) }
+// Write a copy now when there is unsaved work that is not in it yet. The answer is a sentence when that
+// cannot be done, so that a person knows.
+pub fn write(c: ref<Copy>, doc: ref<document.Document>) -> result<bool, string> effects {alloc, fs.write} {
+  if str.len(str.view(struct.borrow(c, field=name))) == 0 { return result.err("Unsaved work cannot be kept safe: the folder for it cannot be used.") }
+  if not document.unsaved(doc) {
+    if c.mark != 0 { drop_copy(c) }
+    return result.ok(false)
+  }
+  if c.mark == doc.mark { return result.ok(false) }
+  let words: string = try document.words(doc)
+  var w: codec.Writer = codec.writer()
+  codec.begin_object(w)
+  codec.field_text(w, "path", struct.borrow(doc, field=path))
+  codec.field_text(w, "scene", words)
+  codec.end_object(w)
+  let whole: string = match codec.finish(w) { ok(value) => value, err(problem) => { return result.err(codec.describe(problem)) }, }
+  match files.write_atomic(copy_path(c, ".json"), copy_path(c, ".part"), whole) {
+    ok(_) => {
+      c.mark = doc.mark
+      result.ok(true) },
+    err(problem) => result.err(text.concat("Unsaved work cannot be kept safe: ", files.error_text(problem))),
+  }
+}
+fn drop_copy(c: ref<Copy>) -> unit effects {alloc, fs.write} {
+  let _ = files.remove(copy_path(c, ".json"))
+  c.mark = 0
+}
+// From the window's loop: a copy at most every `seconds`.
+// Will `tick` write something now?
+pub fn is_due(c: ref<Copy>, doc: ref<document.Document>, now_ns: u64, seconds: u64) -> bool effects {} { (c.last_ns == 0 or now_ns - c.last_ns >= seconds * 1000000000) and c.mark != doc.mark }
+pub fn tick(c: ref<Copy>, doc: ref<document.Document>, now_ns: u64, seconds: u64) -> result<bool, string> effects {alloc, fs.write} {
+  if c.last_ns != 0 and now_ns - c.last_ns < seconds * 1000000000 { return result.ok(false) }
+  c.last_ns = now_ns
+  write(c, doc)
+}
+// A proper end: nothing is left behind.
+pub fn finish(c: Copy own) -> unit effects {alloc, fs.write} {
+  var old: Copy = c
+  if str.len(str.view(struct.borrow(old, field=name))) == 0 { return }
+  let _ = files.remove(copy_path(old, ".json"))
+  let lock: string = copy_path(old, ".lock")
+  let _ = struct.replace(old, option.none(), field=lock)
+  let _ = files.remove(lock)
+  ()
+}
+// Work that an editor left behind when it stopped without closing: the newest one, or none.
+pub type Found = struct { file: string, doc: document.Document }
+pub fn left_behind(root: str) -> option<Found> effects {alloc, fs.meta, fs.read, fs.write} {
+  let folder: string = path.join(root, "unsaved")
+  var names: array<string> = match files.list_dir(folder) { ok(value) => value, err(_) => { return option.none() }, }
+  var best: string = string.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(names) { break }
+    let name: string = string.copy(array.borrow(names, i))
+    if text.ends_with(name, ".json") and str.cmp(name, best) > 0 {
+      let lock: string = path.join(folder, text.concat(str.slice(name, 0, str.len(name) - 5), ".lock"))
+      let free: bool = match files.lock(lock) { ok(_) => true, err(_) => false, }
+      if free { best = string.copy(name) }
+    }
+    if text.ends_with(name, ".lock") {
+      // A lock nobody holds and that guards nothing is only litter.
+      let copy: string = path.join(folder, text.concat(str.slice(name, 0, str.len(name) - 5), ".json"))
+      let guards: bool = match files.exists(copy) { ok(value) => value, err(_) => true, }
+      let free: bool = match files.lock(path.join(folder, name)) { ok(_) => true, err(_) => false, }
+      if free and not guards { let _ = files.remove(path.join(folder, name)) }
+    }
+    i = i + 1
+  }
+  if str.len(best) == 0 { return option.none() }
+  let whole: string = path.join(folder, best)
+  match read_copy(whole) {
+    ok(doc) => option.some(Found {file: whole, doc: doc}),
+    err(_) => {
+      // Not readable: kept under another name for a person to look at, and not offered again.
+      let _ = files.rename(whole, text.concat(str.view(whole), ".bad"))
+      option.none() },
+  }
+}
+fn read_copy(whole: str) -> result<document.Document, string> effects {alloc, fs.read} {
+  let source: string = match files.read_text(whole) { ok(value) => value, err(problem) => { return result.err(files.error_text(problem)) }, }
+  var d: json.Document = match json.parse(source) { ok(value) => value, err(problem) => { return result.err(json.message(problem)) }, }
+  var r: codec.Reader = codec.root_reader(codec.lenient())
+  let where_from: string = match codec.text_field(d, r, "path") { ok(value) => value, err(problem) => { return result.err(codec.describe(problem)) }, }
+  let words: string = match codec.text_field(d, r, "scene") { ok(value) => value, err(problem) => { return result.err(codec.describe(problem)) }, }
+  match file.decode(words) {
+    ok(world) => result.ok(document.recovered(world, where_from)),
+    err(problem) => result.err(document.plain(problem)),
+  }
+}
+pub fn forget(found: ref<Found>) -> unit effects {alloc, fs.write} {
+  let name: string = string.copy(str.view(struct.borrow(found, field=file)))
+  let _ = files.remove(name)
+  let _ = files.remove(text.concat(str.slice(name, 0, str.len(name) - 5), ".lock"))
+  ()
+}

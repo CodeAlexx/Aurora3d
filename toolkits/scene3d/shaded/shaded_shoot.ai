@@ -1,0 +1,374 @@
+// shaded-shoot SCENE.json SHOT OUT.(png|mp4) [options] : a shot of a scene file in the shaded view, as a picture or a clip.
+//   SHOT is the shot's number in the file, from 1. OUT must not exist yet; "none" draws and writes nothing, for timing.
+//   --look LOOK.json    materials, light and lens (studio/look.ai); without it SCENE.look.json when there is one, else a plain look
+//   --size WxH          picture size; the shot's own otherwise, its short side made at least 480
+//   --frame N           the frame of a still, from 1          --frames A-B   the frames of a clip
+//   --materials pictures|painted  materials that name a surface: as pictures, or worked out where they are seen (studio/live.ai)
+//   --points N          samples per axis and pixel, 1, 3 or 5
+//   --light-rays N      rays toward windows and lamps, 1 to 8
+//   --show N            one part of the light alone, on white: 1 windows, sky and lamps, 2 surfaces, 3 corners, 4 mirrors
+//   --focus D --blur B  another lens than the camera has, in thousandths: sharp at D mm along the camera, B thousandths of the longer side for what is far away
+//   --small N           the largest triangle, in points, that one thread draws; for measuring
+//   --bloom  --no-mirrors  --no-glass  --no-close (light of what is near by, asked for with short rays)  --empty (without people)
+//   --speed             how fast the frames follow each other, drawing them all and writing nothing (OUT: none)
+//   --times             how long every step takes; twice, the second time with nothing moving
+// A scene with simulated things needs its bake beside it; hair and rope are drawn as strands.
+// Exit 0: done. 1: refused or failed. 77: no GPU.
+module toolkit.scene3d.shaded.shoot
+import std.codec as codec
+import std.files as files
+import std.text as text
+import "../camerawork/lens.ai" as lens
+import "../clip.ai" as clips
+import "../file.ai" as file
+import "../frame.ai" as frame
+import "../gltf/library.ai" as library
+import "../nature/garden.ai" as garden
+import "../gltf/store.ai" as store
+import "../render.ai" as render
+import "../materials/pictures.ai" as surfaces
+import "../rig/crowd.ai" as crowd
+import "../rig/shine.ai" as shine
+import "../sample.ai" as sample
+import "../cars/coat.ai" as sports_coat
+import "../scene.ai" as scene
+import "../sim/bake.ai" as bake
+import "../fluids/show.ai" as show
+import "../fluids/water_show.ai" as wet
+import "../editor/looks.ai" as kept
+import "../sim/play.ai" as play
+import "../sim/setup.ai" as setup
+import "../sim/shared.ai" as shared
+import "../studio/film.ai" as film
+import "../studio/live.ai" as live
+import "../studio/look.ai" as look
+import "shaded.ai" as shaded
+
+fn refuse(words: str) -> i32 effects {io.write} {
+  io.write(words)
+  io.write("\n")
+  1
+}
+fn number(value: u64) -> unit effects {alloc, io.write} { io.write(str.view(string.from_int(value))) }
+fn say(name: str, value: u64) -> unit effects {alloc, io.write} {
+  io.write(name)
+  number(value)
+}
+type Pair = struct { a: u64, b: u64 }
+fn pair(words: str, between: str) -> option<Pair> effects {alloc} {
+  var i: u64 = 0
+  loop {
+    if i >= str.len(words) { return option.none() }
+    if str.slice(words, i, i + 1) == between { break }
+    i = i + 1
+  }
+  match text.parse_u64(str.slice(words, 0, i)) {
+    some(a) => match text.parse_u64(str.slice(words, i + 1, str.len(words))) { some(b) => option.some(Pair { a: a, b: b }), none => option.none(), },
+    none => option.none(),
+  }
+}
+fn ends(words: str, with: str) -> bool effects {} { str.len(words) > str.len(with) and str.slice(words, str.len(words) - str.len(with), str.len(words)) == with }
+
+type Asked = struct { look_path: string, width: u64, height: u64, first: u64, last: u64, moving: bool, people: bool, times: bool, speed: bool, small: u32, painted: bool, options: shaded.Options }
+
+fn read_options(args: view<str>) -> result<Asked, string> effects {alloc} {
+  var out: Asked = Asked { look_path: string.new(), width: 0, height: 0, first: 1, last: 0, moving: ends(view.get(args, 3), ".mp4"), people: true, times: false, speed: false, small: 0, painted: false, options: shaded.Options {} }
+  var i: u64 = 4
+  loop {
+    if i >= view.len(args) { break }
+    let name: str = view.get(args, i)
+    if name == "--bloom" { out.options.bloom = true }
+    else if name == "--no-mirrors" { out.options.mirrors = false }
+    else if name == "--no-glass" { out.options.glass = false }
+    else if name == "--no-close" { out.options.close = false }
+    else if name == "--empty" { out.people = false }
+    else if name == "--times" { out.times = true }
+    else if name == "--speed" {
+      out.speed = true
+      out.moving = true
+    }
+    else {
+      if i + 1 >= view.len(args) { return result.err(string.copy("An option is not known, or has nothing after it.")) }
+      let value: str = view.get(args, i + 1)
+      let count: option<u64> = text.parse_u64(value)
+      i = i + 1
+      if name == "--look" { out.look_path = string.copy(value) }
+      else if name == "--materials" {
+        if value != "painted" and value != "pictures" { return result.err(string.copy("The materials are pictures or painted.")) }
+        out.painted = value == "painted"
+      }
+      else if name == "--size" { match pair(value, "x") { some(p) => {
+          out.width = p.a
+          out.height = p.b
+        }, none => { return result.err(string.copy("The size must look like 1280x720.")) }, } }
+      else if name == "--frames" { match pair(value, "-") { some(p) => {
+          out.first = p.a
+          out.last = p.b
+        }, none => { return result.err(string.copy("The frames must look like 1-48.")) }, } }
+      else { match count {
+        some(n) => {
+          let small: u32 = cast.sat(n)
+          if name == "--frame" { out.first = n } else if name == "--points" { out.options.points = small } else if name == "--light-rays" { out.options.light_rays = small }
+          else if name == "--show" { out.options.show = small }
+          else if name == "--small" { out.small = small }
+          else if name == "--focus" { out.options.focus = cast.float(n) * 0.001 }
+          else if name == "--blur" { out.options.blur = cast.float(n) * 0.001 }
+          else { return result.err(string.copy("An option is not known.")) }
+        },
+        none => { return result.err(string.copy("An option is not known, or has no number after it.")) },
+      } }
+    }
+    i = i + 1
+  }
+  if out.first == 0 { return result.err(string.copy("Frames count from 1.")) }
+  result.ok(out)
+}
+
+fn times_of(s: ref<shaded.Shaded>) -> unit effects {alloc, io.write} {
+  var i: u64 = 0
+  var all: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(s, field=times)) { break }
+    let one: ref<shaded.Step> = array.borrow(struct.borrow(s, field=times), i)
+    io.write("  ")
+    io.write(str.view(one.name))
+    say(" ", one.microseconds)
+    io.write(" us\n")
+    all = all + one.microseconds
+    i = i + 1
+  }
+  say("  together ", all)
+  io.write(" us\n")
+}
+
+// The simulation, if the scene has one.
+type With = struct { player: option<play.Player>, air: option<show.Show>, water: option<wet.Show> }
+// A clip being written, if any.
+type Reel = struct { clip: option<clips.Clip> }
+fn give_up(reel: ref<Reel>) -> unit effects {alloc, fs.write, gpu, process, time} {
+  match ref.swap(struct.borrow(reel, field=clip), option.none()) { some(c) => { clips.abandon(c) }, none => {}, }
+  ()
+}
+
+fn shoot(args: view<str>) -> result<unit, string> effects {alloc, env, fs.meta, fs.read, fs.write, gpu, io.write, process, thread, time} {
+  var asked: Asked = try read_options(args)
+  let path: str = view.get(args, 1)
+  var world: scene.Scene = match file.load(path) { ok(value) => value, err(problem) => { return result.err(codec.message(problem)) }, }
+  let shot: u64 = match text.parse_u64(view.get(args, 2)) { some(value) => value, none => 0 }
+  if shot == 0 or shot > scene.count(world, scene.SHOTS) { return result.err(string.copy("The scene has no shot with that number.")) }
+  if str.len(str.view(asked.look_path)) == 0 and ends(path, ".json") {
+    var beside: string = string.copy(str.slice(path, 0, str.len(path) - 5))
+    string.append(beside, ".look.json")
+    match files.metadata(str.view(beside)) { ok(_) => { asked.look_path = beside }, err(_) => {}, }
+  }
+  var a_look: look.Look = if str.len(str.view(asked.look_path)) == 0 { look.plain() } else {
+    match look.load(str.view(asked.look_path)) { ok(value) => value, err(problem) => { return result.err(codec.message(problem)) }, }
+  }
+  look.beside(a_look, str.view(asked.look_path))
+  // Without such a file: what the scene says itself, as the window shows it.
+  var from_notes: option<array<u64>> = option.none()
+  if str.len(str.view(asked.look_path)) == 0 and kept.has_look(world) {
+    let starts: f64 = scene.shot_time(array.borrow(struct.borrow(world, field=shots), shot - 1), if asked.first > 0 { asked.first - 1 } else { 0 })
+    match kept.resolve(world, starts, option.some(shot - 1)) { ok(value) => {
+      var ready: kept.Ready = value
+      from_notes = option.some(struct.replace(ready, array.new(), field=windows))
+      a_look = struct.replace(ready, look.plain(), field=look)
+    }, err(problem) => { return result.err(codec.message(problem)) }, }
+  }
+  let worked_out: live.Set = if asked.painted { try live.dress(a_look) } else {
+    try surfaces.dress(a_look, str.view(surfaces.usual_folder()), 8)
+    live.none()
+  }
+  let windows: array<u64> = match from_notes { some(ids) => ids, none => try film.fit(world, a_look), }
+  let frames: u64 = sample.frame_count(world, shot - 1)
+  if not asked.moving { asked.last = asked.first } else if asked.last == 0 { asked.last = frames }
+  if asked.last < asked.first or asked.last > frames { return result.err(string.copy("The shot does not have those frames.")) }
+  if asked.width == 0 {
+    let w: u64 = array.borrow(struct.borrow(world, field=shots), shot - 1).width
+    let h: u64 = array.borrow(struct.borrow(world, field=shots), shot - 1).height
+    let short: u64 = if w < h { w } else { h }
+    let by: u64 = if short >= 480 { 1 } else { (480 + short - 1) / short }
+    asked.width = w * by
+    asked.height = h * by
+  }
+  let width: u32 = cast.sat(asked.width)
+  let height: u32 = cast.sat(asked.height)
+  var lib: library.Library = library.empty()
+  garden.with_leaves(struct.borrow(lib, field=garden), true)
+  let unread: array<string> = store.fill(lib, world, path)
+  if array.len(unread) > 0 { return result.err(text.join(unread, "\n")) }
+  if asked.people {
+    lib.people = crowd.with_folder(crowd.usual_folder())
+    let missing: array<string> = crowd.fill(struct.borrow(lib, field=people), world)
+    if array.len(missing) > 0 { return result.err(text.join(missing, "\n")) }
+  }
+  var with: With = With { player: option.none(), air: option.none(), water: option.none() }
+  if setup.is_used(world) {
+    match play.open(world, str.view(bake.beside(path))) { ok(value) => {
+      var p: play.Player = value
+      p.tubes = false
+      with.player = option.some(p)
+    }, err(problem) => { return result.err(codec.describe(problem)) }, }
+  }
+  var pool: wet.Opened = wet.open(world, path)
+  if str.len(str.view(struct.borrow(pool, field=told))) > 0 {
+    io.ewrite(str.view(struct.borrow(pool, field=told)))
+    io.ewrite("\n")
+  }
+  with.water = struct.replace(pool, option.none(), field=show)
+  match show.open(world, path) { ok(value) => { with.air = value }, err(problem) => { return result.err(problem) }, }
+  var context: GpuContext = try render.open_gpu()
+  var r: render.Renderer = try render.open(context)
+  var s: shaded.Shaded = try shaded.open(context)
+  if asked.small > 0 { s.small = asked.small }
+  shaded.set_surfaces(s, worked_out)
+  // Skin, hair and cloth of the people have materials of their own.
+  if asked.people {
+    let _ = try shine.wear(struct.borrow(s, field=studio), a_look, struct.borrow(lib, field=people), world)
+  }
+  let out: str = view.get(args, 3)
+  var reel: Reel = Reel { clip: option.none() }
+  if asked.moving and not asked.speed {
+    let fps: f64 = array.borrow(struct.borrow(world, field=shots), shot - 1).fps
+    var settings: clips.Settings = clips.settings(width, height, 24, asked.last - asked.first + 1)
+    let rate: u64 = cast.trunc(fps + 0.5)
+    let whole: f64 = cast.float(rate)
+    if fps == whole { settings.fps_num = rate } else {
+      settings.fps_num = rate * 1000
+      settings.fps_den = 1001
+    }
+    match clips.begin(context, out, settings) { ok(value) => { reel.clip = option.some(value) }, err(problem) => { return result.err(told(problem)) }, }
+  }
+  let began: u64 = time.monotonic_ns()
+  // The first two frames load and build; they are not counted.
+  var last_end: u64 = began
+  var sampling: u64 = 0
+  var drawing: u64 = 0
+  var preparing: u64 = 0
+  var counted: u64 = 0
+  var sent: u64 = 0
+  var slowest: u64 = 0
+  let by_hand: bool = asked.options.focus > 0.0 or asked.options.blur > 0.0
+  let eye: u64 = array.borrow(struct.borrow(world, field=shots), shot - 1).camera
+  var i: u64 = asked.first
+  loop {
+    if i > asked.last { break }
+    let at: f64 = scene.shot_time(array.borrow(struct.borrow(world, field=shots), shot - 1), i - 1)
+    // It draws glass as glass.
+    sports_coat.looks_through(struct.borrow(lib, field=sports), true)
+    var picture: frame.Frame = sample.at_time_with(world, lib, shot - 1, at, asked.people, false)
+    let sampled: u64 = time.monotonic_ns()
+    if asked.speed and i > asked.first + 1 { sampling = sampling + sampled - last_end }
+    match struct.borrow(with, field=player) {
+      some(p) => {
+        match play.lay_over(p, world, picture, at, option.some(shot - 1), asked.people) { ok(_) => {}, err(why) => { return result.err(codec.describe(why)) }, }
+        match play.strands_at(p, world, at, option.some(shot - 1), asked.people) {
+          ok(list) => {
+            var strands: array<shared.Strands> = list
+            let _ = try shaded.set_strands(context, s, r, strands)
+          },
+          err(why) => { return result.err(codec.describe(why)) },
+        }
+      },
+      none => {},
+    }
+    match struct.borrow(with, field=water) { some(w) => {
+      wet.dress(w, world, a_look)
+      let _ = try wet.lay(w, world, picture, at, false) }, none => {}, }
+    // The shot's camera may have a stop and a focus, which may be pulled from frame to frame.
+    if not by_hand {
+      let columns: f64 = cast.float(asked.width)
+      let lines: f64 = cast.float(asked.height)
+      let sharp: lens.Sharp = lens.sharp_at(world, eye, at, columns, lines)
+      asked.options.focus = sharp.focus
+      asked.options.blur = sharp.k
+    }
+    match struct.borrow(with, field=air) { some(a) => { let _ = try show.to_shaded(context, s, r, a, at) }, none => {}, }
+    let drawn: result<unit, string> = shaded.draw(context, s, r, picture, a_look, array.view(windows), width, height, asked.options)
+    last_end = time.monotonic_ns()
+    if asked.speed and i > asked.first + 1 {
+      drawing = drawing + last_end - sampled
+      preparing = preparing + s.stats.scene_us
+      sent = sent + s.studio.stats.uploaded
+      counted = counted + 1
+      if last_end - sampled > slowest { slowest = last_end - sampled }
+    }
+    match drawn {
+      ok(_) => {},
+      err(why) => {
+        give_up(reel)
+        return result.err(why)
+      },
+    }
+    var wrong: option<string> = option.none()
+    match struct.borrow(reel, field=clip) { some(c) => match clips.add_drawn(context, r, c) { ok(_) => {}, err(problem) => { wrong = option.some(told(problem)) }, }, none => {}, }
+    match wrong { some(why) => {
+      give_up(reel)
+      return result.err(why)
+    }, none => {}, }
+    if asked.times {
+      asked.options.timed = true
+      var round: u64 = 0
+      loop {
+        if round == 70 { break }
+        try shaded.draw(context, s, r, picture, a_look, array.view(windows), width, height, asked.options)
+        round = round + 1
+      }
+      io.write("nothing moves:\n")
+      times_of(s)
+      var later: frame.Frame = sample.at_time_with(world, lib, shot - 1, at, asked.people, false)
+      if array.len(struct.borrow(later, field=instances)) > 0 {
+        let last: u64 = array.len(struct.borrow(later, field=instances)) - 1
+        let m: ref<array<f32>> = struct.borrow(array.borrow(struct.borrow(later, field=instances), last), field=model)
+        array.set(m, 3, array.get(m, 3) + 0.001)
+      }
+      try shaded.draw(context, s, r, later, a_look, array.view(windows), width, height, asked.options)
+      io.write("something moved:\n")
+      times_of(s)
+      asked.options.timed = false
+    }
+    i = i + 1
+  }
+  let took: u64 = time.monotonic_ns() - began
+  match ref.swap(struct.borrow(reel, field=clip), option.none()) {
+    some(c) => match clips.finish(c) { ok(_) => {}, err(problem) => { return result.err(told(problem)) }, },
+    none => if out != "none" and not asked.speed { match clips.save_png(context, r, out) { ok(_) => {}, err(problem) => { return result.err(told(problem)) }, } },
+  }
+  if asked.speed and counted > 0 {
+    say("each frame: the scene's own time ", sampling / counted / 1000)
+    say(" us, drawing ", drawing / counted / 1000)
+    say(" us, of which loading it ", preparing / counted)
+    say(" us; the slowest ", slowest / 1000)
+    say(" us; bytes of moving meshes ", sent / counted)
+    say("; frames ", counted)
+    io.write("\n")
+  }
+  let words: string = shaded.trouble(s)
+  if str.len(str.view(words)) > 0 {
+    io.write(str.view(words))
+    io.write("\n")
+  }
+  say("done in ", took / 1000000)
+  say(" ms, triangles ", s.stats.triangles)
+  say(", probes ", s.stats.probes)
+  say(", other surfaces ", s.stats.extra)
+  say(", without room ", s.stats.lost)
+  say(", mirror rays ", s.stats.mirrored)
+  say(", glass pixels ", s.stats.glassy)
+  say(", scene us ", s.stats.scene_us)
+  io.write("\n")
+  try shaded.close(s)
+  render.close(r)
+}
+fn told(problem: clips.Problem own) -> string effects {alloc} {
+  var held: clips.Problem = problem
+  clips.message(held)
+}
+
+pub fn main(args: view<str>) -> i32 effects {alloc, env, fs.meta, fs.read, fs.write, gpu, io.write, process, thread, time} {
+  if view.len(args) < 4 { return refuse("shaded-shoot SCENE.json SHOT OUT.(png|mp4) [options]; the options are listed at the top of shaded_shoot.ai") }
+  match render.open_gpu() { ok(_) => {}, err(why) => {
+    let _ = refuse(str.view(why))
+    return 77 }, }
+  match shoot(args) { ok(_) => 0, err(why) => refuse(str.view(why)), }
+}

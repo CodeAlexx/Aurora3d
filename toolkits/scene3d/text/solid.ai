@@ -1,0 +1,609 @@
+// A flat region given depth, with slanted, rounded or hollow edges: one closed mesh, front toward +Z, evenly to both sides of z = 0.
+//
+// The edge is made by moving the rim inward step by step (region.inset) and laying one sheet of triangles through all steps, so it is
+// right at every corner and never folds over itself, however wide it is. Where a stroke is thinner than twice the edge there is no
+// flat front left: it comes out lower there, as if cut from a block with that profile.
+module toolkit.scene3d.text.solid
+import "../frame.ai" as frame
+import "../model/body.ai" as body
+import "../space.ai" as space
+import "region.ai" as region
+import std.float as fl
+
+pub const ROUND: u64 = 0
+pub const SLANT: u64 = 1
+pub const HOLLOW: u64 = 2
+// depth: from front to back. edge: how far the rims of front and back are taken in; steps: pieces from side to front. back: the back has
+// the same edge as the front. bend: radius of a cylinder the flat shape is laid round, standing up and touching it at x = 0; less than
+// 0 its inside, 0 flat.
+pub type Cut = struct { depth: f64, edge: f64, kind: u64, steps: u64, back: bool, bend: f64 }
+pub fn cut(depth: f64) -> Cut effects {} { Cut {depth: depth, edge: 0.0, kind: ROUND, steps: 4, back: true, bend: 0.0} }
+pub fn problem(c: Cut) -> result<unit, string> effects {alloc} {
+  if not (c.depth > 0.0 and c.depth <= 10000.0) { return result.err("the depth is more than 0 and at most 10000 metres") }
+  if not (c.edge >= 0.0) { return result.err("the edge is 0 or more") }
+  let both: f64 = if c.back { 2.0 * c.edge } else { c.edge }
+  if both > 0.999 * c.depth { return result.err(if c.back { "the edges of front and back together are less than the depth" } else { "the edge is less than the depth" }) }
+  if c.edge > 0.0 and (c.steps == 0 or c.steps > 32) { return result.err("an edge has from 1 to 32 steps") }
+  if not fl.is_finite(c.bend) or (c.bend != 0.0 and fl.abs(c.bend) < 0.75 * c.depth) { return result.err("the letters are too deep for so small a radius") }
+  result.ok(())
+}
+// The profile at a distance from the rim: how far below the front, and which way it looks there (out, up).
+type Step = struct { down: f64, out: f64, up: f64 }
+fn at_far(c: Cut, far: f64) -> Step effects {} {
+  if not (c.edge > 0.0) or far >= c.edge {
+    // The last step of a round edge looks straight up, as the front does; a slanting or hollow one meets the front in an edge.
+    if (c.kind == SLANT) { return Step {down: 0.0, out: 0.7071067811865476, up: 0.7071067811865476} }
+    if (c.kind == HOLLOW) { return Step {down: 0.0, out: 1.0, up: 0.0} }
+    return Step {down: 0.0, out: 0.0, up: 1.0}
+  }
+  let t: f64 = if far > 0.0 { far / c.edge } else { 0.0 }
+  if (c.kind == SLANT) { return Step {down: c.edge * (1.0 - t), out: 0.7071067811865476, up: 0.7071067811865476} }
+  if (c.kind == HOLLOW) { return Step {down: c.edge * fl.sqrt(1.0 - t * t), out: t, up: fl.sqrt(1.0 - t * t)} }
+  let o: f64 = 1.0 - t
+  let s: f64 = fl.sqrt(1.0 - o * o)
+  Step {down: c.edge * (1.0 - s), out: o, up: s}
+}
+// How far in step k of the edge is: even turns round the profile.
+fn into(c: Cut, k: u64, steps: u64) -> f64 effects {} {
+  if k == 0 { return 0.0 }
+  if k >= steps { return c.edge }
+  let t: f64 = body.count_f(k) / body.count_f(steps)
+  if (c.kind == SLANT) { return c.edge * t }
+  if (c.kind == HOLLOW) { return c.edge * fl.sin(t * space.pi() * 0.5) }
+  c.edge * (1.0 - fl.cos(t * space.pi() * 0.5))
+}
+// The most a bent sheet turns between two cuts.
+const BEND_STEP: f64 = 0.08
+// Sides that turn less than this at a corner pass smoothly into each other.
+const SMOOTH: f64 = 0.86
+
+type Way = struct { x: f64, y: f64 }
+// For every place of the sheet, which ways the sides round it look and how much of it each takes.
+type Round = struct { at: array<u32>, ways: array<Way>, much: array<f64>, starts: array<u32> }
+
+// The sheet of a region with how far each place is from the rim. flat: which triangles are front, not edge.
+type Cover = struct { s: region.Sheet, far: array<f64>, flat: array<bool> }
+// What a region comes to. Empty when nothing is in it.
+pub fn solid(l: ref<region.Loops>, c: Cut) -> result<frame.Mesh, string> effects {alloc} {
+  var none: array<region.Point> = array.new()
+  marked(l, c, none)
+}
+// The same, with every triangle on one side of the lines between pairs of places: for colours that change there.
+pub fn marked(l: ref<region.Loops>, c: Cut, marks: ref<array<region.Point>>) -> result<frame.Mesh, string> effects {alloc} {
+  try problem(c)
+  var out: Maker = Maker {m: frame.mesh(array.new(), array.new(), array.new()), uvs: array.new(), held: body.pairs(256), chain: array.new(), keys: array.new(), c: c}
+  if region.count(l) == 0 { return result.ok(finish(out)) }
+  let steps: u64 = if c.edge > 0.0 { if (c.kind == SLANT) { 1 } else { c.steps } } else { 0 }
+  var v: Cover = try covered(l, c, marks, steps)
+  // A slanted edge is one flat step, unless there are ridges, which come out straighter between lines that run close by them.
+  if (c.kind == SLANT) and ridges(v, l, c) > 0 {
+    v = try covered(l, c, marks, 6)
+    let _ = ridges(v, l, c)
+  }
+  if (c.kind != SLANT) { let _ = ridges(v, l, c) }
+  var round: Round = ways(v, c)
+  let half: f64 = c.depth * 0.5
+  cover(out, v, round, c, half, false)
+  let edged: bool = c.edge > 0.0
+  if edged and not c.back { cover_flat(out, struct.borrow(v, field=s), half) } else { cover(out, v, round, c, half, true) }
+  walls(out, struct.borrow(v, field=s), round, half - c.edge, if c.back { c.edge - half } else { -half })
+  result.ok(finish(out))
+}
+fn covered(l: ref<region.Loops>, c: Cut, marks: ref<array<region.Point>>, steps: u64) -> result<Cover, string> effects {alloc} {
+  var all: array<region.Loops> = array.new()
+  var now: region.Loops = region.copy(l)
+  var k: u64 = 0
+  loop {
+    if k > steps { break }
+    if k > 0 {
+      // From step to step, and in small ones: what is gone early does not get in the way later.
+      let far: f64 = into(c, k, steps) - into(c, k - 1, steps)
+      let parts: f64 = fl.ceil(far / c.edge * 5.0)
+      var i: f64 = 0.0
+      loop {
+        if i >= parts { break }
+        now = try region.inset(now, far / parts)
+        i += 1.0
+      }
+    }
+    array.push(all, if k == steps { region.copy(now) } else { region.with_points(now, l, into(c, k, steps), c.edge) })
+    k += 1
+  }
+  var cuts: array<f64> = array.new()
+  if c.bend != 0.0 {
+    let b: region.Box = region.box_of(l)
+    let wide: f64 = fl.abs(c.bend) * BEND_STEP
+    if (b.high.x - b.low.x) / wide > 2000.0 { return result.err("the letters go round the cylinder too often") }
+    var i: i64 = cast.sat(fl.ceil(b.low.x / wide))
+    loop {
+      let x: f64 = cast.float(i) * wide
+      if x >= b.high.x { break }
+      array.push(cuts, x)
+      i += 1
+    }
+  }
+  let sheet: region.Sheet = try region.marked_sheet(all, cuts, marks)
+  var v: Cover = Cover {s: sheet, far: array.new(), flat: array.new()}
+  k = 0
+  loop {
+    if k == array.len(v.s.at) { break }
+    let on: u32 = array.get(v.s.on, k)
+    array.push(v.far, if (on == body.NONE) { body.lesser(c.edge, region.distance(l, array.get(v.s.at, k))) } else { into(c, body.wide(on), steps) })
+    k += 1
+  }
+  k = 0
+  loop {
+    if k == array.len(v.s.deep) { break }
+    array.push(v.flat, body.at32(v.s.deep, k) > steps)
+    k += 1
+  }
+  result.ok(v)
+}
+// Where a stroke is too thin for the whole edge, its two sides meet in a ridge as high as it is far from the rims. The sheet has triangles from
+// one side to the other there, level so far; the middles of their sides are lifted to where the profile is at their distance. The answer is how many.
+fn ridges(v: ref<Cover>, l: ref<region.Loops>, c: Cut) -> u64 effects {alloc} {
+  if not (c.edge > 0.0) { return 0 }
+  var lifted: u64 = 0
+  let many: u64 = array.len(v.flat)
+  // For each side of a triangle of the edge the triangles beside it, and then its middle.
+  var held: body.Pairs = body.pairs(many * 2)
+  var beside: array<u32> = array.new()
+  var middle: array<u32> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == many { break }
+    var j: u64 = 0
+    loop {
+      if j == 3 { break }
+      let key: u64 = body.key_of(body.at32(v.s.tris, i * 3 + j), body.at32(v.s.tris, i * 3 + (j + 1) % 3))
+      match body.find_key(held, key) {
+        some(slot) => { array.set(beside, slot * 2 + 1, body.slim(i)) },
+        none => {
+          body.put_key(held, key, array.len(middle))
+          array.push(beside, body.slim(i))
+          array.push(beside, body.NONE)
+          array.push(middle, body.NONE) },
+      }
+      j += 1
+    }
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == many { break }
+    var j: u64 = 0
+    loop {
+      if j == 3 { break }
+      let a: u64 = body.at32(v.s.tris, i * 3 + j)
+      let b: u64 = body.at32(v.s.tris, i * 3 + (j + 1) % 3)
+      let slot: u64 = option.unwrap(body.find_key(held, body.key_of(a, b)))
+      let one: u32 = array.get(beside, slot * 2)
+      let two: u32 = array.get(beside, slot * 2 + 1)
+      if body.wide(one) == i and two != body.NONE and not array.get(v.flat, i) {
+        let level: u32 = array.get(v.s.on, a)
+        if array.get(v.s.deep, i) == array.get(v.s.deep, body.wide(two)) and level != body.NONE and (level == array.get(v.s.on, b)) {
+          let p: region.Point = array.get(v.s.at, a)
+          let q: region.Point = array.get(v.s.at, b)
+          let m: region.Point = region.point(0.5 * (p.x + q.x), 0.5 * (p.y + q.y))
+          let far: f64 = body.lesser(c.edge, region.distance(l, m))
+          if fl.abs(far - array.get(v.far, a)) > 0.002 * c.edge {
+            array.set(middle, slot, body.slim(array.len(v.s.at)))
+            array.push(v.s.at, m)
+            array.push(v.s.on, body.NONE)
+            array.push(v.far, far)
+            lifted += 1
+          }
+        }
+      }
+      j += 1
+    }
+    i += 1
+  }
+  // Every triangle again, cut along the middles of its sides.
+  var tris: array<u32> = array.new()
+  var deep: array<u32> = array.new()
+  var flat: array<bool> = array.new()
+  i = 0
+  loop {
+    if i == many { break }
+    var corners: array<u32> = array.new()
+    var found: u64 = 0
+    var turn: u64 = 0
+    var j: u64 = 0
+    loop {
+      if j == 3 { break }
+      let a: u32 = array.get(v.s.tris, i * 3 + j)
+      let b: u32 = array.get(v.s.tris, i * 3 + (j + 1) % 3)
+      let m: u32 = array.get(middle, option.unwrap(body.find_key(held, body.key_of(body.wide(a), body.wide(b)))))
+      array.push(corners, a)
+      array.push(corners, m)
+      if (m != body.NONE) { found += 1 }
+      j += 1
+    }
+    // One cut: begin there. Two: begin at the side without one.
+    j = 0
+    loop {
+      if j == 3 { break }
+      let is: bool = array.get(corners, j * 2 + 1) != body.NONE
+      if (found == 1 and is) or (found == 2 and not is) { turn = j }
+      j += 1
+    }
+    let a: u32 = array.get(corners, turn * 2)
+    let ab: u32 = array.get(corners, turn * 2 + 1)
+    let b: u32 = array.get(corners, (turn * 2 + 2) % 6)
+    let bd: u32 = array.get(corners, (turn * 2 + 3) % 6)
+    let d: u32 = array.get(corners, (turn * 2 + 4) % 6)
+    let da: u32 = array.get(corners, (turn * 2 + 5) % 6)
+    if found == 0 { three(tris, a, b, d) } else if found == 1 {
+      three(tris, a, ab, d)
+      three(tris, ab, b, d)
+    } else if found == 2 {
+      three(tris, bd, d, da)
+      three(tris, a, b, bd)
+      three(tris, a, bd, da)
+    } else {
+      // Where three strokes meet, the place between them is higher still.
+      let p: region.Point = array.get(v.s.at, body.wide(a))
+      let q: region.Point = array.get(v.s.at, body.wide(b))
+      let r: region.Point = array.get(v.s.at, body.wide(d))
+      let m: region.Point = region.point((p.x + q.x + r.x) / 3.0, (p.y + q.y + r.y) / 3.0)
+      let top: u32 = body.slim(array.len(v.s.at))
+      array.push(v.s.at, m)
+      array.push(v.s.on, body.NONE)
+      array.push(v.far, body.lesser(c.edge, region.distance(l, m)))
+      three(tris, a, ab, top)
+      three(tris, ab, b, top)
+      three(tris, b, bd, top)
+      three(tris, bd, d, top)
+      three(tris, d, da, top)
+      three(tris, da, a, top)
+    }
+    loop {
+      if array.len(deep) * 3 >= array.len(tris) { break }
+      array.push(deep, array.get(v.s.deep, i))
+      array.push(flat, array.get(v.flat, i))
+    }
+    i += 1
+  }
+  v.s.tris = tris
+  v.s.deep = deep
+  v.flat = flat
+  lifted
+}
+fn three(out: ref<array<u32>>, a: u32, b: u32, c: u32) -> unit effects {alloc} {
+  array.push(out, a)
+  array.push(out, b)
+  array.push(out, c)
+}
+fn finish(made: Maker own) -> frame.Mesh effects {alloc} {
+  var o: Maker = made
+  var m: frame.Mesh = struct.replace(o, frame.mesh(array.new(), array.new(), array.new()), field=m)
+  m.uvs = struct.replace(o, array.new(), field=uvs)
+  m
+}
+// The front, or the back, which is the same sheet seen from behind.
+fn cover(out: ref<Maker>, v: ref<Cover>, round: ref<Round>, c: Cut, half: f64, back: bool) -> unit effects {alloc} {
+  let many: u64 = array.len(v.flat)
+  var t: u64 = 0
+  loop {
+    if t == many { break }
+    let look: Way = if array.get(v.flat, t) { Way {x: 0.0, y: 0.0} } else { face_way(v, c, t) }
+    let level: bool = look.x == 0.0 and look.y == 0.0
+    var j: u64 = 0
+    loop {
+      if j == 3 { break }
+      // From behind the corners come the other way round.
+      let at: u64 = body.at32(v.s.tris, t * 3 + (if back { 2 - j } else { j }))
+      let p: region.Point = array.get(v.s.at, at)
+      let e: Step = at_far(c, array.get(v.far, at))
+      var n: space.Vec = space.vec(0.0, 0.0, 1.0)
+      if not level {
+        let w: Way = soft(round, at, look)
+        n = space.vec(w.x * e.out, w.y * e.out, e.up)
+      }
+      let z: f64 = half - e.down
+      put(out, at, if back { 1 } else { 0 }, space.vec(p.x, p.y, if back { -z } else { z }), if back { space.vec(n.x, n.y, -n.z) } else { n }, if back { -p.x } else { p.x }, p.y)
+      j += 1
+    }
+    t += 1
+  }
+}
+fn cover_flat(out: ref<Maker>, s: ref<region.Sheet>, half: f64) -> unit effects {alloc} {
+  // The same triangles all at one height close as well as fewer would.
+  var i: u64 = 0
+  loop {
+    if i == array.len(s.tris) { break }
+    var j: u64 = 0
+    loop {
+      if j == 3 { break }
+      let v: u64 = body.at32(s.tris, i + 2 - j)
+      let p: region.Point = array.get(s.at, v)
+      put(out, v, 1, space.vec(p.x, p.y, -half), space.vec(0.0, 0.0, -1.0), -p.x, p.y)
+      j += 1
+    }
+    i += 3
+  }
+}
+// Which way a triangle of the edge looks, seen from above; 0, 0 when it is level.
+fn face_way(v: ref<Cover>, c: Cut, t: u64) -> Way effects {} {
+  let i: u64 = body.at32(v.s.tris, t * 3)
+  let j: u64 = body.at32(v.s.tris, t * 3 + 1)
+  let k: u64 = body.at32(v.s.tris, t * 3 + 2)
+  let a: f64 = array.get(v.far, i)
+  let b: f64 = array.get(v.far, j)
+  let d: f64 = array.get(v.far, k)
+  if a == b and b == d { return Way {x: 0.0, y: 0.0} }
+  let p: region.Point = array.get(v.s.at, i)
+  let q: region.Point = array.get(v.s.at, j)
+  let r: region.Point = array.get(v.s.at, k)
+  let top: f64 = at_far(c, a).down
+  let n: space.Vec = space.cross(space.vec(q.x - p.x, q.y - p.y, top - at_far(c, b).down), space.vec(r.x - p.x, r.y - p.y, top - at_far(c, d).down))
+  let long: f64 = fl.hypot(n.x, n.y)
+  if long > 0.0 { Way {x: n.x / long, y: n.y / long} } else { Way {x: 0.0, y: 0.0} }
+}
+fn angle_at(a: region.Point, p: region.Point, b: region.Point) -> f64 effects {} {
+  let ux: f64 = a.x - p.x
+  let uy: f64 = a.y - p.y
+  let vx: f64 = b.x - p.x
+  let vy: f64 = b.y - p.y
+  fl.abs(fl.atan2(ux * vy - uy * vx, ux * vx + uy * vy))
+}
+fn ways(v: ref<Cover>, c: Cut) -> Round effects {alloc} {
+  let s: ref<region.Sheet> = struct.borrow(v, field=s)
+  // First what looks which way at which place, then sorted by place.
+  var who: array<u32> = array.new()
+  var way: array<Way> = array.new()
+  var much: array<f64> = array.new()
+  var t: u64 = 0
+  loop {
+    if t == array.len(v.flat) { break }
+    if not array.get(v.flat, t) {
+      let look: Way = face_way(v, c, t)
+      if look.x != 0.0 or look.y != 0.0 {
+        var j: u64 = 0
+        loop {
+          if j == 3 { break }
+          let at: u64 = body.at32(v.s.tris, t * 3 + j)
+          array.push(who, body.slim(at))
+          array.push(way, look)
+          array.push(much, angle_at(array.get(v.s.at, body.at32(v.s.tris, t * 3 + (j + 2) % 3)), array.get(v.s.at, at), array.get(v.s.at, body.at32(v.s.tris, t * 3 + (j + 1) % 3))))
+          j += 1
+        }
+      }
+    }
+    t += 1
+  }
+  var i: u64 = 0
+  loop {
+    if i == array.len(s.rim) { break }
+    let look: Way = out_of(s, i)
+    array.push(who, array.get(s.rim, i))
+    array.push(way, look)
+    array.push(much, 1.5)
+    array.push(who, array.get(s.rim, i + 1))
+    array.push(way, look)
+    array.push(much, 1.5)
+    i += 2
+  }
+  var out: Round = Round {at: array.new(), ways: way, much: much, starts: array.repeat(0, array.len(s.at) + 1)}
+  i = 0
+  loop {
+    if i == array.len(who) { break }
+    let v: u64 = body.at32(who, i) + 1
+    array.set(out.starts, v, array.get(out.starts, v) + 1)
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == array.len(s.at) { break }
+    array.set(out.starts, i + 1, array.get(out.starts, i + 1) + array.get(out.starts, i))
+    i += 1
+  }
+  var next: array<u32> = array.copy(array.view(out.starts))
+  out.at = array.repeat(0, array.len(who))
+  i = 0
+  loop {
+    if i == array.len(who) { break }
+    let v: u64 = body.at32(who, i)
+    array.set(out.at, body.at32(next, v), body.slim(i))
+    array.set(next, v, array.get(next, v) + 1)
+    i += 1
+  }
+  out
+}
+// The way a side of the rim looks: the inside is on its left.
+fn out_of(s: ref<region.Sheet>, side: u64) -> Way effects {} {
+  let a: region.Point = array.get(s.at, body.at32(s.rim, side))
+  let b: region.Point = array.get(s.at, body.at32(s.rim, side + 1))
+  let d: f64 = fl.hypot(b.x - a.x, b.y - a.y)
+  if d > 0.0 { Way {x: (b.y - a.y) / d, y: (a.x - b.x) / d} } else { Way {x: 1.0, y: 0.0} }
+}
+// The way of a side at one of its ends, softened with its neighbours where they turn only a little.
+fn soft(r: ref<Round>, v: u64, look: Way) -> Way effects {} {
+  var x: f64 = 0.0
+  var y: f64 = 0.0
+  var i: u64 = body.at32(r.starts, v)
+  let stop: u64 = body.at32(r.starts, v + 1)
+  loop {
+    if i == stop { break }
+    let k: u64 = body.at32(r.at, i)
+    let w: Way = array.get(r.ways, k)
+    if (w.x * look.x + w.y * look.y > SMOOTH) {
+      x += w.x * array.get(r.much, k)
+      y += w.y * array.get(r.much, k)
+    }
+    i += 1
+  }
+  let d: f64 = fl.hypot(x, y)
+  if d > 0.0 { Way {x: x / d, y: y / d} } else { look }
+}
+fn walls(out: ref<Maker>, s: ref<region.Sheet>, round: ref<Round>, front: f64, back: f64) -> unit effects {alloc} {
+  var along: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == array.len(s.rim) { break }
+    let a: u64 = body.at32(s.rim, i)
+    let b: u64 = body.at32(s.rim, i + 1)
+    if i > 0 { if body.at32(s.rim, i - 1) != a { along = 0.0 } }
+    let p: region.Point = array.get(s.at, a)
+    let q: region.Point = array.get(s.at, b)
+    let look: Way = out_of(s, i)
+    let m: Way = soft(round, a, look)
+    let n: Way = soft(round, b, look)
+    let next: f64 = along + fl.hypot(q.x - p.x, q.y - p.y)
+    let u: space.Vec = space.vec(m.x, m.y, 0.0)
+    let v: space.Vec = space.vec(n.x, n.y, 0.0)
+    put(out, a, 2, space.vec(p.x, p.y, back), u, along, back)
+    put(out, b, 2, space.vec(q.x, q.y, back), v, next, back)
+    put(out, b, 3, space.vec(q.x, q.y, front), v, next, front)
+    put(out, a, 2, space.vec(p.x, p.y, back), u, along, back)
+    put(out, b, 3, space.vec(q.x, q.y, front), v, next, front)
+    put(out, a, 3, space.vec(p.x, p.y, front), u, along, front)
+    along = next
+    i += 2
+  }
+}
+
+// ---------------------------------------------------------------- the mesh as it grows
+// One vertex for every place, side, direction and place on a picture there is.
+type Key = struct { v: u32, side: u32, x: f32, y: f32, z: f32, u: f32 }
+type Maker = struct { m: frame.Mesh, uvs: array<f32>, held: body.Pairs, chain: array<u32>, keys: array<Key>, c: Cut }
+fn put(o: ref<Maker>, v: u64, side: u64, at: space.Vec, way: space.Vec, u: f64, w: f64) -> unit effects {alloc} {
+  let key: Key = Key {v: body.slim(v), side: body.slim(side), x: cast.float(way.x), y: cast.float(way.y), z: cast.float(way.z), u: cast.float(u)}
+  let name: u64 = (v << 2) | side
+  var last: u32 = body.NONE
+  match body.find_key(o.held, name) {
+    some(first) => {
+      var i: u32 = body.slim(first)
+      loop {
+        let k: Key = array.get(o.keys, body.wide(i))
+        if k.x == key.x and k.y == key.y and k.z == key.z and k.u == key.u {
+          array.push(o.m.indices, i)
+          return ()
+        }
+        last = i
+        i = array.get(o.chain, body.wide(i))
+        if (i == body.NONE) { break }
+      } },
+    none => {},
+  }
+  let fresh: u32 = body.slim(array.len(o.keys))
+  if (last == body.NONE) { body.put_key(struct.borrow(o, field=held), name, body.wide(fresh)) } else { array.set(o.chain, body.wide(last), fresh) }
+  array.push(o.chain, body.NONE)
+  array.push(o.keys, key)
+  var p: space.Vec = at
+  var n: space.Vec = way
+  let r: f64 = o.c.bend
+  if r != 0.0 {
+    let a: f64 = at.x / r
+    let c: f64 = fl.cos(a)
+    let s: f64 = fl.sin(a)
+    p = space.vec((r + at.z) * s, at.y, (r + at.z) * c - r)
+    n = space.vec(way.x * c + way.z * s, way.y, way.z * c - way.x * s)
+  }
+  array.push(o.m.positions, cast.float(p.x))
+  array.push(o.m.positions, cast.float(p.y))
+  array.push(o.m.positions, cast.float(p.z))
+  n = space.unit_or(n, space.vec(0.0, 0.0, 1.0))
+  array.push(o.m.normals, cast.float(n.x))
+  array.push(o.m.normals, cast.float(n.y))
+  array.push(o.m.normals, cast.float(n.z))
+  array.push(o.uvs, cast.float(u))
+  array.push(o.uvs, cast.float(w))
+  array.push(o.m.indices, fresh)
+}
+
+// ---------------------------------------------------------------- looking at a mesh
+// closed: every side of a triangle is met by one the other way, places that are the same taken as one.
+pub type State = struct { closed: bool, volume: f64, area: f64, triangles: u64, places: u64, sides: u64, low: space.Vec, high: space.Vec }
+pub fn at_of(m: ref<frame.Mesh>, v: u64) -> space.Vec effects {} { space.vec(cast.float(array.get(m.positions, v * 3)), cast.float(array.get(m.positions, v * 3 + 1)), cast.float(array.get(m.positions, v * 3 + 2))) }
+// The same number for vertices at the same place.
+pub fn welded(m: ref<frame.Mesh>) -> array<u32> effects {alloc} {
+  var held: body.Pairs = body.pairs(array.len(m.positions) / 3)
+  var chain: array<u32> = array.new()
+  var out: array<u32> = array.new()
+  var i: u64 = 0
+  loop {
+    if i * 3 == array.len(m.positions) { return out }
+    // A bent letter puts one place at -0 and 0.
+    let p: space.Vec = space.plus(at_of(m, i), space.zero())
+    let name: u64 = body.spread(body.spread(body.spread(cast.bits(p.x)) ^ cast.bits(p.y)) ^ cast.bits(p.z)) >> 1
+    var found: u32 = body.NONE
+    var last: u32 = body.NONE
+    match body.find_key(held, name) {
+      some(first) => {
+        var k: u32 = body.slim(first)
+        loop {
+          let q: space.Vec = at_of(m, body.wide(k))
+          if q.x == p.x and q.y == p.y and q.z == p.z {
+            found = k
+            break
+          }
+          last = k
+          k = array.get(chain, body.wide(k))
+          if (k == body.NONE) { break }
+        } },
+      none => {},
+    }
+    array.push(chain, body.NONE)
+    if (found != body.NONE) { array.push(out, found) } else {
+      if (last == body.NONE) { body.put_key(held, name, i) } else { array.set(chain, body.wide(last), body.slim(i)) }
+      array.push(out, body.slim(i))
+    }
+    i += 1
+  }
+  out
+}
+pub fn state(m: ref<frame.Mesh>) -> State effects {alloc} {
+  var same: array<u32> = welded(m)
+  var out: State = State {closed: true, volume: 0.0, area: 0.0, triangles: array.len(m.indices) / 3, places: 0, sides: 0, low: space.vec(1.0e300, 1.0e300, 1.0e300), high: space.vec(-1.0e300, -1.0e300, -1.0e300)}
+  var sums: array<i32> = array.new()
+  var held: body.Pairs = body.pairs(array.len(m.indices))
+  var i: u64 = 0
+  loop {
+    if i == array.len(same) { break }
+    if body.at32(same, i) == i {
+      out.places += 1
+      out.low = body.low_of(out.low, at_of(m, i))
+      out.high = body.high_of(out.high, at_of(m, i))
+    }
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == array.len(m.indices) { break }
+    let a: u64 = body.at32(same, body.at32(m.indices, i))
+    let b: u64 = body.at32(same, body.at32(m.indices, i + 1))
+    let c: u64 = body.at32(same, body.at32(m.indices, i + 2))
+    let p: space.Vec = at_of(m, a)
+    let n: space.Vec = space.cross(space.minus(at_of(m, b), p), space.minus(at_of(m, c), p))
+    out.area += 0.5 * space.length(n)
+    out.volume += space.dot(p, n) / 6.0
+    var k: u64 = 0
+    loop {
+      if k == 3 { break }
+      let x: u64 = if k == 0 { a } else if k == 1 { b } else { c }
+      let y: u64 = if k == 0 { b } else if k == 1 { c } else { a }
+      let slot: u64 = match body.find_key(held, body.key_of(x, y)) {
+        some(found) => found,
+        none => {
+          let fresh: u64 = array.len(sums)
+          array.push(sums, 0)
+          body.put_key(held, body.key_of(x, y), fresh)
+          fresh },
+      }
+      if x != y { array.set(sums, slot, array.get(sums, slot) + (if x < y { 1 } else { -1 })) }
+      k += 1
+    }
+    i += 3
+  }
+  i = 0
+  loop {
+    if i == array.len(sums) { break }
+    if array.get(sums, i) != 0 { out.closed = false }
+    i += 1
+  }
+  out.sides = array.len(sums)
+  if out.triangles == 0 { out.closed = false }
+  out
+}

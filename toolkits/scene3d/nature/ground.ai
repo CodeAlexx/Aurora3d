@@ -1,0 +1,663 @@
+// Ground with hills: how high it is at any place, how steep, what covers it, and the surface to draw.
+//
+// A ground is kept as a "plane" in the scene with a note "nature.ground" (settings below); its size is the plane's. All of it is
+// worked out from the settings, so the same settings give the same ground in every program. Here x and z are the plane's own, from its
+// middle, and heights are above the plane. The plane may stand anywhere and be turned about the upright, not tilted or animated.
+//
+// Settings, all of which may be left out:
+//   seed      another number, other hills
+//   cover     grass, meadow, forest, field, sand, desert, rock or snow: what it is made of
+//   hills     metres the hills rise and hollows sink; size: metres from one hill to the next
+//   mountains metres they rise; near, far: metres from the middle at which they begin and stand in full; toward: the direction in degrees
+//             (0: +Z, 90: +X) they stand in, spread: how many degrees to each side; without toward they stand all round
+//   shore     TOWARD,AT,SLOPE: beyond AT metres in that direction the ground goes down under water, SLOPE metres for each metre
+//   flat      X,Z,RADIUS,HEIGHT and more of them with ; between: level places
+//   lake      X,Z,WIDE,DEEP,DEPTH: a hollow, that wide along x and deep along z; its water stands at height 0 or `level`
+//   river     WIDE,DEPTH:X,Z;X,Z;...  a bed along these points, its water at `level`
+//   road, road2, road3    WIDE:X,Z;X,Z;...  a road or path, cut into slopes and laid over hollows, level from side to side
+//   focus     X,Z: where the drawn surface is finest
+module toolkit.scene3d.nature.ground
+import "../frame.ai" as frame
+import "../scene.ai" as scene
+import "../space.ai" as space
+import "build.ai" as build
+import "chance.ai" as chance
+import "grid.ai" as grid
+import "kinds.ai" as kinds
+import "words.ai" as words
+import std.float as fl
+import std.text as text
+
+pub const NOTE: str = "nature.ground"
+pub fn covers() -> str effects {} { "grass|meadow|forest|field|sand|desert|rock|snow" }
+fn names() -> str effects {} { "seed|cover|hills|size|mountains|near|far|toward|spread|shore|flat|lake|river|road|road2|road3|level|focus" }
+
+// A smooth line on the ground: points about a metre apart and their heights. A road's heights are worked out where they are asked for and
+// kept (road_high): steps holds the three rounds of smoothing on the way there, one after the other, and UNKNOWN what nobody has asked yet.
+const UNKNOWN: f64 = 1.0e300
+pub type Line = struct { half: f64, depth: f64, xs: array<f64>, zs: array<f64>, ys: array<f64>, steps: array<f64>, low_x: f64, high_x: f64, low_z: f64, high_z: f64 }
+pub type Ground = struct { seed: u64, cover: string, wide: f64, deep: f64, hills: f64, size: f64, mountains: f64, near: f64, far: f64,
+  toward: f64, spread: f64, around: bool, shore_x: f64, shore_z: f64, shore_at: f64, shore: f64, flats: array<f64>, lakes: array<f64>, level: f64,
+  river: array<Line>, roads: array<Line>, focus_x: f64, focus_z: f64 }
+
+fn f(i: u64) -> f64 effects {} { cast.float(i) }
+fn least(a: f64, b: f64) -> f64 effects {} { if a < b { a } else { b } }
+fn most(a: f64, b: f64) -> f64 effects {} { if a > b { a } else { b } }
+
+// ---------------------------------------------------------------- reading
+type Drawn = struct { head: array<f64>, points: array<f64> }
+// "3.5:0,-40;5,0" : numbers, then points.
+fn drawn(w: ref<words.Words>, name: str, heads: u64) -> result<Drawn, string> effects {alloc} {
+  var out: Drawn = Drawn {head: array.new(), points: array.new()}
+  let said: string = words.word(w, name, "")
+  if str.len(str.view(said)) == 0 { return result.ok(out) }
+  match str.find(str.view(said), ":") {
+    some(at) => {
+      var held: words.Words = words.empty()
+      words.set(held, name, str.slice(str.view(said), 0, at))
+      out.head = try words.numbers(held, name, heads)
+      if array.len(out.head) != heads { return result.err(text.concat(name, ": expected WIDTH:X,Z;X,Z;... (a river: WIDTH,DEPTH:...)")) }
+      words.set(held, name, str.slice(str.view(said), at + 1, str.len(str.view(said))))
+      out.points = try words.numbers(held, name, 2)
+      if array.len(out.points) < 4 { return result.err(text.concat(name, ": expected at least two points")) }
+      if array.len(out.points) > 400 { return result.err(text.concat(name, ": expected at most 200 points")) } },
+    none => { return result.err(text.concat(name, ": expected WIDTH:X,Z;X,Z;...")) },
+  }
+  result.ok(out)
+}
+// Through all the points without a corner (Catmull and Rom 1974), a point about every metre.
+fn smoothed(points: ref<array<f64>>, half: f64, depth: f64) -> Line effects {alloc} {
+  var out: Line = Line {half: half, depth: depth, xs: array.new(), zs: array.new(), ys: array.new(), steps: array.new(), low_x: 1.0e9, high_x: -1.0e9, low_z: 1.0e9, high_z: -1.0e9}
+  let n: u64 = array.len(points) / 2
+  var i: u64 = 0
+  loop {
+    if i + 1 >= n { break }
+    let a: u64 = if i == 0 { 0 } else { i - 1 }
+    let d: u64 = if i + 2 >= n { n - 1 } else { i + 2 }
+    let long: f64 = fl.hypot(array.get(points, i * 2 + 2) - array.get(points, i * 2), array.get(points, i * 2 + 3) - array.get(points, i * 2 + 1))
+    let steps: u64 = cast.sat(space.clamp(fl.ceil(long), 1.0, 2000.0))
+    var k: u64 = 0
+    loop {
+      if k > steps or (k == steps and i + 2 < n) { break }
+      let t: f64 = f(k) / f(steps)
+      array.push(out.xs, curve(array.get(points, a * 2), array.get(points, i * 2), array.get(points, i * 2 + 2), array.get(points, d * 2), t))
+      array.push(out.zs, curve(array.get(points, a * 2 + 1), array.get(points, i * 2 + 1), array.get(points, i * 2 + 3), array.get(points, d * 2 + 1), t))
+      k += 1
+    }
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == array.len(out.xs) { break }
+    out.low_x = least(out.low_x, array.get(out.xs, i))
+    out.high_x = most(out.high_x, array.get(out.xs, i))
+    out.low_z = least(out.low_z, array.get(out.zs, i))
+    out.high_z = most(out.high_z, array.get(out.zs, i))
+    i += 1
+  }
+  out
+}
+fn curve(a: f64, b: f64, c: f64, d: f64, t: f64) -> f64 effects {} {
+  0.5 * (2.0 * b + (c - a) * t + (2.0 * a - 5.0 * b + 4.0 * c - d) * t * t + (3.0 * b - a - 3.0 * c + d) * t * t * t)
+}
+// The same for whoever goes along such points (x, z, x, z ...).
+pub fn line_through(points: ref<array<f64>>) -> Line effects {alloc} { smoothed(points, 0.0, 0.0) }
+pub fn read(line: str, wide: f64, deep: f64) -> result<Ground, string> effects {alloc} {
+  var w: words.Words = try words.read(line)
+  try words.only(w, names())
+  let cover: string = try words.one_of(w, "cover", covers(), "grass")
+  var shore: array<f64> = try words.numbers(w, "shore", 3)
+  var flats: array<f64> = try words.numbers(w, "flat", 4)
+  var lakes: array<f64> = try words.numbers(w, "lake", 5)
+  var focus: array<f64> = try words.numbers(w, "focus", 2)
+  if array.len(shore) > 3 or array.len(focus) > 2 { return result.err(string.copy("shore and focus: expected one of each")) }
+  if array.len(flats) > 256 or array.len(lakes) > 80 { return result.err(string.copy("expected at most 64 level places and 16 lakes")) }
+  var i: u64 = 0
+  loop {
+    if i == array.len(flats) { break }
+    if not (array.get(flats, i + 2) > 0.0) { return result.err(string.copy("flat: expected a radius above 0")) }
+    i += 4
+  }
+  i = 0
+  loop {
+    if i == array.len(lakes) { break }
+    if not (array.get(lakes, i + 2) > 0.0 and array.get(lakes, i + 3) > 0.0 and array.get(lakes, i + 4) > 0.0) { return result.err(string.copy("lake: expected a width, a length and a depth above 0")) }
+    i += 5
+  }
+  let turn: f64 = if array.len(shore) > 0 { space.radians(array.get(shore, 0)) } else { 0.0 }
+  var g: Ground = Ground {seed: try words.whole(w, "seed", 1), cover: cover, wide: wide, deep: deep, hills: try words.number(w, "hills", 0.0, 0.0, 200.0), size: try words.number(w, "size", 40.0, 1.0, 5000.0),
+    mountains: try words.number(w, "mountains", 0.0, 0.0, 5000.0), near: try words.number(w, "near", 60.0, 0.0, 20000.0), far: try words.number(w, "far", 400.0, 0.0, 20000.0),
+    toward: try words.number(w, "toward", 0.0, -360.0, 360.0), spread: try words.number(w, "spread", 60.0, 1.0, 180.0), around: not words.has(w, "toward"),
+    shore_x: fl.sin(turn), shore_z: fl.cos(turn), shore_at: if array.len(shore) > 0 { array.get(shore, 1) } else { 0.0 }, shore: if array.len(shore) > 0 { array.get(shore, 2) } else { 0.0 },
+    flats: flats, lakes: lakes, level: try words.number(w, "level", 0.0, -1000.0, 1000.0), river: array.new(), roads: array.new(),
+    focus_x: if array.len(focus) > 0 { array.get(focus, 0) } else { 0.0 }, focus_z: if array.len(focus) > 0 { array.get(focus, 1) } else { 0.0 }}
+  if g.shore < 0.0 or g.shore > 2.0 { return result.err(string.copy("shore: expected a slope from 0 to 2 metres for each metre")) }
+  if g.far <= g.near { return result.err(string.copy("far: expected more metres than near")) }
+  var bed: Drawn = try drawn(w, "river", 2)
+  if array.len(bed.points) > 0 {
+    if not (array.get(bed.head, 0) > 0.0 and array.get(bed.head, 0) <= 1000.0 and array.get(bed.head, 1) > 0.0 and array.get(bed.head, 1) <= 100.0) { return result.err(string.copy("river: expected a width to 1000 and a depth to 100 metres")) }
+    var made: Line = smoothed(struct.borrow(bed, field=points), array.get(bed.head, 0) * 0.5, array.get(bed.head, 1))
+    made.ys = array.repeat(g.level, array.len(made.xs))
+    array.push(g.river, made)
+  }
+  i = 0
+  loop {
+    if i == 3 { break }
+    var way: Drawn = try drawn(w, if i == 0 { "road" } else if i == 1 { "road2" } else { "road3" }, 1)
+    if array.len(way.points) > 0 {
+      if not (array.get(way.head, 0) > 0.0 and array.get(way.head, 0) <= 200.0) { return result.err(string.copy("road: expected a width to 200 metres")) }
+      var made: Line = smoothed(struct.borrow(way, field=points), array.get(way.head, 0) * 0.5, 0.0)
+      made.ys = array.repeat(UNKNOWN, array.len(made.xs))
+      made.steps = array.repeat(UNKNOWN, array.len(made.xs) * 3)
+      array.push(g.roads, made)
+    }
+    i += 1
+  }
+  result.ok(g)
+}
+// The height of a road at one of its points: the ground under it, with what is shorter than about twenty metres smoothed away in three
+// rounds of a mean over fifteen points. Its ends keep the ground's height, so that a road that begins at a door begins at the door's step.
+pub fn road_high(g: ref<Ground>, road: u64, i: u64) -> f64 effects {} {
+  let known: f64 = array.get(array.borrow(g.roads, road).ys, i)
+  if known != UNKNOWN { return known }
+  var y: f64 = smoothed_at(g, road, 3, i)
+  let x: f64 = array.get(array.borrow(g.roads, road).xs, i)
+  let z: f64 = array.get(array.borrow(g.roads, road).zs, i)
+  let half: f64 = array.borrow(g.roads, road).half
+  // A level place stays exactly as high as it is said to be, also where a road runs through it: people stand there.
+  var k: u64 = 0
+  loop {
+    if k == array.len(g.flats) { break }
+    let share: f64 = level_share(fl.hypot(x - array.get(g.flats, k), z - array.get(g.flats, k + 1)), array.get(g.flats, k + 2) + half + 0.5)
+    if share > 0.0 { y = space.mix(y, array.get(g.flats, k + 3), share) }
+    k += 4
+  }
+  array.set(array.borrow(g.roads, road).ys, i, y)
+  y
+}
+fn smoothed_at(g: ref<Ground>, road: u64, round: u64, i: u64) -> f64 effects {} {
+  let n: u64 = array.len(array.borrow(g.roads, road).xs)
+  let at: u64 = round * n + i
+  if round < 3 {
+    let known: f64 = array.get(array.borrow(g.roads, road).steps, at)
+    if known != UNKNOWN { return known }
+  }
+  if round == 0 {
+    let x: f64 = array.get(array.borrow(g.roads, road).xs, i)
+    let z: f64 = array.get(array.borrow(g.roads, road).zs, i)
+    let y: f64 = before_roads(g, x, z)
+    array.set(array.borrow(g.roads, road).steps, at, y)
+    return y
+  }
+  var reach: u64 = 7
+  if i < reach { reach = i }
+  if n - 1 - i < reach { reach = n - 1 - i }
+  var sum: f64 = 0.0
+  var k: u64 = i - reach
+  loop {
+    if k > i + reach { break }
+    sum += smoothed_at(g, road, round - 1, k)
+    k += 1
+  }
+  let y: f64 = sum / f(reach * 2 + 1)
+  if round < 3 { array.set(array.borrow(g.roads, road).steps, at, y) }
+  y
+}
+
+// ---------------------------------------------------------------- how high
+// first, part: the point before and how far it is to the next.
+pub type Near = struct { off: f64, along: f64, first: u64, part: f64 }
+// How far the middle of a line is, and how far along it, in points; none when farther than `within`.
+pub fn nearest(l: ref<Line>, x: f64, z: f64, within: f64) -> option<Near> effects {} {
+  if x < l.low_x - within or x > l.high_x + within or z < l.low_z - within or z > l.high_z + within { return option.none() }
+  let n: u64 = array.len(l.xs)
+  var best: f64 = within * within
+  var found: option<Near> = option.none()
+  var i: u64 = 0
+  loop {
+    if i + 1 >= n { break }
+    let ax: f64 = array.get(l.xs, i)
+    let az: f64 = array.get(l.zs, i)
+    let far: f64 = (x - ax) * (x - ax) + (z - az) * (z - az)
+    // Points are at most about a metre and a half apart: from far away as many can be passed over as it takes to come near.
+    if i + 8 < n {
+      let spare: f64 = fl.sqrt(far) - fl.sqrt(best) - 3.0
+      if spare > 4.0 {
+        let skip: u64 = cast.sat(fl.floor(spare / 2.0))
+        i = if i + skip + 2 < n { i + skip } else { n - 2 }
+        continue
+      }
+    }
+    let dx: f64 = array.get(l.xs, i + 1) - ax
+    let dz: f64 = array.get(l.zs, i + 1) - az
+    let long: f64 = dx * dx + dz * dz
+    let t: f64 = if long > 0.0 { space.clamp(((x - ax) * dx + (z - az) * dz) / long, 0.0, 1.0) } else { 0.0 }
+    let ox: f64 = x - ax - dx * t
+    let oz: f64 = z - az - dz * t
+    let d: f64 = ox * ox + oz * oz
+    if d < best {
+      best = d
+      found = option.some(Near {off: fl.sqrt(d), along: f(i) + t, first: i, part: t})
+    }
+    i += 1
+  }
+  found
+}
+fn natural(g: ref<Ground>, x: f64, z: f64) -> f64 effects {} {
+  var y: f64 = 0.0
+  if g.hills > 0.0 { y = g.hills * chance.rough(g.seed, x / g.size, z / g.size, 5, 0.42) }
+  if g.mountains > 0.0 {
+    let far: f64 = fl.hypot(x, z)
+    var much: f64 = space.smooth((far - g.near) / (g.far - g.near))
+    if not g.around and much > 0.0 {
+      let off: f64 = fl.abs(space.wrap_degrees(space.degrees(fl.atan2(x, z)) - g.toward))
+      much *= 1.0 - space.smooth((off - g.spread * 0.6) / (g.spread * 0.8))
+    }
+    if much > 0.0 {
+      let wide: f64 = g.mountains * 2.2
+      y += g.mountains * much * (0.12 + 0.88 * chance.ridges(g.seed + 77, x / wide, z / wide, 7))
+    }
+  }
+  if g.shore > 0.0 {
+    let d: f64 = x * g.shore_x + z * g.shore_z - g.shore_at
+    // A beach: even sand down into the water, hills only behind it, and no deeper than eight metres.
+    let sand: f64 = space.smooth((d + 24.0) / 16.0)
+    let down: f64 = -d * g.shore
+    y = y * (1.0 - sand) + (if down < -8.0 { -8.0 } else if down > 1.2 { 1.2 } else { down }) * sand + 1.2 * (1.0 - sand)
+  }
+  y
+}
+// How much of a level place is left at a distance from its middle.
+fn level_share(d: f64, r: f64) -> f64 effects {} { 1.0 - space.smooth((d - r) / (3.0 + r * 0.7)) }
+fn before_roads(g: ref<Ground>, x: f64, z: f64) -> f64 effects {} {
+  var y: f64 = natural(g, x, z)
+  var i: u64 = 0
+  loop {
+    if i == array.len(g.lakes) { break }
+    let hx: f64 = array.get(g.lakes, i + 2) * 0.5
+    let hz: f64 = array.get(g.lakes, i + 3) * 0.5
+    let depth: f64 = array.get(g.lakes, i + 4)
+    // An uneven shore.
+    let dx: f64 = (x - array.get(g.lakes, i)) / hx
+    let dz: f64 = (z - array.get(g.lakes, i + 1)) / hz
+    let edge: f64 = fl.hypot(dx, dz) * (1.0 + 0.1 * chance.noise(g.seed + 5, x * 1.7 / hx, z * 1.7 / hz))
+    if edge < 1.9 {
+      let size: f64 = least(hx, hz)
+      let bed: f64 = if edge < 1.0 { g.level - depth * space.smooth((1.0 - edge) * 1.6) } else { g.level + (edge - 1.0) * size * 0.14 }
+      let share: f64 = 1.0 - space.smooth((edge - 1.05) / 0.8)
+      y = space.mix(y, bed, share)
+    }
+    i += 5
+  }
+  i = 0
+  loop {
+    if i == array.len(g.river) { break }
+    let l: ref<Line> = array.borrow(g.river, i)
+    let bank: f64 = 6.0 + l.half * 0.8
+    match nearest(l, x, z, l.half + bank) {
+      some(n) => {
+        // An uneven edge, a round bed, and banks that rise to the land.
+        let half: f64 = l.half * (1.0 + 0.14 * chance.noise(g.seed + 9, x * 0.23, z * 0.23))
+        let t: f64 = n.off / half
+        let bed: f64 = if t < 1.0 { g.level - l.depth * (1.0 - t * t) } else { g.level + (n.off - half) * 0.32 }
+        y = space.mix(bed, y, space.smooth((n.off - half) / bank)) },
+      none => {},
+    }
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == array.len(g.flats) { break }
+    let share: f64 = level_share(fl.hypot(x - array.get(g.flats, i), z - array.get(g.flats, i + 1)), array.get(g.flats, i + 2))
+    if share > 0.0 { y = space.mix(y, array.get(g.flats, i + 3), share) }
+    i += 4
+  }
+  y
+}
+// The height of the ground, in its own space. On a road exactly the road's.
+pub fn height(g: ref<Ground>, x: f64, z: f64) -> f64 effects {} {
+  var y: f64 = before_roads(g, x, z)
+  var i: u64 = 0
+  loop {
+    if i == array.len(g.roads) { break }
+    let half: f64 = array.borrow(g.roads, i).half
+    let near: option<Near> = nearest(array.borrow(g.roads, i), x, z, half + 14.0)
+    match near {
+      some(n) => {
+        let road: f64 = space.mix(road_high(g, i, n.first), road_high(g, i, n.first + 1), n.part)
+        // Cut in where the slope is higher, laid up where it is lower, no steeper than about one in one and a half.
+        let bank: f64 = space.clamp(0.8 + 1.8 * fl.abs(y - road), 0.8, 13.0)
+        y = space.mix(road, y, space.smooth((n.off - half - 0.25) / bank)) },
+      none => {},
+    }
+    i += 1
+  }
+  y
+}
+pub fn on_road(g: ref<Ground>, x: f64, z: f64, beside: f64) -> bool effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(g.roads) { return false }
+    let l: ref<Line> = array.borrow(g.roads, i)
+    if option.is_some(nearest(l, x, z, l.half + beside)) { return true }
+    i += 1
+  }
+  false
+}
+// The way straight out of the ground.
+pub fn normal(g: ref<Ground>, x: f64, z: f64, over: f64) -> space.Vec effects {} {
+  let dx: f64 = height(g, x + over, z) - height(g, x - over, z)
+  let dz: f64 = height(g, x, z + over) - height(g, x, z - over)
+  space.unit_or(space.vec(-dx, 2.0 * over, -dz), space.vec(0.0, 1.0, 0.0))
+}
+// Degrees from level, over about the length of a foot.
+pub fn steepness(g: ref<Ground>, x: f64, z: f64) -> f64 effects {} { space.degrees(fl.acos(space.clamp(normal(g, x, z, 0.15).y, -1.0, 1.0))) }
+// How steep a place a person stands and walks on, and a car.
+pub const FOOT_SLOPE: f64 = 32.0
+pub const CAR_SLOPE: f64 = 18.0
+
+// ---------------------------------------------------------------- in the scene
+pub fn is_ground(world: ref<scene.Scene>, slot: u64) -> bool effects {alloc} {
+  let e: ref<scene.Object> = array.borrow(world.objects, slot)
+  if not str.eq(str.view(e.kind), "plane") or e.hidden { return false }
+  let id: u64 = e.id
+  str.len(str.view(scene.note(world, id, NOTE))) > 0
+}
+// Where a thing stands at rest. A ground does not move, so its keyframes are not asked.
+pub fn resting(world: ref<scene.Scene>, slot: u64) -> space.Place effects {} {
+  var place: space.Place = space.here()
+  var at: u64 = slot
+  var steps: u64 = 0
+  loop {
+    let e: ref<scene.Object> = array.borrow(world.objects, at)
+    place = space.inside(space.place(space.quat_unit(e.turn), e.at), place)
+    let above: u64 = e.parent
+    steps += 1
+    if (above == 0 or steps > scene.DEEPEST) { return place }
+    match scene.slot_of(world, scene.OBJECTS, above) { some(found) => { at = found }, none => { return place }, }
+  }
+  place
+}
+// A ground of the scene ready to be asked: the place it stands at, and the way back into it.
+pub type Standing = struct { id: u64, made: Ground, place: space.Place, back: space.Place }
+pub fn standing(world: ref<scene.Scene>, slot: u64) -> result<Standing, string> effects {alloc} {
+  let id: u64 = scene.id_at(world, scene.OBJECTS, slot)
+  let e: ref<scene.Object> = array.borrow(world.objects, slot)
+  let made: Ground = try read(str.view(scene.note(world, id, NOTE)), e.size.x, e.size.z)
+  let place: space.Place = resting(world, slot)
+  if fl.abs(place.y.y) < 0.99999 { return result.err(string.copy("a ground stands level: it may be turned about the upright only")) }
+  match space.inverse(place) { some(back) => result.ok(Standing {id: id, made: made, place: place, back: back}), none => result.err("a ground stands level: it may be turned about the upright only"), }
+}
+// The height of the scene at a place of a ground, in the scene; none beside it.
+pub fn under(s: ref<Standing>, x: f64, z: f64) -> option<f64> effects {} {
+  let p: space.Vec = space.point(s.back, space.vec(x, 0.0, z))
+  if fl.abs(p.x) > s.made.wide * 0.5 or fl.abs(p.z) > s.made.deep * 0.5 { return option.none() }
+  option.some(height(struct.borrow(s, field=made), p.x, p.z) + s.place.at.y)
+}
+// All grounds of a scene that can be read.
+pub fn grounds(world: ref<scene.Scene>) -> array<Standing> effects {alloc} {
+  var out: array<Standing> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(world.notes) { return out }
+    let n: ref<scene.Note> = array.borrow(world.notes, i)
+    let owner: u64 = n.owner
+    let is: bool = str.eq(str.view(n.name), NOTE)
+    if is {
+      match scene.slot_of(world, scene.OBJECTS, owner) {
+        some(slot) => { if is_ground(world, slot) { match standing(world, slot) { ok(s) => { array.push(out, s) }, err(_) => {}, } } },
+        none => {},
+      }
+    }
+    i += 1
+  }
+  out
+}
+// The ground under a place: the highest where several lie over each other.
+pub fn height_in(list: ref<array<Standing>>, x: f64, z: f64) -> option<f64> effects {} {
+  var best: option<f64> = option.none()
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { return best }
+    match under(array.borrow(list, i), x, z) {
+      some(y) => { match best { some(held) => { if y > held { best = option.some(y) } }, none => { best = option.some(y) }, } },
+      none => {},
+    }
+    i += 1
+  }
+  best
+}
+
+// ---------------------------------------------------------------- colours
+fn tones(cover: str, season: str) -> u32 effects {} {
+  let autumn: bool = str.eq(season, "autumn")
+  let winter: bool = str.eq(season, "winter")
+  if str.eq(cover, "sand") { return 0xd9c49a }
+  if str.eq(cover, "desert") { return 0xc99a68 }
+  if str.eq(cover, "rock") { return 0x87827a }
+  if str.eq(cover, "snow") { return 0xf0f3f7 }
+  if str.eq(cover, "field") { return 0x7a5f45 }
+  if str.eq(cover, "forest") { return if autumn { 0x8a6236 } else { 0x65573c } }
+  if str.eq(cover, "meadow") { return if autumn { 0x8a8848 } else if winter { 0x8d8a5e } else { 0x6a8a3c } }
+  if autumn { 0x75803c } else if winter { 0x7b8050 } else { 0x5f8a38 }
+}
+fn second(cover: str) -> u32 effects {} {
+  if str.eq(cover, "sand") { 0xcdb489 } else if str.eq(cover, "desert") { 0xb5814f } else if str.eq(cover, "rock") { 0x6f6a62 } else if str.eq(cover, "snow") { 0xe2e9f2 }
+  else if str.eq(cover, "field") { 0x5f4936 } else if str.eq(cover, "forest") { 0x4b5a30 } else { 0x7d8a48 }
+}
+// What the ground looks like at a place, in the colours of a screen. white: how much snow lies. step: how far apart the places are
+// that are asked for: what is finer than that is left out, or it would show as stripes.
+pub fn colour(g: ref<Ground>, x: f64, z: f64, y: f64, up: f64, season: str, white: f64, step: f64) -> scene.Tone effects {} {
+  let cover: str = str.view(g.cover)
+  let close: f64 = 1.0 - space.smooth((step - 1.0) / 5.0)
+  let big: f64 = (if close > 0.0 { close * chance.rough(g.seed + 21, x / 9.0, z / 9.0, 4, 0.6) } else { 0.0 }) + (1.0 - 0.7 * close) * (1.0 - space.smooth((step - 20.0) / 60.0)) * chance.rough(g.seed + 23, x / 130.0, z / 130.0, 2, 0.5)
+  let small: f64 = if close > 0.0 { close * chance.noise(g.seed + 22, x * 1.9, z * 1.9) } else { 0.0 }
+  var c: scene.Tone = kinds.blend(kinds.tone(tones(cover, season)), kinds.tone(second(cover)), space.clamp(0.42 + 0.9 * big + 0.22 * small, 0.0, 1.0))
+  // Steep places are bare rock, high ones too, and mountain tops are white.
+  let steep: f64 = space.smooth((0.86 - up + 0.05 * big) / 0.12)
+  let stone: scene.Tone = if str.eq(cover, "desert") { kinds.tone(0xa0623f) } else { kinds.blend(kinds.tone(0x8a857c), kinds.tone(0x6c675f), space.clamp(0.5 + big, 0.0, 1.0)) }
+  if not str.eq(cover, "sand") and not str.eq(cover, "field") { c = kinds.blend(c, stone, steep) }
+  if g.mountains > 0.0 and not str.eq(cover, "desert") {
+    let high: f64 = y / g.mountains
+    c = kinds.blend(c, stone, space.smooth((high - 0.24 + 0.1 * big) / 0.14))
+    c = kinds.blend(c, kinds.tone(0xf2f5f9), space.smooth((high - 0.5 + 0.14 * big) / 0.08) * space.smooth((up - 0.5) / 0.2))
+  }
+  // Sand along the water, dark where it is wet.
+  if g.shore > 0.0 or array.len(g.lakes) > 0 or array.len(g.river) > 0 {
+    let above: f64 = y - g.level
+    let near: f64 = 1.0 - space.smooth((above - 0.25 - 0.3 * big) / 0.5)
+    if not str.eq(cover, "sand") and not str.eq(cover, "snow") and above < 1.5 { c = kinds.blend(c, kinds.tone(0xa08c6a), near) }
+    c = kinds.blend(c, kinds.tone(0x6f5f48), 0.55 * (1.0 - space.smooth((above - 0.02) / 0.22)))
+  }
+  if white > 0.0 { c = kinds.blend(c, kinds.tone(0xf2f5f9), space.smooth(white * 1.6 + 0.25 * big) * space.smooth((up - 0.62) / 0.2)) }
+  c
+}
+pub fn road_colour(g: ref<Ground>, half: f64, x: f64, z: f64, off: f64, white: f64) -> scene.Tone effects {} {
+  // A wide one is asphalt, a narrow one earth with two wheel tracks or one worn line.
+  let grain: f64 = chance.rough(g.seed + 31, x * 0.8, z * 0.8, 3, 0.6)
+  var c: scene.Tone = if half >= 2.6 { kinds.blend(kinds.tone(0x55565a), kinds.tone(0x68686a), space.clamp(0.5 + grain, 0.0, 1.0)) } else { kinds.blend(kinds.tone(0x9b8260), kinds.tone(0x7d6749), space.clamp(0.5 + grain, 0.0, 1.0)) }
+  if half < 2.6 and half > 1.2 and off < 0.45 { c = kinds.blend(c, kinds.tone(0x6d8040), 0.6 + 0.4 * grain) }
+  if white > 0.0 { c = kinds.blend(c, kinds.tone(0xe6ebf0), space.clamp(white * 0.85 + 0.3 * grain, 0.0, 1.0) * (if half >= 1.2 and fl.abs(off - 0.75) < 0.28 { 0.45 } else { 1.0 })) }
+  c
+}
+
+// ---------------------------------------------------------------- the surface
+fn ink(c: scene.Tone) -> u32 effects {} {
+  let r: u32 = cast.wrap(c.r)
+  let g: u32 = cast.wrap(c.g)
+  let b: u32 = cast.wrap(c.b)
+  0xFF000000 | (r << 16) | (g << 8) | b
+}
+// inks: colours at the vertices, empty in the block form.
+pub type Piece = struct { stuff: string, mesh: frame.Mesh, tone: scene.Tone }
+// The ground in its own space. Block: two meshes, light and dark squares, as floors have, so that camera movement is easy to see, and the
+// roads plain. Detailed: one mesh with a colour at each vertex and the roads with theirs.
+pub fn surface(g: ref<Ground>, block: bool, season: str, white: f64) -> array<Piece> effects {alloc} {
+  var l: Laying = lay(g, block, true)
+  let _ = lay_on(l, g, season, white, 1000000000)
+  laid_out(l, g, season, white)
+}
+// A road that is being laid: at: the next row of `across` points; 5 is the rough one, whose slopes nobody asks for.
+type Strip = struct { shape: build.Shape, inks: array<u32>, across: u64, at: u64 }
+// The same surface in slices: begun, gone on with, and put together when all points are there. fine: false for a rough one that is
+// quickly made, to be shown meanwhile. at: the next point; coloured: the heights are all known, now come the colours.
+pub type Laying = struct { block: bool, net: grid.Grid, ys: array<f64>, ups: array<space.Vec>, shape: build.Shape, dark: build.Shape, inks: array<u32>, at: u64, coloured: bool, fine: bool, strips: array<Strip> }
+pub fn lay(g: ref<Ground>, block: bool, fine: bool) -> Laying effects {alloc} {
+  let around: u64 = if block { 24 } else if fine { 64 } else { 16 }
+  Laying {block: block, net: grid.rings(g.wide, g.deep, g.focus_x, g.focus_z, if block { 1.0 } else if fine { 0.5 } else { 2.0 }, around), ys: array.new(), ups: array.new(),
+    shape: build.shape(), dark: build.shape(), inks: array.new(), at: 0, coloured: false, fine: fine, strips: array.new()}
+}
+// Another `many` points; true when all are there.
+pub fn lay_on(l: ref<Laying>, g: ref<Ground>, season: str, white: f64, many: u64) -> bool effects {alloc} {
+  let n: u64 = array.len(l.net.xs)
+  var left: u64 = many
+  loop {
+    if l.coloured or l.at == n or left == 0 { break }
+    let i: u64 = l.at
+    let x: f64 = array.get(l.net.xs, i)
+    let z: f64 = array.get(l.net.zs, i)
+    let step: f64 = array.get(l.net.steps, i)
+    // A road is a surface of its own; the ground keeps a little below it.
+    let sunk: f64 = if on_road(g, x, z, if step > 1.5 { step * 0.7 } else { step * 0.2 }) { 0.06 + step * 0.05 } else { 0.0 }
+    array.push(l.ys, height(g, x, z) - sunk)
+    array.push(l.ups, normal(g, x, z, step * 0.5))
+    l.at += 1
+    left -= 1
+  }
+  if not l.coloured {
+    if l.at < n { return false }
+    l.coloured = true
+    l.at = 0
+  }
+  loop {
+    if l.at == n { break }
+    if left == 0 { return false }
+    let i: u64 = l.at
+    let x: f64 = array.get(l.net.xs, i)
+    let z: f64 = array.get(l.net.zs, i)
+    var y: f64 = array.get(l.ys, i)
+    var up: space.Vec = array.get(l.ups, i)
+    let a: u64 = array.get(l.net.first, i)
+    if (a != grid.NONE) {
+      let b: u64 = array.get(l.net.second, i)
+      y = (array.get(l.ys, a) + array.get(l.ys, b)) * 0.5
+      up = space.unit_or(space.plus(array.get(l.ups, a), array.get(l.ups, b)), up)
+    }
+    let _ = build.vertex(struct.borrow(l, field=shape), space.vec(x, y, z), up)
+    if l.block { let _ = build.vertex(struct.borrow(l, field=dark), space.vec(x, y, z), up) } else { array.push(l.inks, ink(colour(g, x, z, y, up.y, season, white, array.get(l.net.steps, i)))) }
+    l.at += 1
+    left -= 1
+  }
+  // And the roads.
+  loop {
+    let which: u64 = if array.len(l.strips) == 0 { 0 } else { array.len(l.strips) - 1 }
+    if which == array.len(g.roads) { return true }
+    if array.len(l.strips) == 0 { array.push(l.strips, strip(if l.block { 3 } else if l.fine { 9 } else { 5 })) }
+    if not ribbon_on(array.borrow(l.strips, which), g, which, l.block, white, left) { return false }
+    if which + 1 == array.len(g.roads) { return true }
+    array.push(l.strips, strip(if l.block { 3 } else if l.fine { 9 } else { 5 }))
+    left = if left > 1000 { left - 1000 } else { 0 }
+    if left == 0 { return false }
+  }
+  true
+}
+pub fn laid_out(l: ref<Laying>, g: ref<Ground>, season: str, white: f64) -> array<Piece> effects {alloc} {
+  let block: bool = l.block
+  var light: build.Shape = struct.replace(l, build.shape(), field=shape)
+  var dark: build.Shape = struct.replace(l, build.shape(), field=dark)
+  var i: u64 = 0
+  loop {
+    if i * 4 >= array.len(l.net.cells) { break }
+    let a: u64 = array.get(l.net.cells, i * 4)
+    let b: u64 = array.get(l.net.cells, i * 4 + 1)
+    let c: u64 = array.get(l.net.cells, i * 4 + 2)
+    let d: u64 = array.get(l.net.cells, i * 4 + 3)
+    let odd: bool = block and array.get(l.net.odd, i)
+    if odd {
+      build.triangle(dark, a, b, c)
+      build.triangle(dark, a, c, d)
+    } else {
+      build.triangle(light, a, b, c)
+      build.triangle(light, a, c, d)
+    }
+    i += 1
+  }
+  var out: array<Piece> = array.new()
+  let base: scene.Tone = if block { block_tone(str.view(g.cover)) } else { kinds.tone(tones(str.view(g.cover), season)) }
+  var mesh: frame.Mesh = build.mesh(light)
+  mesh.inks = struct.replace(l, array.new(), field=inks)
+  array.push(out, Piece {stuff: string.copy("ground"), mesh: mesh, tone: base})
+  if block { array.push(out, Piece {stuff: string.copy("ground"), mesh: build.mesh(dark), tone: scene.drawn_check(base)}) }
+  var k: u64 = 0
+  loop {
+    if k == array.len(g.roads) { break }
+    array.push(out, ribbon(array.borrow(l.strips, k), array.len(array.borrow(g.roads, k).xs), block))
+    k += 1
+  }
+  out
+}
+// In the block form the ground is mid grey, so that people and things stand out from it; roads are lighter.
+fn block_tone(cover: str) -> scene.Tone effects {} {
+  let light: u8 = if str.eq(cover, "snow") { 212 } else if str.eq(cover, "sand") or str.eq(cover, "desert") { 192 } else if str.eq(cover, "rock") { 150 } else { 160 }
+  scene.Tone {r: light, g: light, b: light}
+}
+fn strip(across: u64) -> Strip effects {alloc} { Strip {shape: build.shape(), inks: array.new(), across: across, at: 0} }
+fn ribbon_on(s: ref<Strip>, g: ref<Ground>, road: u64, block: bool, white: f64, many: u64) -> bool effects {alloc} {
+  let n: u64 = array.len(array.borrow(g.roads, road).xs)
+  let half: f64 = array.borrow(g.roads, road).half
+  let across: u64 = s.across
+  let end: u64 = s.at + many / across + 1
+  loop {
+    if s.at == n { return true }
+    if s.at == end { return false }
+    let i: u64 = s.at
+    let a: u64 = if i == 0 { 0 } else { i - 1 }
+    let b: u64 = if i + 1 == n { i } else { i + 1 }
+    let way: space.Vec = space.unit_or(space.vec(array.get(array.borrow(g.roads, road).xs, b) - array.get(array.borrow(g.roads, road).xs, a), 0.0, array.get(array.borrow(g.roads, road).zs, b) - array.get(array.borrow(g.roads, road).zs, a)), space.vec(0.0, 0.0, 1.0))
+    let side: space.Vec = space.vec(way.z, 0.0, -way.x)
+    var k: u64 = 0
+    loop {
+      if k == across { break }
+      // The outermost points go down into the ground beside.
+      let rim: bool = k == 0 or k + 1 == across
+      let t: f64 = if k == 0 { -1.0 } else if k + 1 == across { 1.0 } else if across == 3 { 0.0 } else { (f(k) - 1.0) / f(across - 3) * 2.0 - 1.0 }
+      var off: f64 = t * half
+      if not block and rim { off += t * 0.12 }
+      if not block and not rim and fl.abs(t) > 0.9 and half < 2.6 { off *= 1.0 + 0.1 * chance.noise(g.seed + 41, f(i) * 0.4, t * 5.0) }
+      let x: f64 = array.get(array.borrow(g.roads, road).xs, i) + side.x * off
+      let z: f64 = array.get(array.borrow(g.roads, road).zs, i) + side.z * off
+      let y: f64 = height(g, x, z) - (if rim and not block { 0.1 } else { 0.0 })
+      let _ = build.vertex(struct.borrow(s, field=shape), space.vec(x, y, z), if across == 5 { space.vec(0.0, 1.0, 0.0) } else { normal(g, x, z, 0.3) })
+      if not block { array.push(s.inks, ink(road_colour(g, half, x, z, fl.abs(off), white))) }
+      k += 1
+    }
+    s.at += 1
+  }
+  true
+}
+fn ribbon(done: ref<Strip>, n: u64, block: bool) -> Piece effects {alloc} {
+  let across: u64 = done.across
+  var s: build.Shape = struct.replace(done, build.shape(), field=shape)
+  let inks: array<u32> = struct.replace(done, array.new(), field=inks)
+  var i: u64 = 0
+  loop {
+    if i + 1 >= n { break }
+    var k: u64 = 0
+    loop {
+      if k + 1 >= across { break }
+      let a: u64 = i * across + k
+      build.triangle(s, a, a + across, a + across + 1)
+      build.triangle(s, a, a + across + 1, a + 1)
+      k += 1
+    }
+    i += 1
+  }
+  var mesh: frame.Mesh = build.mesh(s)
+  mesh.inks = inks
+  let light: u8 = 214
+  Piece {stuff: string.copy("road"), mesh: mesh, tone: if block { scene.Tone {r: light, g: light, b: light} } else { kinds.tone(0x7d6749) }}
+}
+// The mean colour of its cover, for the land beyond its end.
+pub fn mean_colour(g: ref<Ground>, season: str, white: f64) -> scene.Tone effects {} {
+  kinds.blend(kinds.blend(kinds.tone(tones(str.view(g.cover), season)), kinds.tone(second(str.view(g.cover))), 0.42), kinds.tone(0xf2f5f9), space.smooth(white * 1.6))
+}

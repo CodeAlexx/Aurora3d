@@ -1,0 +1,477 @@
+// Sculpting in the 3D view: brushes that push the surface about, with a ring that shows where and how large. A stroke is one step to
+// undo. model/sculpt.ai does the work, quick on hundreds of thousands of faces; the number of faces does not change, so a thing
+// needs enough of them where the detail goes ("Finer faces" on the page, worked out beside the window).
+module toolkit.scene3d.editor.shape.clay
+import "../../frame.ai" as frame
+import "../../model/body.ai" as body
+import "../../model/bodies.ai" as bodies
+import "../../model/list.ai" as list
+import "../../model/modify.ai" as modify
+import "../../model/sculpt.ai" as sculpt
+import "../../model/store.ai" as store
+import "../../scene.ai" as scene
+import "../../space.ai" as space
+import "../app.ai" as app
+import "../handles.ai" as handles
+import "../kit.ai" as kit
+import "../overlay.ai" as overlay
+import "../session.ai" as session
+import "../states.ai" as states
+import "../work.ai" as beside
+import "hold.ai" as hold
+import "state.ai" as state
+import "tools.ai" as tools
+import "work.ai" as work
+import std.float as fl
+import std.widgets as w
+
+const BRUSH: u64 = 41300
+const RADIUS: u64 = 41320
+const STRENGTH: u64 = 41330
+const DIG: u64 = 41340
+const MIRROR_X: u64 = 41341
+const MIRROR_Z: u64 = 41342
+const FINER: u64 = 41343
+const SIZE: u64 = 41350
+const NO_MASK: u64 = 41360
+const TURN_MASK: u64 = 41361
+const ROWS: u64 = 41370
+// More faces than this are not opened for sculpting here: a step would take too long to keep.
+const MOST: u64 = 400000
+
+pub fn register(k: ref<kit.Kit>) -> unit effects {alloc} {
+  kit.page(k, "sculpt", "Sculpt", "Shape", "Press Finer faces, then a brush, and draw on the thing as on clay. The ring shows how large the brush is; [ and ] change it, Ctrl digs in, Shift smooths.", build, act)
+  var t: kit.Tool = kit.new_tool("sculpt", "Sculpt", "Draw on the chosen thing. Ctrl digs in, Shift smooths, [ and ] change the size.", "Shape")
+  t.pointer = pointer
+  t.key = key
+  t.lines = lines
+  t.live = live
+  t.leave = leave
+  t.outline = false
+  kit.tool(k, t)
+  kit.answers(k, "shape.finer", finer_done)
+}
+fn mine(a: ref<app.App>) -> ref<state.State> from a effects {} { hold.mine(a) }
+
+// ---------------------------------------------------------------- the clay
+// Have the thing open for the brush. Empty, or why it cannot be.
+fn ready(a: ref<app.App>) -> string effects {alloc} {
+  let trouble: string = hold.ready(a)
+  if str.len(str.view(trouble)) > 0 { return trouble }
+  let there: bool = match struct.borrow(mine(a), field=clay) { some(_) => true, none => false, }
+  if there { return string.new() }
+  let m: ref<state.State> = mine(a)
+  let id: u64 = match struct.borrow(m, field=work) { some(one) => one.id, none => { return string.copy("Choose a thing to sculpt.") }, }
+  let many: u64 = match struct.borrow(m, field=work) { some(one) => body.face_count(struct.borrow(one, field=made)), none => 0, }
+  if many > MOST { return string.copy("It has too many faces to sculpt here. The modifier Reduce makes them fewer.") }
+  m.strokes = m.strokes + 1
+  // A number of its own for the renderer, another one every time the thing is opened.
+  let named: u64 = 1099511627776 + (id % 1024) * 1073741824 + (m.strokes % 1024) * 1048576
+  let made: option<sculpt.Clay> = match struct.borrow(m, field=work) { some(one) => option.some(sculpt.begin(struct.borrow(one, field=made))), none => option.none(), }
+  var c: sculpt.Clay = match made { some(value) => value, none => { return string.new() }, }
+  let drawn: option<sculpt.Drawn> = match struct.borrow(mine(a), field=work) { some(one) => option.some(sculpt.meshes(c, struct.borrow(one, field=made), named)), none => option.none(), }
+  match drawn {
+    some(value) => {
+      var d: sculpt.Drawn = value
+      let _ = struct.replace(mine(a), struct.replace(d, array.new(), field=meshes), field=drawn)
+      let _ = struct.replace(mine(a), struct.replace(d, array.new(), field=inks), field=inks) },
+    none => {},
+  }
+  let _ = struct.replace(mine(a), option.some(c), field=clay)
+  string.new()
+}
+fn seen(m: ref<state.State>, ray: space.Ray) -> option<sculpt.Hit> effects {alloc} {
+  match struct.borrow(m, field=clay) {
+    some(c) => match struct.borrow(m, field=work) {
+      some(one) => match space.inverse(one.place) {
+        some(back) => sculpt.pick(c, struct.borrow(one, field=made), space.Ray {from_point: space.point(back, ray.from_point), along: space.along(back, ray.along)}),
+        none => option.none(), },
+      none => option.none(), },
+    none => option.none(),
+  }
+}
+// The brush in the body's own metres. smooths: Shift is held.
+fn brush_of(m: ref<state.State>, smooths: bool, digs: bool) -> sculpt.Brush effects {} {
+  let wide: f64 = match struct.borrow(m, field=work) { some(one) => m.radius * work.metres(one, space.vec(1.0, 1.0, 1.0)), none => m.radius, }
+  var k: sculpt.Brush = sculpt.brush(if smooths { sculpt.SMOOTH } else { m.brush }, wide)
+  let way: f64 = if digs != m.digging { -1.0 } else { 1.0 }
+  k.by = way * wide * m.strength * 0.25
+  k.amount = m.strength
+  k.mirrors = (if m.mirror_x { 1 } else { 0 }) + (if m.mirror_z { 4 } else { 0 })
+  k
+}
+fn touch(m: ref<state.State>, hit: sculpt.Hit, brush: sculpt.Brush, way: space.Vec, share: f64) -> unit effects {alloc} {
+  match struct.borrow(m, field=clay) {
+    some(c) => match struct.borrow(m, field=work) {
+      some(one) => {
+        let _ = sculpt.touch(c, struct.borrow(one, field=made), brush, hit, way, share)
+        let _ = sculpt.renew(c, struct.borrow(one, field=made), struct.borrow(m, field=drawn)) },
+      none => {}, },
+    none => {},
+  }
+}
+fn renew(m: ref<state.State>) -> unit effects {} {
+  match struct.borrow(m, field=clay) {
+    some(c) => match struct.borrow(m, field=work) { some(one) => { let _ = sculpt.renew(c, struct.borrow(one, field=made), struct.borrow(m, field=drawn)) }, none => {}, },
+    none => {},
+  }
+}
+
+// ---------------------------------------------------------------- the pointer
+fn pointer(a: ref<app.App>, t: ref<kit.Touch>) -> bool effects {alloc} {
+  if (t.kind == kit.CANCEL) {
+    let m: ref<state.State> = mine(a)
+    if m.stroke { match struct.borrow(m, field=clay) { some(c) => match struct.borrow(m, field=work) { some(one) => { sculpt.cancel(c, struct.borrow(one, field=made)) }, none => {}, }, none => {}, } }
+    renew(m)
+    m.stroke = false
+    m.held = false
+    kit.redraw(a)
+    return true
+  }
+  if not mine(a).stroke {
+    let trouble: string = ready(a)
+    if str.len(str.view(trouble)) > 0 {
+      if (t.kind == kit.DOWN) { kit.complain(a, str.view(trouble)) }
+      return false
+    }
+  }
+  if (t.kind == kit.UP or t.kind == kit.MOVE) and not mine(a).stroke { return true }
+  let hit: option<sculpt.Hit> = if t.inside or mine(a).stroke { seen(mine(a), handles.ray(t.view, t.x, t.y)) } else { option.none() }
+  if (t.kind == kit.HOVER) {
+    let m: ref<state.State> = mine(a)
+    let was: bool = option.is_some(m.ring_at)
+    ring_to(m, hit)
+    if was or option.is_some(hit) { kit.redraw(a) }
+    return false
+  }
+  if (t.kind == kit.DOWN) {
+    // Beside the thing nothing happens, so that a stroke that begins a little too far out does not lose it; another thing is chosen.
+    let mine_id: u64 = match struct.borrow(mine(a), field=work) { some(one) => one.id, none => 0, }
+    let met: sculpt.Hit = match hit { some(value) => value, none => { return t.under == 0 or t.under == mine_id or not tools.is_thing(a, t.under) }, }
+    let m: ref<state.State> = mine(a)
+    m.stroke = true
+    let k: sculpt.Brush = brush_of(m, t.shift, t.control)
+    if (k.kind == sculpt.GRAB) {
+      match struct.borrow(m, field=clay) { some(c) => match struct.borrow(m, field=work) { some(one) => { let _ = sculpt.hold(c, struct.borrow(one, field=made), k, met) }, none => {}, }, none => {}, }
+      m.held = true
+      m.held_from = met.at
+      m.held_plane = match struct.borrow(m, field=work) { some(one) => match space.inverse(one.place) { some(back) => space.unit_or(space.along(back, t.view.place.z), space.vec(0.0, 0.0, 1.0)), none => space.vec(0.0, 0.0, 1.0), }, none => space.vec(0.0, 0.0, 1.0), }
+    } else { touch(m, met, k, space.zero(), 0.3) }
+    m.last = option.some(met.at)
+    ring_to(m, hit)
+    kit.redraw(a)
+    return true
+  }
+  // The stroke goes on.
+  let m: ref<state.State> = mine(a)
+  if m.held {
+    let to: option<space.Vec> = match struct.borrow(m, field=work) {
+      some(one) => match space.inverse(one.place) {
+        some(back) => {
+          let r: space.Ray = handles.ray(t.view, t.x, t.y)
+          handles.on_plane(space.Ray {from_point: space.point(back, r.from_point), along: space.along(back, r.along)}, m.held_from, m.held_plane) },
+        none => option.none(), },
+      none => option.none(),
+    }
+    match to {
+      some(at) => {
+        let by: space.Vec = space.minus(at, m.held_from)
+        match struct.borrow(m, field=clay) { some(c) => match struct.borrow(m, field=work) { some(one) => { sculpt.pull(c, struct.borrow(one, field=made), by) }, none => {}, }, none => {}, }
+        renew(m)
+        m.ring_at = option.some(at) },
+      none => {},
+    }
+  } else {
+    match hit { some(met) => { go_on(m, met, brush_of(m, t.shift, t.control)) }, none => {}, }
+    ring_to(m, hit)
+  }
+  kit.redraw(a)
+  if (t.kind == kit.UP) { end_stroke(a) }
+  true
+}
+fn ring_to(m: ref<state.State>, hit: option<sculpt.Hit>) -> unit effects {} {
+  match hit {
+    some(met) => {
+      m.ring_at = option.some(met.at)
+      m.ring_normal = met.normal },
+    none => { m.ring_at = option.none() },
+  }
+}
+// Touches a quarter of the brush apart, so that a quick stroke has no gaps and a slow one is no deeper.
+fn go_on(m: ref<state.State>, met: sculpt.Hit, k: sculpt.Brush) -> unit effects {alloc} {
+  let from: space.Vec = match m.last { some(value) => value, none => met.at, }
+  let way: space.Vec = space.minus(met.at, from)
+  let far: f64 = space.length(way)
+  let step: f64 = k.radius * 0.25
+  if far < step { return }
+  let many: u64 = cast.sat(fl.floor(far / step))
+  var i: u64 = 1
+  loop {
+    if i > many or i > 60 { break }
+    let part: f64 = cast.float(i) / cast.float(many)
+    let at: space.Vec = space.between(from, met.at, part)
+    // Down onto the surface from outside, so that every touch is on it.
+    let there: option<sculpt.Hit> = match struct.borrow(m, field=clay) {
+      some(c) => match struct.borrow(m, field=work) {
+        some(one) => sculpt.pick(c, struct.borrow(one, field=made), space.Ray {from_point: space.plus(at, space.times(met.normal, k.radius)), along: space.times(met.normal, -1.0)}),
+        none => option.none(), },
+      none => option.none(),
+    }
+    match there { some(on) => { touch(m, on, k, way, 0.3) }, none => {}, }
+    i = i + 1
+  }
+  m.last = option.some(met.at)
+}
+fn end_stroke(a: ref<app.App>) -> unit effects {alloc} {
+  let m: ref<state.State> = mine(a)
+  m.stroke = false
+  m.held = false
+  m.last = option.none()
+  match struct.borrow(m, field=clay) { some(c) => { sculpt.end_stroke(c) }, none => {}, }
+  let _ = hold.commit(a, "Sculpt")
+  ()
+}
+fn key(a: ref<app.App>, press: w.KeyPress) -> bool effects {alloc} {
+  // [ and ]
+  if press.code != 91 and press.code != 93 { return false }
+  let m: ref<state.State> = mine(a)
+  m.radius = space.clamp(m.radius * (if press.code == 91 { 0.8 } else { 1.25 }), 0.001, 10.0)
+  kit.fresh(a)
+  kit.redraw(a)
+  true
+}
+fn leave(a: ref<app.App>) -> unit effects {alloc} {
+  let m: ref<state.State> = mine(a)
+  m.stroke = false
+  m.held = false
+  m.ring_at = option.none()
+  let _ = struct.replace(m, option.none(), field=clay)
+  let _ = struct.replace(m, array.new(), field=drawn)
+  ()
+}
+fn lines(known: ref<states.States>, _s: ref<session.Session>, o: ref<overlay.Overlay>) -> unit effects {alloc} {
+  let m: ref<state.State> = struct.borrow(known, field=shape)
+  let at: space.Vec = match m.ring_at { some(value) => value, none => { return }, }
+  let normal: space.Vec = m.ring_normal
+  let radius: f64 = m.radius
+  let working: bool = m.stroke
+  match struct.borrow(m, field=work) {
+    some(one) => { overlay.ring(o, work.in_scene(one, at), work.way_in_scene(one, normal), radius, if working { overlay.chosen() } else { overlay.hot() }) },
+    none => {},
+  }
+  ()
+}
+fn live(known: ref<states.States>, s: ref<session.Session>, picture: ref<frame.Frame>) -> unit effects {alloc} {
+  let m: ref<state.State> = struct.borrow(known, field=shape)
+  if array.len(struct.borrow(m, field=drawn)) == 0 { return }
+  var id: u64 = 0
+  var place: space.Place = space.here()
+  match struct.borrow(m, field=work) {
+    some(one) => {
+      match scene.slot_of(session.world(s), scene.OBJECTS, one.id) { some(slot) => { one.place = bodies.into_scene(session.world(s), slot, s.time) }, none => { return }, }
+      id = one.id
+      place = one.place },
+    none => { return },
+  }
+  let was: frame.Instance = match tools.without(picture, id) { some(value) => value, none => { return }, }
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(m, field=drawn)) { break }
+    let ink: u32 = array.get(struct.borrow(m, field=inks), i)
+    let at: u32 = cast.wrap(array.len(struct.borrow(picture, field=meshes)))
+    array.push(struct.borrow(picture, field=meshes), frame.copy_of(array.borrow(struct.borrow(m, field=drawn), i)))
+    array.push(struct.borrow(picture, field=instances), frame.Instance {mesh: at, model: space.matrix(place), r: if ink == 0 { was.r } else { cast.wrap(ink >> 16) }, g: if ink == 0 { was.g } else { cast.wrap(ink >> 8) },
+      b: if ink == 0 { was.b } else { cast.wrap(ink) }, object_id: was.object_id, lit: was.lit})
+    i = i + 1
+  }
+}
+
+// ---------------------------------------------------------------- finer faces, beside the window
+fn finer(a: ref<app.App>) -> unit effects {alloc} {
+  let trouble: string = hold.ready(a)
+  if str.len(str.view(trouble)) > 0 {
+    kit.complain(a, str.view(trouble))
+    return
+  }
+  let m: ref<state.State> = mine(a)
+  let size: f64 = m.size
+  let packed: result<store.Packed, string> = match struct.borrow(m, field=work) { some(one) => store.pack(struct.borrow(one, field=made)), none => result.err("Nothing is being shaped."), }
+  let inner: f64 = match struct.borrow(mine(a), field=work) { some(one) => size * work.metres(one, space.vec(1.0, 1.0, 1.0)), none => size, }
+  let id: u64 = match struct.borrow(mine(a), field=work) { some(one) => one.id, none => 0, }
+  match packed {
+    ok(value) => {
+      let p: store.Packed = value
+      var o: beside.Order = beside.order("shape.finer", "Finer faces")
+      o.data = array.copy(bytes.view(p.data))
+      o.words = string.from_float(inner)
+      o.mark = id
+      let _ = kit.order(a, o)
+      kit.fresh(a) },
+    err(words) => { kit.complain(a, str.view(words)) },
+  }
+}
+// In another thread: even four-sided faces of a size, then one round of smoothing.
+pub fn work_on(wanted: beside.Order own) -> beside.Answer effects {alloc} {
+  var o: beside.Order = wanted
+  let words: string = string.copy(str.view(struct.borrow(o, field=words)))
+  let raw: array<byte> = struct.replace(o, array.new(), field=data)
+  // The name inside the packed body is not checked again: it was made a moment ago.
+  var made: body.Body = match store.unpack(array.view(raw), "") { ok(value) => value, err(problem) => { return beside.failed(o, str.view(problem)) }, }
+  var text_of: string = string.copy("remesh size=")
+  string.append(text_of, str.view(words))
+  string.append(text_of, " sharp=no; relax amount=0.5 times=3")
+  var steps: array<list.Modifier> = match list.read(str.view(text_of)) { ok(value) => value, err(problem) => { return beside.failed(o, str.view(problem)) }, }
+  var others: modify.Others = modify.no_others()
+  match modify.apply(made, steps, others) { ok(_) => {}, err(problem) => { return beside.failed(o, str.view(problem)) }, }
+  if body.face_count(made) > MOST { return beside.failed(o, "That would be too many faces. Write a larger size.") }
+  body.choose_nothing(made)
+  let packed: store.Packed = match store.pack(made) { ok(value) => value, err(problem) => { return beside.failed(o, str.view(problem)) }, }
+  var out: beside.Answer = beside.answer(o)
+  out.data = array.copy(bytes.view(packed.data))
+  out
+}
+fn finer_done(a: ref<app.App>, answer: ref<beside.Answer>) -> unit effects {alloc} {
+  if str.len(str.view(struct.borrow(answer, field=problem))) > 0 {
+    kit.complain(a, str.view(struct.borrow(answer, field=problem)))
+    return
+  }
+  if answer.stopped {
+    kit.say(a, "Stopped.")
+    return
+  }
+  let trouble: string = hold.ready(a)
+  let same: bool = match struct.borrow(mine(a), field=work) { some(one) => one.id == answer.mark, none => false, }
+  if str.len(str.view(trouble)) > 0 or not same {
+    kit.say(a, "The finer faces were ready, but another thing is chosen now. Choose the thing and press it again.")
+    return
+  }
+  match store.unpack(array.view(struct.borrow(answer, field=data)), "") {
+    ok(made) => {
+      let many: u64 = body.face_count(made)
+      hold.put_body(a, made)
+      let _ = struct.replace(mine(a), option.none(), field=clay)
+      if hold.commit(a, "Finer faces") {
+        var words: string = string.from_int(many)
+        string.append(words, " faces now.")
+        kit.say(a, str.view(words))
+      } },
+    err(problem) => { kit.complain(a, str.view(problem)) },
+  }
+  ()
+}
+
+// ---------------------------------------------------------------- the page
+fn label_of(kind: u64) -> str effects {} {
+  if (kind == sculpt.DRAW) { return "Raise" }
+  if (kind == sculpt.SMOOTH) { return "Smooth" }
+  if (kind == sculpt.GRAB) { return "Pull" }
+  if (kind == sculpt.INFLATE) { return "Swell" }
+  if (kind == sculpt.CREASE) { return "Crease" }
+  if (kind == sculpt.FLATTEN) { return "Flatten" }
+  if (kind == sculpt.MASK) { return "Hold still" }
+  "Let go"
+}
+fn help_of(kind: u64) -> str effects {} {
+  if (kind == sculpt.DRAW) { return "Lays clay on; Ctrl takes it off" }
+  if (kind == sculpt.SMOOTH) { return "Evens out bumps" }
+  if (kind == sculpt.GRAB) { return "Takes hold and pulls a part along" }
+  if (kind == sculpt.INFLATE) { return "Makes a part thicker all round" }
+  if (kind == sculpt.CREASE) { return "Draws a sharp ridge; Ctrl a groove" }
+  if (kind == sculpt.FLATTEN) { return "Makes a part flat" }
+  if (kind == sculpt.MASK) { return "What is painted with it no brush moves any more" }
+  "Takes that away again"
+}
+fn build(a: ref<app.App>, ui: ref<w.Ui>, parent: u64) -> unit effects {alloc} {
+  let room: f64 = a.room_side - 22.0
+  let trouble: string = hold.ready(a)
+  if str.len(str.view(trouble)) > 0 {
+    let _ = app.paragraph(ui, ROWS, parent, str.view(trouble), room, option.none())
+    return
+  }
+  let m: ref<state.State> = mine(a)
+  let now: u64 = m.brush
+  let radius: f64 = m.radius
+  let strength: f64 = m.strength
+  let digging: bool = m.digging
+  let x: bool = m.mirror_x
+  let z: bool = m.mirror_z
+  let size: f64 = m.size
+  let many: u64 = match struct.borrow(m, field=work) { some(one) => body.face_count(struct.borrow(one, field=made)), none => 0, }
+  if many < 600 {
+    let _ = app.paragraph(ui, ROWS, parent, "This thing has only a few faces, so a brush can hardly change it. Press Finer faces first.", room, option.none())
+  }
+  app.heading(ui, ROWS + 10, parent, "Finer faces")
+  kit.number_row(a, ui, parent, SIZE, "Size of a face, in metres", str.view(short(size)), "About a third of the smallest detail you want")
+  var g: app.Flow = app.flow(parent, ROWS + 11, room)
+  let _ = app.button(ui, g, FINER, "Finer faces", "Even faces of that size all over; worked out beside the window")
+  app.heading(ui, ROWS + 20, parent, "Brush")
+  var f: app.Flow = app.flow(parent, ROWS + 21, room)
+  var i: u64 = 0
+  loop {
+    if (i == sculpt.KINDS) { break }
+    let _ = app.toggle(ui, f, BRUSH + i, label_of(i), i == now, help_of(i))
+    i = i + 1
+  }
+  kit.number_row(a, ui, parent, RADIUS, "Size, in metres", str.view(short(radius)), "From the middle to the ring; [ and ] change it")
+  kit.number_row(a, ui, parent, STRENGTH, "Strength (0 to 1)", str.view(short(strength)), "How much one stroke does")
+  let _ = w.checkbox(ui, DIG, parent, 24, "Dig in instead (or hold Ctrl)", digging)
+  let _ = w.checkbox(ui, MIRROR_X, parent, 24, "The same on the left and right", x)
+  let _ = w.checkbox(ui, MIRROR_Z, parent, 24, "The same on the front and back", z)
+  app.heading(ui, ROWS + 40, parent, "What is held still")
+  var h: app.Flow = app.flow(parent, ROWS + 41, room)
+  let _ = app.button(ui, h, NO_MASK, "Let go of everything", "All of it can be moved again")
+  let _ = app.button(ui, h, TURN_MASK, "The other way round", "Hold still what is free, free what is held")
+}
+fn short(value: f64) -> string effects {alloc} { app.short_number(value) }
+fn mask(a: ref<app.App>, how: u64, words: str) -> unit effects {alloc} {
+  let trouble: string = ready(a)
+  if str.len(str.view(trouble)) > 0 {
+    kit.complain(a, str.view(trouble))
+    return
+  }
+  let m: ref<state.State> = mine(a)
+  var none: array<bool> = array.new()
+  match struct.borrow(m, field=clay) { some(c) => match struct.borrow(m, field=work) { some(one) => { sculpt.mask_all(c, struct.borrow(one, field=made), how, none) }, none => {}, }, none => {}, }
+  match struct.borrow(m, field=clay) { some(c) => { sculpt.end_stroke(c) }, none => {}, }
+  let _ = hold.commit(a, words)
+  ()
+}
+fn act(a: ref<app.App>, ui: ref<w.Ui>, event: w.Action) -> bool effects {alloc} {
+  match kit.typed_number(ui, event, RADIUS) { some(v) => {
+      if v > 0.0 and v <= 100.0 { struct.set(mine(a), v, field=radius) }
+      return true }, none => {}, }
+  match kit.typed_number(ui, event, STRENGTH) { some(v) => {
+      if v >= 0.0 and v <= 1.0 { struct.set(mine(a), v, field=strength) }
+      return true }, none => {}, }
+  match kit.typed_number(ui, event, SIZE) { some(v) => {
+      if v > 0.0001 and v <= 100.0 { struct.set(mine(a), v, field=size) }
+      return true }, none => {}, }
+  if app.ticked(event) {
+    let on: bool = event.value != 0
+    if (event.key == DIG) {
+      struct.set(mine(a), on, field=digging)
+      return true
+    }
+    if (event.key == MIRROR_X) {
+      struct.set(mine(a), on, field=mirror_x)
+      return true
+    }
+    if (event.key == MIRROR_Z) {
+      struct.set(mine(a), on, field=mirror_z)
+      return true
+    }
+  }
+  if event.kind != w.action_activated() { return false }
+  if event.key >= BRUSH and (event.key < BRUSH + sculpt.KINDS) {
+    struct.set(mine(a), event.key - BRUSH, field=brush)
+    if not kit.in_hand(a, "sculpt") { kit.take_tool(a, "sculpt") }
+    kit.fresh(a)
+    return true
+  }
+  if (event.key == FINER) { finer(a) }
+  else if (event.key == NO_MASK) { mask(a, sculpt.CLEAR, "Let go of everything") }
+  else if (event.key == TURN_MASK) { mask(a, sculpt.INVERT, "Hold still the other way round") }
+  else { return false }
+  kit.fresh(a)
+  true
+}

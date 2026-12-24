@@ -1,0 +1,640 @@
+// A camera for what moves: vehicles, ships, animals, riders, crowds, chases. It goes along beside, ahead of, behind or above them, or stands and
+// turns after them, as near as it takes to have all of them large in the picture the whole time, on the side where nothing is in the way.
+// camerawork/ does this for people who act; this is for those who go somewhere. What comes out is an ordinary camera with keyframes, and a shot.
+module toolkit.scene3d.movers.film
+import "../space.ai" as space
+import "../scene.ai" as scene
+import "../motion.ai" as motion
+import "../actor.ai" as actor
+import "../camerawork/stage.ai" as stage
+import "../library/places.ai" as places
+import "keys.ai" as keys
+import "road.ai" as road
+import "riders.ai" as riders
+import std.codec as codec
+import std.float as fl
+import std.text as text
+
+// how: ahead, beside, behind, above, stand, or empty for whichever shows them best. side: 1 their left, -1 their right, 0 the clearer one.
+// fill: how much of the picture's width or height they take, whichever is more. cuts: that many shots one after another, each from another side.
+pub type Ask = struct { who: array<u64>, start: f64, seconds: f64, how: string, side: f64, fill: f64, lens: f64, cuts: u64, name: string, room: u64, width: u64, height: u64, fps: f64 }
+pub fn ask(who: array<u64> own, start: f64, seconds: f64) -> Ask effects {alloc} {
+  Ask {who: who, start: start, seconds: seconds, how: string.new(), side: 0.0, fill: 0.62, lens: 0.0, cuts: 1, name: string.copy("Film"), room: 0, width: 768, height: 432, fps: 24.0}
+}
+// blocked: for how much of the time, 0 to 1, something stands before the middle of them. least: the smallest they get, as a part of the picture.
+pub type Taken = struct { shot: u64, camera: u64, how: string, blocked: f64, least: f64 }
+
+const STEP: f64 = 0.0833333333333333
+// Where they are at a moment: the corners of everything, and the middle of all.
+type Seen = struct { time: f64, points: array<space.Vec>, middle: space.Vec, front: space.Vec }
+fn person_points(world: ref<scene.Scene>, slot: u64, time: f64, out: ref<array<space.Vec>>) -> unit effects {alloc} {
+  var f: motion.Figure = motion.figure_at(world, slot, time)
+  let h: f64 = f.height
+  let feet: space.Vec = space.vec(f.root.at.x, f.root.at.y, f.root.at.z)
+  let head: space.Vec = space.plus(array.get(f.places, actor.HEAD).at, space.vec(0.0, 0.12 * h, 0.0))
+  var i: u64 = 0
+  loop {
+    if i == 4 { return () }
+    let round: space.Vec = space.times(road.heading(cast.float(i) * 0.5 * space.pi()), 0.16 * h)
+    array.push(out, space.plus(feet, round))
+    array.push(out, space.plus(head, round))
+    i += 1
+  }
+  ()
+}
+fn members(world: ref<scene.Scene>, group: u64) -> array<u64> effects {alloc} {
+  var out: array<u64> = array.new()
+  let word: string = string.from_int(group)
+  var i: u64 = 0
+  loop {
+    if i == array.len(world.notes) { return out }
+    let n: ref<scene.Note> = array.borrow(world.notes, i)
+    if str.eq(str.view(struct.borrow(n, field=name)), "background") and str.eq(str.view(struct.borrow(n, field=text)), str.view(word)) { array.push(out, n.owner) }
+    i += 1
+  }
+  out
+}
+fn seen_at(world: ref<scene.Scene>, who: ref<array<u64>>, time: f64) -> result<Seen, codec.Error> effects {alloc} {
+  var points: array<space.Vec> = array.new()
+  var front: space.Vec = space.zero()
+  var i: u64 = 0
+  loop {
+    if i == array.len(who) { break }
+    let id: u64 = array.get(who, i)
+    i += 1
+    match scene.slot_of(world, scene.ACTORS, id) { some(slot) => {
+      person_points(world, slot, time, points)
+      front = space.plus(front, motion.figure_at(world, slot, time).root.z)
+    }, none => {
+      let slot: u64 = try keys.slot_of(world, id)
+      match stage.corners(world, slot, time) { some(c) => {
+        var box: stage.Corners = c
+        var k: u64 = 0
+        loop {
+          if k == array.len(box.points) { break }
+          array.push(points, array.get(box.points, k))
+          k += 1
+        }
+        front = space.plus(front, box.front)
+      }, none => {}, }
+    }, }
+  }
+  if array.len(points) == 0 { return result.err(keys.no("something to see", "nothing")) }
+  var low: space.Vec = array.get(points, 0)
+  var high: space.Vec = low
+  i = 1
+  loop {
+    if i == array.len(points) { break }
+    let p: space.Vec = array.get(points, i)
+    low = space.vec(road.least(low.x, p.x), road.least(low.y, p.y), road.least(low.z, p.z))
+    high = space.vec(road.most_of(high.x, p.x), road.most_of(high.y, p.y), road.most_of(high.z, p.z))
+    i += 1
+  }
+  if not (space.length(space.minus(high, low)) < 4000.0) { return result.err(keys.no("things less than 4 km apart", "farther")) }
+  result.ok(Seen {time: time, points: points, middle: space.between(low, high, 0.5), front: space.unit_or(space.flat(front), space.vec(0.0, 0.0, 1.0))})
+}
+// Weighted by a bell over time, wide seconds to each side.
+fn eased(list: ref<array<space.Vec>>, wide: f64) -> array<space.Vec> effects {alloc} {
+  var out: array<space.Vec> = array.new()
+  let n: u64 = array.len(list)
+  let reach: u64 = cast.sat(fl.ceil(2.5 * wide / STEP))
+  var i: u64 = 0
+  loop {
+    if i == n { return out }
+    var sum: space.Vec = space.zero()
+    var all: f64 = 0.0
+    var k: u64 = 0
+    loop {
+      if k > 2 * reach { break }
+      // Beyond the ends it goes on as it went: mirrored through the end.
+      let at: f64 = cast.float(i) + cast.float(k) - cast.float(reach)
+      let w: f64 = fl.exp(-0.5 * ((cast.float(k) - cast.float(reach)) * STEP / wide) * ((cast.float(k) - cast.float(reach)) * STEP / wide))
+      sum = space.plus(sum, space.times(beyond(list, at), w))
+      all += w
+      k += 1
+    }
+    array.push(out, space.times(sum, 1.0 / all))
+    i += 1
+  }
+  out
+}
+fn beyond(list: ref<array<space.Vec>>, at: f64) -> space.Vec effects {} {
+  let last: f64 = cast.float(array.len(list) - 1)
+  if at < 0.0 {
+    let k: u64 = cast.sat(road.least(-at, last))
+    return space.minus(space.times(array.get(list, 0), 2.0), array.get(list, k))
+  }
+  if at > last {
+    let k: u64 = cast.sat(road.most_of(2.0 * last - at, 0.0))
+    return space.minus(space.times(array.get(list, array.len(list) - 1), 2.0), array.get(list, k))
+  }
+  array.get(list, cast.sat(at))
+}
+type View = struct { half_wide: f64, half_high: f64 }
+fn view_of(a: ref<Ask>, lens: f64) -> View effects {} {
+  let w: f64 = cast.float(a.width)
+  let h: f64 = cast.float(a.height)
+  let tall: f64 = fl.tan(0.5 * space.lens_angle(lens, w, h))
+  View {half_wide: tall * w / h, half_high: tall}
+}
+// How much of the picture they take, seen from here: 1 is up to an edge; 1000 when any of it is beside or behind the camera.
+fn taken(s: ref<Seen>, eye: space.Vec, aim: space.Vec, v: View) -> f64 effects {} {
+  let look: space.Place = space.look_at(eye, aim, 0.0)
+  var out: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == array.len(s.points) { return out }
+    let d: space.Vec = space.minus(array.get(s.points, i), eye)
+    let deep: f64 = -space.dot(d, look.z)
+    if deep < 0.05 { return 1000.0 }
+    out = road.most_of(out, road.most_of(fl.abs(space.dot(d, look.x)) / (deep * v.half_wide), fl.abs(space.dot(d, look.y)) / (deep * v.half_high)))
+    i += 1
+  }
+  out
+}
+// A way of filming them all through: where the camera is and looks, and its lens, moment by moment.
+type Trial = struct { eyes: array<space.Vec>, aims: array<space.Vec>, lenses: array<f64>, how: string, cost: f64, blocked: f64, least: f64 }
+// One of those who are filmed: where its middle is, moment by moment, and who belongs to it.
+type Subject = struct { spare: array<u64>, middles: array<space.Vec> }
+type Scouted = struct { list: array<Seen>, middles: array<space.Vec>, ways: array<space.Vec>, set: stage.Stage, spare: array<u64>, floor: f64, each: array<Subject> }
+
+fn moments(a: ref<Ask>) -> u64 effects {} { cast.sat(road.most_of(2.0, fl.ceil(a.seconds / STEP))) }
+fn scout(world: ref<scene.Scene>, a: ref<Ask>) -> result<Scouted, codec.Error> effects {alloc} {
+  var who: array<u64> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(a.who) { break }
+    let id: u64 = array.get(a.who, i)
+    i += 1
+    // A crowd or traffic is its members.
+    var some_of: array<u64> = members(world, id)
+    if array.len(some_of) == 0 { array.push(who, id) }
+    var k: u64 = 0
+    loop {
+      if k == array.len(some_of) { break }
+      array.push(who, array.get(some_of, k))
+      k += 1
+    }
+  }
+  if array.len(who) == 0 { return result.err(keys.no("somebody or something to film", "nobody")) }
+  // Whoever rides on one of them is in the picture too.
+  let asked: u64 = array.len(who)
+  i = 0
+  loop {
+    if i == array.len(world.actors) { break }
+    let id: u64 = array.borrow(world.actors, i).id
+    match riders.mount_of(world, id, a.start + 0.5 * a.seconds) { some(on) => { if stage.has(who, on) and not stage.has(who, id) { array.push(who, id) } }, none => {}, }
+    i += 1
+  }
+  let n: u64 = moments(a)
+  var list: array<Seen> = array.new()
+  var raw: array<space.Vec> = array.new()
+  var times: array<f64> = array.new()
+  i = 0
+  loop {
+    if i > n { break }
+    let time: f64 = a.start + a.seconds * cast.float(i) / cast.float(n)
+    array.push(times, time)
+    let now: Seen = try seen_at(world, who, time)
+    array.push(raw, now.middle)
+    array.push(list, now)
+    i += 1
+  }
+  var middles: array<space.Vec> = eased(raw, 0.22)
+  // Which way they go; whoever stands still looks somewhere.
+  var ways: array<space.Vec> = array.new()
+  // What backs up in this shot is filmed by its nose: the way it goes would turn right round where it stops, and the camera with it.
+  var backs: bool = false
+  i = 1
+  loop {
+    if i > n { break }
+    let gone: space.Vec = space.flat(space.minus(array.get(middles, i), array.get(middles, i - 1)))
+    if space.dot(gone, array.borrow(list, i).front) < -0.5 * STEP { backs = true }
+    i += 1
+  }
+  i = 0
+  loop {
+    if i > n { break }
+    let from: u64 = if i == 0 { 0 } else { i - 1 }
+    let to: u64 = if i == n { n } else { i + 1 }
+    let step: space.Vec = space.times(space.flat(space.minus(array.get(middles, to), array.get(middles, from))), 1.0 / (STEP * cast.float(to - from)))
+    let front: space.Vec = array.borrow(list, i).front
+    array.push(ways, if backs { front } else { space.plus(space.times(front, 0.6), step) })
+    i += 1
+  }
+  ways = eased(ways, 0.7)
+  var hide: array<u64> = array.new()
+  var spare: array<u64> = array.new()
+  i = 0
+  loop {
+    if i == array.len(who) { break }
+    let id: u64 = array.get(who, i)
+    array.push(spare, id)
+    match scene.slot_of(world, scene.OBJECTS, id) { some(slot) => { array.push(spare, stage.whole_of(world, slot)) }, none => {}, }
+    i += 1
+  }
+  // Whoever rides on or sits in one of them belongs to it.
+  i = 0
+  loop {
+    if i == array.len(world.actors) { break }
+    let id: u64 = array.borrow(world.actors, i).id
+    let at: space.Vec = motion.ground_place(world, i, a.start + 0.5 * a.seconds)
+    let half: ref<Seen> = array.borrow(list, n / 2)
+    if space.distance(at, half.middle) < 0.6 * widest(half) { array.push(spare, id) }
+    i += 1
+  }
+  var set: stage.Stage = stage.make(world, a.room, hide, times)
+  let floor: f64 = match stage.ground_under(set, space.plus(array.get(middles, n / 2), space.vec(0.0, 0.2, 0.0))) { some(y) => y, none => -1.0e9, }
+  // Each of a few must be seen, not only the middle of all; of a crowd nobody is looked for.
+  var each: array<Subject> = array.new()
+  i = 0
+  loop {
+    if i == asked or asked > 6 or asked == 1 { break }
+    let id: u64 = array.get(who, i)
+    i += 1
+    var one: Subject = Subject {spare: array.new(), middles: array.new()}
+    array.push(one.spare, id)
+    match scene.slot_of(world, scene.OBJECTS, id) { some(slot) => { array.push(one.spare, stage.whole_of(world, slot)) }, none => {}, }
+    var k: u64 = asked
+    loop {
+      if k == array.len(who) { break }
+      array.push(one.spare, array.get(who, k))
+      k += 1
+    }
+    k = 0
+    loop {
+      if k == array.len(times) { break }
+      let alone: array<u64> = [id]
+      array.push(one.middles, (try seen_at(world, alone, array.get(times, k))).middle)
+      k += 1
+    }
+    array.push(each, one)
+  }
+  result.ok(Scouted {list: list, middles: middles, ways: ways, set: set, spare: spare, floor: floor, each: each})
+}
+fn widest(s: ref<Seen>) -> f64 effects {} {
+  var out: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == array.len(s.points) { return out }
+    out = road.most_of(out, space.distance(array.get(s.points, i), s.middle))
+    i += 1
+  }
+  out
+}
+// How much of one that is filmed is covered: its middle counts for four tenths, places half way out to its corners for the rest.
+fn covered_part(w: ref<Scouted>, i: u64, eye: space.Vec) -> f64 effects {} {
+  let one: ref<Seen> = array.borrow(w.list, i)
+  var out: f64 = if option.is_some(stage.between(w.set, i, eye, one.middle, w.spare)) { 0.4 } else { 0.0 }
+  let count: u64 = array.len(one.points)
+  if count == 0 { return out }
+  let many: u64 = if count < 6 { count } else { 6 }
+  var k: u64 = 0
+  loop {
+    if k == many { return out }
+    let p: space.Vec = array.get(one.points, k * count / many)
+    if option.is_some(stage.between(w.set, i, eye, space.between(one.middle, p, 0.55), w.spare)) { out += 0.6 / cast.float(many) }
+    k += 1
+  }
+  out
+}
+// How much of the picture is filled by what hangs or stands close before the lens, a tree's crown or a post: nearer than four tenths of the way to them.
+fn veiled(w: ref<Scouted>, i: u64, eye: space.Vec, aim: space.Vec, v: View) -> f64 effects {} {
+  let look: space.Place = space.look_at(eye, aim, 0.0)
+  let near: f64 = 0.4 * space.distance(eye, array.borrow(w.list, i).middle)
+  if near < 0.5 { return 0.0 }
+  var hits: f64 = 0.0
+  var k: u64 = 0
+  loop {
+    if k == 20 { return hits / 20.0 }
+    let x: f64 = (cast.float(k % 4) - 1.5) * 0.5 * v.half_wide
+    // The lowest rows meet the ground, which is meant to be there.
+    let y: f64 = (cast.float(k / 4) - 1.0) * 0.28 * v.half_high
+    k += 1
+    let way: space.Vec = space.unit_or(space.minus(space.plus(space.times(look.x, x), space.times(look.y, y)), look.z), space.vec(0.0, 0.0, 1.0))
+    if stage.sees_far(w.set, i, eye, way, near, w.spare) < near - 0.001 { hits += 1.0 }
+  }
+  hits
+}
+// What a way of filming is worth: seen all the time, large all the time, clear of walls, without the camera being flung about.
+fn judged(a: ref<Ask>, w: ref<Scouted>, t: ref<Trial>) -> unit effects {alloc} {
+  let n: u64 = array.len(w.list)
+  var hidden: f64 = 0.0
+  var veil: f64 = 0.0
+  var looks: f64 = 0.0
+  var hit: f64 = 0.0
+  var small: f64 = 0.0
+  var out: f64 = 0.0
+  var least: f64 = 9.0
+  var flung: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == n { break }
+    let eye: space.Vec = array.get(t.eyes, i)
+    let aim: space.Vec = array.get(t.aims, i)
+    let got: f64 = taken(array.borrow(w.list, i), eye, aim, view_of(a, array.get(t.lenses, i)))
+    if array.len(w.each) == 0 { hidden += covered_part(w, i, eye) }
+    // Three times a second is often enough for what stands still.
+    if i % 3 == 0 {
+      veil += veiled(w, i, eye, aim, view_of(a, array.get(t.lenses, i)))
+      looks += 1.0
+    }
+    var k: u64 = 0
+    loop {
+      if k == array.len(w.each) { break }
+      let one: ref<Subject> = array.borrow(w.each, k)
+      if option.is_some(stage.between(w.set, i, eye, array.get(one.middles, i), one.spare)) { hidden += 1.0 / cast.float(array.len(w.each)) }
+      k += 1
+    }
+    if stage.touching(w.set, i, eye, w.spare).far < 0.3 or stage.inside_by(w.set, eye) < 0.1 { hit += 1.0 }
+    if got > 1.0 { out += 1.0 }
+    least = road.least(least, road.least(got, 1.0))
+    small += fl.abs(fl.log(road.most_of(0.02, road.least(got, 2.0)) / a.fill))
+    if i > 0 {
+      let before: space.Vec = space.unit_or(space.minus(array.get(t.aims, i - 1), array.get(t.eyes, i - 1)), space.vec(0.0, 0.0, 1.0))
+      let now: space.Vec = space.unit_or(space.minus(aim, eye), space.vec(0.0, 0.0, 1.0))
+      flung += road.most_of(0.0, space.degrees(space.distance(before, now)) / STEP - 45.0) / 45.0
+    }
+    i += 1
+  }
+  let all: f64 = cast.float(n)
+  veil = veil / road.most_of(1.0, looks)
+  t.blocked = road.most_of(hidden / all, if veil > 0.2 { veil } else { 0.0 })
+  t.least = least
+  t.cost += 6.0 * hidden / all + 5.0 * veil + 8.0 * hit / all + 4.0 * out / all + 1.2 * small / all + 1.0 * flung / all
+  ()
+}
+// The camera goes along with them: round is the angle from where they go (0 ahead of them), up how high it looks down.
+fn along(a: ref<Ask>, w: ref<Scouted>, round: f64, up: f64, how: str) -> Trial effects {alloc} {
+  let lens: f64 = if a.lens > 0.0 { a.lens } else { 32.0 }
+  let v: View = view_of(a, lens)
+  let n: u64 = array.len(w.list)
+  let high: f64 = fl.sin(space.radians(up))
+  let flat: f64 = fl.cos(space.radians(up))
+  var ways: array<space.Vec> = array.new()
+  var need: array<f64> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == n { break }
+    // From above nothing is gained by turning with them, and it makes one dizzy.
+    let k: u64 = if str.eq(how, "above") { 0 } else { i }
+    let ahead: space.Vec = space.unit_or(space.flat(array.get(w.ways, k)), array.borrow(w.list, k).front)
+    let out_way: space.Vec = space.plus(space.times(space.turned(space.yaw(round), ahead), flat), space.vec(0.0, high, 0.0))
+    array.push(ways, out_way)
+    let middle: space.Vec = array.get(w.middles, i)
+    var near: f64 = 0.1
+    var far: f64 = road.most_of(6.0, 40.0 * widest(array.borrow(w.list, i)) / a.fill)
+    var turn: u64 = 0
+    loop {
+      if turn == 40 { break }
+      let mid: f64 = 0.5 * (near + far)
+      if taken(array.borrow(w.list, i), space.plus(middle, space.times(out_way, mid)), middle, v) > a.fill { near = mid } else { far = mid }
+      turn += 1
+    }
+    array.push(need, far)
+    i += 1
+  }
+  // As far as the largest of the moments around asks for, and changing slowly.
+  var far: array<space.Vec> = array.new()
+  let round_about: u64 = 9
+  i = 0
+  loop {
+    if i == n { break }
+    var most: f64 = 0.0
+    var k: u64 = if i > round_about { i - round_about } else { 0 }
+    loop {
+      if k == n or k > i + round_about { break }
+      most = road.most_of(most, array.get(need, k))
+      k += 1
+    }
+    array.push(far, space.vec(most, 0.0, 0.0))
+    i += 1
+  }
+  far = eased(far, 0.5)
+  var t: Trial = Trial {eyes: array.new(), aims: array.new(), lenses: array.new(), how: string.copy(how), cost: 0.0, blocked: 0.0, least: 0.0}
+  i = 0
+  loop {
+    if i == n { break }
+    let middle: space.Vec = array.get(w.middles, i)
+    var eye: space.Vec = space.plus(middle, space.times(array.get(ways, i), road.most_of(0.3, array.get(far, i).x)))
+    // Never under the floor they are over.
+    if eye.y < w.floor + 0.35 { eye = space.vec(eye.x, w.floor + 0.35, eye.z) }
+    array.push(t.eyes, eye)
+    array.push(t.aims, middle)
+    array.push(t.lenses, lens)
+    i += 1
+  }
+  judged(a, w, t)
+  t
+}
+// It stands beside their way and turns after them; the lens brings them nearer when they are far.
+fn stand(a: ref<Ask>, w: ref<Scouted>, part: f64, side: f64, off: f64, up: f64) -> Trial effects {alloc} {
+  let n: u64 = array.len(w.list)
+  let k: u64 = cast.sat(fl.round(part * cast.float(n - 1)))
+  let by: ref<Seen> = array.borrow(w.list, k)
+  let ahead: space.Vec = space.unit_or(space.flat(array.get(w.ways, k)), by.front)
+  let left: space.Vec = space.turned(space.yaw(90.0), ahead)
+  let near: f64 = off * widest(by) / a.fill
+  var eye: space.Vec = space.plus(array.get(w.middles, k), space.times(left, side * near))
+  eye = space.vec(eye.x, road.most_of(w.floor + 0.35, eye.y + up * near), eye.z)
+  var lenses: array<space.Vec> = array.new()
+  var t: Trial = Trial {eyes: array.new(), aims: array.new(), lenses: array.new(), how: string.copy("stand"), cost: 0.0, blocked: 0.0, least: 0.0}
+  var i: u64 = 0
+  loop {
+    if i == n { break }
+    let middle: space.Vec = array.get(w.middles, i)
+    array.push(t.eyes, eye)
+    array.push(t.aims, middle)
+    let got: f64 = taken(array.borrow(w.list, i), eye, middle, view_of(a, 32.0))
+    array.push(lenses, space.vec(if a.lens > 0.0 { a.lens } else { space.clamp(32.0 * a.fill / road.most_of(got, 0.001), 20.0, 100.0) }, 0.0, 0.0))
+    i += 1
+  }
+  // Zooming is a movement of its own: only where one lens will not do.
+  var short: f64 = 1.0e9
+  var tall: f64 = 0.0
+  i = 0
+  loop {
+    if i == n { break }
+    short = road.least(short, array.get(lenses, i).x)
+    tall = road.most_of(tall, array.get(lenses, i).x)
+    i += 1
+  }
+  if tall < 1.7 * short {
+    i = 0
+    loop {
+      if i == n { break }
+      array.set(lenses, i, space.vec(short, 0.0, 0.0))
+      i += 1
+    }
+  }
+  lenses = eased(lenses, 0.45)
+  i = 0
+  loop {
+    if i == n { break }
+    array.push(t.lenses, space.clamp(array.get(lenses, i).x, 14.0, 120.0))
+    i += 1
+  }
+  judged(a, w, t)
+  t
+}
+// The cheapest of all ways that were asked for. shown: sides taken by the shots before, which this one keeps away from.
+fn best_of(a: ref<Ask>, w: ref<Scouted>, how: str, shown: ref<array<string>>) -> Trial effects {alloc} {
+  var all: array<Trial> = array.new()
+  let any: bool = str.len(how) == 0
+  var turn: u64 = 0
+  loop {
+    if turn == 2 { break }
+    let side: f64 = if turn == 0 { 1.0 } else { -1.0 }
+    turn += 1
+    if a.side != 0.0 and side != a.side { continue }
+    var up: u64 = 0
+    loop {
+      if up == 3 { break }
+      let high: f64 = if up == 0 { 9.0 } else if up == 1 { 20.0 } else { 34.0 }
+      let more: f64 = 0.35 * cast.float(up)
+      up += 1
+      if any or str.eq(how, "ahead") { weigh(all, along(a, w, side * 32.0, high, "ahead"), more) }
+      if any or str.eq(how, "ahead") { weigh(all, along(a, w, side * 14.0, high, "ahead"), more + 0.1) }
+      if any or str.eq(how, "beside") { weigh(all, along(a, w, side * 68.0, high, "beside"), more + 0.05) }
+      if any or str.eq(how, "beside") { weigh(all, along(a, w, side * 95.0, high, "beside"), more + 0.1) }
+      if any or str.eq(how, "behind") { weigh(all, along(a, w, side * 148.0, high, "behind"), more + 0.25) }
+      if any or str.eq(how, "behind") { weigh(all, along(a, w, side * 168.0, high, "behind"), more + 0.3) }
+    }
+    if str.eq(how, "above") {
+      weigh(all, along(a, w, side * 150.0, 52.0, "above"), 0.0)
+      weigh(all, along(a, w, side * 40.0, 62.0, "above"), 0.1)
+    }
+    if any or str.eq(how, "stand") {
+      var k: u64 = 0
+      loop {
+        if k == 18 { break }
+        let part: f64 = 0.35 + 0.2 * cast.float(k % 3)
+        let off: f64 = if k / 3 % 3 == 0 { 2.2 } else if k / 3 % 3 == 1 { 3.6 } else { 6.0 }
+        weigh(all, stand(a, w, part, side, off, if k < 9 { 0.05 } else { 0.35 }), if k < 9 { 0.0 } else { 0.2 })
+        k += 1
+      }
+    }
+  }
+  var best: u64 = 0
+  var least: f64 = 1.0e300
+  var i: u64 = 0
+  loop {
+    if i == array.len(all) { break }
+    let t: ref<Trial> = array.borrow(all, i)
+    var cost: f64 = t.cost
+    var k: u64 = 0
+    loop {
+      if k == array.len(shown) { break }
+      if str.eq(str.view(array.borrow(shown, k)), str.view(struct.borrow(t, field=how))) { cost += 0.8 }
+      k += 1
+    }
+    if cost < least {
+      least = cost
+      best = i
+    }
+    i += 1
+  }
+  array.swap(all, best, array.len(all) - 1)
+  option.unwrap(array.pop(all))
+}
+fn weigh(all: ref<array<Trial>>, t: Trial own, more: f64) -> unit effects {alloc} {
+  var one: Trial = t
+  one.cost += more
+  array.push(all, one)
+  ()
+}
+fn write(world: ref<scene.Scene>, a: ref<Ask>, w: ref<Scouted>, t: ref<Trial>, name: str) -> result<Taken, codec.Error> effects {alloc} {
+  var times: array<f64> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(w.list) { break }
+    array.push(times, array.borrow(w.list, i).time)
+    i += 1
+  }
+  let far: f64 = space.distance(array.get(t.eyes, 0), array.get(t.aims, 0))
+  let first: space.Vec = array.get(t.eyes, 0)
+  let aim: space.Vec = array.get(t.aims, 0)
+  let camera: u64 = try scene.add_camera(world, scene.Camera {id: 0, name: places.free_name(world, str.view(text.concat("Camera ", name))), at: first, aim: aim, roll: 0.0, by_angle: false, lens: array.get(t.lenses, 0),
+    near: road.least(0.1, 0.05 * far), far: road.most_of(1200.0, 60.0 * far), shake_metres: 0.0, shake_degrees: 0.0, seed: 1})
+  let shot: u64 = try scene.add_shot(world, scene.Shot {id: 0, name: places.free_name(world, name), camera: camera, room: a.room, start: a.start, duration: a.seconds, fps: a.fps, width: a.width, height: a.height,
+    hide: array.new(), prompt: string.new(), room_picture: string.new()})
+  if not str.eq(str.view(t.how), "stand") { let _ = try keys.put(world, camera, "position", keys.of_places(times, t.eyes, 0.0015 * far)) }
+  try keys.put(world, camera, "aim", keys.of_places(times, t.aims, 0.0015 * far))
+  if str.eq(str.view(t.how), "stand") and a.lens == 0.0 { let _ = try keys.put(world, camera, "lens", keys.of_numbers(times, t.lenses, 0.2)) }
+  result.ok(Taken {shot: shot, camera: camera, how: string.copy(str.view(t.how)), blocked: t.blocked, least: t.least})
+}
+// Cameras and shots of them, one after the other. A refusal leaves the scene as it was.
+pub fn cover(world: ref<scene.Scene>, a: ref<Ask>) -> result<array<Taken>, codec.Error> effects {alloc} {
+  var untouched: scene.Scene = scene.copy(world)
+  keys.settled(world, untouched, covered(world, a))
+}
+// Where one of them is on the ground at a time.
+fn stands(world: ref<scene.Scene>, id: u64, time: f64) -> space.Vec effects {alloc} {
+  match scene.slot_of(world, scene.ACTORS, id) { some(slot) => motion.ground_place(world, slot, time), none => {
+    match scene.slot_of(world, scene.OBJECTS, id) { some(slot) => motion.object_place(world, slot, time).at, none => space.zero(), } }, }
+}
+// The room with walls the first of them stays in for the whole shot; else the place without walls there is, a park or a street; else none.
+fn room_of(world: ref<scene.Scene>, a: ref<Ask>) -> u64 effects {alloc} {
+  if array.len(a.who) == 0 { return 0 }
+  let first: u64 = array.get(a.who, 0)
+  var open: u64 = 0
+  var many: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i == array.len(world.objects) { break }
+    let e: ref<scene.Object> = array.borrow(world.objects, i)
+    let id: u64 = e.id
+    let size: space.Vec = e.size
+    let is_room: bool = str.eq(str.view(struct.borrow(e, field=kind)), "room")
+    let slot: u64 = i
+    i += 1
+    if not is_room { continue }
+    if size.x <= 0.0 or size.z <= 0.0 {
+      open = id
+      many += 1
+      continue
+    }
+    var inside: bool = true
+    var k: u64 = 0
+    loop {
+      if k == 9 or not inside { break }
+      let time: f64 = a.start + a.seconds * cast.float(k) / 8.0
+      match space.inverse(motion.object_place(world, slot, time)) { some(undo) => {
+        let p: space.Vec = space.point(undo, stands(world, first, time))
+        inside = fl.abs(p.x) <= 0.5 * size.x and fl.abs(p.z) <= 0.5 * size.z }, none => { inside = false }, }
+      k += 1
+    }
+    if inside { return id }
+  }
+  if many == 1 { open } else { 0 }
+}
+fn covered(world: ref<scene.Scene>, a: ref<Ask>) -> result<array<Taken>, codec.Error> effects {alloc} {
+  try keys.a_start(a.start)
+  if not (a.seconds >= 0.5 and a.seconds <= 120.0) { return result.err(keys.no("a duration from 0.5 to 120 seconds", string.from_float(a.seconds))) }
+  if not (a.fill >= 0.05 and a.fill <= 0.95) { return result.err(keys.no("a part of the picture from 0.05 to 0.95", string.from_float(a.fill))) }
+  if not (a.lens == 0.0 or (a.lens >= 8.0 and a.lens <= 400.0)) { return result.err(keys.no("a lens from 8 to 400 mm, or 0", string.from_float(a.lens))) }
+  if a.cuts < 1 or a.cuts > 12 or a.seconds / cast.float(a.cuts) < 0.5 { return result.err(keys.no("1 to 12 shots of half a second or more", string.from_int(a.cuts))) }
+  let how: str = str.view(struct.borrow(a, field=how))
+  if not (str.len(how) == 0 or str.eq(how, "ahead") or str.eq(how, "beside") or str.eq(how, "behind") or str.eq(how, "above") or str.eq(how, "stand")) { return result.err(keys.no("ahead, beside, behind, above or stand", string.copy(how))) }
+  // Which place they are in: its walls hold the camera, and the prompt tells of it.
+  let room: u64 = if a.room != 0 { a.room } else { room_of(world, a) }
+  var out: array<Taken> = array.new()
+  var shown: array<string> = array.new()
+  // Whole pictures, so that the shots follow each other without a gap.
+  let pictures: f64 = fl.round(a.seconds * a.fps)
+  var at: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == a.cuts { return result.ok(out) }
+    let to: f64 = fl.round(pictures * cast.float(i + 1) / cast.float(a.cuts))
+    var one: Ask = Ask {who: array.copy(array.view(a.who)), start: a.start + at / a.fps, seconds: (to - at) / a.fps, how: string.copy(how), side: a.side, fill: a.fill, lens: a.lens, cuts: 1,
+      name: string.copy(str.view(struct.borrow(a, field=name))), room: room, width: a.width, height: a.height, fps: a.fps}
+    var w: Scouted = try scout(world, one)
+    var t: Trial = best_of(one, w, how, shown)
+    array.push(shown, string.copy(str.view(t.how)))
+    array.push(out, try write(world, one, w, t, str.view(struct.borrow(a, field=name))))
+    at = to
+    i += 1
+  }
+  result.ok(out)
+}

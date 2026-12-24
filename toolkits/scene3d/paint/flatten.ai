@@ -1,0 +1,928 @@
+// Laying pieces of a body flat with little stretch.
+//
+// A chart is a set of faces that hang together. Each corner of the body gets a place in the plane of its chart, in metres. First a map
+// that keeps angles (Levy, Petitjean, Ray, Maillot, "Least squares conformal maps", 2002), then turns of "as rigid as possible"
+// (Liu, Zhang, Xu, Gotsman, Gortler, "A local/global approach to mesh parameterization", 2008), which keep lengths too: a piece
+// that can be laid flat without stretch comes out exact.
+//
+// A map is good when no triangle is turned over, no point is wound round twice and the rim does not cross itself; then no two places of
+// the chart lie on top of each other. `sound` checks just that. A chart without a sound map is cut in two and tried again, so whatever
+// goes in, sound charts come out.
+module toolkit.scene3d.paint.flatten
+import "../space.ai" as space
+import "../model/body.ai" as body
+import "../model/choose.ai" as choose
+import "../model/tree.ai" as tree
+import "surface.ai" as surface
+import std.float as fl
+import std.parallel as parallel
+import std.tasks as tasks
+
+// u and v for each corner of the body, in metres; chart: which chart each face is in, from 0 on.
+pub type Flat = struct { u: array<f64>, v: array<f64>, chart: array<u32>, charts: u64 }
+// How much a chart may be stretched on the mean before it is cut: the longest and one over the shortest a metre becomes, added.
+// 2 is no stretch at all.
+pub const FINE: f64 = 2.25
+pub const ROUGH: f64 = 3.0
+
+type Map = struct { x: array<f64>, y: array<f64> }
+// One chart with numbers of its own. tris: for each triangle three points of the chart. from_corner: the corner of the body each of
+// those comes from. at: where the points are on the body.
+// given: where they already are in the plane, when that is not to be found.
+type Piece = struct { tris: array<u32>, from_corner: array<u32>, faces: u64, at: array<space.Vec>, given: option<Map> }
+// The triangles in the order of faces, and for each face its first one.
+type Table = struct { corners: array<u32>, first: array<u32> }
+fn table(b: ref<body.Body>) -> Table effects {alloc} {
+  var t: surface.Triangles = surface.triangles(b)
+  var first: array<u32> = [0]
+  var f: u64 = 0
+  loop {
+    if f == body.face_count(b) { break }
+    array.push(first, array.get(first, f) + array.get(b.faces, f).count - 2)
+    f += 1
+  }
+  Table {corners: struct.replace(t, array.new(), field=corners), first: first}
+}
+fn numbered(count: u64) -> array<u32> effects {alloc} {
+  var out: array<u32> = array.new()
+  array.reserve(out, count)
+  var i: u64 = 0
+  loop {
+    if i == count { break }
+    array.push(out, body.slim(i))
+    i += 1
+  }
+  out
+}
+// Corners that are one point of the plane: those that meet along sides within a chart that are no seams.
+fn weld(b: ref<body.Body>, l: ref<body.Links>, chart: ref<array<u32>>, seam: ref<array<bool>>, faces: ref<array<u32>>, up: ref<array<u32>>) -> unit effects {alloc} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(faces) { break }
+    let f: u64 = body.at32(faces, i)
+    var c: u64 = body.first(b, f)
+    let stop: u64 = c + body.sides(b, f)
+    loop {
+      if c == stop { break }
+      if not array.get(seam, body.edge_of(b, c)) { match body.across(b, l, c) {
+        some(q) => {
+          let g: u64 = body.face_at(l, q)
+          if array.get(chart, f) == array.get(chart, g) and g != f {
+            choose.unite(up, c, body.after(array.get(b.faces, g), q))
+            choose.unite(up, body.after(array.get(b.faces, f), c), q)
+          } },
+        none => {},
+      } }
+      c += 1
+    }
+    i += 1
+  }
+}
+// local: for each corner that stands for its point the number of the point; NONE outside and after.
+fn piece(b: ref<body.Body>, t: ref<Table>, faces: ref<array<u32>>, up: ref<array<u32>>, local: ref<array<u32>>) -> Piece effects {alloc} {
+  var out: Piece = Piece {tris: array.new(), from_corner: array.new(), faces: array.len(faces), at: array.new(), given: option.none()}
+  var used: array<u32> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(faces) { break }
+    let f: u64 = body.at32(faces, i)
+    var j: u64 = body.at32(t.first, f) * 3
+    let stop: u64 = body.at32(t.first, f + 1) * 3
+    loop {
+      if j == stop { break }
+      let c: u64 = body.at32(t.corners, j)
+      let to: u64 = choose.top(up, c)
+      if (array.get(local, to) == body.NONE) {
+        array.set(local, to, body.slim(array.len(out.at)))
+        array.push(out.at, body.point_of(b, c))
+        array.push(used, body.slim(to))
+      }
+      array.push(out.tris, array.get(local, to))
+      array.push(out.from_corner, body.slim(c))
+      j += 1
+    }
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == array.len(used) { break }
+    array.set(local, body.at32(used, i), body.NONE)
+    i += 1
+  }
+  out
+}
+// Twice the area of a triangle in the plane, above 0 when it runs counter-clockwise.
+fn turn(x: ref<array<f64>>, y: ref<array<f64>>, a: u64, b: u64, c: u64) -> f64 effects {} {
+  (array.get(x, b) - array.get(x, a)) * (array.get(y, c) - array.get(y, a)) - (array.get(x, c) - array.get(x, a)) * (array.get(y, b) - array.get(y, a))
+}
+// The sides of a chart that only one of its triangles has, as pairs of points.
+fn rim(p: ref<Piece>) -> array<u32> effects {alloc} {
+  let n: u64 = array.len(p.tris)
+  var held: body.Pairs = body.pairs(n)
+  var i: u64 = 0
+  loop {
+    if i == n { break }
+    body.put_key(held, (body.at32(p.tris, i) << 32) | body.at32(p.tris, surface.next_of(i)), i)
+    i += 1
+  }
+  var out: array<u32> = array.new()
+  i = 0
+  loop {
+    if i == n { break }
+    let a: u64 = body.at32(p.tris, i)
+    let c: u64 = body.at32(p.tris, surface.next_of(i))
+    if not option.is_some(body.find_key(held, (c << 32) | a)) {
+      array.push(out, body.slim(a))
+      array.push(out, body.slim(c))
+    }
+    i += 1
+  }
+  out
+}
+// Whether no two places of the chart lie on each other. Triangles that have no area to speak of may be flat.
+fn sound(p: ref<Piece>, m: ref<Map>) -> bool effects {alloc} {
+  let x: ref<array<f64>> = struct.borrow(m, field=x)
+  let y: ref<array<f64>> = struct.borrow(m, field=y)
+  let n: u64 = array.len(p.tris) / 3
+  var angle: array<f64> = array.repeat(0.0, array.len(p.at))
+  var t: u64 = 0
+  loop {
+    if t == n { break }
+    let a: u64 = body.at32(p.tris, t * 3)
+    let b: u64 = body.at32(p.tris, t * 3 + 1)
+    let c: u64 = body.at32(p.tris, t * 3 + 2)
+    let e: space.Vec = space.minus(array.get(p.at, b), array.get(p.at, a))
+    let f: space.Vec = space.minus(array.get(p.at, c), array.get(p.at, a))
+    let twice: f64 = space.length(space.cross(e, f))
+    let here: f64 = turn(x, y, a, b, c)
+    if not fl.is_finite(here) { return false }
+    let room: f64 = (space.dot(e, e) + space.dot(f, f)) * 0.000001
+    if twice > room {
+      if here <= twice * 0.0001 { return false }
+    } else if here < -room { return false }
+    var k: u64 = 0
+    loop {
+      if k == 3 { break }
+      let i: u64 = body.at32(p.tris, t * 3 + k)
+      let j: u64 = body.at32(p.tris, t * 3 + (k + 1) % 3)
+      let l: u64 = body.at32(p.tris, t * 3 + (k + 2) % 3)
+      let ux: f64 = array.get(x, j) - array.get(x, i)
+      let uy: f64 = array.get(y, j) - array.get(y, i)
+      let vx: f64 = array.get(x, l) - array.get(x, i)
+      let vy: f64 = array.get(y, l) - array.get(y, i)
+      array.set(angle, i, array.get(angle, i) + fl.abs(fl.atan2(ux * vy - uy * vx, ux * vx + uy * vy)))
+      k += 1
+    }
+    t += 1
+  }
+  t = 0
+  loop {
+    if t == array.len(angle) { break }
+    if array.get(angle, t) > 6.2831853071795864 * 1.00000001 { return false }
+    t += 1
+  }
+  not rim_crosses(p, x, y)
+}
+fn rim_crosses(p: ref<Piece>, x: ref<array<f64>>, y: ref<array<f64>>) -> bool effects {alloc} {
+  var sides: array<u32> = rim(p)
+  let n: u64 = array.len(sides) / 2
+  var low: array<space.Vec> = array.new()
+  var high: array<space.Vec> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == n { break }
+    let a: space.Vec = space.vec(array.get(x, body.at32(sides, i * 2)), array.get(y, body.at32(sides, i * 2)), 0.0)
+    let b: space.Vec = space.vec(array.get(x, body.at32(sides, i * 2 + 1)), array.get(y, body.at32(sides, i * 2 + 1)), 0.0)
+    array.push(low, body.low_of(a, b))
+    array.push(high, body.high_of(a, b))
+    i += 1
+  }
+  var all: tree.Tree = tree.build(low, high)
+  var near: array<u64> = array.new()
+  var leaf: u64 = 0
+  loop {
+    if leaf == tree.leaf_count(all) { break }
+    body.shorten(near, 0)
+    tree.pairs_of(all, leaf, near)
+    i = 0
+    loop {
+      if i == array.len(near) { break }
+      let one: u64 = array.get(near, i) >> 32
+      let two: u64 = array.get(near, i) & 4294967295
+      let a: u64 = body.at32(sides, one * 2)
+      let b: u64 = body.at32(sides, one * 2 + 1)
+      let c: u64 = body.at32(sides, two * 2)
+      let d: u64 = body.at32(sides, two * 2 + 1)
+      if a != c and a != d and b != c and b != d {
+        if turn(x, y, a, b, c) * turn(x, y, a, b, d) < 0.0 and turn(x, y, c, d, a) * turn(x, y, c, d, b) < 0.0 { return true }
+      }
+      i += 1
+    }
+    leaf += 1
+  }
+  false
+}
+
+// ---------------------------------------------------------------- maps
+// Seen along the mean normal.
+fn seen_flat(p: ref<Piece>) -> Map effects {alloc} {
+  var sum: space.Vec = space.zero()
+  var t: u64 = 0
+  loop {
+    if t == array.len(p.tris) { break }
+    let a: space.Vec = array.get(p.at, body.at32(p.tris, t))
+    sum = space.plus(sum, space.cross(space.minus(array.get(p.at, body.at32(p.tris, t + 1)), a), space.minus(array.get(p.at, body.at32(p.tris, t + 2)), a)))
+    t += 3
+  }
+  let f: Frame = frame_of(body.direction(sum, space.vec(0.0, 0.0, 1.0)))
+  var out: Map = Map {x: array.new(), y: array.new()}
+  let from_here: space.Vec = array.get(p.at, 0)
+  t = 0
+  loop {
+    if t == array.len(p.at) { break }
+    let q: space.Vec = space.minus(array.get(p.at, t), from_here)
+    array.push(out.x, space.dot(q, f.x))
+    array.push(out.y, space.dot(q, f.y))
+    t += 1
+  }
+  out
+}
+// Two directions square to a normal, y as far up as it can be: pictures and letters stand upright on walls.
+pub type Frame = struct { x: space.Vec, y: space.Vec }
+pub fn frame_of(n: space.Vec) -> Frame effects {} {
+  let up: space.Vec = if fl.abs(n.y) > 0.999 { space.vec(0.0, 0.0, if n.y > 0.0 { -1.0 } else { 1.0 }) } else { space.vec(0.0, 1.0, 0.0) }
+  let x: space.Vec = body.direction(space.cross(up, n), space.vec(1.0, 0.0, 0.0))
+  Frame {x: x, y: space.cross(n, x)}
+}
+// Each triangle laid flat by itself: corner 0 at the origin, corner 1 at (x1, 0), corner 2 at (x2, y2).
+type Rest = struct { x1: array<f64>, x2: array<f64>, y2: array<f64> }
+fn resting(p: ref<Piece>) -> Rest effects {alloc} {
+  var out: Rest = Rest {x1: array.new(), x2: array.new(), y2: array.new()}
+  var t: u64 = 0
+  loop {
+    if t == array.len(p.tris) { break }
+    let a: space.Vec = array.get(p.at, body.at32(p.tris, t))
+    let e: space.Vec = space.minus(array.get(p.at, body.at32(p.tris, t + 1)), a)
+    let f: space.Vec = space.minus(array.get(p.at, body.at32(p.tris, t + 2)), a)
+    let long: f64 = space.length(e)
+    let along: space.Vec = if long > 0.0 { space.times(e, 1.0 / long) } else { space.vec(1.0, 0.0, 0.0) }
+    let x2: f64 = space.dot(f, along)
+    array.push(out.x1, long)
+    array.push(out.x2, x2)
+    array.push(out.y2, space.length(space.minus(f, space.times(along, x2))))
+    t += 3
+  }
+  out
+}
+fn dot_of(a: ref<array<f64>>, b: ref<array<f64>>) -> f64 effects {} {
+  var sum: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == array.len(a) { break }
+    sum += array.get(a, i) * array.get(b, i)
+    i += 1
+  }
+  sum
+}
+fn clear_out(a: ref<array<f64>>) -> unit effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(a) { break }
+    array.set(a, i, 0.0)
+    i += 1
+  }
+}
+fn add_to(a: ref<array<f64>>, i: u64, much: f64) -> unit effects {} { array.set(a, i, array.get(a, i) + much) }
+// Two points far apart on the body.
+type Ends = struct { one: u64, two: u64 }
+fn ends_of(p: ref<Piece>) -> Ends effects {} {
+  var one: u64 = 0
+  var two: u64 = 0
+  var turns: u64 = 0
+  loop {
+    if turns == 4 { break }
+    var most: f64 = -1.0
+    var best: u64 = two
+    var i: u64 = 0
+    loop {
+      if i == array.len(p.at) { break }
+      let far: f64 = space.distance(array.get(p.at, i), array.get(p.at, two))
+      if far > most {
+        most = far
+        best = i
+      }
+      i += 1
+    }
+    one = two
+    two = best
+    turns += 1
+  }
+  Ends {one: one, two: two}
+}
+// The angle-keeping map: the triangles' gradients of x and y should be a quarter turn apart. Least squares by conjugate gradients on
+// the two rows each triangle gives; two points far apart stay put.
+fn keep_angles(p: ref<Piece>, r: ref<Rest>, start: ref<Map>) -> Map effects {alloc} {
+  let n: u64 = array.len(p.at)
+  var out: Map = Map {x: array.copy(array.view(start.x)), y: array.copy(array.view(start.y))}
+  let ends: Ends = ends_of(p)
+  if ends.one == ends.two { return out }
+  array.set(out.x, ends.one, 0.0)
+  array.set(out.y, ends.one, 0.0)
+  array.set(out.x, ends.two, space.distance(array.get(p.at, ends.one), array.get(p.at, ends.two)))
+  array.set(out.y, ends.two, 0.0)
+  // Unknowns: x of every point, then y.
+  var step: array<f64> = array.repeat(0.0, n * 2)
+  var left: array<f64> = array.repeat(0.0, n * 2)
+  var weight: array<f64> = array.repeat(0.0, n * 2)
+  angle_pull(p, r, struct.borrow(out, field=x), struct.borrow(out, field=y), left, weight, ends)
+  var i: u64 = 0
+  loop {
+    if i == n * 2 { break }
+    array.set(left, i, -array.get(left, i))
+    i += 1
+  }
+  var eased: array<f64> = array.repeat(0.0, n * 2)
+  var px: array<f64> = array.repeat(0.0, n)
+  var py: array<f64> = array.repeat(0.0, n)
+  var pull: array<f64> = array.repeat(0.0, n * 2)
+  var unused: array<f64> = array.new()
+  var was: f64 = 1.0
+  let goal: f64 = dot_of(left, left) * 1.0e-18
+  let most: u64 = if n < 2000 { 400 + n } else { 2400 }
+  var round: u64 = 0
+  loop {
+    if round == most or not (dot_of(left, left) > goal) { break }
+    i = 0
+    loop {
+      if i == n * 2 { break }
+      let w: f64 = array.get(weight, i)
+      array.set(eased, i, if w > 0.0 { array.get(left, i) / w } else { 0.0 })
+      i += 1
+    }
+    let now: f64 = dot_of(left, eased)
+    let keep: f64 = if round == 0 { 0.0 } else { now / was }
+    was = now
+    i = 0
+    loop {
+      if i == n { break }
+      array.set(step, i, array.get(eased, i) + keep * array.get(step, i))
+      array.set(step, n + i, array.get(eased, n + i) + keep * array.get(step, n + i))
+      array.set(px, i, array.get(step, i))
+      array.set(py, i, array.get(step, n + i))
+      i += 1
+    }
+    angle_pull(p, r, px, py, pull, unused, ends)
+    let along: f64 = dot_of(step, pull)
+    if not (along > 0.0) { break }
+    let k: f64 = now / along
+    i = 0
+    loop {
+      if i == n { break }
+      add_to(struct.borrow(out, field=x), i, k * array.get(step, i))
+      add_to(struct.borrow(out, field=y), i, k * array.get(step, n + i))
+      add_to(left, i, -k * array.get(pull, i))
+      add_to(left, n + i, -k * array.get(pull, n + i))
+      i += 1
+    }
+    round += 1
+  }
+  // As large as the piece itself.
+  var on_map: f64 = 0.0
+  var on_body: f64 = 0.0
+  var t: u64 = 0
+  loop {
+    if t == array.len(r.x1) { break }
+    on_map += turn(struct.borrow(out, field=x), struct.borrow(out, field=y), body.at32(p.tris, t * 3), body.at32(p.tris, t * 3 + 1), body.at32(p.tris, t * 3 + 2))
+    on_body += array.get(r.x1, t) * array.get(r.y2, t)
+    t += 1
+  }
+  let k: f64 = if on_map > 0.0 { fl.sqrt(on_body / on_map) } else { 1.0 }
+  i = 0
+  loop {
+    if i == n { break }
+    array.set(out.x, i, array.get(out.x, i) * k)
+    array.set(out.y, i, array.get(out.y, i) * k)
+    i += 1
+  }
+  out
+}
+// out = A' A (x, y) for the rows of the angle-keeping map, 0 at the two points that stay. weight: the diagonal, when it is as long.
+fn angle_pull(p: ref<Piece>, r: ref<Rest>, x: ref<array<f64>>, y: ref<array<f64>>, out: ref<array<f64>>, weight: ref<array<f64>>, ends: Ends) -> unit effects {} {
+  let n: u64 = array.len(p.at)
+  let weigh: bool = array.len(weight) == n * 2
+  clear_out(out)
+  var t: u64 = 0
+  loop {
+    if t == array.len(r.x1) { break }
+    let x1: f64 = array.get(r.x1, t)
+    let x2: f64 = array.get(r.x2, t)
+    let y2: f64 = array.get(r.y2, t)
+    let twice: f64 = x1 * y2
+    if twice > (x1 * x1 + x2 * x2 + y2 * y2) * 1.0e-9 {
+      let k: f64 = 1.0 / fl.sqrt(twice)
+      // The sides across from the corners as complex numbers: (x2 - x1, y2), (-x2, -y2), (x1, 0).
+      let ax: f64 = (x2 - x1) * k
+      let ay: f64 = y2 * k
+      let bx: f64 = -x2 * k
+      let by: f64 = -y2 * k
+      let cx: f64 = x1 * k
+      let a: u64 = body.at32(p.tris, t * 3)
+      let b: u64 = body.at32(p.tris, t * 3 + 1)
+      let c: u64 = body.at32(p.tris, t * 3 + 2)
+      let real: f64 = ax * array.get(x, a) - ay * array.get(y, a) + bx * array.get(x, b) - by * array.get(y, b) + cx * array.get(x, c)
+      let odd: f64 = ay * array.get(x, a) + ax * array.get(y, a) + by * array.get(x, b) + bx * array.get(y, b) + cx * array.get(y, c)
+      add_to(out, a, ax * real + ay * odd)
+      add_to(out, n + a, ax * odd - ay * real)
+      add_to(out, b, bx * real + by * odd)
+      add_to(out, n + b, bx * odd - by * real)
+      add_to(out, c, cx * real)
+      add_to(out, n + c, cx * odd)
+      if weigh {
+        add_to(weight, a, ax * ax + ay * ay)
+        add_to(weight, n + a, ax * ax + ay * ay)
+        add_to(weight, b, bx * bx + by * by)
+        add_to(weight, n + b, bx * bx + by * by)
+        add_to(weight, c, cx * cx)
+        add_to(weight, n + c, cx * cx)
+      }
+    }
+    t += 1
+  }
+  array.set(out, ends.one, 0.0)
+  array.set(out, ends.two, 0.0)
+  array.set(out, n + ends.one, 0.0)
+  array.set(out, n + ends.two, 0.0)
+}
+// How well a triangle's sides 0-1, 1-2, 2-0 hold their length: half the cotangent of the angle across.
+type Hold = struct { a: f64, b: f64, c: f64 }
+fn hold_of(r: ref<Rest>, t: u64) -> Hold effects {} {
+  let x1: f64 = array.get(r.x1, t)
+  let x2: f64 = array.get(r.x2, t)
+  let y2: f64 = array.get(r.y2, t)
+  let twice: f64 = x1 * y2
+  // Slivers and blunt angles still hold a little, so the sums stay above 0.
+  if not (twice > (x1 * x1 + x2 * x2 + y2 * y2) * 0.00001) { return Hold {a: 0.01, b: 0.01, c: 0.01} }
+  // Across from side 0-1 is corner 2, from 1-2 corner 0, from 2-0 corner 1.
+  let a: f64 = (x2 * (x2 - x1) + y2 * y2) / twice
+  let b: f64 = x1 * x2 / twice
+  let c: f64 = x1 * (x1 - x2) / twice
+  Hold {a: space.clamp(a, 0.01, 100.0) * 0.5, b: space.clamp(b, 0.01, 100.0) * 0.5, c: space.clamp(c, 0.01, 100.0) * 0.5}
+}
+// Turn after turn: the best rotation for every triangle by itself, then the places that fit all of them best.
+fn keep_lengths(p: ref<Piece>, r: ref<Rest>, start: ref<Map>, turns: u64) -> Map effects {alloc} {
+  let n: u64 = array.len(p.at)
+  let m: u64 = array.len(r.x1)
+  var out: Map = Map {x: array.copy(array.view(start.x)), y: array.copy(array.view(start.y))}
+  var weight: array<f64> = array.repeat(0.0, n)
+  var holds: array<Hold> = array.new()
+  var t: u64 = 0
+  loop {
+    if t == m { break }
+    let h: Hold = hold_of(r, t)
+    array.push(holds, h)
+    add_to(weight, body.at32(p.tris, t * 3), h.a + h.c)
+    add_to(weight, body.at32(p.tris, t * 3 + 1), h.a + h.b)
+    add_to(weight, body.at32(p.tris, t * 3 + 2), h.b + h.c)
+    t += 1
+  }
+  var bx: array<f64> = array.repeat(0.0, n)
+  var by: array<f64> = array.repeat(0.0, n)
+  var round: u64 = 0
+  var last: f64 = 1.0e300
+  loop {
+    if round == turns { break }
+    clear_out(bx)
+    clear_out(by)
+    var misfit: f64 = 0.0
+    t = 0
+    loop {
+      if t == m { break }
+      let h: Hold = array.get(holds, t)
+      let a: u64 = body.at32(p.tris, t * 3)
+      let b: u64 = body.at32(p.tris, t * 3 + 1)
+      let c: u64 = body.at32(p.tris, t * 3 + 2)
+      let x1: f64 = array.get(r.x1, t)
+      let x2: f64 = array.get(r.x2, t)
+      let y2: f64 = array.get(r.y2, t)
+      let ux: f64 = array.get(out.x, b) - array.get(out.x, a)
+      let uy: f64 = array.get(out.y, b) - array.get(out.y, a)
+      let vx: f64 = array.get(out.x, c) - array.get(out.x, b)
+      let vy: f64 = array.get(out.y, c) - array.get(out.y, b)
+      let wx: f64 = array.get(out.x, a) - array.get(out.x, c)
+      let wy: f64 = array.get(out.y, a) - array.get(out.y, c)
+      // Sides at rest: (x1, 0), (x2 - x1, y2), (-x2, -y2). The best turn of the plane, in closed form.
+      let co: f64 = h.a * x1 * ux + h.b * ((x2 - x1) * vx + y2 * vy) - h.c * (x2 * wx + y2 * wy)
+      let si: f64 = h.a * x1 * uy + h.b * ((x2 - x1) * vy - y2 * vx) + h.c * (y2 * wx - x2 * wy)
+      let long: f64 = fl.hypot(co, si)
+      let cc: f64 = if long > 0.0 { co / long } else { 1.0 }
+      let ss: f64 = if long > 0.0 { si / long } else { 0.0 }
+      let ex: f64 = cc * x1
+      let ey: f64 = ss * x1
+      let fx: f64 = cc * (x2 - x1) - ss * y2
+      let fy: f64 = ss * (x2 - x1) + cc * y2
+      let gx: f64 = ss * y2 - cc * x2
+      let gy: f64 = -ss * x2 - cc * y2
+      misfit += h.a * ((ux - ex) * (ux - ex) + (uy - ey) * (uy - ey)) + h.b * ((vx - fx) * (vx - fx) + (vy - fy) * (vy - fy)) + h.c * ((wx - gx) * (wx - gx) + (wy - gy) * (wy - gy))
+      add_to(bx, a, h.c * gx - h.a * ex)
+      add_to(by, a, h.c * gy - h.a * ey)
+      add_to(bx, b, h.a * ex - h.b * fx)
+      add_to(by, b, h.a * ey - h.b * fy)
+      add_to(bx, c, h.b * fx - h.c * gx)
+      add_to(by, c, h.b * fy - h.c * gy)
+      t += 1
+    }
+    if not fl.is_finite(misfit) { break }
+    if misfit > last * 0.9995 and round > 3 { break }
+    last = misfit
+    solve(p, holds, weight, bx, struct.borrow(out, field=x))
+    solve(p, holds, weight, by, struct.borrow(out, field=y))
+    round += 1
+  }
+  out
+}
+// One coordinate: conjugate gradients from where it is. Moving all points alike changes nothing, which does no harm: the right side adds
+// up to 0 and so does everything made from it.
+fn solve(p: ref<Piece>, holds: ref<array<Hold>>, weight: ref<array<f64>>, right: ref<array<f64>>, x: ref<array<f64>>) -> unit effects {alloc} {
+  let n: u64 = array.len(x)
+  var pull: array<f64> = array.repeat(0.0, n)
+  length_pull(p, holds, x, pull)
+  var left: array<f64> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == n { break }
+    array.push(left, array.get(right, i) - array.get(pull, i))
+    i += 1
+  }
+  var eased: array<f64> = array.repeat(0.0, n)
+  var step: array<f64> = array.repeat(0.0, n)
+  // A thousandth of what is wrong now is enough: the next turn asks again.
+  let goal: f64 = body.greater(dot_of(right, right) * 1.0e-18, dot_of(left, left) * 1.0e-6)
+  var was: f64 = 1.0
+  var round: u64 = 0
+  loop {
+    if round == 80 or not (dot_of(left, left) > goal) { break }
+    i = 0
+    loop {
+      if i == n { break }
+      array.set(eased, i, array.get(left, i) / array.get(weight, i))
+      i += 1
+    }
+    let now: f64 = dot_of(left, eased)
+    let keep: f64 = if round == 0 { 0.0 } else { now / was }
+    was = now
+    i = 0
+    loop {
+      if i == n { break }
+      array.set(step, i, array.get(eased, i) + keep * array.get(step, i))
+      i += 1
+    }
+    length_pull(p, holds, step, pull)
+    let along: f64 = dot_of(step, pull)
+    if not (along > 0.0) { break }
+    let k: f64 = now / along
+    i = 0
+    loop {
+      if i == n { break }
+      add_to(x, i, k * array.get(step, i))
+      add_to(left, i, -k * array.get(pull, i))
+      i += 1
+    }
+    round += 1
+  }
+}
+fn length_pull(p: ref<Piece>, holds: ref<array<Hold>>, x: ref<array<f64>>, out: ref<array<f64>>) -> unit effects {} {
+  clear_out(out)
+  var t: u64 = 0
+  loop {
+    if t == array.len(holds) { break }
+    let h: Hold = array.get(holds, t)
+    let a: u64 = body.at32(p.tris, t * 3)
+    let b: u64 = body.at32(p.tris, t * 3 + 1)
+    let c: u64 = body.at32(p.tris, t * 3 + 2)
+    let ab: f64 = h.a * (array.get(x, a) - array.get(x, b))
+    let bc: f64 = h.b * (array.get(x, b) - array.get(x, c))
+    let ca: f64 = h.c * (array.get(x, c) - array.get(x, a))
+    add_to(out, a, ab - ca)
+    add_to(out, b, bc - ab)
+    add_to(out, c, ca - bc)
+    t += 1
+  }
+}
+// The longest and the shortest a metre of a triangle becomes on the map. u and v: its corners 1 and 2 there, seen from corner 0.
+pub type Stretch = struct { most: f64, least: f64 }
+pub fn stretch(x1: f64, x2: f64, y2: f64, ux: f64, uy: f64, vx: f64, vy: f64) -> Stretch effects {} {
+  if not (x1 * y2 > 0.0) { return Stretch {most: 1.0, least: 1.0} }
+  let ax: f64 = ux / x1
+  let ay: f64 = uy / x1
+  let bx: f64 = (vx - ax * x2) / y2
+  let by: f64 = (vy - ay * x2) / y2
+  let p: f64 = fl.hypot(ax + by, ay - bx)
+  let q: f64 = fl.hypot(ax - by, ay + bx)
+  Stretch {most: (p + q) * 0.5, least: fl.abs(p - q) * 0.5}
+}
+// The mean over the area of the longest and one over the shortest, added.
+fn strain(p: ref<Piece>, r: ref<Rest>, m: ref<Map>) -> f64 effects {} {
+  var sum: f64 = 0.0
+  var area: f64 = 0.0
+  var t: u64 = 0
+  loop {
+    if t == array.len(r.x1) { break }
+    let a: u64 = body.at32(p.tris, t * 3)
+    let b: u64 = body.at32(p.tris, t * 3 + 1)
+    let c: u64 = body.at32(p.tris, t * 3 + 2)
+    let s: Stretch = stretch(array.get(r.x1, t), array.get(r.x2, t), array.get(r.y2, t), array.get(m.x, b) - array.get(m.x, a), array.get(m.y, b) - array.get(m.y, a),
+      array.get(m.x, c) - array.get(m.x, a), array.get(m.y, c) - array.get(m.y, a))
+    let here: f64 = array.get(r.x1, t) * array.get(r.y2, t)
+    if here > 0.0 {
+      area += here
+      sum += here * (s.most + 1.0 / body.greater(s.least, 0.0001))
+    }
+    t += 1
+  }
+  if area > 0.0 { sum / area } else { 2.0 }
+}
+// The corners of one face on a circle, as far apart as they are on the body: however it is cut into triangles, none can turn over then.
+fn on_ring(p: ref<Piece>, r: ref<Rest>) -> Map effects {alloc} {
+  let n: u64 = array.len(p.at)
+  var sides: array<u32> = rim(p)
+  var next: array<u32> = array.repeat(0, n)
+  var i: u64 = 0
+  loop {
+    if i == array.len(sides) { break }
+    array.set(next, body.at32(sides, i), array.get(sides, i + 1))
+    i += 2
+  }
+  var long: f64 = 0.0
+  var at: u64 = 0
+  i = 0
+  loop {
+    if i == n { break }
+    let to: u64 = body.at32(next, at)
+    long += space.distance(array.get(p.at, at), array.get(p.at, to))
+    at = to
+    i += 1
+  }
+  // No side takes less than a little of the way round, and none half of it.
+  let least: f64 = long * 0.02 / body.count_f(n)
+  var whole: f64 = 0.0
+  i = 0
+  loop {
+    if i == n { break }
+    let to: u64 = body.at32(next, at)
+    whole += body.lesser(space.distance(array.get(p.at, at), array.get(p.at, to)), long * 0.4) + least
+    at = to
+    i += 1
+  }
+  var area: f64 = 0.0
+  i = 0
+  loop {
+    if i == array.len(r.x1) { break }
+    area += array.get(r.x1, i) * array.get(r.y2, i) * 0.5
+    i += 1
+  }
+  let radius: f64 = body.greater(fl.sqrt(area / space.pi()), long * 0.0001)
+  var out: Map = Map {x: array.repeat(0.0, n), y: array.repeat(0.0, n)}
+  var turn_now: f64 = 0.0
+  i = 0
+  loop {
+    if i == n { break }
+    array.set(out.x, at, radius * fl.cos(turn_now))
+    array.set(out.y, at, radius * fl.sin(turn_now))
+    let to: u64 = body.at32(next, at)
+    turn_now += (body.lesser(space.distance(array.get(p.at, at), array.get(p.at, to)), long * 0.4) + least) / whole * 2.0 * space.pi()
+    at = to
+    i += 1
+  }
+  out
+}
+fn best_map(p: ref<Piece>, limit: f64) -> option<Map> effects {alloc} {
+  var r: Rest = resting(p)
+  var plain: Map = seen_flat(p)
+  let plain_good: bool = sound(p, plain)
+  if plain_good {
+    if strain(p, r, plain) < 2.000000001 { return option.some(plain) }
+    // Whoever starts from a sound picture usually stays sound.
+    var even: Map = keep_lengths(p, r, plain, 40)
+    if sound(p, even) { if strain(p, r, even) <= limit { return option.some(even) } }
+  }
+  var angled: Map = keep_angles(p, r, plain)
+  var even: Map = keep_lengths(p, r, angled, 60)
+  if sound(p, even) { if strain(p, r, even) <= limit { return option.some(even) } }
+  if sound(p, angled) { if strain(p, r, angled) <= limit { return option.some(angled) } }
+  if plain_good { if strain(p, r, plain) <= limit { return option.some(plain) } }
+  // A single face cannot be cut, so it is always taken, however bent or thin.
+  if p.faces == 1 {
+    if sound(p, even) { return option.some(even) }
+    var ring: Map = on_ring(p, r)
+    even = keep_lengths(p, r, ring, 40)
+    return option.some(if sound(p, even) { even } else { ring })
+  }
+  option.none()
+}
+
+// ---------------------------------------------------------------- all charts
+// Lay every chart flat. seam: edges the map is cut open along, inside a chart as well. chart: which faces go together; faces that do
+// not hang together under one number become charts of their own. limit: FINE, ROUGH or between.
+pub fn lay(b: ref<body.Body>, seam: ref<array<bool>>, chart: ref<array<u32>>, limit: f64) -> Flat effects {alloc, thread} { work(b, seam, chart, option.none(), limit) }
+// The same with places that are given already, in metres: charts are only cut apart until none lies on itself.
+pub fn sort_out(b: ref<body.Body>, seam: ref<array<bool>>, chart: ref<array<u32>>, u: ref<array<f64>>, v: ref<array<f64>>) -> Flat effects {alloc, thread} {
+  work(b, seam, chart, option.some(Map {x: array.copy(array.view(u)), y: array.copy(array.view(v))}), ROUGH)
+}
+const WAITING: u32 = 4294967290
+// The group that is being put together; the two halves of one that is cut are WAITING + 1 and + 2.
+const MINE: u32 = 4294967294
+type Given = struct { map: option<Map> }
+fn work(b: ref<body.Body>, seam: ref<array<bool>>, chart: ref<array<u32>>, given: option<Map> own, limit: f64) -> Flat effects {alloc, thread} {
+  let corners: u64 = body.corner_count(b)
+  var out: Flat = Flat {u: array.repeat(0.0, corners), v: array.repeat(0.0, corners), chart: array.repeat(WAITING, body.face_count(b)), charts: 0}
+  var l: body.Links = body.links(b)
+  var t: Table = table(b)
+  var local: array<u32> = array.repeat(body.NONE, corners)
+  var up: array<u32> = numbered(corners)
+  var held: Given = Given {map: given}
+  // Groups of faces still to do. All of a round are laid flat at once, by several tasks; the numbers do not depend on who is done first.
+  var todo: array<array<u32>> = hanging(b, l, seam, chart, numbered(body.face_count(b)))
+  let jobs: u64 = if parallel.default_jobs() < 8 { parallel.default_jobs() } else { 8 }
+  loop {
+    if array.len(todo) == 0 { break }
+    var groups: array<array<u32>> = ref.swap(todo, array.new())
+    var pieces: array<option<Piece>> = array.new()
+    var g: u64 = 0
+    loop {
+      if g == array.len(groups) { break }
+      let faces: ref<array<u32>> = array.borrow(groups, g)
+      name_all(struct.borrow(out, field=chart), faces, MINE)
+      weld(b, l, struct.borrow(out, field=chart), seam, faces, up)
+      var p: Piece = piece(b, t, faces, up, local)
+      var i: u64 = 0
+      loop {
+        if i == array.len(p.from_corner) { break }
+        array.set(up, body.at32(p.from_corner, i), array.get(p.from_corner, i))
+        i += 1
+      }
+      name_all(struct.borrow(out, field=chart), faces, WAITING)
+      match struct.borrow(held, field=map) { some(places) => { p.given = places_of(p, places) }, none => {}, }
+      array.push(pieces, option.some(p))
+      g += 1
+    }
+    task.scope {
+      var handles: array<task<Solved>> = array.new()
+      var tags: array<u64> = array.new()
+      var window: parallel.JobWindow = parallel.window(array.len(groups), jobs, array.len(groups))
+      var slots: parallel.Slots<Solved> = parallel.slots<Solved>(array.len(groups))
+      var n: u64 = 0
+      loop {
+        if n >= array.len(groups) { break }
+        loop {
+          match parallel.next_start(window, n) {
+            some(at) => {
+              let p: Piece = option.unwrap(ref.swap(array.borrow(pieces, at), option.none()))
+              array.push(handles, task.spawn(p, limit, fn=solved))
+              array.push(tags, at) },
+            none => { break },
+          }
+        }
+        if not parallel.fill_until<Solved>(handles, tags, slots, window, n) { break }
+        var s: Solved = option.unwrap(parallel.take<Solved>(slots, n))
+        let p: ref<Piece> = struct.borrow(s, field=piece)
+        let faces: ref<array<u32>> = array.borrow(groups, n)
+        match struct.borrow(s, field=map) {
+          some(m) => {
+            name_all(struct.borrow(out, field=chart), faces, body.slim(out.charts))
+            var i: u64 = 0
+            loop {
+              if i == array.len(p.tris) { break }
+              array.set(out.u, body.at32(p.from_corner, i), array.get(m.x, body.at32(p.tris, i)))
+              array.set(out.v, body.at32(p.from_corner, i), array.get(m.y, body.at32(p.tris, i)))
+              i += 1
+            }
+            out.charts += 1 },
+          none => { halve(b, l, seam, struct.borrow(out, field=chart), faces, todo) },
+        }
+        n += 1
+      }
+      let _ = tasks.reclaim<Solved>(handles)
+    }
+  }
+  out
+}
+fn name_all(chart: ref<array<u32>>, faces: ref<array<u32>>, name: u32) -> unit effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(faces) { break }
+    array.set(chart, body.at32(faces, i), name)
+    i += 1
+  }
+}
+type Solved = struct { piece: Piece, map: option<Map> }
+fn places_of(p: ref<Piece>, places: ref<Map>) -> option<Map> effects {alloc} {
+  var m: Map = Map {x: array.repeat(0.0, array.len(p.at)), y: array.repeat(0.0, array.len(p.at))}
+  var i: u64 = 0
+  loop {
+    if i == array.len(p.tris) { break }
+    array.set(m.x, body.at32(p.tris, i), array.get(places.x, body.at32(p.from_corner, i)))
+    array.set(m.y, body.at32(p.tris, i), array.get(places.y, body.at32(p.from_corner, i)))
+    i += 1
+  }
+  option.some(m)
+}
+fn solved(p: Piece own, limit: f64) -> Solved effects {alloc} {
+  var held: Piece = p
+  let given: option<Map> = struct.replace(held, option.none(), field=given)
+  let map: option<Map> = match given {
+    // A single face that is seen from its edge, or from behind, is looked at from the front instead.
+    some(m) => {
+      var laid: Map = m
+      if sound(held, laid) { option.some(laid) } else if held.faces == 1 { best_map(held, limit) } else { option.none() } },
+    none => best_map(held, limit),
+  }
+  Solved {piece: held, map: map}
+}
+// Those of these faces that hang together under one number, in one list each.
+fn hanging(b: ref<body.Body>, l: ref<body.Links>, seam: ref<array<bool>>, chart: ref<array<u32>>, faces: array<u32> own) -> array<array<u32>> effects {alloc} {
+  var out: array<array<u32>> = array.new()
+  let count: u64 = array.len(faces)
+  var done: body.Pairs = body.pairs(count)
+  var i: u64 = 0
+  loop {
+    if i == count { break }
+    let start: u64 = cast.wrap(array.get(faces, i))
+    i += 1
+    if option.is_some(body.find_key(done, start)) { continue }
+    var list: array<u32> = [body.slim(start)]
+    body.put_key(done, start, 1)
+    var j: u64 = 0
+    loop {
+      if j == array.len(list) { break }
+      let f: u64 = body.at32(list, j)
+      var c: u64 = body.first(b, f)
+      let stop: u64 = c + body.sides(b, f)
+      loop {
+        if c == stop { break }
+        if not array.get(seam, body.edge_of(b, c)) { match body.across(b, l, c) {
+          some(q) => {
+            let g: u64 = body.face_at(l, q)
+            if array.get(chart, g) == array.get(chart, f) and not option.is_some(body.find_key(done, g)) {
+              body.put_key(done, g, 1)
+              array.push(list, body.slim(g))
+            } },
+          none => {},
+        } }
+        c += 1
+      }
+      j += 1
+    }
+    array.push(out, list)
+  }
+  out
+}
+// Cut a chart in two between its ends; what does not hang together afterwards becomes more than two.
+fn halve(b: ref<body.Body>, l: ref<body.Links>, seam: ref<array<bool>>, chart: ref<array<u32>>, faces: ref<array<u32>>, todo: ref<array<array<u32>>>) -> unit effects {alloc} {
+  let one: u64 = farthest(b, faces, body.face_middle(b, body.at32(faces, 0)))
+  let two: u64 = farthest(b, faces, body.face_middle(b, one))
+  let p: space.Vec = body.face_middle(b, one)
+  let q: space.Vec = body.face_middle(b, two)
+  let count: u64 = array.len(faces)
+  var near: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i == count { break }
+    let f: u64 = body.at32(faces, i)
+    let m: space.Vec = body.face_middle(b, f)
+    let mine: bool = space.distance(m, p) <= space.distance(m, q)
+    if mine { near += 1 }
+    array.set(chart, f, if mine { WAITING + 1 } else { WAITING + 2 })
+    i += 1
+  }
+  if near == 0 or near == count {
+    i = 0
+    loop {
+      if i == count { break }
+      array.set(chart, body.at32(faces, i), if i * 2 < count { WAITING + 1 } else { WAITING + 2 })
+      i += 1
+    }
+  }
+  var parts: array<array<u32>> = hanging(b, l, seam, chart, array.copy(array.view(faces)))
+  loop { match array.pop(parts) { some(one_part) => { array.push(todo, one_part) }, none => { break }, } }
+  i = 0
+  loop {
+    if i == count { break }
+    array.set(chart, body.at32(faces, i), WAITING)
+    i += 1
+  }
+}
+fn farthest(b: ref<body.Body>, faces: ref<array<u32>>, p: space.Vec) -> u64 effects {} {
+  var best: u64 = body.at32(faces, 0)
+  var most: f64 = -1.0
+  var i: u64 = 0
+  loop {
+    if i == array.len(faces) { break }
+    let far: f64 = space.distance(body.face_middle(b, body.at32(faces, i)), p)
+    if far > most {
+      most = far
+      best = body.at32(faces, i)
+    }
+    i += 1
+  }
+  best
+}

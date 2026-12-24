@@ -1,0 +1,380 @@
+// Hair against hair: rows of points as soft cords that keep room between them and drag each other along.
+//
+// Every piece of a row, from one point to the next, is a cord. Where two cords of different rows come nearer than their room they are
+// moved apart, both by their weight, along the way they stood to each other when the small step began. So a cord that would have gone
+// right through another in that step is brought back to its own side, and its speed towards the other is gone. What is still too near after that is
+// let out slowly, once the small step has its speeds, so that nothing gets faster by it: heads of hair are full of cords that want to be
+// where another is, and let out with speed they boil. Cords that lie on each other share a part of their speeds. None of it puts energy in.
+//
+// This knows nothing of scenes; mane.ai says who meets whom and how strongly. A row does not meet itself.
+module toolkit.scene3d.sim.press
+import "../space.ai" as space
+import std.float as fl
+
+// Two cords that may meet in this step: a and b, the first points of each. After `apart`, s and t say where on them they are nearest, way
+// and far how they stood to each other there, and touches whether they lie on each other. quick: how fast they can near each other. idle: for how
+// many small steps they are surely too far.
+type Near = struct { a: u64, b: u64, room: f64, drag: f64, s: f64, t: f64, way: space.Vec, far: f64, touches: bool, quick: f64, idle: f64 }
+// rooms: for each row how many metres it keeps from another from middle to middle, 0 for none; two that differ keep the mean. drags: how fast
+// cords that touch take on each other's speed, per second. met: how often two came too near in this step. moves: room to work in. close:
+// which of `near` are near enough to look at in this small step. hard: some met so hard that the pull along
+// the hairs would draw them through each other; then `apart` and the lengths take turns some more times.
+pub type Press = struct { rooms: array<f64>, drags: array<f64>, near: array<Near>, met: u64, moves: array<space.Vec>, close: array<u64>, hard: bool }
+// Share of an overlap that is let out in a small step, and how fast a point is moved for that at most, in metres a second.
+const EASE: f64 = 0.1
+const OUT: f64 = 0.15
+// How often `apart` and the lengths take turns at most.
+pub const TURNS: u64 = 12
+
+pub fn none() -> Press effects {alloc} { Press {rooms: array.new(), drags: array.new(), near: array.new(), met: 0, moves: array.new(), close: array.new(), hard: false} }
+pub fn is_on(p: ref<Press>) -> bool effects {} { array.len(struct.borrow(p, field=rooms)) > 0 }
+
+type Nearest = struct { s: f64, t: f64 }
+// Where two pieces, from p along d and from q along e, are nearest.
+fn nearest(p: space.Vec, d: space.Vec, q: space.Vec, e: space.Vec) -> Nearest effects {} {
+  let r: space.Vec = space.minus(p, q)
+  let a: f64 = space.dot(d, d) + 1.0e-18
+  let c: f64 = space.dot(e, e) + 1.0e-18
+  let f: f64 = space.dot(e, r)
+  let g: f64 = space.dot(d, r)
+  let b: f64 = space.dot(d, e)
+  let flat: f64 = a * c - b * b
+  // Side by side they are near all along; the middle of what they share is what they are held by.
+  var s: f64 = 0.0
+  if flat > 1.0e-6 * a * c { s = space.clamp((b * f - g * c) / flat, 0.0, 1.0) } else {
+    let one: f64 = space.clamp(-g / a, 0.0, 1.0)
+    let two: f64 = space.clamp((b - g) / a, 0.0, 1.0)
+    s = 0.5 * (one + two)
+  }
+  var t: f64 = (b * s + f) / c
+  if t < 0.0 {
+    t = 0.0
+    s = space.clamp(-g / a, 0.0, 1.0)
+  } else if t > 1.0 {
+    t = 1.0
+    s = space.clamp((b - g) / a, 0.0, 1.0)
+  }
+  Nearest {s: s, t: t}
+}
+fn cell(v: f64, size: f64) -> i64 effects {} { cast.trunc(fl.floor(v / size)) }
+fn slot_of(x: i64, y: i64, z: i64, mask: u64) -> u64 effects {} {
+  let a: u64 = cast.bits(x)
+  let b: u64 = cast.bits(y)
+  let c: u64 = cast.bits(z)
+  let h: u64 = mul.wrap(a, 0x9E3779B97F4A7C15) ^ mul.wrap(b, 0xC2B2AE3D27D4EB4F) ^ mul.wrap(c, 0x165667B19E3779F9)
+  (h ^ (h >> 29)) & mask
+}
+// Which cords may meet in the step of dt that begins. starts: where each row begins, and the end of the last. skip: the first points of a
+// row, which grow out of something. It is asked once for a step; `apart` then goes through the list in every small step.
+pub fn look(p: ref<Press>, x: ref<array<space.Vec>>, v: ref<array<space.Vec>>, starts: ref<array<u64>>, skip: u64, dt: f64) -> unit effects {alloc} {
+  let points: u64 = array.len(x)
+  loop { match array.pop(struct.borrow(p, field=near)) { some(_) => {}, none => { break }, } }
+  p.met = 0
+  if points == 0 { return () }
+  var i: u64 = 0
+  var mean: space.Vec = space.zero()
+  loop {
+    if i == points { break }
+    mean = space.plus(mean, array.get(v, i))
+    i = i + 1
+  }
+  let all: f64 = cast.float(points)
+  mean = space.times(mean, 1.0 / all)
+  // Every cord: its first point, its row, its middle, half its length.
+  var first: array<u64> = array.new()
+  var row_of: array<u64> = array.new()
+  var middle: array<space.Vec> = array.new()
+  var half: array<f64> = array.new()
+  var long: f64 = 0.0
+  var spread: f64 = 0.0
+  var room: f64 = 0.0
+  var row: u64 = 0
+  loop {
+    if row + 1 >= array.len(starts) { break }
+    room = greater(room, array.get(struct.borrow(p, field=rooms), row))
+    let last: u64 = array.get(starts, row + 1)
+    var k: u64 = array.get(starts, row) + (if skip > 0 { skip - 1 } else { 0 })
+    loop {
+      if k + 1 >= last { break }
+      let a: space.Vec = array.get(x, k)
+      let b: space.Vec = array.get(x, k + 1)
+      array.push(first, k)
+      array.push(row_of, row)
+      array.push(middle, space.times(space.plus(a, b), 0.5))
+      let h: f64 = 0.5 * space.distance(a, b)
+      array.push(half, h)
+      if h > long { long = h }
+      let quick: f64 = space.distance(array.get(v, k + 1), mean)
+      if quick > spread { spread = quick }
+      k = k + 1
+    }
+    row = row + 1
+  }
+  let cords: u64 = array.len(middle)
+  // As far as any two of them can come towards each other, and some for what the step itself adds.
+  let size: f64 = 2.0 * long + room + 2.0 * spread * dt + SLACK
+  var mask: u64 = 15
+  loop {
+    if mask + 1 >= 2 * cords { break }
+    mask = 2 * mask + 1
+  }
+  var heads: array<u64> = array.repeat(0, mask + 2)
+  var slots: array<u64> = array.new()
+  i = 0
+  loop {
+    if i == cords { break }
+    let m: space.Vec = array.get(middle, i)
+    let s: u64 = slot_of(cell(m.x, size), cell(m.y, size), cell(m.z, size), mask)
+    array.push(slots, s)
+    array.set(heads, s + 1, array.get(heads, s + 1) + 1)
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i > mask { break }
+    array.set(heads, i + 1, array.get(heads, i + 1) + array.get(heads, i))
+    i = i + 1
+  }
+  var listed: array<u64> = array.repeat(0, cords)
+  i = cords
+  loop {
+    if i == 0 { break }
+    i = i - 1
+    // From the back, so that each slot lists its cords in their order.
+    let s: u64 = array.get(slots, i)
+    let at: u64 = array.get(heads, s + 1) - 1
+    array.set(heads, s + 1, at)
+    array.set(listed, at, i)
+  }
+  // Now heads[s + 1] is where slot s begins; the next slot's begin is its end.
+  array.push(heads, cords)
+  i = 0
+  loop {
+    if i == cords { break }
+    pairs_of(p, x, v, starts, i, first, row_of, middle, half, heads, listed, mask, size, dt)
+    i = i + 1
+  }
+  ()
+}
+const SLACK: f64 = 0.004
+fn pairs_of(p: ref<Press>, x: ref<array<space.Vec>>, v: ref<array<space.Vec>>, starts: ref<array<u64>>, i: u64, first: ref<array<u64>>, row_of: ref<array<u64>>,
+  middle: ref<array<space.Vec>>, half: ref<array<f64>>, heads: ref<array<u64>>, listed: ref<array<u64>>, mask: u64, size: f64, dt: f64) -> unit effects {alloc} {
+  let m: space.Vec = array.get(middle, i)
+  let mine: f64 = array.get(half, i)
+  let ka: u64 = array.get(first, i)
+  let row: u64 = array.get(row_of, i)
+  let my_room: f64 = array.get(struct.borrow(p, field=rooms), row)
+  let a: space.Vec = array.get(x, ka)
+  let d: space.Vec = space.minus(array.get(x, ka + 1), a)
+  let va: space.Vec = array.get(v, ka)
+  let vb: space.Vec = array.get(v, ka + 1)
+  let cx: i64 = cell(m.x, size)
+  let cy: i64 = cell(m.y, size)
+  let cz: i64 = cell(m.z, size)
+  var n: i64 = 0
+  loop {
+    if n == 27 { break }
+    let gx: i64 = cx + n % 3 - 1
+    let gy: i64 = cy + n / 3 % 3 - 1
+    let gz: i64 = cz + n / 9 - 1
+    n = n + 1
+    let s: u64 = slot_of(gx, gy, gz, mask)
+    var at: u64 = array.get(heads, s + 1)
+    let end: u64 = array.get(heads, s + 2)
+    loop {
+      if at >= end { break }
+      let j: u64 = array.get(listed, at)
+      at = at + 1
+      if j <= i { continue }
+      let other: u64 = array.get(row_of, j)
+      let its: f64 = array.get(struct.borrow(p, field=rooms), other)
+      if other == row or my_room <= 0.0 or its <= 0.0 { continue }
+      let o: space.Vec = array.get(middle, j)
+      let apart: space.Vec = space.minus(m, o)
+      let most: f64 = mine + array.get(half, j)
+      // Two cells may share a slot; only the cord's own cell counts.
+      if cell(o.x, size) != gx or cell(o.y, size) != gy or cell(o.z, size) != gz { continue }
+      let kb: u64 = array.get(first, j)
+      let q: space.Vec = array.get(x, kb)
+      let e: space.Vec = space.minus(array.get(x, kb + 1), q)
+      let ua: space.Vec = array.get(v, kb)
+      let ub: space.Vec = array.get(v, kb + 1)
+      // Rows whose roots stand closer than that keep no more room than their roots have.
+      let room: f64 = lesser(0.5 * (my_room + its), 0.8 * space.distance(array.get(x, array.get(starts, row)), array.get(x, array.get(starts, other))))
+      // The most the two can come towards each other: a cord's speed is nowhere more than at one of its ends.
+      var quick: f64 = space.distance(va, ua)
+      quick = greater(quick, space.distance(va, ub))
+      quick = greater(quick, space.distance(vb, ua))
+      quick = greater(quick, space.distance(vb, ub))
+      let reach: f64 = room + quick * dt + SLACK
+      if space.dot(apart, apart) > (most + reach) * (most + reach) { continue }
+      let on: Nearest = nearest(a, d, q, e)
+      let gap: space.Vec = space.minus(space.plus(a, space.times(d, on.s)), space.plus(q, space.times(e, on.t)))
+      if space.dot(gap, gap) > reach * reach { continue }
+      array.push(struct.borrow(p, field=near), Near {a: ka, b: kb, room: room, drag: 0.5 * (array.get(struct.borrow(p, field=drags), row) + array.get(struct.borrow(p, field=drags), other)), s: on.s, t: on.t, way: space.zero(), far: 0.0, touches: false, quick: quick, idle: 0.0})
+    }
+  }
+  ()
+}
+fn lesser(a: f64, b: f64) -> f64 effects {} { if a < b { a } else { b } }
+fn greater(a: f64, b: f64) -> f64 effects {} { if a > b { a } else { b } }
+
+// Take back what cords came nearer than they may in a small step. was: where that began. again: it is not the first time in this small step.
+pub fn apart(p: ref<Press>, x: ref<array<space.Vec>>, was: ref<array<space.Vec>>, light: ref<array<f64>>, h: f64, again: bool) -> unit effects {alloc} {
+  if not again { stand(p, was) }
+  var hard: bool = false
+  var met: u64 = 0
+  let near: ref<array<Near>> = struct.borrow(p, field=near)
+  let close: ref<array<u64>> = struct.borrow(p, field=close)
+  let many: u64 = array.len(close)
+  var i: u64 = 0
+  loop {
+    if i == many { break }
+    let c: ref<Near> = array.borrow(near, array.get(close, i))
+    i = i + 1
+    if c.idle >= 1.0 { continue }
+    let s: f64 = c.s
+    let t: f64 = c.t
+    let way: space.Vec = c.way
+    let far: f64 = c.far
+    let new: space.Vec = space.minus(space.between(array.get(x, c.a), array.get(x, c.a + 1), s), space.between(array.get(x, c.b), array.get(x, c.b + 1), t))
+    let gap: f64 = space.dot(new, way)
+    let touches: bool = gap < c.room * 1.15
+    if not touches { c.idle = fl.floor((lesser(gap, far) - c.room * 1.15) / ((c.quick + 1.0) * h)) }
+    c.touches = touches
+    if gap >= c.room { continue }
+    let wa: f64 = array.get(light, c.a) * (1.0 - s)
+    let wb: f64 = array.get(light, c.a + 1) * s
+    let ua: f64 = array.get(light, c.b) * (1.0 - t)
+    let ub: f64 = array.get(light, c.b + 1) * t
+    let sum: f64 = yields(light, c, wa * (1.0 - s) + wb * s + ua * (1.0 - t) + ub * t)
+    if sum <= 0.0 { continue }
+    // The speed towards each other is gone with it; what they were too near before is for `out`.
+    let since: f64 = lesser(far, c.room)
+    if gap >= since { continue }
+    // Two that are deep in each other already have to be watched more closely, or tight ones wear through each other little by little.
+    if since - gap > (if since < 0.5 * c.room { 0.002 } else { 0.05 }) * c.room { hard = true }
+    let push: f64 = (since - gap) / sum
+    shift(x, c.a, way, push * wa)
+    shift(x, c.a + 1, way, push * wb)
+    shift(x, c.b, way, -push * ua)
+    shift(x, c.b + 1, way, -push * ub)
+    met = met + 1
+  }
+  p.hard = hard
+  p.met = p.met + met
+  ()
+}
+// Which cords are near enough to look at in the small step that began at `was`, and how they stood to each other there.
+fn stand(p: ref<Press>, was: ref<array<space.Vec>>) -> unit effects {alloc} {
+  let near: ref<array<Near>> = struct.borrow(p, field=near)
+  let close: ref<array<u64>> = struct.borrow(p, field=close)
+  loop { match array.pop(close) { some(_) => {}, none => { break }, } }
+  let many: u64 = array.len(near)
+  var i: u64 = 0
+  loop {
+    if i == many { break }
+    let c: ref<Near> = array.borrow(near, i)
+    if c.idle >= 1.0 {
+      // Too far from each other to touch for some small steps to come.
+      c.idle = c.idle - 1.0
+      i = i + 1
+      continue
+    }
+    array.push(close, i)
+    i = i + 1
+    let a0: space.Vec = array.get(was, c.a)
+    let d0: space.Vec = space.minus(array.get(was, c.a + 1), a0)
+    let b0: space.Vec = array.get(was, c.b)
+    let e0: space.Vec = space.minus(array.get(was, c.b + 1), b0)
+    let on: Nearest = nearest(a0, d0, b0, e0)
+    let old: space.Vec = space.minus(space.plus(a0, space.times(d0, on.s)), space.plus(b0, space.times(e0, on.t)))
+    let far: f64 = space.length(old)
+    c.s = on.s
+    c.t = on.t
+    c.far = far
+    // The way they stood to each other. Two that lie right on each other go apart across both.
+    c.way = if far > 1.0e-7 { space.times(old, 1.0 / far) } else { space.unit_or(space.cross(d0, e0), space.unit_or(space.cross(d0, space.vec(0.31, 0.83, 0.47)), space.vec(1.0, 0.0, 0.0))) }
+  }
+  ()
+}
+// How easily two cords give way where they touch. Close to a held end that is next to nothing, and all of a push would fling the loose point beside
+// it; so no point goes more than LEVER allows, and what is missing then is left for the next small steps.
+const LEVER: f64 = 0.2
+fn yields(light: ref<array<f64>>, c: ref<Near>, sum: f64) -> f64 effects {} {
+  let one: f64 = greater(array.get(light, c.a), array.get(light, c.a + 1))
+  let two: f64 = greater(array.get(light, c.b), array.get(light, c.b + 1))
+  if sum <= 0.0 { 0.0 } else { greater(sum, LEVER * greater(one, two)) }
+}
+fn shift(x: ref<array<space.Vec>>, i: u64, way: space.Vec, much: f64) -> unit effects {} { if much != 0.0 { array.set(x, i, space.plus(array.get(x, i), space.times(way, much))) } }
+
+// Let out what is too near each other, after the small step has its speeds: it only changes place.
+pub fn out(p: ref<Press>, x: ref<array<space.Vec>>, light: ref<array<f64>>, h: f64) -> unit effects {alloc} {
+  let moves: ref<array<space.Vec>> = struct.borrow(p, field=moves)
+  var i: u64 = 0
+  loop {
+    if i == array.len(x) { break }
+    if i == array.len(moves) { array.push(moves, space.zero()) } else { array.set(moves, i, space.zero()) }
+    i = i + 1
+  }
+  i = 0
+  let many: u64 = array.len(struct.borrow(p, field=close))
+  loop {
+    if i == many { break }
+    let c: ref<Near> = array.borrow(struct.borrow(p, field=near), array.get(struct.borrow(p, field=close), i))
+    i = i + 1
+    if not c.touches { continue }
+    let gap: f64 = space.dot(space.minus(space.between(array.get(x, c.a), array.get(x, c.a + 1), c.s), space.between(array.get(x, c.b), array.get(x, c.b + 1), c.t)), c.way)
+    if gap >= c.room { continue }
+    let wa: f64 = array.get(light, c.a) * (1.0 - c.s)
+    let wb: f64 = array.get(light, c.a + 1) * c.s
+    let ua: f64 = array.get(light, c.b) * (1.0 - c.t)
+    let ub: f64 = array.get(light, c.b + 1) * c.t
+    let sum: f64 = yields(light, c, wa * (1.0 - c.s) + wb * c.s + ua * (1.0 - c.t) + ub * c.t)
+    if sum <= 0.0 { continue }
+    let push: f64 = EASE * (c.room - gap) / sum
+    shift(struct.borrow(p, field=moves), c.a, c.way, push * wa)
+    shift(struct.borrow(p, field=moves), c.a + 1, c.way, push * wb)
+    shift(struct.borrow(p, field=moves), c.b, c.way, -push * ua)
+    shift(struct.borrow(p, field=moves), c.b + 1, c.way, -push * ub)
+  }
+  // However many a point lies between, it goes no further than this in a small step.
+  let most: f64 = OUT * h
+  i = 0
+  loop {
+    if i == array.len(x) { break }
+    let m: space.Vec = array.get(struct.borrow(p, field=moves), i)
+    let far: f64 = space.length(m)
+    if far > 0.0 { array.set(x, i, space.plus(array.get(x, i), space.times(m, if far > most { most / far } else { 1.0 }))) }
+    i = i + 1
+  }
+  ()
+}
+// Cords that lie on each other take on a share of each other's speed, both by their weight.
+pub fn along(p: ref<Press>, v: ref<array<space.Vec>>, light: ref<array<f64>>, h: f64) -> unit effects {} {
+  var i: u64 = 0
+  let many: u64 = array.len(struct.borrow(p, field=close))
+  loop {
+    if i == many { break }
+    let c: ref<Near> = array.borrow(struct.borrow(p, field=near), array.get(struct.borrow(p, field=close), i))
+    i = i + 1
+    if not c.touches { continue }
+    let wa: f64 = array.get(light, c.a) * (1.0 - c.s)
+    let wb: f64 = array.get(light, c.a + 1) * c.s
+    let ua: f64 = array.get(light, c.b) * (1.0 - c.t)
+    let ub: f64 = array.get(light, c.b + 1) * c.t
+    let sum: f64 = yields(light, c, wa * (1.0 - c.s) + wb * c.s + ua * (1.0 - c.t) + ub * c.t)
+    if sum <= 0.0 { continue }
+    let off: space.Vec = space.minus(space.between(array.get(v, c.b), array.get(v, c.b + 1), c.t), space.between(array.get(v, c.a), array.get(v, c.a + 1), c.s))
+    // Never more than all of the difference.
+    let much: f64 = c.drag * h / (1.0 + c.drag * h) / sum
+    // Of the speed towards each other nothing is left; of the rest a share goes.
+    let nearer: f64 = space.dot(off, c.way)
+    let push: space.Vec = space.plus(space.times(off, much), space.times(c.way, if nearer > 0.0 { nearer * (1.0 / sum - much) } else { 0.0 }))
+    shift(v, c.a, push, wa)
+    shift(v, c.a + 1, push, wb)
+    shift(v, c.b, push, -ua)
+    shift(v, c.b + 1, push, -ub)
+  }
+  ()
+}

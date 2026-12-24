@@ -1,0 +1,413 @@
+// The film commands of `scene3d match`: track, again, path, tall and sheet. Reading options and files is here, the work is in film.ai and shot.ai.
+module toolkit.scene3d.match.from_film
+import "../space.ai" as space
+import "../scene.ai" as scene
+import "../editor/document.ai" as document
+import "../gltf/library.ai" as library
+import "../gltf/store.ai" as store
+import "../look.ai" as look
+import "words.ai" as words
+import "numbers.ai" as numbers
+import "lens.ai" as lens
+import "picture.ai" as picture
+import "photo.ai" as photo
+import "ground.ai" as ground
+import "solve.ai" as solve
+import "film.ai" as film
+import "shot.ai" as shot
+import "people.ai" as people
+import "build.ai" as build
+import "from_photo.ai" as from_photo
+import std.draw as draw
+import std.files as files
+import std.float as fl
+import std.path as path
+import std.text as text
+
+fn fault(code: i32, line: str) -> words.Fault effects {alloc} { words.fault(code, line) }
+// An empty folder beside a file, for the decoder.
+fn scratch_beside(name: str) -> result<string, words.Fault> effects {alloc, fs.write, time} {
+  var out: string = string.copy(name)
+  string.append(out, ".")
+  string.append(out, string.from_int(time.monotonic_ns()))
+  string.append(out, ".part")
+  match files.create_dir(out) { ok(_) => result.ok(out), err(why) => result.err(fault(1, text.concat("cannot write beside the scene: ", files.error_text(why)))), }
+}
+// "T,X,Y,X,Y,M; ..." for --height and --length, "T,X,Y; ..." for --floor; T in seconds of the film.
+fn known_in(o: ref<words.Options>, r: ref<film.Reel>) -> result<ground.Known, words.Fault> effects {alloc} {
+  var out: ground.Known = ground.nothing_known()
+  out.height = try words.number(o, "--camera-height", 0.0, 0.05, 500.0)
+  var k: u64 = 0
+  loop {
+    if k == 2 { break }
+    let name: str = if k == 0 { "--height" } else { "--length" }
+    match words.take(o, name) { some(source) => {
+      var parts: array<string> = words.list(source)
+      var i: u64 = 0
+      loop {
+        if i == array.len(parts) { break }
+        var p: array<f64> = try words.numbers_in(array.borrow(parts, i), name, 6)
+        let metres: f64 = array.get(p, 5)
+        if metres < 0.01 or metres > 1000.0 { return result.err(fault(2, text.concat(name, ": the last number is metres, from 0.01 to 1000"))) }
+        array.push(out.sizes, ground.Size {picture: film.picture_at(r, array.get(p, 0)), size: photo.Size {standing: k == 0, a: lens.spot(array.get(p, 1), array.get(p, 2)), b: lens.spot(array.get(p, 3), array.get(p, 4)), metres: metres}})
+        i += 1
+      } }, none => {}, }
+    k += 1
+  }
+  match words.take(o, "--floor") { some(source) => {
+    var parts: array<string> = words.list(source)
+    var i: u64 = 0
+    loop {
+      if i == array.len(parts) { break }
+      var p: array<f64> = try words.numbers_in(array.borrow(parts, i), "--floor", 3)
+      array.push(out.floor, ground.Floor {picture: film.picture_at(r, array.get(p, 0)), at: lens.spot(array.get(p, 1), array.get(p, 2))})
+      i += 1
+    } }, none => {}, }
+  result.ok(out)
+}
+fn wish_in(o: ref<words.Options>, camera: str, shot_name: str) -> result<shot.Wish, words.Fault> effects {alloc} {
+  var out: shot.Wish = shot.Wish {camera: words.take_or(o, "--camera", camera), shot: words.take_or(o, "--shot", shot_name)}
+  out.start = try words.number(o, "--start", 0.0, -100000.0, 100000.0)
+  let keys: string = words.take_or(o, "--keys", "few")
+  if not str.eq(keys, "few") and not str.eq(keys, "all") { return result.err(fault(2, "--keys is few or all")) }
+  out.every = str.eq(keys, "all")
+  result.ok(out)
+}
+fn write_text(name: str, source: str) -> result<unit, words.Fault> effects {alloc, fs.write} {
+  match files.write_text(name, source) { ok(_) => result.ok(()), err(why) => result.err(fault(1, text.concat("cannot write ", text.concat(name, text.concat(": ", files.error_text(why)))))), }
+}
+// A camera's way from its own file or, tracked now, from a film.
+type Got = struct { way: shot.Way, kind: u64, said: string }
+fn way_from(o: ref<words.Options>, source: str, near: str) -> result<Got, words.Fault> effects {alloc, env, fs.meta, fs.read, fs.write, io.write, process, thread, time} {
+  if text.ends_with(text.lower_ascii(source), ".json") {
+    let read: string = match files.read_text(source) { ok(value) => value, err(why) => { return result.err(fault(1, text.concat("cannot read the camera's way: ", files.error_text(why)))) }, }
+    let way: shot.Way = try words.refused<shot.Way>(shot.read_way(read))
+    let kind: u64 = if str.eq(way.kind, "moves") { solve.SOLVED } else if str.eq(way.kind, "turns") { solve.TURNS } else { solve.STILL }
+    return result.ok(Got {way: way, kind: kind, said: string.new()})
+  }
+  var reel: film.Reel = try words.refused<film.Reel>(film.open(source))
+  var wish: film.Wish = film.Wish {known: try known_in(o, reel)}
+  wish.from = try words.number(o, "--from", 0.0, 0.0, 1.0e6)
+  wish.to = try words.number(o, "--to", 1.0e9, 0.0, 1.0e9)
+  wish.shot = cast.sat(try words.number(o, "--number", 1.0, 1.0, 10000.0))
+  wish.mm = try words.number(o, "--mm", 0.0, 4.0, 3000.0)
+  wish.calm = try words.number(o, "--calm", 0.0, 0.0, 200.0)
+  if option.is_some(words.find(o, "--bend")) {
+    wish.bend_known = true
+    wish.bend = try words.number(o, "--bend", 0.0, -0.5, 0.5)
+  }
+  wish.one_lens = not try words.yes(o, "--zoom", true)
+  match words.take(o, "--rolling") { some(word) => {
+    if not str.eq(word, "find") {
+      wish.rows_known = true
+      if not str.eq(word, "no") { match text.parse_f64(word) { some(v) => {
+        if not (v >= 0.0 and v <= 1.2) { return result.err(fault(2, "--rolling is find, no, or how much of the time between two pictures the reading takes, 0 to 1.2")) }
+        wish.rows = v }, none => { return result.err(fault(2, "--rolling is find, no, or how much of the time between two pictures the reading takes, 0 to 1.2")) }, } }
+    } }, none => {}, }
+  if wish.to <= wish.from { return result.err(fault(2, "--to must be later than --from")) }
+  let folder: string = try scratch_beside(near)
+  let outcome: result<film.Tracked, string> = film.track(reel, wish, folder)
+  let _ = files.remove(folder)
+  var done: film.Tracked = try words.refused<film.Tracked>(outcome)
+  var said: string = string.new()
+  from_photo.say_all(said, done.words)
+  let kind: u64 = done.kind
+  if (kind == solve.FAILED) { return result.err(fault(1, said)) }
+  result.ok(Got {way: shot.copy_way(done.way), kind: kind, said: said})
+}
+fn say_made(said: ref<string>, made: shot.Made, way: ref<shot.Way>) -> unit effects {alloc} {
+  string.append(said, "a camera with ")
+  string.append(said, string.from_int(made.keys))
+  string.append(said, if made.keys == 1 { " keyframe" } else { " keyframes" })
+  string.append(said, " for ")
+  string.append(said, string.from_int(shot.pictures(way)))
+  string.append(said, " pictures")
+  if made.marks > 0 {
+    string.append(said, ", and ")
+    string.append(said, string.from_int(made.marks))
+    string.append(said, " places of the film as small balls that the shot leaves out")
+  }
+  string.append(said, "\n")
+}
+
+pub fn track(o: ref<words.Options>) -> result<string, words.Fault> effects {alloc, env, fs.meta, fs.read, fs.write, io.write, process, thread, time} {
+  let source: string = try words.word(o, 1, "the film")
+  let scene_file: string = try words.word(o, 2, "the scene file")
+  var world: scene.Scene = if from_photo.is_there(scene_file) { try from_photo.open_scene(scene_file) } else { scene.create(words.take_or(o, "--name", "From a film")) }
+  var wish: shot.Wish = try wish_in(o, "Film camera", "From the film")
+  wish.marks = cast.sat(try words.number(o, "--places", 24.0, 0.0, 400.0))
+  wish.floor = try words.yes(o, "--ground", array.len(world.objects) == 0)
+  let keep: option<string> = words.take(o, "--way")
+  var got: Got = try way_from(o, source, scene_file)
+  try words.all_used(o, 3)
+  let made: shot.Made = try words.refused<shot.Made>(shot.add(world, got.way, shot.as_it_is(got.way), wish))
+  match keep { some(name) => { let written: string = match shot.Way_encode(got.way) { ok(value) => value, err(why) => { return result.err(fault(1, document.plain(why))) }, }
+    let _ = try write_text(name, written) }, none => {}, }
+  try from_photo.save_scene(world, scene_file)
+  var said: string = string.copy(got.said)
+  say_made(said, made, got.way)
+  result.ok(said)
+}
+// Film this shot again with another scene.
+pub fn again(o: ref<words.Options>) -> result<string, words.Fault> effects {alloc, env, fs.meta, fs.read, fs.write, io.write, process, thread, time} {
+  let source: string = try words.word(o, 1, "the film, or the file of a camera's way")
+  let scene_file: string = try words.word(o, 2, "the scene file")
+  var world: scene.Scene = try from_photo.open_scene(scene_file)
+  let like: option<string> = words.take(o, "--like")
+  let at: option<string> = words.take(o, "--at")
+  let size: f64 = try words.number(o, "--size", 1.0, 0.001, 1000.0)
+  let own_height: bool = try words.yes(o, "--own-height", not option.is_some(at))
+  var wish: shot.Wish = try wish_in(o, "Film camera", "Filmed again")
+  var turn: option<f64> = option.none()
+  match words.take(o, "--yaw") { some(given) => { var p: array<f64> = try words.numbers_in(given, "--yaw", 1)
+    turn = option.some(array.get(p, 0)) }, none => {}, }
+  var room_given: bool = false
+  match words.take(o, "--room") { some(given) => {
+    room_given = true
+    if not str.eq(given, "none") { match scene.named(world, given) { ok(id) => { wish.room = id }, err(why) => { return result.err(fault(1, document.plain(why))) }, } } }, none => {}, }
+  var got: Got = try way_from(o, source, scene_file)
+  try words.all_used(o, 3)
+  var lay: shot.Lay = shot.as_it_is(got.way)
+  lay.size = size
+  lay.at.y = lay.at.y * size
+  match like { some(name) => {
+    let id: u64 = match scene.named(world, name) { ok(value) => value, err(_) => 0, }
+    var camera: u64 = 0
+    var i: u64 = 0
+    loop {
+      if i == array.len(world.cameras) { break }
+      let e: ref<scene.Camera> = array.borrow(world.cameras, i)
+      if e.id == id or str.eq(e.name, name) { camera = e.id }
+      i += 1
+    }
+    if camera == 0 { return result.err(fault(1, text.concat(name, " is not a camera of the scene"))) }
+    lay = try words.refused<shot.Lay>(shot.beginning_like(world, got.way, camera, wish.start, size, own_height))
+    match build.shot_of(world, camera) { some(slot) => { if not room_given { wish.room = array.borrow(world.shots, slot).room } }, none => {}, } }, none => {}, }
+  match at { some(given) => { var p: array<f64> = try words.numbers_in(given, "--at", 3)
+    lay.at = space.vec(array.get(p, 0), if own_height { lay.at.y } else { array.get(p, 1) }, array.get(p, 2)) }, none => {}, }
+  match turn { some(heading) => { lay.yaw = space.wrap_degrees(heading - photo.heads(space.rotation(shot.stand_at(got.way, 0)))) }, none => {}, }
+  let made: shot.Made = try words.refused<shot.Made>(shot.add(world, got.way, lay, wish))
+  try from_photo.save_scene(world, scene_file)
+  var said: string = string.copy(got.said)
+  say_made(said, made, got.way)
+  result.ok(said)
+}
+
+// ---------------------------------------------------------------- people
+fn person_or_new(world: ref<scene.Scene>, o: ref<words.Options>, name: str) -> result<u64, words.Fault> effects {alloc} {
+  match scene.named(world, name) {
+    ok(id) => { if option.is_some(scene.slot_of(world, scene.ACTORS, id)) { return result.ok(id) }
+      return result.err(fault(1, text.concat(name, " is not a person of the scene"))) },
+    err(_) => {},
+  }
+  var made: scene.Actor = scene.person(name, 1.72, space.zero(), 0.0)
+  made.label = words.take_or(o, "--label", "")
+  match scene.add_actor(world, made) { ok(id) => result.ok(id), err(why) => result.err(fault(1, document.plain(why))), }
+}
+// Somebody of the film: how tall, and the way they go, from feet marked in a few pictures.
+pub fn person_path(o: ref<words.Options>) -> result<string, words.Fault> effects {alloc, env, fs.meta, fs.read, fs.write, io.write, process, thread, time} {
+  let scene_file: string = try words.word(o, 1, "the scene file")
+  let name: string = try words.word(o, 2, "who")
+  var world: scene.Scene = try from_photo.open_scene(scene_file)
+  let camera: u64 = try from_photo.camera_of(world, o, "--camera")
+  var size: lens.Spot = build.matched_size(world, camera)
+  match words.take(o, "--pixels") { some(given) => { size = try words.spot(given, "--pixels") }, none => {}, }
+  if size.x < 16.0 or size.y < 16.0 or size.x > 20000.0 or size.y > 20000.0 { return result.err(fault(2, "say how large the picture is that you clicked in: --pixels W,H")) }
+  let level: f64 = try words.number(o, "--level", 0.0, -100.0, 1000.0)
+  let rest: f64 = try words.number(o, "--rest", 0.15, 0.01, 5.0)
+  let bend: lens.Lens = bend_of(world, camera, size, try words.yes(o, "--bent", true))
+  var steps: array<shot.Step> = array.new()
+  var parts: array<string> = words.list(try words.need(o, "--feet"))
+  var i: u64 = 0
+  loop {
+    if i == array.len(parts) { break }
+    var p: array<f64> = try words.numbers_in(array.borrow(parts, i), "--feet", 3)
+    array.push(steps, shot.Step {time: array.get(p, 0), at: lens.unbent(bend, lens.spot(array.get(p, 1), array.get(p, 2)))})
+    i += 1
+  }
+  if array.len(steps) == 0 { return result.err(fault(2, "--feet needs at least one T,X,Y")) }
+  let who: u64 = try person_or_new(world, o, name)
+  var spots: array<space.Vec> = try words.refused<array<space.Vec>>(shot.on_floor(world, camera, size.x, size.y, steps, level))
+  var said: string = string.copy(name)
+  match words.take(o, "--head") { some(given) => {
+    let head: lens.Spot = lens.unbent(bend, try words.spot(given, "--head"))
+    let high: f64 = try words.refused<f64>(shot.tall(world, camera, array.get(steps, 0).time, size.x, size.y, array.get(steps, 0).at, head, level))
+    let e: ref<scene.Actor> = array.borrow(world.actors, option.unwrap(scene.slot_of(world, scene.ACTORS, who)))
+    e.height = high
+    string.append(said, " is ")
+    string.append(said, photo.digits(high, 2))
+    string.append(said, " m tall;") }, none => {}, }
+  try words.all_used(o, 3)
+  var times: array<f64> = array.new()
+  i = 0
+  loop {
+    if i == array.len(steps) { break }
+    array.push(times, array.get(steps, i).time)
+    i += 1
+  }
+  let made: shot.Walked = try words.refused<shot.Walked>(shot.walk_along(world, who, times, spots, rest))
+  try from_photo.save_scene(world, scene_file)
+  string.append(said, " ")
+  string.append(said, string.from_int(made.walks))
+  string.append(said, if made.walks == 1 { " walk" } else { " walks" })
+  string.append(said, "; from the marks at their times: middle ")
+  string.append(said, photo.digits(made.off, 2))
+  string.append(said, " m, worst ")
+  string.append(said, photo.digits(made.worst, 2))
+  string.append(said, " m\n")
+  i = 0
+  loop {
+    if i == array.len(spots) { break }
+    string.append(said, "  at ")
+    string.append(said, words.short(array.get(times, i)))
+    string.append(said, " s: ")
+    string.append(said, words.short(array.get(spots, i).x))
+    string.append(said, ",")
+    string.append(said, words.short(array.get(spots, i).z))
+    string.append(said, "\n")
+    i += 1
+  }
+  result.ok(said)
+}
+fn maybe_spot(o: ref<words.Options>, name: str, bend: lens.Lens) -> result<option<lens.Spot>, words.Fault> effects {alloc} {
+  match words.take(o, name) { some(given) => { let at: lens.Spot = try words.spot(given, name)
+    result.ok(option.some(lens.unbent(bend, at))) }, none => result.ok(option.none()), }
+}
+// Somebody in the picture, standing or sitting, from head, seat and feet.
+pub fn person(o: ref<words.Options>) -> result<string, words.Fault> effects {alloc, fs.meta, fs.read, fs.write} {
+  let scene_file: string = try words.word(o, 1, "the scene file")
+  let name: string = try words.word(o, 2, "who")
+  var world: scene.Scene = try from_photo.open_scene(scene_file)
+  let camera: u64 = try from_photo.camera_of(world, o, "--camera")
+  let time: f64 = try words.number(o, "--time", 0.0, -1.0e6, 1.0e6)
+  let v: build.View = try from_photo.view_in(world, o, camera, time)
+  let bend: lens.Lens = bend_of(world, camera, lens.spot(v.lens.width, v.lens.height), try words.yes(o, "--bent", true))
+  var clicks: people.Clicks = people.Clicks {head: try maybe_spot(o, "--head", bend), seat: try maybe_spot(o, "--seat", bend), feet: try maybe_spot(o, "--feet", bend), knees: try maybe_spot(o, "--knees", bend), facing: option.none()}
+  clicks.level = try words.number(o, "--level", 0.0, -100.0, 1000.0)
+  clicks.tall = try words.number(o, "--tall", 0.0, 0.4, 2.4)
+  clicks.seat_height = try words.number(o, "--seat-height", 0.0, 0.1, 1.3)
+  // Degrees, or the name of what they look at; that needs to know first where they are.
+  var toward: u64 = 0
+  match words.take(o, "--facing") { some(given) => { match text.parse_f64(given) {
+    some(_) => { var p: array<f64> = try words.numbers_in(given, "--facing", 1)
+      clicks.facing = option.some(array.get(p, 0)) },
+    none => { match scene.named(world, given) { ok(id) => { toward = id }, err(why) => { return result.err(fault(1, document.plain(why))) }, } }, } }, none => {}, }
+  if toward != 0 {
+    let first: people.Body = try words.refused<people.Body>(people.measure(v, clicks))
+    clicks.facing = option.some(try words.refused<f64>(people.yaw_to(world, first.hips, toward)))
+  }
+  var wish: people.Wish = people.Wish {seat: words.take_or(o, "--which", ""), chair: words.take_or(o, "--chair", "")}
+  wish.move_seat = try words.yes(o, "--move-seat", false)
+  match words.take(o, "--on") { some(given) => { match scene.named(world, given) { ok(id) => { wish.on = id }, err(why) => { return result.err(fault(1, document.plain(why))) }, } }, none => {}, }
+  if (wish.on != 0 or str.len(wish.chair) > 0 or wish.move_seat) and not option.is_some(clicks.seat) { return result.err(fault(2, "--on, --chair and --move-seat need --seat X,Y, where they meet the seat")) }
+  let who: u64 = try person_or_new(world, o, name)
+  try words.all_used(o, 3)
+  let made: people.Placed = try words.refused<people.Placed>(people.put(world, who, v, clicks, wish))
+  try from_photo.save_scene(world, scene_file)
+  let b: people.Body = made.body
+  var said: string = string.copy(name)
+  string.append(said, if b.sits { " sits" } else { " stands" })
+  if made.thing != 0 {
+    string.append(said, " on ")
+    string.append(said, scene.name_at(world, scene.OBJECTS, option.unwrap(scene.slot_of(world, scene.OBJECTS, made.thing))))
+  }
+  string.append(said, ", ")
+  string.append(said, photo.digits(b.height, 2))
+  string.append(said, " m tall")
+  if clicks.tall <= 0.0 {
+    string.append(said, " (give or take ")
+    string.append(said, photo.digits(b.height_off, 2))
+    string.append(said, ")")
+  }
+  string.append(said, ", at ")
+  string.append(said, words.place(b.at))
+  string.append(said, ", yaw ")
+  string.append(said, photo.digits(b.yaw, 0))
+  string.append(said, "\n")
+  if b.facing_off > 12.0 {
+    string.append(said, "which way they face is only known to about ")
+    string.append(said, photo.digits(b.facing_off, 0))
+    string.append(said, if b.sits { " degrees; give --knees or --facing\n" } else { " degrees; give --facing\n" })
+  }
+  if made.moved > 0.12 {
+    string.append(said, if wish.move_seat { "the seat was brought " } else { "the seat is " })
+    string.append(said, photo.digits(made.moved, 2))
+    string.append(said, if wish.move_seat { " m to where they sit\n" } else { " m from where the clicks say they sit; --move-seat yes brings it there\n" })
+  }
+  if b.height < 1.45 or b.height > 2.0 { string.append(said, "that is short or tall for an adult: right for a child, else check the seat, the floor and the size of the scene\n") }
+  result.ok(said)
+}
+// The lens of a camera's film or photo with the bend it had, for places clicked in the picture as it is. A photo is kept straightened, so places in it are straight already.
+fn bend_of(world: ref<scene.Scene>, camera: u64, size: lens.Spot, wanted: bool) -> lens.Lens effects {alloc} {
+  var out: lens.Lens = lens.straight(size.x, size.y, 1.0)
+  if not wanted or str.len(scene.note(world, camera, shot.NOTE_FILM)) == 0 { return out }
+  match text.parse_f64(scene.note(world, camera, build.NOTE_BEND)) { some(value) => { if value > -0.6 and value < 0.6 { out.bend = value } }, none => {}, }
+  out
+}
+
+// ---------------------------------------------------------------- looking
+// The blocks over pictures of the film, evenly over the shot, to judge the fit.
+pub fn sheet(o: ref<words.Options>) -> result<string, words.Fault> effects {alloc, env, fs.meta, fs.read, fs.write, io.write, process, thread, time} {
+  let scene_file: string = try words.word(o, 1, "the scene file")
+  let out: string = try words.word(o, 2, "the picture to write")
+  var world: scene.Scene = try from_photo.open_scene(scene_file)
+  let camera: u64 = try film_camera(world, o)
+  let source: string = words.take_or(o, "--film", scene.note(world, camera, shot.NOTE_FILM))
+  let count: u64 = cast.sat(try words.number(o, "--count", 6.0, 1.0, 30.0))
+  let across: u64 = cast.sat(try words.number(o, "--across", 3.0, 1.0, 10.0))
+  let side: u64 = cast.sat(try words.number(o, "--side", 640.0, 64.0, 1920.0))
+  let strength: f64 = try words.number(o, "--strength", 0.3, 0.0, 1.0)
+  let places: bool = try words.yes(o, "--places", true)
+  try words.all_used(o, 3)
+  if str.len(source) == 0 { return result.err(fault(1, "this camera has no film; give one with --film")) }
+  let slot: u64 = match build.shot_of(world, camera) { some(value) => value, none => { return result.err(fault(1, "no shot uses this camera")) }, }
+  var near: string = string.copy(source)
+  if not from_photo.is_there(near) { near = path.join(path.dirname(scene_file), path.basename(source)) }
+  var reel: film.Reel = try words.refused<film.Reel>(film.open(near))
+  let first: u64 = match text.parse_u64(scene.note(world, camera, shot.NOTE_FIRST)) { some(value) => value, none => 0, }
+  let start: f64 = match text.parse_f64(scene.note(world, camera, shot.NOTE_START)) { some(value) => value, none => 0.0, }
+  let frames: u64 = scene.frames(array.borrow(world.shots, slot))
+  let fps: f64 = array.borrow(world.shots, slot).fps
+  var lib: library.Library = library.empty()
+  let _ = store.fill(lib, world, scene_file)
+  // The balls at places of the film are left out of the shot; here they show whether it fits.
+  if places { let _ = struct.replace(array.borrow(world.shots, slot), array.new(), field=hide) }
+  let folder: string = try scratch_beside(out)
+  var whole: array<draw.Surface> = array.new()
+  var problem: string = string.new()
+  let rows: u64 = (count + across - 1) / across
+  var i: u64 = 0
+  loop {
+    if i == count { break }
+    let number: u64 = if count == 1 { 0 } else { (frames - 1) * i / (count - 1) }
+    if first + number >= reel.source.frames { break }
+    var one: draw.Surface = match film.one_picture(reel, first + number, side, folder) { ok(value) => value, err(why) => { problem = why
+      break }, }
+    let bent: lens.Lens = bend_of(world, camera, lens.spot(numbers.whole(picture.across(one)), numbers.whole(picture.down(one))), true)
+    var straight: draw.Surface = picture.straightened(one, bent)
+    var drawn: draw.Surface = match build.overlay(world, lib, camera, start + numbers.whole(number) / fps, straight, strength) { ok(value) => value, err(why) => { problem = why
+      break }, }
+    look.stamp(drawn, 0, 0, photo.digits(start + numbers.whole(number) / fps, 2))
+    let w: u64 = picture.across(drawn)
+    let h: u64 = picture.down(drawn)
+    if array.len(whole) == 0 { match draw.surface(cast.wrap(w * (if count < across { count } else { across })), cast.wrap(h * rows)) { some(empty) => { array.push(whole, empty) }, none => { break }, } }
+    look.lay(array.borrow(whole, 0), drawn, i % across * w, i / across * h)
+    i += 1
+  }
+  let _ = files.remove(folder)
+  if str.len(problem) > 0 { return result.err(fault(1, problem)) }
+  if array.len(whole) == 0 { return result.err(fault(1, "no picture could be made")) }
+  try words.refused<unit>(picture.write(array.borrow(whole, 0), out))
+  result.ok(string.new())
+}
+fn film_camera(world: ref<scene.Scene>, o: ref<words.Options>) -> result<u64, words.Fault> effects {alloc} {
+  if option.is_some(words.find(o, "--camera")) { return from_photo.camera_of(world, o, "--camera") }
+  var i: u64 = 0
+  loop {
+    if i == array.len(world.cameras) { break }
+    let id: u64 = array.borrow(world.cameras, i).id
+    if str.len(scene.note(world, id, shot.NOTE_FILM)) > 0 { return result.ok(id) }
+    i += 1
+  }
+  result.err(fault(1, "no camera of the scene comes from a film; name one with --camera"))
+}

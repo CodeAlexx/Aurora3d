@@ -1,0 +1,297 @@
+// Turns frames into ordinary files: an RGB H.264 MP4 of any length, or one PNG still.
+//
+//   try clip.export_mp4(context, r, "shot.mp4", settings, scene, frame_at, keep_going)
+//
+// calls frame_at(scene, 0), frame_at(scene, 1), ... for exactly settings.frames frames. keep_going is asked
+// before every frame and once more before the file gets its name; returning false cancels. A caller that has
+// its own loop (an editor that renders between redraws) uses `begin`, `add_frame` and then `finish` or `abandon`.
+//
+// The video is written under a private name beside the destination, ending ".part.mp4". It is probed, and
+// gets the destination name in one step only when size, frame rate and frame count are exactly as asked. A
+// cancel or an error removes it, and an existing file at the destination is never replaced: `begin` refuses
+// at once, and one that appears during the render is kept too.
+//
+// Encoding is std.media.video_gpu: the hardware encoder where the provider has one, else FFmpeg's libx264. The
+// file says what its colours are (BT.709 matrix and primaries, sRGB transfer, limited range), at every size.
+module toolkit.scene3d.clip
+
+import std.draw as draw
+import std.files as files
+import std.float as fl
+import std.image.png_tools as png
+import std.media.video_gpu as video
+import std.process as proc
+import std.text as text
+import "frame.ai" as frame
+import "render.ai" as render
+
+// fps_num / fps_den: 24 / 1, or 24000 / 1001. samples: render.draw's samples per axis. quality: the x264 rate
+// factor, lower is better and larger; the hardware encoder gets quality + 3, its equal in look.
+pub type Settings = struct { width: u32, height: u32, fps_num: u64, fps_den: u64, frames: u64, samples: u32, quality: u64 }
+
+pub type Problem = enum { Cancelled, Exists, Failed(string) }
+
+// writer: none once the encoder has been closed.
+pub type Clip = struct { writer: option<video.Writer>, settings: Settings, partial: string, destination: string, added: u64 }
+
+/// Settings with the usual antialiasing (3 x 3 points per pixel) and near-lossless flat colours.
+pub fn settings(width: u32, height: u32, fps: u64, frames: u64) -> Settings effects {} {
+  Settings { width: width, height: height, fps_num: fps, fps_den: 1, frames: frames, samples: 3, quality: 14 }
+}
+
+pub fn message(problem: ref<Problem>) -> string effects {alloc} {
+  match problem {
+    Cancelled => string.copy("The render was cancelled."),
+    Exists => string.copy("A file with that name already exists; it was left as it is."),
+    Failed(detail) => string.copy(str.view(detail)),
+  }
+}
+
+fn failed(detail: str) -> Problem effects {alloc} { Problem.Failed(string.copy(detail)) }
+
+fn joined(first: str, second: str) -> string effects {alloc} {
+  var out: string = string.copy(first)
+  string.append(out, second)
+  out
+}
+
+fn file_problem(what: str, problem: fs.error) -> Problem effects {alloc} {
+  Problem.Failed(joined(what, str.view(files.error_text(problem))))
+}
+
+fn refuse_existing(path: str) -> result<unit, Problem> effects {alloc, fs.meta} {
+  // The link itself, so a dangling one counts as existing too.
+  match files.symlink_metadata(path) {
+    ok(_) => result.err(Problem.Exists),
+    err(problem) => if problem.code == 1 { result.ok(()) } else { result.err(file_problem("Cannot look at the output path: ", problem)) },
+  }
+}
+
+fn after_colon(words: ref<string>) -> string effects {alloc} {
+  if str.len(words) == 0 { string.new() } else { joined(": ", words) }
+}
+
+// An empty file of a name nobody else uses, in the destination's folder, claimed exclusively.
+fn claim(destination: str, extension: str) -> result<string, Problem> effects {alloc, fs.write, time} {
+  var attempt: u64 = 0
+  loop {
+    // A bare name that starts with "-" would be an option to FFmpeg.
+    var name: string = string.copy(if str.starts_with(destination, "-") { "./" } else { "" })
+    string.append(name, destination)
+    string.append(name, ".")
+    string.append(name, str.view(string.from_int(sys.process_id())))
+    string.append(name, "-")
+    string.append(name, str.view(string.from_int(time.monotonic_ns())))
+    string.append(name, ".part")
+    string.append(name, extension)
+    match files.write_new_text(name, "") {
+      ok(_) => { return result.ok(name) },
+      err(problem) => {
+        attempt = attempt + 1
+        if problem.code != 3 or attempt >= 16 { return result.err(file_problem("Cannot write in the output folder: ", problem)) }
+      },
+    }
+  }
+  result.err(failed("Cannot write in the output folder"))
+}
+
+/// The frame rate of a shot as the fraction a video file wants: whole rates as they are, 23.976, 29.97 and 59.94 as their exact
+/// thousand-and-one fractions, any other to a thousandth.
+pub fn set_rate(wanted: ref<Settings>, fps: f64) -> unit effects {} {
+  let whole: f64 = fl.round(fps)
+  let film: bool = fl.abs(fps - whole * 1000.0 / 1001.0) < 0.002
+  let even: bool = fl.abs(fps - whole) < 0.0001
+  wanted.fps_num = if even { cast.sat(whole) } else if film { cast.sat(whole * 1000.0) } else { cast.sat(fl.round(fps * 1000.0)) }
+  wanted.fps_den = if even { 1 } else if film { 1001 } else { 1000 }
+}
+
+/// Start a clip at `path` (ending .mp4). Nothing appears at `path` until `finish` succeeds.
+pub fn begin(context: ref<GpuContext>, path: str, wanted: Settings) -> result<Clip, Problem>
+    effects {alloc, env, fs.meta, fs.write, gpu, io.write, process, time} {
+  if str.len(path) < 5 or not text.ends_with(path, ".mp4") { return result.err(failed("The video's name must end in .mp4")) }
+  if wanted.width == 0 or wanted.height == 0 or wanted.width % 2 != 0 or wanted.height % 2 != 0 {
+    return result.err(failed("H.264 video needs an even width and height"))
+  }
+  if wanted.frames == 0 or wanted.fps_num == 0 or wanted.fps_den == 0 { return result.err(failed("A video needs a frame rate and at least one frame")) }
+  if wanted.quality > 48 { return result.err(failed("The video quality must be 0 to 48")) }
+  try refuse_existing(path)
+  let partial: string = try claim(path, ".mp4")
+  match video.open_writer_srgb(context, partial, cast.wrap(wanted.width), cast.wrap(wanted.height), wanted.fps_num, wanted.fps_den, "",
+      0, wanted.quality + 3, 7, wanted.quality, false) {
+    ok(writer) => result.ok(Clip { writer: option.some(writer), settings: wanted, partial: partial, destination: string.copy(path), added: 0 }),
+    err(detail) => {
+      let _ = files.remove(partial)
+      result.err(Problem.Failed(joined("Cannot start the video: ", str.view(detail))))
+    },
+  }
+}
+
+/// Draw `picture` and append it as the next frame. After an error the clip can only be abandoned.
+pub fn add_frame(context: ref<GpuContext>, renderer: ref<render.Renderer>, clip: ref<Clip>, picture: ref<frame.Frame>)
+    -> result<unit, Problem> effects {alloc, gpu, process, time} {
+  let wanted: Settings = clip.settings
+  if clip.added >= wanted.frames { return result.err(failed("The video already has all its frames")) }
+  match render.draw(context, renderer, picture, wanted.width, wanted.height, wanted.samples) {
+    ok(_) => {}, err(detail) => { return result.err(Problem.Failed(detail)) },
+  }
+  add_drawn(context, renderer, clip)
+}
+
+/// Append the picture `renderer` holds, whoever drew it (shaded.draw for one). Overlay lines are not in it.
+pub fn add_drawn(context: ref<GpuContext>, renderer: ref<render.Renderer>, clip: ref<Clip>) -> result<unit, Problem> effects {alloc, gpu, process, time} {
+  let wanted: Settings = clip.settings
+  if clip.added >= wanted.frames { return result.err(failed("The video already has all its frames")) }
+  if renderer.width != wanted.width or renderer.height != wanted.height { return result.err(failed("The picture drawn does not have the video's size")) }
+  let sent: result<unit, string> = match struct.borrow(clip, field=writer) {
+    some(writer) => match video.write_frame(context, struct.borrow(renderer, field=stream), writer, struct.borrow(renderer, field=bgr), 0, video.bgr()) {
+      ok(_) => result.ok(()),
+      err(detail) => {
+        var words: string = string.new()
+        video.writer_words(writer, words, 2000)
+        result.err(joined(detail, str.view(after_colon(words))))
+      },
+    },
+    none => result.err(string.copy("the video is closed")),
+  }
+  match sent {
+    ok(_) => {
+      struct.set(clip, clip.added + 1, field=added)
+      result.ok(())
+    },
+    err(detail) => result.err(Problem.Failed(joined("Cannot write the video: ", str.view(detail)))),
+  }
+}
+
+// Stops the encoder if it still runs, then removes the private file.
+fn discard(clip: ref<Clip>) -> unit effects {alloc, fs.write, gpu, process, time} {
+  match ref.swap(struct.borrow(clip, field=writer), option.none()) {
+    some(open) => {
+      var writer: video.Writer = open
+      let _ = proc.terminate(struct.borrow(writer, field=child), 2000)
+      if writer.hw { let _ = gpu.video_close(writer.encoder) }
+    },
+    none => {},
+  }
+  // Windows can hold the file for a moment after the encoder is gone.
+  var attempt: u64 = 0
+  loop {
+    match files.remove(str.view(clip.partial)) {
+      ok(_) => { break },
+      err(problem) => {
+        attempt = attempt + 1
+        if problem.code == 1 or attempt >= 40 { break }
+        time.sleep_ms(50)
+      },
+    }
+  }
+}
+
+/// Give up: the encoder is stopped and nothing is left on disk.
+pub fn abandon(clip: Clip own) -> unit effects {alloc, fs.write, gpu, process, time} {
+  var c: Clip = clip
+  discard(c)
+}
+
+fn complete(c: ref<Clip>) -> result<unit, Problem> effects {alloc, env, fs.meta, fs.write, gpu, io.write, process, time} {
+  let wanted: Settings = c.settings
+  if c.added != wanted.frames { return result.err(failed("The video does not have all its frames yet")) }
+  match ref.swap(struct.borrow(c, field=writer), option.none()) {
+    some(writer) => {
+      var words: string = string.new()
+      match video.close_writer_told(writer, words) {
+        ok(true) => {},
+        ok(_) => { return result.err(Problem.Failed(joined("The video encoder reported an error", str.view(after_colon(words))))) },
+        err(detail) => { return result.err(Problem.Failed(joined("Cannot finish the video: ", str.view(detail)))) },
+      }
+    },
+    none => { return result.err(failed("The video is closed")) },
+  }
+  let made: video.Info = match video.probe(str.view(c.partial)) {
+    ok(info) => info, err(detail) => { return result.err(Problem.Failed(joined("Cannot check the video: ", str.view(detail)))) },
+  }
+  let width: u64 = cast.wrap(wanted.width)
+  let height: u64 = cast.wrap(wanted.height)
+  if made.width != width or made.height != height or made.frames != wanted.frames or
+      made.fps_num * wanted.fps_den != wanted.fps_num * made.fps_den {
+    return result.err(failed("The encoder made a video of another size, frame rate or length"))
+  }
+  publish(str.view(c.partial), str.view(c.destination))
+}
+
+fn publish(partial: str, destination: str) -> result<unit, Problem> effects {alloc, fs.write} {
+  match files.rename_new(partial, destination) {
+    ok(_) => result.ok(()),
+    err(problem) => if problem.code == 3 { result.err(Problem.Exists) } else { result.err(file_problem("Cannot name the finished file: ", problem)) },
+  }
+}
+
+/// Close the encoder, check the file and give it its name. On an error nothing is left on disk.
+pub fn finish(clip: Clip own) -> result<unit, Problem> effects {alloc, env, fs.meta, fs.write, gpu, io.write, process, time} {
+  var c: Clip = clip
+  match complete(c) {
+    ok(_) => result.ok(()),
+    err(problem) => {
+      discard(c)
+      result.err(problem)
+    },
+  }
+}
+
+/// Render wanted.frames frames to `path`. frame_at makes the picture for a frame number; keep_going gets the
+/// number of finished frames, so it can also show progress, and cancels by returning false.
+pub fn export_mp4<S>(context: ref<GpuContext>, renderer: ref<render.Renderer>, path: str, wanted: Settings, state: ref<S>,
+    frame_at: fn(ref<S>, u64) -> result<frame.Frame, string> effects {alloc, fs.read},
+    keep_going: fn(ref<S>, u64) -> bool effects {alloc, fs.meta, fs.read, io.write, sync, thread, time})
+    -> result<unit, Problem> effects {alloc, env, fs.meta, fs.read, fs.write, gpu, io.write, process, sync, thread, time} {
+  var c: Clip = try begin(context, path, wanted)
+  var i: u64 = 0
+  loop {
+    if not keep_going(state, i) {
+      abandon(c)
+      return result.err(Problem.Cancelled)
+    }
+    if i >= wanted.frames { break }
+    var picture: frame.Frame = match frame_at(state, i) {
+      ok(value) => value,
+      err(detail) => {
+        abandon(c)
+        return result.err(Problem.Failed(detail))
+      },
+    }
+    match add_frame(context, renderer, c, picture) {
+      ok(_) => {},
+      err(problem) => {
+        abandon(c)
+        return result.err(problem)
+      },
+    }
+    i = i + 1
+  }
+  finish(c)
+}
+
+/// Draw `picture` and write it as a PNG at `path`, which must not exist yet.
+pub fn export_png(context: ref<GpuContext>, renderer: ref<render.Renderer>, path: str, picture: ref<frame.Frame>, width: u32,
+    height: u32, samples: u32) -> result<unit, Problem> effects {alloc, fs.meta, fs.read, fs.write, gpu, time} {
+  try refuse_existing(path)
+  match render.draw(context, renderer, picture, width, height, samples) {
+    ok(_) => {}, err(detail) => { return result.err(Problem.Failed(detail)) },
+  }
+  save_png(context, renderer, path)
+}
+
+/// Write the picture `renderer` holds as a PNG at `path`, which must not exist yet, with the overlay when one was drawn.
+pub fn save_png(context: ref<GpuContext>, renderer: ref<render.Renderer>, path: str) -> result<unit, Problem> effects {alloc, fs.meta, fs.read, fs.write, gpu, time} {
+  try refuse_existing(path)
+  var image: draw.Surface = match render.surface(context, renderer) { ok(s) => s, err(detail) => { return result.err(Problem.Failed(detail)) } }
+  let entries: array<png.TextEntry> = []
+  let encoded: bytes = match png.encode_rgba_compressed(image, entries) {
+    ok(data) => data, err(problem) => { return result.err(Problem.Failed(joined("Cannot write the picture: ", str.view(png.message(problem))))) },
+  }
+  let partial: string = try claim(path, ".png")
+  let outcome: result<unit, Problem> = match files.write_bytes(partial, bytes.view(encoded)) {
+    ok(_) => publish(partial, path), err(problem) => result.err(file_problem("Cannot write the picture: ", problem)),
+  }
+  if not result.is_ok(outcome) { let _ = files.remove(partial) }
+  outcome
+}

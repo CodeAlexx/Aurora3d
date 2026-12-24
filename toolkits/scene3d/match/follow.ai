@@ -1,0 +1,720 @@
+// Places followed through a film. Corners (Shi and Tomasi, "Good features to track", 1994) are looked for in each picture where few are
+// followed yet; from one picture to the next each is followed from coarse to fine (Lucas and Kanade, 1981; Bouguet, 2000). Then the small
+// patch around it is fitted to how it looked when it was first found, allowed to stretch, slant and change in brightness (Baker and
+// Matthews, "Lucas-Kanade 20 years on", 2004): so a place does not creep away over hundreds of pictures, and one that has come to look
+// different (something passed before it, or it is not one place at all) is let go.
+//
+// Pictures are given one after another; nothing but the last one is kept. Places are in pixels, the middle of the first pixel at 0.5.
+module toolkit.scene3d.match.follow
+import "numbers.ai" as numbers
+import "lens.ai" as lens
+import "lines.ai" as lines
+import std.float as fl
+import std.media.stabilize as pyramid
+
+// first: the picture it was found in; places: where it was in that and each following one (x, y).
+pub type Track = struct { first: u64, places: array<f64> }
+// The patch as first seen: its brightness, and for the fit its slopes and the solved normal equations.
+type Patch = struct { light: array<f64>, sx: array<f64>, sy: array<f64>, inverse: array<f64>, mean: f64, spread: f64 }
+type Going = struct { track: u64, x: f64, y: f64, a: f64, b: f64, c: f64, d: f64, patch: u64 }
+// What each picture was like. followed: of how many asked; tried: how many were asked; change: how much of the whole picture is different from the last,
+// 0 to 1; sharp: how strong its strongest slopes are; corners: how many good corners it has.
+pub type Shot = struct { followed: u64, tried: u64, change: f64, sharp: f64, corners: u64 }
+pub type Follower = struct { wide: u64, high: u64, wanted: u64, last: option<pyramid.Prepared>, small: array<f64>, going: array<Going>, patches: array<Patch>, tracks: array<Track>, shots: array<Shot>, dx: f64 = 0.0, dy: f64 = 0.0, raw: array<f32> }
+
+const HALF: u64 = 7
+const SIDE: u64 = 15
+
+pub fn follower(width: u64, height: u64, wanted: u64) -> Follower effects {alloc} {
+  Follower {wide: width, high: height, wanted: wanted, last: option.none(), small: array.new(), going: array.new(), patches: array.new(), tracks: array.new(), shots: array.new(), raw: array.new()}
+}
+pub fn last_of(t: ref<Track>) -> u64 effects {} { t.first + array.len(t.places) / 2 - 1 }
+pub fn place_at(t: ref<Track>, picture: u64) -> option<lens.Spot> effects {} {
+  if picture < t.first { return option.none() }
+  let i: u64 = (picture - t.first) * 2
+  if i + 1 >= array.len(t.places) { return option.none() }
+  option.some(lens.spot(array.get(t.places, i), array.get(t.places, i + 1)))
+}
+
+// Between four pixels; x and y count from the middle of the first pixel here.
+fn sample(p: ref<pyramid.Plane>, x: f64, y: f64) -> f64 effects {} {
+  let w: f64 = cast.float(p.width - 1)
+  let h: f64 = cast.float(p.height - 1)
+  let cx: f64 = if x < 0.0 { 0.0 } else if x > w { w } else { x }
+  let cy: f64 = if y < 0.0 { 0.0 } else if y > h { h } else { y }
+  var x0: u64 = cast.sat(cx)
+  var y0: u64 = cast.sat(cy)
+  if x0 + 1 >= p.width { x0 = p.width - 2 }
+  if y0 + 1 >= p.height { y0 = p.height - 2 }
+  let fx: f64 = cx - cast.float(x0)
+  let fy: f64 = cy - cast.float(y0)
+  let at: u64 = y0 * p.width + x0
+  let a: f64 = cast.float(array.get(p.data, at))
+  let b: f64 = cast.float(array.get(p.data, at + 1))
+  let c: f64 = cast.float(array.get(p.data, at + p.width))
+  let d: f64 = cast.float(array.get(p.data, at + p.width + 1))
+  (a + (b - a) * fx) * (1.0 - fy) + (c + (d - c) * fx) * fy
+}
+type Room = struct { light: array<f64>, sx: array<f64>, sy: array<f64> }
+fn read_patch(p: ref<pyramid.Plane>, x: f64, y: f64, out: ref<array<f64>>) -> f64 effects {} {
+  var sum: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == SIDE * SIDE { break }
+    let v: f64 = sample(p, x + cast.float(i % SIDE) - 7.0, y + cast.float(i / SIDE) - 7.0)
+    array.set(out, i, v)
+    sum = sum + v
+    i += 1
+  }
+  sum / cast.float(SIDE * SIDE)
+}
+fn half_down(v: f64, level: u64) -> f64 effects {} {
+  var out: f64 = v
+  var k: u64 = 0
+  loop {
+    if k == level { break }
+    out = (out + 0.5) * 0.5 - 0.5
+    k += 1
+  }
+  out
+}
+// From one picture to the next, from the coarsest level down. x, y and the answer count from the middle of the first pixel.
+fn climb(a: ref<pyramid.Prepared>, b: ref<pyramid.Prepared>, x: f64, y: f64, dx: f64, dy: f64, room: ref<Room>) -> option<lens.Spot> effects {} {
+  let levels: u64 = array.len(a.levels)
+  var gx: f64 = dx / fl.exp2(numbers.whole(levels))
+  var gy: f64 = dy / fl.exp2(numbers.whole(levels))
+  var level: u64 = levels
+  loop {
+    if level == 0 { break }
+    level -= 1
+    gx = gx * 2.0
+    gy = gy * 2.0
+    let ux: f64 = half_down(x, level)
+    let uy: f64 = half_down(y, level)
+    let mean: f64 = read_patch(array.borrow(a.levels, level), ux, uy, room.light)
+    let _ = read_patch(array.borrow(a.gx, level), ux, uy, room.sx)
+    let _ = read_patch(array.borrow(a.gy, level), ux, uy, room.sy)
+    var xx: f64 = 0.0
+    var xy: f64 = 0.0
+    var yy: f64 = 0.0
+    var i: u64 = 0
+    loop {
+      if i == SIDE * SIDE { break }
+      let sx: f64 = array.get(room.sx, i)
+      let sy: f64 = array.get(room.sy, i)
+      xx = xx + sx * sx
+      xy = xy + sx * sy
+      yy = yy + sy * sy
+      i += 1
+    }
+    let det: f64 = xx * yy - xy * xy
+    if not (det > 1.0e-9 * (xx + yy) * (xx + yy)) or xx + yy < 1.0e-5 {
+      if level == 0 { return option.none() }
+      continue
+    }
+    let to: ref<pyramid.Plane> = array.borrow(b.levels, level)
+    var step: u64 = 0
+    loop {
+      if step == 12 { break }
+      step += 1
+      var other: f64 = 0.0
+      var bx: f64 = 0.0
+      var by: f64 = 0.0
+      // The mean of the other patch comes out of the same pass: slopes sum to nearly nothing, but not quite.
+      var sum_x: f64 = 0.0
+      var sum_y: f64 = 0.0
+      i = 0
+      loop {
+        if i == SIDE * SIDE { break }
+        let v: f64 = sample(to, ux + gx + cast.float(i % SIDE) - 7.0, uy + gy + cast.float(i / SIDE) - 7.0)
+        let sx: f64 = array.get(room.sx, i)
+        let sy: f64 = array.get(room.sy, i)
+        let e: f64 = array.get(room.light, i) - mean - v
+        other = other + v
+        bx = bx + e * sx
+        by = by + e * sy
+        sum_x = sum_x + sx
+        sum_y = sum_y + sy
+        i += 1
+      }
+      other = other / cast.float(SIDE * SIDE)
+      bx = bx + other * sum_x
+      by = by + other * sum_y
+      let mx: f64 = (yy * bx - xy * by) / det
+      let my: f64 = (xx * by - xy * bx) / det
+      gx = gx + mx
+      gy = gy + my
+      if not fl.is_finite(gx) or not fl.is_finite(gy) { return option.none() }
+      if mx * mx + my * my < 0.0001 { break }
+    }
+  }
+  let ox: f64 = x + gx
+  let oy: f64 = y + gy
+  if ox < 0.0 or oy < 0.0 or ox > cast.float(b.width) - 1.0 or oy > cast.float(b.height) - 1.0 { return option.none() }
+  option.some(lens.spot(ox, oy))
+}
+
+// The patch around a corner, ready to be fitted again and again.
+fn patch_at(p: ref<pyramid.Prepared>, x: f64, y: f64) -> option<Patch> effects {alloc} {
+  var out: Patch = Patch {light: numbers.zeros(SIDE * SIDE), sx: numbers.zeros(SIDE * SIDE), sy: numbers.zeros(SIDE * SIDE), inverse: array.new(), mean: 0.0, spread: 0.0}
+  out.mean = read_patch(array.borrow(p.levels, 0), x, y, out.light)
+  let _ = read_patch(array.borrow(p.gx, 0), x, y, out.sx)
+  let _ = read_patch(array.borrow(p.gy, 0), x, y, out.sy)
+  var normal: array<f64> = numbers.zeros(64)
+  var row: array<f64> = numbers.zeros(8)
+  var i: u64 = 0
+  var spread: f64 = 0.0
+  loop {
+    if i == SIDE * SIDE { break }
+    let u: f64 = cast.float(i % SIDE) - 7.0
+    let v: f64 = cast.float(i / SIDE) - 7.0
+    let light: f64 = array.get(out.light, i) - out.mean
+    spread = spread + light * light
+    slopes(row, array.get(out.sx, i), array.get(out.sy, i), u, v, light)
+    var j: u64 = 0
+    loop {
+      if j == 8 { break }
+      var k: u64 = 0
+      loop {
+        if k == 8 { break }
+        array.set(normal, j * 8 + k, array.get(normal, j * 8 + k) + array.get(row, j) * array.get(row, k))
+        k += 1
+      }
+      j += 1
+    }
+    i += 1
+  }
+  out.spread = fl.sqrt(spread / cast.float(SIDE * SIDE))
+  if out.spread < 0.004 { return option.none() }
+  match numbers.undo_even(normal, 8) { some(inverse) => { out.inverse = inverse }, none => { return option.none() }, }
+  option.some(out)
+}
+// How the brightness of one pixel answers to the eight numbers: a shift, a stretch by four numbers, contrast and brightness.
+fn slopes(row: ref<array<f64>>, sx: f64, sy: f64, u: f64, v: f64, light: f64) -> unit effects {} {
+  array.set(row, 0, sx)
+  array.set(row, 1, sy)
+  array.set(row, 2, sx * u * 0.14)
+  array.set(row, 3, sx * v * 0.14)
+  array.set(row, 4, sy * u * 0.14)
+  array.set(row, 5, sy * v * 0.14)
+  array.set(row, 6, light)
+  array.set(row, 7, 0.1)
+}
+type Fit = struct { x: f64, y: f64, a: f64, b: f64, c: f64, d: f64, like: f64 }
+// Moves the patch until it matches; like: 1 is the same, 0 is nothing alike.
+fn settle(p: ref<pyramid.Plane>, patch: ref<Patch>, start: Going) -> option<Fit> effects {alloc} {
+  var x: f64 = start.x
+  var y: f64 = start.y
+  var a: f64 = start.a
+  var b: f64 = start.b
+  var c: f64 = start.c
+  var d: f64 = start.d
+  var row: array<f64> = numbers.zeros(8)
+  var g: array<f64> = numbers.zeros(8)
+  var seen: array<f64> = numbers.zeros(SIDE * SIDE)
+  var like: f64 = 0.0
+  var round: u64 = 0
+  loop {
+    var mean: f64 = 0.0
+    var i: u64 = 0
+    loop {
+      if i == SIDE * SIDE { break }
+      let u: f64 = cast.float(i % SIDE) - 7.0
+      let v: f64 = cast.float(i / SIDE) - 7.0
+      let one: f64 = sample(p, x + a * u + b * v, y + c * u + d * v)
+      array.set(seen, i, one)
+      mean = mean + one
+      i += 1
+    }
+    mean = mean / cast.float(SIDE * SIDE)
+    var spread: f64 = 0.0
+    var both: f64 = 0.0
+    i = 0
+    loop {
+      if i == SIDE * SIDE { break }
+      let one: f64 = array.get(seen, i) - mean
+      spread = spread + one * one
+      both = both + one * (array.get(patch.light, i) - patch.mean)
+      i += 1
+    }
+    spread = fl.sqrt(spread / cast.float(SIDE * SIDE))
+    if spread < 0.002 { return option.none() }
+    like = both / cast.float(SIDE * SIDE) / (spread * patch.spread)
+    if round == 10 { break }
+    round += 1
+    numbers.fill(g, 0.0)
+    let k: f64 = patch.spread / spread
+    i = 0
+    loop {
+      if i == SIDE * SIDE { break }
+      let light: f64 = array.get(patch.light, i) - patch.mean
+      let e: f64 = (array.get(seen, i) - mean) * k - light
+      slopes(row, array.get(patch.sx, i), array.get(patch.sy, i), cast.float(i % SIDE) - 7.0, cast.float(i / SIDE) - 7.0, light)
+      var j: u64 = 0
+      loop {
+        if j == 8 { break }
+        array.set(g, j, array.get(g, j) + array.get(row, j) * e)
+        j += 1
+      }
+      i += 1
+    }
+    // The small change that would make the patch look like the picture, undone on the picture's side.
+    var m: array<f64> = numbers.zeros(6)
+    i = 0
+    loop {
+      if i == 6 { break }
+      var sum: f64 = 0.0
+      var j: u64 = 0
+      loop {
+        if j == 8 { break }
+        sum = sum + array.get(patch.inverse, i * 8 + j) * array.get(g, j)
+        j += 1
+      }
+      array.set(m, i, if i > 1 { sum * 0.14 } else { sum })
+      i += 1
+    }
+    // Inverse of (1 + m2, m3; m4, 1 + m5) with shift (m0, m1), put before the present one.
+    let ma: f64 = 1.0 + array.get(m, 2)
+    let mb: f64 = array.get(m, 3)
+    let mc: f64 = array.get(m, 4)
+    let md: f64 = 1.0 + array.get(m, 5)
+    let det: f64 = ma * md - mb * mc
+    if not (det > 0.2 and det < 5.0) { return option.none() }
+    let ia: f64 = md / det
+    let ib: f64 = -mb / det
+    let ic: f64 = -mc / det
+    let id: f64 = ma / det
+    let tx: f64 = -(ia * array.get(m, 0) + ib * array.get(m, 1))
+    let ty: f64 = -(ic * array.get(m, 0) + id * array.get(m, 1))
+    x = x + a * tx + b * ty
+    y = y + c * tx + d * ty
+    let na: f64 = a * ia + b * ic
+    let nb: f64 = a * ib + b * id
+    let nc: f64 = c * ia + d * ic
+    let nd: f64 = c * ib + d * id
+    a = na
+    b = nb
+    c = nc
+    d = nd
+    if not fl.is_finite(x + y + a + b + c + d) { return option.none() }
+    if fl.abs(tx) + fl.abs(ty) < 0.003 { round = 10 }
+  }
+  option.some(Fit {x: x, y: y, a: a, b: b, c: c, d: d, like: like})
+}
+
+// The picture as 32 x 18 patches of mean brightness, for finding cuts.
+fn thumb(g: ref<lines.Grey>) -> array<f64> effects {alloc} {
+  var sums: array<f64> = numbers.zeros(576)
+  var counts: array<f64> = numbers.zeros(576)
+  var y: u64 = 0
+  loop {
+    if y >= g.high { break }
+    var x: u64 = 0
+    loop {
+      if x >= g.wide { break }
+      let at: u64 = y * 18 / g.high * 32 + x * 32 / g.wide
+      array.set(sums, at, array.get(sums, at) + cast.float(array.get(g.light, y * g.wide + x)))
+      array.set(counts, at, array.get(counts, at) + 1.0)
+      x += 2
+    }
+    y += 2
+  }
+  var i: u64 = 0
+  loop {
+    if i == 576 { break }
+    if array.get(counts, i) > 0.0 { array.set(sums, i, array.get(sums, i) / array.get(counts, i)) }
+    i += 1
+  }
+  sums
+}
+fn sharpness(p: ref<pyramid.Prepared>) -> f64 effects {alloc} {
+  var some: array<f64> = array.new()
+  let gx: ref<pyramid.Plane> = array.borrow(p.gx, 0)
+  let gy: ref<pyramid.Plane> = array.borrow(p.gy, 0)
+  let n: u64 = array.len(gx.data)
+  let step: u64 = 1 + n / 20000
+  var i: u64 = 0
+  loop {
+    if i >= n { break }
+    let a: f64 = cast.float(array.get(gx.data, i))
+    let b: f64 = cast.float(array.get(gy.data, i))
+    array.push(some, a * a + b * b)
+    i += step
+  }
+  fl.sqrt(numbers.quantile(some, 0.98))
+}
+fn settings(wanted: u64) -> pyramid.Analysis effects {} { pyramid.Analysis {features: wanted, radius: HALF, levels: 5, quality: 0.005, floor: 0.00012} }
+
+// How many of the places are followed at a time.
+const JOBS: u64 = 6
+// What the jobs read. dx, dy: how the middle of all places went one picture earlier, as a second start.
+type Base = struct { last: pyramid.Prepared, next: pyramid.Prepared, going: array<Going>, patches: array<Patch>, dx: f64, dy: f64, wide: f64, high: f64 }
+type Part = struct { first: u64, last: u64 }
+// fresh: 1 when the patch should be taken again from this picture.
+type Moved = struct { going: Going, fresh: bool }
+fn copy_planes(list: ref<array<pyramid.Plane>>) -> array<pyramid.Plane> effects {alloc} {
+  var out: array<pyramid.Plane> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { break }
+    let p: ref<pyramid.Plane> = array.borrow(list, i)
+    array.push(out, pyramid.Plane {width: p.width, height: p.height, data: array.copy(array.view(p.data))})
+    i += 1
+  }
+  out
+}
+fn copy_prepared(p: ref<pyramid.Prepared>) -> pyramid.Prepared effects {alloc} {
+  pyramid.Prepared {width: p.width, height: p.height, levels: copy_planes(p.levels), gx: copy_planes(p.gx), gy: copy_planes(p.gy)}
+}
+fn copy_patch(p: ref<Patch>) -> Patch effects {alloc} {
+  Patch {light: array.copy(array.view(p.light)), sx: array.copy(array.view(p.sx)), sy: array.copy(array.view(p.sy)), inverse: array.copy(array.view(p.inverse)), mean: p.mean, spread: p.spread}
+}
+fn follow_part(base: frozen<Base> own, first: u64, last: u64) -> array<Moved> effects {alloc} {
+  var part: Part = Part {first: first, last: last}
+  frozen.with(base, part, fn=follow_in)
+}
+fn follow_in(base: ref<Base>, part: ref<Part>) -> array<Moved> effects {alloc} {
+  var out: array<Moved> = array.new()
+  var room: Room = Room {light: numbers.zeros(SIDE * SIDE), sx: numbers.zeros(SIDE * SIDE), sy: numbers.zeros(SIDE * SIDE)}
+  var i: u64 = part.first
+  loop {
+    if i >= part.last { break }
+    match one_on(base, array.get(base.going, i), room) { some(m) => { array.push(out, m) }, none => {}, }
+    i += 1
+  }
+  out
+}
+fn one_on(base: ref<Base>, one: Going, room: ref<Room>) -> option<Moved> effects {alloc} {
+  let last: ref<pyramid.Prepared> = struct.borrow(base, field=last)
+  let next: ref<pyramid.Prepared> = struct.borrow(base, field=next)
+  var there: option<lens.Spot> = climb(last, next, one.x, one.y, 0.0, 0.0, room)
+  if not option.is_some(there) and (base.dx != 0.0 or base.dy != 0.0) { there = climb(last, next, one.x, one.y, base.dx, base.dy, room) }
+  let at: lens.Spot = match there { some(value) => value, none => { return option.none() }, }
+  // Back again: a place that does not lead back to where it came from was not followed.
+  let home: lens.Spot = match climb(next, last, at.x, at.y, one.x - at.x, one.y - at.y, room) { some(value) => value, none => { return option.none() }, }
+  if fl.hypot(home.x - one.x, home.y - one.y) > 0.7 { return option.none() }
+  var moved: Going = one
+  moved.x = at.x
+  moved.y = at.y
+  let fit: Fit = match settle(array.borrow(next.levels, 0), array.borrow(base.patches, one.patch), moved) { some(value) => value, none => { return option.none() }, }
+  let off: f64 = fl.hypot(fit.x - at.x, fit.y - at.y)
+  let grown: f64 = fit.a * fit.d - fit.b * fit.c
+  if not (fit.like > 0.85 and off < 1.5 and grown > 0.2 and grown < 5.0) { return option.none() }
+  moved.x = fit.x
+  moved.y = fit.y
+  moved.a = fit.a
+  moved.b = fit.b
+  moved.c = fit.c
+  moved.d = fit.d
+  // Near the rim the patch hangs over it.
+  if moved.x < 4.0 or moved.y < 4.0 or moved.x > base.wide - 5.0 or moved.y > base.high - 5.0 { return option.none() }
+  option.some(Moved {going: moved, fresh: grown < 0.45 or grown > 2.2})
+}
+
+// Takes in the next picture.
+pub fn add(f: ref<Follower>, g: ref<lines.Grey>) -> unit effects {alloc, thread} {
+  let number: u64 = array.len(f.shots)
+  var plane: pyramid.Plane = pyramid.Plane {width: g.wide, height: g.high, data: array.copy(array.view(g.light))}
+  var wish: pyramid.Analysis = settings(f.wanted)
+  var next: pyramid.Prepared = pyramid.prepare(plane, wish)
+  let small: array<f64> = thumb(g)
+  var now: Shot = Shot {followed: 0, tried: array.len(f.going), change: 0.0, sharp: sharpness(next), corners: 0}
+  var kept: array<Going> = array.new()
+  match struct.replace(f, option.none(), field=last) {
+    some(last) => {
+      var sum: f64 = 0.0
+      var i: u64 = 0
+      loop {
+        if i == 576 { break }
+        sum = sum + fl.abs(array.get(small, i) - array.get(f.small, i))
+        i += 1
+      }
+      now.change = sum / 576.0
+      var held: array<Patch> = array.new()
+      i = 0
+      loop {
+        if i == array.len(f.patches) { break }
+        array.push(held, copy_patch(array.borrow(f.patches, i)))
+        i += 1
+      }
+      let n: u64 = array.len(f.going)
+      let base: frozen<Base> = frozen.new(Base {last: last, next: copy_prepared(next), going: array.copy(array.view(f.going)), patches: held, dx: f.dx, dy: f.dy, wide: numbers.whole(f.wide), high: numbers.whole(f.high)})
+      var done: array<array<Moved>> = array.new()
+      task.scope {
+        var handles: array<task<array<Moved>>> = array.new()
+        i = 0
+        loop {
+          if i == JOBS { break }
+          array.push(handles, task.spawn(frozen.share(base), n * i / JOBS, n * (i + 1) / JOBS, fn=follow_part))
+          i += 1
+        }
+        loop { match array.pop(handles) { some(one) => { array.push(done, task.join(one)) }, none => { break }, } }
+      }
+      var dx: array<f64> = array.new()
+      var dy: array<f64> = array.new()
+      // In the order they were in, whichever job was ready first.
+      loop {
+        let part: array<Moved> = match array.pop(done) { some(value) => value, none => { break }, }
+        var list: array<Moved> = part
+        i = 0
+        loop {
+          if i == array.len(list) { break }
+          let one: Moved = array.get(list, i)
+          i += 1
+          var moved: Going = one.going
+          if one.fresh {
+            // Much larger or smaller than at first: the patch as it is now is the better one from here on.
+            match patch_at(next, moved.x, moved.y) { some(fresh) => { let _ = ref.swap(array.borrow(f.patches, moved.patch), fresh)
+              moved.a = 1.0
+              moved.b = 0.0
+              moved.c = 0.0
+              moved.d = 1.0 }, none => {}, }
+          }
+          let track: ref<Track> = array.borrow(f.tracks, moved.track)
+          let long: u64 = array.len(track.places)
+          array.push(dx, moved.x + 0.5 - array.get(track.places, long - 2))
+          array.push(dy, moved.y + 0.5 - array.get(track.places, long - 1))
+          array.push(track.places, moved.x + 0.5)
+          array.push(track.places, moved.y + 0.5)
+          array.push(kept, moved)
+        }
+      }
+      f.dx = numbers.median(dx)
+      f.dy = numbers.median(dy)
+    },
+    none => {},
+  }
+  now.followed = array.len(kept)
+  // New ones where there is room, every few pictures or when few are left.
+  let few: bool = number % 5 == 0 or now.followed * 10 < f.wanted * 7
+  var found: array<f64> = if few { pyramid.corners(next, wish) } else { array.new() }
+  now.corners = if few { array.len(found) / 2 } else { array.get(f.shots, number - 1).corners }
+  let cell: f64 = numbers.most(5.0, 0.7 * fl.sqrt(numbers.whole(f.wide * f.high) / numbers.whole(f.wanted)))
+  let cols: u64 = cast.sat(numbers.whole(f.wide) / cell + 1.0)
+  let rows: u64 = cast.sat(numbers.whole(f.high) / cell + 1.0)
+  var taken: array<bool> = array.repeat(false, cols * rows)
+  var i: u64 = 0
+  loop {
+    if i == array.len(kept) { break }
+    let one: Going = array.get(kept, i)
+    let cx: u64 = cast.sat(one.x / cell)
+    let cy: u64 = cast.sat(one.y / cell)
+    array.set(taken, cy * cols + cx, true)
+    i += 1
+  }
+  i = 0
+  loop {
+    if i + 1 >= array.len(found) { break }
+    let x: f64 = array.get(found, i)
+    let y: f64 = array.get(found, i + 1)
+    i += 2
+    let cx: u64 = cast.sat(x / cell)
+    let cy: u64 = cast.sat(y / cell)
+    if array.get(taken, cy * cols + cx) { continue }
+    match patch_at(next, x, y) {
+      some(patch) => {
+        array.set(taken, cy * cols + cx, true)
+        let track: u64 = array.len(f.tracks)
+        array.push(f.tracks, Track {first: number, places: [x + 0.5, y + 0.5]})
+        array.push(kept, Going {track: track, x: x, y: y, a: 1.0, b: 0.0, c: 0.0, d: 1.0, patch: array.len(f.patches)})
+        array.push(f.patches, patch) },
+      none => {},
+    }
+  }
+  // Patches nobody uses any more are dropped now and then.
+  if array.len(f.patches) > 4 * array.len(kept) + 200 {
+    var held: array<Patch> = array.new()
+    i = 0
+    loop {
+      if i == array.len(kept) { break }
+      let one: ref<Going> = array.borrow(kept, i)
+      let empty: Patch = Patch {light: array.new(), sx: array.new(), sy: array.new(), inverse: array.new(), mean: 0.0, spread: 0.0}
+      array.push(held, ref.swap(array.borrow(f.patches, one.patch), empty))
+      one.patch = i
+      i += 1
+    }
+    let _ = struct.replace(f, held, field=patches)
+  }
+  array.push(f.shots, now)
+  let _ = struct.replace(f, kept, field=going)
+  let _ = struct.replace(f, small, field=small)
+  let _ = struct.replace(f, option.some(next), field=last)
+  let _ = struct.replace(f, array.copy(array.view(g.light)), field=raw)
+}
+
+// ---------------------------------------------------------------- cuts
+// The pictures that begin a new shot: nearly nothing was followed into them although there was enough to follow, and the whole picture changed more than
+// around it. A fast turn or a blurred moment changes much as well, but over several pictures.
+pub fn cuts(f: ref<Follower>) -> array<u64> effects {alloc} {
+  var out: array<u64> = array.new()
+  var i: u64 = 1
+  loop {
+    if i >= array.len(f.shots) { break }
+    let s: Shot = array.get(f.shots, i)
+    let share: f64 = numbers.whole(s.followed) / numbers.most(1.0, numbers.whole(s.tried))
+    var around: f64 = 0.0
+    var k: u64 = 0
+    loop {
+      if k == 7 { break }
+      if i + k >= 3 and k != 3 and i + k - 3 >= 1 and i + k - 3 < array.len(f.shots) { around = numbers.most(around, array.get(f.shots, i + k - 3).change) }
+      k += 1
+    }
+    if share < 0.25 and s.change > 0.02 and s.change > 2.5 * around { array.push(out, i) }
+    i += 1
+  }
+  out
+}
+
+// ---------------------------------------------------------------- put away and taken up again
+// Everything a follower knows as plain numbers, so that long work can stop between two pictures and go on elsewhere, with the same outcome.
+pub fn put_away(f: ref<Follower>) -> array<f64> effects {alloc} {
+  var out: array<f64> = [numbers.whole(f.wide), numbers.whole(f.high), numbers.whole(f.wanted), f.dx, f.dy]
+  put_list(out, f.small)
+  array.push(out, numbers.whole(array.len(f.going)))
+  var i: u64 = 0
+  loop {
+    if i == array.len(f.going) { break }
+    let g: Going = array.get(f.going, i)
+    let nine: array<f64> = [numbers.whole(g.track), g.x, g.y, g.a, g.b, g.c, g.d, numbers.whole(g.patch)]
+    var k: u64 = 0
+    loop {
+      if k == 8 { break }
+      array.push(out, array.get(nine, k))
+      k += 1
+    }
+    i += 1
+  }
+  array.push(out, numbers.whole(array.len(f.patches)))
+  i = 0
+  loop {
+    if i == array.len(f.patches) { break }
+    let p: ref<Patch> = array.borrow(f.patches, i)
+    put_list(out, p.light)
+    put_list(out, p.sx)
+    put_list(out, p.sy)
+    put_list(out, p.inverse)
+    array.push(out, p.mean)
+    array.push(out, p.spread)
+    i += 1
+  }
+  array.push(out, numbers.whole(array.len(f.tracks)))
+  i = 0
+  loop {
+    if i == array.len(f.tracks) { break }
+    let t: ref<Track> = array.borrow(f.tracks, i)
+    array.push(out, numbers.whole(t.first))
+    put_list(out, t.places)
+    i += 1
+  }
+  array.push(out, numbers.whole(array.len(f.shots)))
+  i = 0
+  loop {
+    if i == array.len(f.shots) { break }
+    let s: Shot = array.get(f.shots, i)
+    array.push(out, numbers.whole(s.followed))
+    array.push(out, numbers.whole(s.tried))
+    array.push(out, s.change)
+    array.push(out, s.sharp)
+    array.push(out, numbers.whole(s.corners))
+    i += 1
+  }
+  array.push(out, numbers.whole(array.len(f.raw)))
+  i = 0
+  loop {
+    if i == array.len(f.raw) { break }
+    array.push(out, cast.float(array.get(f.raw, i)))
+    i += 1
+  }
+  out
+}
+fn put_list(out: ref<array<f64>>, list: ref<array<f64>>) -> unit effects {alloc} {
+  array.push(out, numbers.whole(array.len(list)))
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { break }
+    array.push(out, array.get(list, i))
+    i += 1
+  }
+}
+type Reader = struct { at: u64 }
+fn next_one(d: view<f64>, r: ref<Reader>) -> f64 effects {} {
+  let v: f64 = view.get(d, r.at)
+  r.at = r.at + 1
+  v
+}
+fn next_whole(d: view<f64>, r: ref<Reader>) -> u64 effects {} { cast.sat(next_one(d, r)) }
+fn next_list(d: view<f64>, r: ref<Reader>) -> array<f64> effects {alloc} {
+  let n: u64 = next_whole(d, r)
+  let out: array<f64> = array.copy(view.slice(d, r.at, r.at + n))
+  r.at = r.at + n
+  out
+}
+// d must come from put_away.
+pub fn take_up(d: view<f64>) -> Follower effects {alloc} {
+  var r: Reader = Reader {at: 0}
+  let wide: u64 = next_whole(d, r)
+  let high: u64 = next_whole(d, r)
+  let wanted: u64 = next_whole(d, r)
+  var out: Follower = follower(wide, high, wanted)
+  out.dx = next_one(d, r)
+  out.dy = next_one(d, r)
+  out.small = next_list(d, r)
+  var n: u64 = next_whole(d, r)
+  var i: u64 = 0
+  loop {
+    if i == n { break }
+    let track: u64 = next_whole(d, r)
+    let x: f64 = next_one(d, r)
+    let y: f64 = next_one(d, r)
+    let a: f64 = next_one(d, r)
+    let b: f64 = next_one(d, r)
+    let c: f64 = next_one(d, r)
+    let e: f64 = next_one(d, r)
+    array.push(out.going, Going {track: track, x: x, y: y, a: a, b: b, c: c, d: e, patch: next_whole(d, r)})
+    i += 1
+  }
+  n = next_whole(d, r)
+  i = 0
+  loop {
+    if i == n { break }
+    let light: array<f64> = next_list(d, r)
+    let sx: array<f64> = next_list(d, r)
+    let sy: array<f64> = next_list(d, r)
+    let inverse: array<f64> = next_list(d, r)
+    let mean: f64 = next_one(d, r)
+    array.push(out.patches, Patch {light: light, sx: sx, sy: sy, inverse: inverse, mean: mean, spread: next_one(d, r)})
+    i += 1
+  }
+  n = next_whole(d, r)
+  i = 0
+  loop {
+    if i == n { break }
+    let first: u64 = next_whole(d, r)
+    array.push(out.tracks, Track {first: first, places: next_list(d, r)})
+    i += 1
+  }
+  n = next_whole(d, r)
+  i = 0
+  loop {
+    if i == n { break }
+    let followed: u64 = next_whole(d, r)
+    let tried: u64 = next_whole(d, r)
+    let change: f64 = next_one(d, r)
+    let sharp: f64 = next_one(d, r)
+    array.push(out.shots, Shot {followed: followed, tried: tried, change: change, sharp: sharp, corners: next_whole(d, r)})
+    i += 1
+  }
+  n = next_whole(d, r)
+  i = 0
+  loop {
+    if i == n { break }
+    array.push(out.raw, cast.float(next_one(d, r)))
+    i += 1
+  }
+  if n > 0 {
+    var plane: pyramid.Plane = pyramid.Plane {width: wide, height: high, data: array.copy(array.view(out.raw))}
+    var wish: pyramid.Analysis = settings(wanted)
+    out.last = option.some(pyramid.prepare(plane, wish))
+  }
+  out
+}

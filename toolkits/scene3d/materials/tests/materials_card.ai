@@ -1,0 +1,297 @@
+// The interpreter on the graphics card against its twin on the processor, for every built-in material; the same input twice for the
+// same bits; and how long a whole picture takes. materials_card. Exit 0: passed, 1: not, 77: no card.
+module toolkit.scene3d.materials.tests.materials_card
+import "../compile.ai" as compile
+import "../library.ai" as library
+import "../ops_air_kernels.ai" as ops
+import "../run.ai" as run
+import "../shelf.ai" as shelf
+import std.gpu as agpu
+
+const EACH: u64 = 96
+type Card = struct { stream: GpuStream, plain: GpuModule, quick: GpuModule }
+
+fn told<T>(outcome: result<T, gpu.error> own) -> result<T, string> effects {alloc} {
+  match outcome { ok(v) => result.ok(v), err(problem) => result.err(string.copy(problem.message)), }
+}
+fn send(context: ref<GpuContext>, stream: ref<GpuStream>, data: view<byte>) -> result<GpuMemory, string> effects {alloc, gpu} {
+  let size: u64 = view.len(data)
+  var made: GpuMemory = try told(gpu.alloc(context, size + 64))
+  var staging: GpuHostMemory = try told(agpu.pinned_bytes(context, data))
+  try told(gpu.copy_h2d_async(stream, made, 0, staging, 0, size))
+  try told(agpu.sync_stream(stream))
+  try told(agpu.close_pinned(staging))
+  result.ok(made)
+}
+fn send_u32(context: ref<GpuContext>, stream: ref<GpuStream>, values: ref<array<u32>>) -> result<GpuMemory, string> effects {alloc, gpu} {
+  match raw_u32(array.view(values)) { some(data) => send(context, stream, data), none => result.err(string.copy("no bytes")), }
+}
+fn raw_u32(values: view<u32>) -> option<view<byte>> from values effects {} { view.cast(values) }
+fn raw_f32(values: view<f32>) -> option<view<byte>> from values effects {} { view.cast(values) }
+fn fetch(context: ref<GpuContext>, stream: ref<GpuStream>, from: ref<GpuMemory>, count: u64) -> result<array<f32>, string> effects {alloc, gpu} {
+  var back: GpuHostMemory = try told(agpu.pinned_empty_f32(context, count))
+  try told(gpu.copy_d2h_async(stream, back, 0, from, 0, count * 4))
+  try told(agpu.sync_stream(stream))
+  let out: array<f32> = try told(agpu.read_pinned_f32(back, count))
+  try told(agpu.close_pinned(back))
+  result.ok(out)
+}
+fn mixed(x: u32) -> u32 effects {} {
+  var h: u32 = x
+  h = h ^ (h >> 16)
+  h = mul.wrap(h, 2246822507)
+  h = h ^ (h >> 13)
+  h = mul.wrap(h, 3266489909)
+  h ^ (h >> 16)
+}
+// A number between low and high from a counter.
+fn some_(n: u64, low: f32, high: f32) -> f32 effects {} {
+  let h: u32 = mixed(cast.wrap(n))
+  let part: f32 = cast.float(h >> 8)
+  low + (high - low) * (part / 16777216.0)
+}
+fn put(points: ref<array<f32>>, a: run.V4) -> unit effects {alloc} {
+  array.push(points, a.x)
+  array.push(points, a.y)
+  array.push(points, a.z)
+  array.push(points, a.w)
+  ()
+}
+fn work(context: ref<GpuContext>) -> result<bool, string> effects {alloc, gpu, io.write, time} {
+  var stream: GpuStream = try told(agpu.compute_stream(context))
+  let plain: GpuModule = try told(agpu.compile(context, kernel.unit(ops.many, opencl_options="-cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread"), "air_scene3d_materials"))
+  let quick: GpuModule = try told(agpu.compile(context, kernel.unit(ops.many(contract=true), ops.timed(contract=true), opencl_options="-cl-intel-256-GRF-per-thread"), "air_scene3d_materials_quick"))
+  var card: Card = Card {stream: stream, plain: plain, quick: quick}
+  // All materials in one buffer, dry ones and, for every third, worn and wet ones.
+  var all: array<library.Entry> = library.list()
+  var codes: array<compile.Code> = array.new()
+  var names: array<string> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(all) { break }
+    let name: string = string.copy(str.view(struct.borrow(array.borrow(all, i), field=name)))
+    match library.material(str.view(name)) {
+      ok(found) => {
+        var g: compile.Graph = found
+        match shelf.made(g, if i % 3 == 0 { "wear=0.5 wetness=0.6" } else { "" }) { ok(c) => array.push(codes, c), err(_) => { return result.err(string.copy(str.view(name))) }, }
+        array.push(names, name)
+      },
+      err(_) => { return result.err(name) },
+    }
+    i += 1
+  }
+  var buffer: array<u32> = array.new()
+  var starts: array<u32> = shelf.together(codes, buffer)
+  let count: u64 = array.len(codes) * EACH
+  var points: array<f32> = array.new()
+  var who: array<u32> = array.new()
+  var ours: array<f32> = array.new()
+  var room: run.Room = run.room()
+  i = 0
+  loop {
+    if i == count { break }
+    let n: u64 = i * 16
+    let sideways: u64 = i % 7
+    var normal: run.V4 = run.v4(some_(n, -1.0, 1.0), some_(n + 1, -1.0, 1.0), some_(n + 2, -1.0, 1.0), 0.0)
+    if sideways < 3 { normal = run.v4(if sideways == 0 { 1.0 } else { 0.0 }, if sideways == 1 { 1.0 } else { 0.0 }, if sideways == 2 { -1.0 } else { 0.0 }, 0.0) }
+    let long: f32 = float.sqrt(normal.x * normal.x + normal.y * normal.y + normal.z * normal.z)
+    normal = run.v4(normal.x / long, normal.y / long, normal.z / long, some_(n + 3, -1.0, 1.0))
+    let wide: f32 = float.pow(10.0, some_(n + 4, -4.5, 0.5))
+    let p: run.V4 = run.v4(some_(n + 5, -3.0, 3.0), some_(n + 6, -3.0, 3.0), some_(n + 7, -3.0, 3.0), wide)
+    let low: run.V4 = run.v4(-3.0, -3.0, -3.0, 0.0)
+    let high: run.V4 = run.v4(3.0, 3.0, 3.0, 0.0)
+    let world: run.V4 = run.v4(p.y + 3.0, normal.y, 0.0, 0.0)
+    let tint: run.V4 = run.v4(0.5, 0.3, 0.2, 0.0)
+    put(points, p)
+    put(points, normal)
+    put(points, low)
+    put(points, high)
+    put(points, world)
+    put(points, tint)
+    let start: u32 = array.get(starts, i / EACH)
+    let grain: u32 = cast.wrap(i % 3)
+    let seed: u32 = cast.wrap(i % 5)
+    array.push(who, start)
+    array.push(who, grain)
+    array.push(who, seed)
+    run.surface(array.view(buffer), start, p, normal, low, high, world, grain, seed, tint, 0, room)
+    var k: u64 = 0
+    loop {
+      if k == 24 { break }
+      array.push(ours, array.get(struct.borrow(room, field=o), k))
+      k += 1
+    }
+    i += 1
+  }
+  let there: GpuMemory = try send_u32(context, struct.borrow(card, field=stream), buffer)
+  var code_there: GpuMemory = there
+  var who_there: GpuMemory = try send_u32(context, struct.borrow(card, field=stream), who)
+  var points_there: GpuMemory = match raw_f32(array.view(points)) { some(data) => try send(context, struct.borrow(card, field=stream), data), none => { return result.err(string.copy("no bytes")) }, }
+  var good: bool = true
+  var before: array<f32> = array.new()
+  var turn: u64 = 0
+  loop {
+    if turn == 3 { break }
+    // Plain rounding, the same once more, and the quick form the renderers use.
+    var out: GpuMemory = try told(gpu.alloc(context, count * 96))
+    var a: GpuArgs = try told(agpu.arguments(context))
+    try told(agpu.push_memory(a, code_there))
+    try told(agpu.push_memory(a, points_there))
+    try told(agpu.push_memory(a, who_there))
+    try told(agpu.push_memory(a, out))
+    let first: u32 = 0
+    let many: u32 = cast.wrap(count)
+    let none_: u32 = 0
+    try told(agpu.push_value(a, first))
+    try told(agpu.push_value(a, many))
+    try told(agpu.push_value(a, none_))
+    let groups: u32 = cast.wrap((count + 63) / 64)
+    if turn < 2 { let _ = try told(gpu.launch(struct.borrow(card, field=plain), struct.borrow(card, field=stream), a, kernel.entry(ops.many), groups, 1, 1, 64, 1, 1, 0)) } else {
+      let _ = try told(gpu.launch(struct.borrow(card, field=quick), struct.borrow(card, field=stream), a, kernel.entry(ops.many, contract=true), groups, 1, 1, 64, 1, 1, 0)) }
+    try told(agpu.sync_stream(struct.borrow(card, field=stream)))
+    var theirs: array<f32> = try fetch(context, struct.borrow(card, field=stream), out, count * 24)
+    var off: u64 = 0
+    var worst: f64 = 0.0
+    var sum: f64 = 0.0
+    var changed: u64 = 0
+    var last: u64 = 1000000
+    i = 0
+    loop {
+      if i == count { break }
+      var most: f64 = 0.0
+      var k: u64 = 0
+      loop {
+        if k == 24 { break }
+        let x: f64 = cast.float(array.get(ours, i * 24 + k))
+        let y: f64 = cast.float(array.get(theirs, i * 24 + k))
+        // Glow is in candela, all else about 1.
+        var d: f64 = float.abs(x - y) / (if k >= 20 { 1000.0 } else { 1.0 })
+        if not float.is_finite(y) { d = 9.0 }
+        if d > most { most = d }
+        if turn == 1 {
+          let was: u32 = cast.bits(array.get(before, i * 24 + k))
+          let is_: u32 = cast.bits(array.get(theirs, i * 24 + k))
+          if was != is_ { changed += 1 }
+        }
+        k += 1
+      }
+      sum += most
+      if most > worst { worst = most }
+      if most > 0.01 {
+        off += 1
+        if last != i / EACH and turn == 0 {
+          last = i / EACH
+          io.write("  differs in places: ")
+          io.write(str.view(array.borrow(names, last)))
+          io.write("\n")
+        }
+      }
+      i += 1
+    }
+    io.write(if turn == 0 { "card against processor: " } else if turn == 1 { "once more: " } else { "quick rounding: " })
+    io.write(str.view(string.from_int(count)))
+    io.write(" places, mean difference ")
+    io.write(str.view(string.from_float(sum / cast.float(count))))
+    io.write(", over 0.01: ")
+    io.write(str.view(string.from_int(off)))
+    io.write(", bits changed: ")
+    io.write(str.view(string.from_int(changed)))
+    io.write("\n")
+    // A place right on the border of two cells may fall to either side.
+    if off * 200 > count or changed != 0 { good = false }
+    if turn == 0 { before = theirs }
+    try told(gpu.memory_close(out))
+    turn += 1
+  }
+  // A picture of 1920 x 1080 with six materials of a room.
+  try told(agpu.sync_stream(struct.borrow(card, field=stream)))
+  let sets: array<string> = ["oak floor;plaster, smooth;linen, natural;steel, satin;leather, brown;marble, white", "asphalt;brick wall, red;grass;gravel, grey;concrete, cast;fallen leaves"]
+  var set_: u64 = 0
+  loop {
+    if set_ == 2 { break }
+    var chosen: array<u32> = array.new()
+    i = 0
+    loop {
+      if i == array.len(names) { break }
+      let key: string = string.copy(str.view(array.borrow(names, i)))
+      if in_list(if set_ == 0 { "oak floor;plaster, smooth;linen, natural;steel, satin;leather, brown;marble, white" } else { "asphalt;brick wall, red;grass;gravel, grey;concrete, cast;fallen leaves" }, str.view(key)) { array.push(chosen, array.get(starts, i)) }
+      i += 1
+    }
+    var starts_there: GpuMemory = try send_u32(context, struct.borrow(card, field=stream), chosen)
+    var out: GpuMemory = try told(gpu.alloc(context, 2073600 * 4))
+    var way: u64 = 0
+    loop {
+      if way == 6 { break }
+      let wide: f32 = if way % 3 == 0 { 0.0005 } else if way % 3 == 1 { 0.002 } else { 0.01 }
+      let flags: u32 = if way < 3 { 0 } else { 3 }
+      var best: u64 = 1000000000000
+      var again: u64 = 0
+      loop {
+        if again == 5 { break }
+        var a: GpuArgs = try told(agpu.arguments(context))
+        try told(agpu.push_memory(a, code_there))
+        try told(agpu.push_memory(a, starts_there))
+        let materials: u32 = cast.wrap(array.len(chosen))
+        try told(agpu.push_value(a, materials))
+        try told(agpu.push_memory(a, out))
+        let first: u32 = 0
+        let many: u32 = 2073600
+        try told(agpu.push_value(a, first))
+        try told(agpu.push_value(a, many))
+        try told(agpu.push_value(a, wide))
+        try told(agpu.push_value(a, flags))
+        let from: u64 = cast.wrap(time.monotonic_ns())
+        try told(gpu.launch(struct.borrow(card, field=quick), struct.borrow(card, field=stream), a, kernel.entry(ops.timed, contract=true), 8100, 1, 1, 256, 1, 1, 0))
+        try told(agpu.sync_stream(struct.borrow(card, field=stream)))
+        let to: u64 = cast.wrap(time.monotonic_ns())
+        if to - from < best { best = to - from }
+        again += 1
+      }
+      let ms: f64 = cast.float(best / 1000)
+      io.write(if set_ == 0 { "a room" } else { "a street" })
+      io.write(", rays of ")
+      let mm: f64 = cast.float(wide)
+      io.write(str.view(string.from_float(float.round(mm * 10000.0) / 10.0)))
+      io.write(if way < 3 { " mm, with bumps: " } else { " mm, without the finest and without bumps: " })
+      io.write(str.view(string.from_float(ms / 1000.0)))
+      io.write(" ms for 1920 x 1080\n")
+      way += 1
+    }
+    try told(gpu.memory_close(out))
+    set_ += 1
+  }
+  result.ok(good)
+}
+fn in_list(list: str, name: str) -> bool effects {alloc} {
+  var whole: string = string.copy(";")
+  string.append(whole, list)
+  string.append(whole, ";")
+  var key: string = string.copy(";")
+  string.append(key, name)
+  string.append(key, ";")
+  match str.find(str.view(whole), str.view(key)) { some(_) => true, none => false, }
+}
+
+pub fn main(args: view<str>) -> i32 effects {alloc, gpu, io.write, time} {
+  let opened: result<GpuContext, gpu.error> = agpu.open(0)
+  match opened {
+    err(_) => {
+      io.write("no card\n")
+      77
+    },
+    ok(found) => {
+      var context: GpuContext = found
+      match work(context) {
+        ok(good) => {
+          io.write(if good { "passed\n" } else { "FAILED\n" })
+          if good { 0 } else { 1 }
+        },
+        err(problem) => {
+          io.write(str.view(problem))
+          io.write("\n")
+          1
+        },
+      }
+    },
+  }
+}

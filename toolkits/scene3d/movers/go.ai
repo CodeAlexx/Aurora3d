@@ -1,0 +1,530 @@
+// One vehicle, one order: where to, how fast, how it arrives, who is in it and what hangs behind. Each order begins where the last
+// one ended, at the speed it had, and takes the place of whatever the vehicle did from that time on.
+module toolkit.scene3d.movers.go
+import "../space.ai" as space
+import "../scene.ai" as scene
+import "../motion.ai" as motion
+import "../file.ai" as file
+import "../library/acts.ai" as acts
+import "drive.ai" as drive
+import "frame.ai" as frame
+import "road.ai" as road
+import "soft.ai" as soft
+import "meets.ai" as meets
+import "pace.ai" as pace
+import "keys.ai" as keys
+import "riders.ai" as riders
+import "hills.ai" as hills
+import std.codec as codec
+import std.float as fl
+import std.text as text
+
+// places: what it passes and, last, the mark for its middle. seconds, speed, brake: 0 for what is usual. to_speed: still rolling at the end.
+// tow: what hangs behind, first the nearest. from: how fast it goes already when it stands still in the scene before: it comes into the picture under way.
+pub type Order = struct { start: f64, seconds: f64, speed: f64, to_speed: f64, brake: f64, places: array<space.Vec>, face: option<f64>, tow: array<u64>, style: drive.Style, from: f64 = 0.0, swerve: bool = false }
+pub fn order(start: f64) -> Order effects {alloc} {
+  Order {start: start, seconds: 0.0, speed: 0.0, to_speed: 0.0, brake: 0.0, places: array.new(), face: option.none(), tow: array.new(), style: drive.plain()}
+}
+// Over at this time; how far and how fast it went. softer: its bends were made wider than they were drawn; reversed: it backed out first.
+pub type Trip = struct { finish: f64, long: f64, top: f64, softer: bool = false, reversed: bool = false, swerved: bool = false }
+
+pub fn wish_of(f: ref<frame.Frame>, o: ref<Order>, from: f64) -> result<pace.Wish, codec.Error> effects {alloc} {
+  let top: f64 = if o.speed > 0.0 { o.speed } else if o.style.back { 0.25 * f.kind.top } else { f.kind.top }
+  if not (top >= 0.05 and top <= 340.0) or not (o.speed >= 0.0) { return result.err(keys.no("a speed from 0.05 to 340 metres a second", string.from_float(o.speed))) }
+  if not (o.to_speed >= 0.0 and o.to_speed <= 340.0) { return result.err(keys.no("a speed at the end from 0 to 340 metres a second", string.from_float(o.to_speed))) }
+  if not (from >= 0.0 and from <= 340.0) { return result.err(keys.no("a speed at the start from 0 to 340 metres a second", string.from_float(from))) }
+  if not (o.brake >= 0.0 and o.brake <= 50.0) { return result.err(keys.no("a braking of up to 50 metres a second each second", string.from_float(o.brake))) }
+  // Somebody in a hurry also speeds up, brakes and takes bends harder, up to what tyres hold.
+  let hurry: f64 = road.most_of(1.0, top / f.kind.top)
+  var down: f64 = road.least(f.kind.down * fl.sqrt(hurry), road.most_of(9.0, f.kind.down))
+  if o.style.skid != 0.0 { down = road.most_of(down, 7.0) }
+  if o.brake > 0.0 { down = o.brake }
+  result.ok(pace.Wish {top: top, up: road.least(f.kind.up * fl.sqrt(hurry), road.most_of(8.0, f.kind.up)), down: down,
+    side: road.least(f.kind.side * hurry, road.most_of(9.0, f.kind.side)), from: from, to: o.to_speed})
+}
+pub fn time_words(least: f64) -> string effects {alloc} {
+  var out: string = string.copy("at least ")
+  string.append(out, file.spelled(fl.ceil(least * 100.0) / 100.0))
+  string.append(out, " seconds for this way")
+  out
+}
+pub fn run_of(r: ref<road.Road>, w: pace.Wish, seconds: f64) -> result<pace.Run, codec.Error> effects {alloc} {
+  if not (seconds >= 0.0 and seconds <= 600.0) { return result.err(keys.no("a duration from 0 to 600 seconds", string.from_float(seconds))) }
+  var run: pace.Run = pace.empty()
+  if seconds > 0.0 { match pace.in_time(r, w, seconds) { ok(value) => { run = value }, err(least) => { return result.err(keys.no(str.view(time_words(least)), string.from_float(seconds))) }, } } else { run = pace.along(r, w) }
+  if pace.long_of(run) > 600.0 { return result.err(keys.no("at most 600 seconds on the way", string.from_float(pace.long_of(run)))) }
+  result.ok(run)
+}
+// Along a road that is known already, for its back axle.
+pub fn along(world: ref<scene.Scene>, thing: u64, r: ref<road.Road>, o: ref<Order>) -> result<Trip, codec.Error> effects {alloc} {
+  try keys.a_start(o.start)
+  var f: frame.Frame = try frame.of(world, thing)
+  let here: drive.Standing = try drive.standing(world, f, o.start)
+  let w: pace.Wish = try wish_of(f, o, road.most_of(0.0, if o.style.back { -here.speed } else if here.speed == 0.0 { o.from } else { here.speed }))
+  var run: pace.Run = try run_of(r, w, o.seconds)
+  run_it(world, f, r, run, o)
+}
+// With its whole run given, as traffic does.
+pub fn run_it(world: ref<scene.Scene>, f: ref<frame.Frame>, r: ref<road.Road>, run: ref<pace.Run>, o: ref<Order>) -> result<Trip, codec.Error> effects {alloc} {
+  let thing: u64 = f.root
+  let start: f64 = o.start
+  let finish: f64 = start + pace.long_of(run)
+  var inside: array<u64> = acts.aboard(world, thing, start)
+  var list: array<drive.Moment> = drive.moments(f, r, run, start, o.style, 0.0)
+  var nobody: array<hills.Puller> = array.new()
+  let _ = hills.lay(world, f, list, nobody)
+  try drive.write(world, f, list, o.style)
+  try hang_on(world, f, r, run, o, list)
+  // Whoever sits in it goes along, or, on a saddle, moves with it.
+  if frame.is_bike(f) {
+    var i: u64 = 0
+    loop {
+      if i == array.len(inside) { break }
+      try riders.on_bike(world, array.get(inside, i), f, list)
+      i += 1
+    }
+  } else { let _ = try carry(world, inside, thing, start, finish) }
+  var top: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == array.len(run.speed) { break }
+    top = road.most_of(top, array.get(run.speed, i))
+    i += 1
+  }
+  try note_leg(world, thing, str.view(f.kind.verb), start, finish, o.style)
+  result.ok(Trip {finish: finish, long: r.long, top: top})
+}
+// These people go along with a thing; rides on it that began later give way to this one.
+pub fn carry(world: ref<scene.Scene>, inside: ref<array<u64>>, thing: u64, start: f64, finish: f64) -> result<unit, codec.Error> effects {alloc} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(inside) { return result.ok(()) }
+    let who: u64 = array.get(inside, i)
+    i += 1
+    var k: u64 = 0
+    loop {
+      if k >= array.len(world.walks) { break }
+      let e: ref<scene.Walk> = array.borrow(world.walks, k)
+      let id: u64 = e.id
+      let from: f64 = e.start
+      let theirs: bool = e.actor == who and e.on == thing
+      let ours: bool = theirs and str.eq(str.view(struct.borrow(array.borrow(world.walks, k), field=pace)), "ride")
+      if ours and from > start - 0.001 { let _ = try scene.remove(world, id)
+        continue }
+      if ours {
+        let kept: ref<scene.Walk> = array.borrow(world.walks, k)
+        if from + kept.duration > start { kept.duration = start - from }
+      }
+      k += 1
+    }
+    if finish > start { let _ = try acts.ride(world, who, thing, start, finish - start) }
+  }
+  result.ok(())
+}
+// What the vehicle did, for the prompt and for `check`: "leg START END" is VERB|slides or nothing|back or nothing.
+pub fn note_leg(world: ref<scene.Scene>, thing: u64, verb: str, start: f64, finish: f64, style: drive.Style) -> result<unit, codec.Error> effects {alloc} {
+  drop_legs(world, thing, start)
+  var name: string = string.copy("leg ")
+  string.append(name, file.spelled(fl.round(start * 1000.0) / 1000.0))
+  string.append(name, " ")
+  string.append(name, file.spelled(fl.round(finish * 1000.0) / 1000.0))
+  var words: string = string.copy(verb)
+  string.append(words, if style.skid != 0.0 or style.drift != 0.0 { "|slides|" } else { "||" })
+  if style.back { string.append(words, "back") }
+  scene.set_note(world, thing, str.view(name), str.view(words))
+}
+// Legs from a time on are over with a new order; one that is under way ends there.
+pub fn drop_legs(world: ref<scene.Scene>, thing: u64, start: f64) -> unit effects {alloc} {
+  var i: u64 = 0
+  loop {
+    if i >= array.len(world.notes) { return () }
+    let n: ref<scene.Note> = array.borrow(world.notes, i)
+    let name: string = string.copy(str.view(struct.borrow(n, field=name)))
+    var gone: bool = false
+    if n.owner == thing and str.starts_with(str.view(name), "leg ") { match leg_span(str.view(name)) { some(span) => {
+      gone = span.from >= start - 0.001
+      if not gone and span.to > start + 0.001 {
+        var cut: string = string.copy("leg ")
+        string.append(cut, file.spelled(span.from))
+        string.append(cut, " ")
+        string.append(cut, file.spelled(fl.round(start * 1000.0) / 1000.0))
+        n.name = cut
+      } }, none => {}, } }
+    if gone { let _ = scene.set_note(world, thing, str.view(name), "") } else { i += 1 }
+  }
+  ()
+}
+// Other words for what somebody does from `start` on: "chases {12}". The last leg that begins about then gets them.
+pub fn name_leg(world: ref<scene.Scene>, thing: u64, start: f64, verb: str) -> unit effects {alloc} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(world.notes) { return () }
+    let n: ref<scene.Note> = array.borrow(world.notes, i)
+    i += 1
+    if n.owner != thing or not str.starts_with(str.view(struct.borrow(n, field=name)), "leg ") { continue }
+    let span: Span = match leg_span(str.view(struct.borrow(n, field=name))) { some(value) => value, none => { continue }, }
+    if span.from < start - 0.01 { continue }
+    let words: string = string.copy(str.view(struct.borrow(n, field=text)))
+    match str.find(str.view(words), "|") { some(at) => { n.text = text.concat(verb, str.slice(str.view(words), at, str.len(str.view(words)))) }, none => {}, }
+  }
+  ()
+}
+pub type Span = struct { from: f64, to: f64 }
+pub fn leg_span(name: str) -> option<Span> effects {alloc} {
+  var p: array<string> = text.split(name, " ")
+  if array.len(p) != 3 { return option.none() }
+  let from: f64 = match text.parse_f64(str.view(array.borrow(p, 1))) { some(value) => value, none => { return option.none() }, }
+  let to: f64 = match text.parse_f64(str.view(array.borrow(p, 2))) { some(value) => value, none => { return option.none() }, }
+  option.some(Span {from: from, to: to})
+}
+fn hang_on(world: ref<scene.Scene>, f: ref<frame.Frame>, r: ref<road.Road>, run: ref<pace.Run>, o: ref<Order>, list: ref<array<drive.Moment>>) -> result<unit, codec.Error> effects {alloc} {
+  if array.len(o.tow) == 0 { return result.ok(()) }
+  var behind: f64 = 0.0
+  var i: u64 = 0
+  // The one in front, and its moments.
+  var ahead: frame.Frame = try frame.of(world, f.root)
+  var leading: array<drive.Moment> = array.copy(array.view(list))
+  loop {
+    if i == array.len(o.tow) { return result.ok(()) }
+    let id: u64 = array.get(o.tow, i)
+    i += 1
+    if id == f.root { return result.err(keys.no("something else to pull", "the vehicle itself")) }
+    var car: frame.Frame = try frame.of(world, id)
+    var inside: array<u64> = acts.aboard(world, id, o.start)
+    let one: drive.Moment = array.get(leading, 0)
+    var moved: array<drive.Moment> = array.new()
+    if frame.is_rail(ahead) and frame.is_rail(car) {
+      behind += (ahead.back - ahead.low.z) + 0.4 + (car.high.z - car.back)
+      moved = drive.moments(car, r, run, o.start, o.style, behind)
+    } else {
+      let here: drive.Standing = try drive.standing(world, car, o.start)
+      // Standing at the hitch already, or put there in line.
+      let hitch: space.Vec = drive.hitch_of(ahead, one)
+      let nose: space.Vec = space.plus(here.at, space.times(road.heading(here.way), car.high.z))
+      let near: bool = space.distance(space.flat(nose), space.flat(hitch)) < 0.5
+      moved = try drive.towed(ahead, leading, car, if near { here.way } else { one.way })
+    }
+    var by: array<hills.Puller> = array.new()
+    array.push(by, hills.Puller {f: try frame.of(world, ahead.root), list: array.copy(array.view(leading))})
+    let laid: bool = hills.lay(world, car, moved, by)
+    let first: drive.Moment = array.get(moved, 0)
+    if not motion.is_animated(world, id, "position") {
+      let e: ref<scene.Object> = array.borrow(world.objects, try keys.slot_of(world, id))
+      match space.inverse(car.above) { some(undo) => {
+        e.at = space.point(undo, first.at)
+        e.turn = space.quat_unit(space.then_by(space.rotation(undo), if laid { drive.attitude(first) } else { space.about(space.vec(0.0, 1.0, 0.0), first.way) })) }, none => {}, }
+    }
+    try drive.write(world, car, moved, o.style)
+    try scene.set_note(world, id, "pulled by", str.view(string.from_int(ahead.root)))
+    try note_leg(world, id, "is pulled along", o.start, o.start + pace.long_of(run), o.style)
+    try carry(world, inside, id, o.start, o.start + pace.long_of(run))
+    ahead = car
+    leading = moved
+  }
+  result.ok(())
+}
+
+// ---------------------------------------------------------------- orders
+// Through the places to the mark.
+pub fn to_mark(world: ref<scene.Scene>, thing: u64, o: ref<Order>) -> result<Trip, codec.Error> effects {alloc} {
+  var untouched: scene.Scene = scene.copy(world)
+  keys.settled(world, untouched, now_to_mark(world, thing, o))
+}
+fn now_to_mark(world: ref<scene.Scene>, thing: u64, o: ref<Order>) -> result<Trip, codec.Error> effects {alloc} {
+  try keys.a_start(o.start)
+  if array.len(o.places) == 0 { return result.err(keys.no("somewhere to go", "nothing")) }
+  var f: frame.Frame = try frame.of(world, thing)
+  let here: drive.Standing = try drive.standing(world, f, o.start)
+  // A click on the vehicle itself is no place to go to when others follow.
+  if array.len(o.places) > 1 and space.length(space.flat(space.minus(array.get(o.places, 0), here.at))) < 0.4 {
+    var rest: Order = copy_of(o)
+    rest.places = array.new()
+    var i: u64 = 1
+    loop {
+      if i == array.len(o.places) { break }
+      array.push(rest.places, array.get(o.places, i))
+      i += 1
+    }
+    return now_to_mark(world, thing, rest)
+  }
+  var r: road.Road = try drive.way_through(f, here, o.places, o.face, o.style.back)
+  if f.kind.lock < 89.0 and f.front - f.back >= 0.05 {
+    // Drivable by its bends, but with a kink in it, or ending beside the place.
+    if soft.is_kinked(r) { return by_itself(world, thing, f, here, r, o, keys.no("a way without a kink (put the places farther apart, or turn it first)", "one that goes back the way it came")) }
+    if not option.is_some(o.face) and not soft.is_near(r, o.places, if o.style.back { f.back } else { -f.back }) {
+      match soft.way(f, here, o.places, r, o.style.back, false) { some(found) => { if result.is_ok(drive.drivable(f, found)) {
+        let trip: Trip = try steered(world, thing, f, found, o)
+        return result.ok(Trip {finish: trip.finish, long: trip.long, top: trip.top, softer: true, swerved: trip.swerved}) } }, none => {}, }
+    }
+  }
+  match drive.drivable(f, r) { ok(_) => { return steered(world, thing, f, r, o) }, err(why) => { return by_itself(world, thing, f, here, r, o, why) }, }
+}
+// Along this road, round what stands on it when that was wished for and a small swerve will do.
+fn steered(world: ref<scene.Scene>, thing: u64, f: ref<frame.Frame>, r: ref<road.Road>, o: ref<Order>) -> result<Trip, codec.Error> effects {alloc} {
+  if not o.swerve or o.style.back or f.kind.lock >= 89.0 or f.front - f.back < 0.05 { return along(world, thing, r, o) }
+  let most: f64 = fl.tan(space.radians(f.kind.lock)) / (f.front - f.back)
+  match meets.round(world, thing, f, r, most, o.start) { some(found) => {
+    let trip: Trip = try along(world, thing, found, o)
+    return result.ok(Trip {finish: trip.finish, long: trip.long, top: trip.top, swerved: true}) }, none => {}, }
+  along(world, thing, r, o)
+}
+// Which way a place lies: 0 in front, above 0 to its left, in degrees.
+fn side_of(here: drive.Standing, p: space.Vec, back: bool) -> f64 effects {} {
+  space.wrap_degrees(space.degrees(fl.atan2(p.x - here.at.x, p.z - here.at.z) - here.way) + (if back { 180.0 } else { 0.0 }))
+}
+// The way as it was drawn is too tight for it: a softer one near the same places, and backward out to what lies behind it.
+fn by_itself(world: ref<scene.Scene>, thing: u64, f: ref<frame.Frame>, here: drive.Standing, drawn: ref<road.Road>, o: ref<Order>, why: codec.Error own) -> result<Trip, codec.Error> effects {alloc} {
+  if not o.style.back and here.speed == 0.0 and o.from == 0.0 and fl.abs(side_of(here, array.get(o.places, 0), false)) > 120.0 and backs_well(f, here, array.get(o.places, 0)) {
+    // All that lies behind it one after the other, then on from there.
+    var first: Order = copy_of(o)
+    var rest: Order = copy_of(o)
+    first.places = array.new()
+    rest.places = array.new()
+    first.style.back = true
+    var i: u64 = 0
+    var behind: bool = true
+    loop {
+      if i == array.len(o.places) { break }
+      let p: space.Vec = array.get(o.places, i)
+      if behind and fl.abs(side_of(here, p, false)) <= 120.0 { behind = false }
+      if behind { array.push(first.places, p) } else { array.push(rest.places, p) }
+      i += 1
+    }
+    let more: bool = array.len(rest.places) > 0
+    if more {
+      first.face = option.none()
+      first.to_speed = 0.0
+      first.seconds = 0.4 * o.seconds
+      rest.seconds = 0.6 * o.seconds
+    }
+    match now_to_mark(world, thing, first) { ok(out) => {
+      if not more { return result.ok(Trip {finish: out.finish, long: out.long, top: out.top, softer: out.softer, reversed: true}) }
+      rest.start = out.finish + 0.35
+      let on: Trip = try now_to_mark(world, thing, rest)
+      return result.ok(Trip {finish: on.finish, long: out.long + on.long, top: road.most_of(out.top, on.top), softer: out.softer or on.softer, reversed: true, swerved: on.swerved}) }, err(_) => {}, }
+  }
+  // Round and round to a place beside it, or a little back and then into it, whichever is shorter.
+  var ahead: road.Road = road.empty()
+  match soft.way(f, here, o.places, drawn, o.style.back, option.is_some(o.face)) { some(found) => { ahead = found }, none => {}, }
+  let is_there: bool = array.len(ahead.at) > 1
+  let long: f64 = if is_there { ahead.long } else { 1.0e300 }
+  if not o.style.back and here.speed == 0.0 and o.from == 0.0 {
+    // To a single place beside it, it gets as it stood: not at an angle, with a corner over the kerb.
+    var rest: Order = copy_of(o)
+    if array.len(o.places) == 1 and not option.is_some(o.face) { rest.face = option.some(space.degrees(here.way)) }
+    var by: f64 = back_by(f, here, rest, long)
+    if by == 0.0 and option.is_some(rest.face) and not option.is_some(o.face) {
+      rest.face = option.none()
+      by = back_by(f, here, rest, long)
+    }
+    if by > 0.0 {
+      var first: Order = order(o.start)
+      first.style = o.style
+      first.style.back = true
+      first.tow = array.copy(array.view(o.tow))
+      if o.seconds > 0.0 { first.seconds = 0.4 * o.seconds }
+      if o.seconds > 0.0 { rest.seconds = 0.6 * o.seconds }
+      let out: Trip = try now_straight(world, thing, by, first)
+      rest.start = out.finish + 0.35
+      let on: Trip = try now_to_mark(world, thing, rest)
+      return result.ok(Trip {finish: on.finish, long: out.long + on.long, top: road.most_of(out.top, on.top), softer: on.softer, reversed: true, swerved: on.swerved})
+    }
+  }
+  if is_there {
+    try drive.drivable(f, ahead)
+    let trip: Trip = try steered(world, thing, f, ahead, o)
+    return result.ok(Trip {finish: trip.finish, long: trip.long, top: trip.top, softer: true, swerved: trip.swerved})
+  }
+  let off: f64 = side_of(here, array.get(o.places, 0), o.style.back)
+  if fl.abs(off) < 35.0 { return result.err(why) }
+  var words: string = string.copy("one ")
+  string.append(words, string.from_int(cast.sat(fl.round(fl.abs(off)))))
+  string.append(words, if off > 0.0 { " degrees to its left" } else { " degrees to its right" })
+  result.err(keys.no("a first place in front of it (it looks another way: turn it first, or lead it farther ahead before it bends)", str.view(words)))
+}
+// Is it got to backward without going round in circles?
+fn backs_well(f: ref<frame.Frame>, here: drive.Standing, p: space.Vec) -> bool effects {alloc} {
+  let places: array<space.Vec> = [p]
+  var drawn: road.Road = match drive.way_through(f, here, places, option.none(), true) { ok(r) => r, err(_) => { return false }, }
+  let fits: bool = result.is_ok(drive.drivable(f, drawn)) and not soft.is_kinked(drawn)
+  let long: f64 = if fits { drawn.long } else { match soft.way(f, here, places, drawn, true, false) { some(r) => r.long, none => 1.0e300, } }
+  long < 1.6 * space.length(space.flat(space.minus(p, here.at))) + 3.0
+}
+// How far to back up straight so that the way there gets shortest, all in all; 0 when going ahead at once is as good. Changing direction costs as much
+// as some metres more, and so do bends at the very limit.
+fn back_by(f: ref<frame.Frame>, here: drive.Standing, o: ref<Order>, long: f64) -> f64 effects {alloc} {
+  var best: f64 = 0.0
+  var least: f64 = long - 8.0
+  let step: f64 = road.most_of(1.0, 0.25 * turning_radius(f))
+  var k: u64 = 1
+  loop {
+    if k > 14 { return best }
+    let by: f64 = step * cast.float(k)
+    k += 1
+    if by >= least { return best }
+    let there: drive.Standing = drive.Standing {at: space.minus(here.at, space.times(road.heading(here.way), by)), way: here.way, speed: 0.0}
+    var drawn: road.Road = match drive.way_through(f, there, o.places, o.face, false) { ok(r) => r, err(_) => { continue }, }
+    let fits: bool = result.is_ok(drive.drivable(f, drawn)) and not soft.is_kinked(drawn)
+    let then: f64 = if fits { drawn.long } else { match soft.way(f, there, o.places, drawn, false, option.is_some(o.face)) { some(r) => r.long + 7.0, none => 1.0e300, } }
+    if by + then < least {
+      least = by + then
+      best = by
+    }
+  }
+  best
+}
+fn copy_of(o: ref<Order>) -> Order effects {alloc} {
+  Order {start: o.start, seconds: o.seconds, speed: o.speed, to_speed: o.to_speed, brake: o.brake, places: array.copy(array.view(o.places)), face: o.face, tow: array.copy(array.view(o.tow)), style: o.style, from: o.from, swerve: o.swerve}
+}
+// Through these places with the speeds of a run that was worked out for the middle of the vehicle.
+pub fn through_run(world: ref<scene.Scene>, thing: u64, run: ref<pace.Run>, o: ref<Order>) -> result<Trip, codec.Error> effects {alloc} {
+  var untouched: scene.Scene = scene.copy(world)
+  keys.settled(world, untouched, now_through_run(world, thing, run, o))
+}
+fn now_through_run(world: ref<scene.Scene>, thing: u64, run: ref<pace.Run>, o: ref<Order>) -> result<Trip, codec.Error> effects {alloc} {
+  try keys.a_start(o.start)
+  var f: frame.Frame = try frame.of(world, thing)
+  let here: drive.Standing = try drive.standing(world, f, o.start)
+  var r: road.Road = try drive.way_through(f, here, o.places, o.face, false)
+  try drive.drivable(f, r)
+  // The back axle's way differs a little in length.
+  let whole: f64 = array.get(run.gone, array.len(run.gone) - 1)
+  let by: f64 = r.long / road.most_of(0.01, whole)
+  var own_run: pace.Run = pace.empty()
+  var i: u64 = 0
+  loop {
+    if i == array.len(run.times) { break }
+    array.push(own_run.times, array.get(run.times, i))
+    array.push(own_run.gone, array.get(run.gone, i) * by)
+    array.push(own_run.speed, array.get(run.speed, i) * by)
+    i += 1
+  }
+  run_it(world, f, r, own_run, o)
+}
+// Straight on by so many metres.
+pub fn straight(world: ref<scene.Scene>, thing: u64, metres: f64, o: ref<Order>) -> result<Trip, codec.Error> effects {alloc} {
+  var untouched: scene.Scene = scene.copy(world)
+  keys.settled(world, untouched, now_straight(world, thing, metres, o))
+}
+fn now_straight(world: ref<scene.Scene>, thing: u64, metres: f64, o: ref<Order>) -> result<Trip, codec.Error> effects {alloc} {
+  if not (metres > 0.01 and metres <= 5000.0) { return result.err(keys.no("a way from 0.01 to 5000 metres (--back yes for backward)", string.from_float(metres))) }
+  var line: array<road.Piece> = array.new()
+  array.push(line, road.Piece {long: metres, from: 0.0, to: 0.0})
+  pieces(world, thing, line, o)
+}
+// A way made of bends, from where it stands.
+pub fn pieces(world: ref<scene.Scene>, thing: u64, list: ref<array<road.Piece>>, o: ref<Order>) -> result<Trip, codec.Error> effects {alloc} {
+  var untouched: scene.Scene = scene.copy(world)
+  keys.settled(world, untouched, now_pieces(world, thing, list, o))
+}
+fn now_pieces(world: ref<scene.Scene>, thing: u64, list: ref<array<road.Piece>>, o: ref<Order>) -> result<Trip, codec.Error> effects {alloc} {
+  try keys.a_start(o.start)
+  var f: frame.Frame = try frame.of(world, thing)
+  let here: drive.Standing = try drive.standing(world, f, o.start)
+  let yaw: f64 = space.degrees(here.way) + (if o.style.back { 180.0 } else { 0.0 })
+  var r: road.Road = road.of_pieces(space.plus(here.at, space.times(road.heading(here.way), f.back)), yaw, list, 0.05)
+  try drive.drivable(f, r)
+  along(world, thing, r, o)
+}
+// The smallest circle its back axle can take with a little to spare.
+pub fn turning_radius(f: ref<frame.Frame>) -> f64 effects {} {
+  let long: f64 = f.front - f.back
+  if f.kind.lock >= 89.0 or f.kind.lock <= 0.0 { return road.most_of(3.0, 1.5 * long) }
+  road.most_of(0.8, 1.05 * long / fl.tan(space.radians(f.kind.lock)))
+}
+// Round by so many degrees, left above 0, `before` metres further on and going on for `after` metres. radius 0: as tight as it can for a
+// U-turn, comfortably otherwise.
+pub fn turn(world: ref<scene.Scene>, thing: u64, degrees: f64, radius: f64, before: f64, after: f64, o: ref<Order>) -> result<Trip, codec.Error> effects {alloc} {
+  var untouched: scene.Scene = scene.copy(world)
+  keys.settled(world, untouched, now_turn(world, thing, degrees, radius, before, after, o))
+}
+fn now_turn(world: ref<scene.Scene>, thing: u64, degrees: f64, radius: f64, before: f64, after: f64, o: ref<Order>) -> result<Trip, codec.Error> effects {alloc} {
+  if not (fl.abs(degrees) >= 1.0 and fl.abs(degrees) <= 720.0) { return result.err(keys.no("a turn from 1 to 720 degrees", string.from_float(degrees))) }
+  if not (before >= 0.0 and after >= 0.0 and before <= 1000.0 and after <= 1000.0) { return result.err(keys.no("0 to 1000 metres before and after the turn", "another number")) }
+  if not (radius >= 0.0 and radius <= 5000.0) { return result.err(keys.no("a radius up to 5000 metres", string.from_float(radius))) }
+  var f: frame.Frame = try frame.of(world, thing)
+  let tight: f64 = if radius > 0.0 { radius } else { road.most_of(turning_radius(f), if fl.abs(degrees) > 135.0 { 0.0 } else { 6.0 }) }
+  var list: array<road.Piece> = array.new()
+  if before > 0.0 { array.push(list, road.Piece {long: before, from: 0.0, to: 0.0}) }
+  road.turn_pieces(list, degrees, tight, road.least(2.0, 0.4 * tight))
+  if after > 0.0 { array.push(list, road.Piece {long: after, from: 0.0, to: 0.0}) }
+  pieces(world, thing, list, o)
+}
+// Round in three goes where the road is too narrow for one: ahead to one side, back to the other, ahead again.
+pub fn turn_in_three(world: ref<scene.Scene>, thing: u64, left: bool, o: ref<Order>) -> result<Trip, codec.Error> effects {alloc} {
+  var untouched: scene.Scene = scene.copy(world)
+  keys.settled(world, untouched, now_turn_in_three(world, thing, left, o))
+}
+fn now_turn_in_three(world: ref<scene.Scene>, thing: u64, left: bool, o: ref<Order>) -> result<Trip, codec.Error> effects {alloc} {
+  var f: frame.Frame = try frame.of(world, thing)
+  let tight: f64 = turning_radius(f)
+  let side: f64 = if left { 1.0 } else { -1.0 }
+  var out: Trip = Trip {finish: o.start, long: 0.0, top: 0.0}
+  var i: u64 = 0
+  loop {
+    if i == 3 { return result.ok(out) }
+    var list: array<road.Piece> = array.new()
+    // Backward along a line that bends the same way round the nose goes on turning.
+    road.turn_pieces(list, 60.0 * side, tight, 0.8)
+    if i == 2 { array.push(list, road.Piece {long: 3.0, from: 0.0, to: 0.0}) }
+    var next: Order = order(out.finish + (if i > 0 { 0.35 } else { 0.0 }))
+    next.style = o.style
+    next.style.back = i == 1
+    next.speed = if o.speed > 0.0 { o.speed } else { 2.6 }
+    let trip: Trip = try pieces(world, thing, list, next)
+    out = Trip {finish: trip.finish, long: out.long + trip.long, top: road.most_of(out.top, trip.top)}
+    i += 1
+  }
+  result.ok(out)
+}
+// Into a gap at the side of the road, backward in an S: `aside` metres to its left (below 0: right) and `behind` metres back from where it stands.
+pub fn park_beside(world: ref<scene.Scene>, thing: u64, aside: f64, behind: f64, o: ref<Order>) -> result<Trip, codec.Error> effects {alloc} {
+  var untouched: scene.Scene = scene.copy(world)
+  keys.settled(world, untouched, now_park_beside(world, thing, aside, behind, o))
+}
+fn now_park_beside(world: ref<scene.Scene>, thing: u64, aside: f64, behind: f64, o: ref<Order>) -> result<Trip, codec.Error> effects {alloc} {
+  var f: frame.Frame = try frame.of(world, thing)
+  if not (fl.abs(aside) >= 0.2 and fl.abs(aside) <= 8.0) { return result.err(keys.no("0.2 to 8 metres aside", string.from_float(aside))) }
+  if not (behind > 0.0 and behind <= 200.0) { return result.err(keys.no("up to 200 metres back", string.from_float(behind))) }
+  let tight: f64 = turning_radius(f)
+  // Two bends of the same angle: find the angle that moves it aside by just that much.
+  var low: f64 = 0.5
+  var high: f64 = 80.0
+  var made: array<road.Piece> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == 50 { break }
+    let angle: f64 = 0.5 * (low + high)
+    made = array.new()
+    road.turn_pieces(made, angle, tight, 0.6)
+    road.turn_pieces(made, -angle, tight, 0.6)
+    var trial: road.Road = road.of_pieces(space.zero(), 0.0, made, 0.05)
+    if fl.abs(road.spot(trial, trial.long).at.x) < fl.abs(aside) { low = angle } else { high = angle }
+    i += 1
+  }
+  var trial: road.Road = road.of_pieces(space.zero(), 0.0, made, 0.05)
+  let needs: f64 = road.spot(trial, trial.long).at.z
+  if behind < needs - 0.01 {
+    var want: string = string.copy("at least ")
+    string.append(want, file.spelled(fl.ceil(needs * 10.0) / 10.0))
+    string.append(want, " metres to back into the gap")
+    return result.err(keys.no(str.view(want), string.from_float(behind)))
+  }
+  // On a road that goes backward the vehicle's left is the road's right.
+  let side: f64 = if aside > 0.0 { -1.0 } else { 1.0 }
+  var list: array<road.Piece> = array.new()
+  if behind > needs { array.push(list, road.Piece {long: behind - needs, from: 0.0, to: 0.0}) }
+  i = 0
+  loop {
+    if i == array.len(made) { break }
+    let p: road.Piece = array.get(made, i)
+    array.push(list, road.Piece {long: p.long, from: p.from * side, to: p.to * side})
+    i += 1
+  }
+  var next: Order = order(o.start)
+  next.style = o.style
+  next.style.back = true
+  next.seconds = o.seconds
+  next.speed = if o.speed > 0.0 { o.speed } else { 1.6 }
+  pieces(world, thing, list, next)
+}

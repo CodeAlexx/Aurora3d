@@ -1,0 +1,229 @@
+// Changes to the texts and drawings of a scene, for commands, programs and the window. Each takes the scene from one whole state to
+// another, or refuses with a sentence and leaves it as it was. The scene's own history undoes them exactly: call scene.remember before.
+//
+// The box of a text is kept as large as its letters. When words, font or size change it grows or shrinks, and the place the lines start
+// from (their left end, middle or right end, on the first line's foot) stays where it is.
+module toolkit.scene3d.text.edit
+import "../motion.ai" as motion
+import "../scene.ai" as scene
+import "../space.ai" as space
+import "drawing.ai" as drawing
+import "lay.ai" as lay
+import "moving.ai" as moving
+import "style.ai" as style
+import "titles.ai" as titles
+import std.codec as codec
+import std.text as text
+
+fn told(failure: codec.Error own) -> string effects {alloc} { text.replace(codec.describe(failure), "invalid at root: ", "") }
+
+// ---------------------------------------------------------------- reading
+// What an object says about its text. drawn: the outlines of a drawing; empty for words.
+pub type Text = struct { words: string, drawn: string, style: style.Style, way: style.Way, moves: array<style.Move> }
+pub fn read(world: ref<scene.Scene>, id: u64) -> result<Text, string> effects {alloc} {
+  let slot: u64 = match scene.slot_of(world, scene.OBJECTS, id) { some(value) => value, none => { return result.err("there is no such thing in the scene") }, }
+  if not titles.is_text(world, slot) { return result.err(text.concat(scene.name_at(world, scene.OBJECTS, slot), " is no text")) }
+  let s: style.Style = try style.read_style(scene.note(world, id, style.STYLE))
+  let y: style.Way = try style.read_way(scene.note(world, id, style.WAY))
+  let m: array<style.Move> = try style.read_moves(scene.note(world, id, style.MOVES))
+  result.ok(Text {words: scene.note(world, id, style.WORDS), drawn: scene.note(world, id, style.DRAWING), style: s, way: y, moves: m})
+}
+pub fn new_text(words: str, s: style.Style own) -> Text effects {alloc} { Text {words: string.copy(words), drawn: string.new(), style: s, way: style.straight(), moves: array.new()} }
+pub fn new_drawing(note: str, s: style.Style own) -> Text effects {alloc} { Text {words: string.new(), drawn: string.copy(note), style: s, way: style.straight(), moves: array.new()} }
+fn moves_note(list: ref<array<style.Move>>) -> string effects {alloc} {
+  var out: string = string.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { return out }
+    if i > 0 { string.append(out, "\n") }
+    string.append(out, style.write_move(array.borrow(list, i)))
+    i += 1
+  }
+  out
+}
+fn note(world: ref<scene.Scene>, id: u64, name: str, words: str) -> result<unit, string> effects {alloc} {
+  match scene.set_note(world, id, name, words) { ok(_) => result.ok(()), err(failure) => result.err(told(failure)), }
+}
+fn write_notes(world: ref<scene.Scene>, id: u64, t: ref<Text>) -> result<unit, string> effects {alloc} {
+  if str.len(str.view(t.drawn)) > 0 {
+    try note(world, id, style.WORDS, "")
+    let _ = try note(world, id, style.DRAWING, str.view(t.drawn))
+  } else {
+    // An empty note is no note, and the thing would be a box again; a blank keeps an empty text a text.
+    let words: string = lay.plain(str.view(t.words))
+    try note(world, id, style.WORDS, if str.len(words) == 0 { string.copy(" ") } else { words })
+    let _ = try note(world, id, style.DRAWING, "")
+  }
+  try note(world, id, style.STYLE, style.write_style(struct.borrow(t, field=style)))
+  try note(world, id, style.WAY, style.write_way(struct.borrow(t, field=way)))
+  note(world, id, style.MOVES, moves_note(struct.borrow(t, field=moves)))
+}
+
+// ---------------------------------------------------------------- size and place
+fn size_of(low: space.Vec, high: space.Vec) -> space.Vec effects {} {
+  if low.x == high.x and low.y == high.y { return space.vec(0.01, 0.01, 0.01) }
+  space.vec(least(high.x - low.x), least(high.y - low.y), least(high.z - low.z))
+}
+fn least(v: f64) -> f64 effects {} { if v < 0.0001 { 0.0001 } else { v } }
+fn laid(t: ref<titles.Titles>, one: ref<Text>) -> result<lay.Laid, string> effects {alloc} {
+  titles.laid_out(t, str.view(one.words), str.view(one.drawn), struct.borrow(one, field=style), struct.borrow(one, field=way))
+}
+// Give an object other words, font, way or movements. The fonts the style names must be held (titles.hold).
+pub fn put(world: ref<scene.Scene>, t: ref<titles.Titles>, id: u64, fresh: ref<Text>) -> result<unit, string> effects {alloc} {
+  let before: scene.Scene = scene.copy(world)
+  match put_here(world, t, id, fresh) {
+    ok(_) => { match scene.problem(world) { ok(_) => { return result.ok(()) }, err(failure) => {
+      let _ = ref.swap(world, before)
+      result.err(told(failure)) }, } },
+    err(words) => {
+      let _ = ref.swap(world, before)
+      result.err(words) },
+  }
+}
+fn put_here(world: ref<scene.Scene>, t: ref<titles.Titles>, id: u64, fresh: ref<Text>) -> result<unit, string> effects {alloc} {
+  let slot: u64 = match scene.slot_of(world, scene.OBJECTS, id) { some(value) => value, none => { return result.err("there is no such thing in the scene") }, }
+  var next: lay.Laid = try laid(t, fresh)
+  let e: ref<scene.Object> = array.borrow(world.objects, slot)
+  let size: space.Vec = e.size
+  // How much the box was stretched beyond the letters, and where in it their own beginning lay.
+  var by: space.Vec = space.vec(1.0, 1.0, 1.0)
+  var was: space.Vec = space.zero()
+  match titles.natural(t, world, slot) {
+    ok(value) => {
+      let old: lay.Laid = value
+      if array.len(old.letters) > 0 {
+        let m: space.Place = titles.fitted(size, old.low, old.high)
+        by = space.vec(m.x.x, m.y.y, m.z.z)
+        was = m.at
+      } },
+    err(_) => {},
+  }
+  try write_notes(world, id, fresh)
+  let plain: space.Vec = size_of(next.low, next.high)
+  let grown: space.Vec = space.vec(least(plain.x * by.x), least(plain.y * by.y), least(plain.z * by.z))
+  let now: space.Vec = titles.fitted(grown, next.low, next.high).at
+  let entry: ref<scene.Object> = array.borrow(world.objects, slot)
+  let shift: space.Vec = space.turned(entry.turn, space.minus(was, now))
+  entry.size = grown
+  if shift.x != 0.0 or shift.y != 0.0 or shift.z != 0.0 {
+    entry.at = space.plus(entry.at, shift)
+    // Keyframes of its place say where the middle of the box is, too.
+    var i: u64 = 0
+    loop {
+      if i == array.len(world.tracks) { break }
+      let k: ref<scene.Track> = array.borrow(world.tracks, i)
+      if k.target == id and str.eq(str.view(k.channel), "position") {
+        var j: u64 = 0
+        loop {
+          if j == array.len(k.keys) { break }
+          let v: ref<array<f64>> = struct.borrow(array.borrow(k.keys, j), field=value)
+          array.set(v, 0, array.get(v, 0) + shift.x)
+          array.set(v, 1, array.get(v, 1) + shift.y)
+          array.set(v, 2, array.get(v, 2) + shift.z)
+          j += 1
+        }
+      }
+      i += 1
+    }
+  }
+  result.ok(())
+}
+// The words for a prompt: what is written there.
+fn label_of(one: ref<Text>) -> string effects {alloc} {
+  if str.len(str.view(one.drawn)) > 0 { return string.copy("the sign") }
+  let line: string = text.trim(text.replace(lay.plain(str.view(one.words)), "\n", " "))
+  text.concat(text.concat("the words \"", drawing.beginning(line, 200)), "\"")
+}
+// A new text or drawing. at: where its lines start from. tone: its colour. The answer is its id.
+pub fn make(world: ref<scene.Scene>, t: ref<titles.Titles>, name: str, one: ref<Text>, parent: u64, at: space.Vec, turn: space.Quat, tone: scene.Tone) -> result<u64, string> effects {alloc} {
+  let first: lay.Laid = try laid(t, one)
+  let size: space.Vec = size_of(first.low, first.high)
+  let own_at: space.Vec = titles.fitted(size, first.low, first.high).at
+  let before: scene.Scene = scene.copy(world)
+  var entry: scene.Object = scene.object(name, "box", size, space.minus(at, space.turned(turn, own_at)))
+  entry.parent = parent
+  entry.turn = turn
+  entry.r = tone.r
+  entry.g = tone.g
+  entry.b = tone.b
+  entry.colored = true
+  entry.label = label_of(one)
+  let id: u64 = match scene.add_object(world, entry) { ok(value) => value, err(failure) => { return result.err(told(failure)) }, }
+  match write_notes(world, id, one) { ok(_) => {}, err(words) => {
+    let _ = ref.swap(world, before)
+    return result.err(words) }, }
+  match scene.problem(world) { ok(_) => result.ok(id), err(failure) => {
+    let _ = ref.swap(world, before)
+    result.err(told(failure)) }, }
+}
+
+// ---------------------------------------------------------------- one thing at a time
+pub fn set_words(world: ref<scene.Scene>, t: ref<titles.Titles>, id: u64, words: str) -> result<unit, string> effects {alloc} {
+  var one: Text = try read(world, id)
+  if str.len(str.view(one.drawn)) > 0 { return result.err("a drawing has no words") }
+  let old: string = label_of(one)
+  one.words = string.copy(words)
+  try put(world, t, id, one)
+  // The prompt's name for it goes along, unless somebody wrote another.
+  let e: ref<scene.Object> = array.borrow(world.objects, option.unwrap(scene.slot_of(world, scene.OBJECTS, id)))
+  if str.eq(str.view(e.label), old) { e.label = label_of(one) }
+  result.ok(())
+}
+pub fn set_style(world: ref<scene.Scene>, t: ref<titles.Titles>, id: u64, fresh: style.Style own) -> result<unit, string> effects {alloc} {
+  var one: Text = try read(world, id)
+  one.style = fresh
+  put(world, t, id, one)
+}
+pub fn set_way(world: ref<scene.Scene>, t: ref<titles.Titles>, id: u64, fresh: style.Way own) -> result<unit, string> effects {alloc} {
+  var one: Text = try read(world, id)
+  if str.len(str.view(one.drawn)) > 0 { return result.err("a drawing stays flat; only words run along a way") }
+  one.way = fresh
+  put(world, t, id, one)
+}
+// Movements need no font and change no size.
+pub fn set_moves(world: ref<scene.Scene>, id: u64, list: ref<array<style.Move>>) -> result<unit, string> effects {alloc} {
+  let _ = try read(world, id)
+  // As they will be read again.
+  let line: string = moves_note(list)
+  let _ = try style.read_moves(line)
+  note(world, id, style.MOVES, line)
+}
+pub fn add_move(world: ref<scene.Scene>, id: u64, fresh: style.Move own) -> result<u64, string> effects {alloc} {
+  var one: Text = try read(world, id)
+  array.push(one.moves, fresh)
+  try set_moves(world, id, struct.borrow(one, field=moves))
+  result.ok(array.len(one.moves) - 1)
+}
+pub fn take_out_move(world: ref<scene.Scene>, id: u64, index: u64) -> result<unit, string> effects {alloc} {
+  var one: Text = try read(world, id)
+  if index >= array.len(one.moves) { return result.err("there is no such movement") }
+  var i: u64 = index
+  loop {
+    if i + 1 == array.len(one.moves) { break }
+    array.swap(one.moves, i, i + 1)
+    i += 1
+  }
+  let _ = array.pop(one.moves)
+  set_moves(world, id, struct.borrow(one, field=moves))
+}
+// When everything a text does has come to rest; 0 for one that does nothing.
+pub fn rests_at(world: ref<scene.Scene>, t: ref<titles.Titles>, id: u64) -> result<f64, string> effects {alloc} {
+  var one: Text = try read(world, id)
+  var l: lay.Laid = try laid(t, one)
+  var out: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == array.len(one.moves) { return result.ok(out) }
+    let e: f64 = moving.ends(array.borrow(one.moves, i), l)
+    if e > out { out = e }
+    i += 1
+  }
+  result.ok(out)
+}
+// Where the lines start from, in the scene, at a time.
+pub fn start_of(world: ref<scene.Scene>, t: ref<titles.Titles>, id: u64, time: f64) -> result<space.Vec, string> effects {alloc} {
+  let slot: u64 = match scene.slot_of(world, scene.OBJECTS, id) { some(value) => value, none => { return result.err("there is no such thing in the scene") }, }
+  let l: lay.Laid = try titles.natural(t, world, slot)
+  let size: space.Vec = array.borrow(world.objects, slot).size
+  result.ok(space.point(motion.object_place(world, slot, time), titles.fitted(size, l.low, l.high).at))
+}

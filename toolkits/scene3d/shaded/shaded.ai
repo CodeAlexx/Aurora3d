@@ -1,0 +1,2392 @@
+// The shaded view: a frame.Frame with a look.Look, drawn fast enough to work in. It stands between render.ai, which draws
+// plain blocks, and studio/, which follows light the way a camera sees it and takes its time.
+//
+//   var r: render.Renderer = try render.open(context)
+//   var s: shaded.Shaded = try shaded.open(context)
+//   try shaded.draw(context, s, r, picture, a_look, windows, 1920, 1080, shaded.Options {})
+//   let image: draw.Surface = try render.surface(context, r)
+//
+// The picture goes into the block renderer's own buffers. Whatever is asked of `r` after render.draw may be asked after
+// shaded.draw too: surface, surface_into, object_ids, object_at, distances, overlay, and clip.add_drawn for a video.
+//
+// Materials, sky, lamps, finer shapes and the exposure are the studio's: it loads them, this view only lights them another way
+// (shaded_air_kernels.ai). a_look and windows are what film.fit makes of a look and its scene.
+//
+// The sun's map and the probes are kept while nothing but the camera moves, so a still scene costs less than a moving one. The
+// probes go on learning from picture to picture: `settled` says when they are done.
+module toolkit.scene3d.shaded.shaded
+
+import std.gpu as agpu
+import std.math as math
+import "../frame.ai" as frame
+import "../render.ai" as render
+import "../render_air_kernels.ai" as rk
+import "../space.ai" as space
+import "../sim/shared.ai" as shared
+import "../studio/finish_air_kernels.ai" as fk
+import "../studio/look.ai" as look
+import "../studio/studio.ai" as studio
+import "../studio/live.ai" as live
+import "painted.ai" as painted
+import "shaded_air_kernels.ai" as sh
+
+// points: samples per axis and pixel, 1, 3 or 5. sun_map: the side of the sun's map. light_rays: rays per four pixels toward windows
+// and lamps, 1 to 8. sun_points: how finely soft edges of the sun are read. corners: how dark corners are, 0 to 2. mirrors: rays
+// for what smooth things reflect. bounce: light from surfaces. bloom: the look's halo, or a faint one if it has none.
+// show: one part of the light alone, on white: 1 windows, sky and lamps, 2 what surfaces send, 3 corners, 4 mirrors.
+// focus, blur: the lens. What lies d metres along the camera's direction shows as a spot blur * |d - focus| / d of the picture's longer side
+// wide (camerawork/lens.ai, sharp_at); at most 6 % of its height. Either 0: everything is sharp and nothing is done.
+// timed: wait after every step and write its time into `times`.
+pub type Options = struct { points: u32 = 3, sun_map: u32 = 2048, light_rays: u32 = 1, sun_points: u32 = 12, corners: f64 = 1.0, mirrors: bool = true, glass: bool = true,
+  bounce: bool = true, close: bool = true, bloom: bool = false, show: u32 = 0, focus: f64 = 0.0, blur: f64 = 0.0, timed: bool = false, most_ms: f64 = 500.0 }
+
+pub type Step = struct { name: string, microseconds: u64 }
+// extra: surfaces beside the one at a pixel's centre. mirrored, glassy: rays for them. lost: surfaces that found no room.
+pub type Stats = struct { triangles: u64, copies: u64, probes: u64, extra: u64, mirrored: u64, glassy: u64, lost: u64, scene_us: u64 }
+
+// What one map of the sun covers: a ball in the world.
+type Reach = struct { x: f64, y: f64, z: f64, radius: f64 }
+type Box = struct { x0: f64, y0: f64, z0: f64, x1: f64, y1: f64, z1: f64 }
+// A window that is lit through exactly: its number among all of the scene, how much of its light comes that way (the probes carry the rest),
+// and whether it is still one of those that give most.
+type Pick = struct { number: u64, weight: f64, wanted: bool }
+// The room around the camera, as long as it stays there: kind 0 not asked yet, 1 a room, 2 none.
+type Held = struct { kind: u32, room: Box, whole: Box, at: space.Vec, copies: u64 }
+// One set of triangles seen from one place.
+// wet: there is water among them.
+type Layer = struct { visible: GpuMemory, tris: GpuMemory, transforms: GpuMemory, info: GpuMemory, triangles: u64, copies: u32, wet: bool }
+
+// Uploads on their way (send).
+type Desk = struct { memory: GpuHostMemory, used: u64 }
+
+pub type Shaded = struct { desks: array<painted.Desk>, kernels: GpuModule, raster: GpuModule, studio: studio.Studio, staging: Desk, counts: GpuHostMemory, eye: GpuMemory, spots: GpuMemory,
+  queue: GpuMemory, counter: GpuMemory, everything: GpuMemory, counters: GpuMemory, view: Layer, glass: Layer, sun: Layer, panes: Layer, ground: GpuMemory, parts: GpuMemory, others: GpuMemory,
+  rays: GpuMemory, asked: GpuMemory, through: GpuMemory, given: GpuMemory, veil: GpuMemory, nearby: GpuMemory, spare: GpuMemory, brief: GpuMemory, sky_sh: GpuMemory, beyond: GpuMemory, openings: GpuMemory, picks: array<Pick>, windows_there: u64, fading: bool, laps: array<Step>, lap_from: u64, less: u32, trouble: string, probes: GpuMemory, moments: GpuMemory,
+  hits: GpuMemory, owners: GpuMemory, found: GpuMemory, to_lamps: GpuMemory, lamp_light: GpuMemory, has_lamps: bool, list: GpuMemory, shine: GpuMemory, dim: GpuMemory, items: GpuMemory, linear: GpuMemory, blurred: GpuMemory,
+  glow: GpuMemory, behind: GpuMemory, room: sh.Room, scene_print: u64, light_print: u64, lamp_print: u64, map_side: u32, rounds: u64, bounces: bool, fibres: GpuMemory, bundle_of: GpuMemory, bundles: GpuMemory, segments: u64, fibre_print: u64, new_fibres: bool, clouds: GpuMemory, fog: GpuMemory, fires: array<f64>, sizes: array<u64>, haze_print: u64, new_haze: bool, box_: Box, wide: Box, held: Held, reaches: array<Reach>, times: array<Step>, clock: u64, small: u32, stats: Stats }
+
+
+const TILE: u32 = 16
+const RUN: u64 = 16
+// Triangles whose bounds hold at most this many points are drawn by the thread that sets them up (s.small).
+const SMALL: u32 = 64
+const BATCH: u64 = 1048576
+const TILE_NUMBERS: u64 = 274877906944
+// The probes ask this many ways at once, and are taken as settled after so many rounds.
+const PROBE_RAYS: u32 = 128
+const ROUNDS: u64 = 64
+const MOST_PROBES: u64 = 1536
+// The wide grid around a room lights what doors show; at a wall it must not take the light from a metre further in.
+const MOST_WIDE: u64 = 2400
+// Light and shadow are worked out this far around the camera when the scene is larger, in metres.
+const AROUND: f64 = 24.0
+const PI: f64 = 3.141592653589793
+
+fn told(what: str, problem: gpu.error) -> string effects {alloc} {
+  var out: string = string.copy("Shaded view: ")
+  string.append(out, what)
+  string.append(out, ": ")
+  string.append(out, problem.message)
+  out
+}
+fn wrong(what: str) -> string effects {alloc} {
+  var out: string = string.copy("Shaded view: ")
+  string.append(out, what)
+  out
+}
+fn checked<T>(what: str, outcome: result<T, gpu.error> own) -> result<T, string> effects {alloc} {
+  match outcome { ok(value) => result.ok(value), err(problem) => result.err(told(what, problem)) }
+}
+fn pushed(outcome: result<unit, gpu.error>) -> result<unit, string> effects {alloc} { checked("kernel arguments", outcome) }
+fn device(context: ref<GpuContext>, size: u64) -> result<GpuMemory, string> effects {alloc, gpu} {
+  checked("GPU memory", gpu.alloc(context, if size < 64 { 64 } else { size }))
+}
+fn grow(context: ref<GpuContext>, slot_: ref<GpuMemory>, size: u64) -> result<unit, string> effects {alloc, gpu} {
+  if gpu.memory_size(slot_) >= size { return result.ok(()) }
+  let old: GpuMemory = ref.swap(slot_, try device(context, 64))
+  try checked("GPU memory", gpu.memory_close(old))
+  let small: GpuMemory = ref.swap(slot_, try device(context, size))
+  checked("GPU memory", gpu.memory_close(small))
+}
+fn shrink(context: ref<GpuContext>, slot_: ref<GpuMemory>) -> result<unit, string> effects {alloc, gpu} {
+  let old: GpuMemory = ref.swap(slot_, try device(context, 64))
+  checked("GPU memory", gpu.memory_close(old))
+}
+fn lower(a: u64, b: u64) -> u64 effects {} { if a < b { a } else { b } }
+fn higher(a: u64, b: u64) -> u64 effects {} { if a > b { a } else { b } }
+fn long(x: u32) -> u64 effects {} { cast.wrap(x) }
+fn short(x: u64) -> u32 effects {} { cast.wrap(x) }
+fn narrow(x: f64) -> f32 effects {} { cast.float(x) }
+fn wide(values: view<f32>, i: u64) -> f64 effects {} { cast.float(view.get(values, i)) }
+fn word(values: view<f32>, i: u64) -> u32 effects {} { cast.bits(view.get(values, i)) }
+fn bits(x: u32) -> f32 effects {} { cast.bits(x) }
+fn groups(count: u64) -> u32 effects {} { cast.wrap((count + 255) / 256) }
+fn raw_f32(values: view<f32>) -> option<view<byte>> from values effects {} { view.cast(values) }
+fn raw_f64(values: view<f64>) -> option<view<byte>> from values effects {} { view.cast(values) }
+fn raw_u32(values: view<u32>) -> option<view<byte>> from values effects {} { view.cast(values) }
+
+// The same while work may be running: a buffer is only given back when nobody uses it.
+fn grow_idle(context: ref<GpuContext>, stream: ref<GpuStream>, slot_: ref<GpuMemory>, size: u64) -> result<unit, string> effects {alloc, gpu} {
+  if gpu.memory_size(slot_) >= size { return result.ok(()) }
+  try checked("waiting", agpu.sync_stream(stream))
+  grow(context, slot_, size)
+}
+// Uploads wait in one piece of memory both sides see, one behind the other, until the card has taken them: `used` of it may still be
+// waiting. Everything has been taken when a stream is waited for, so a picture begins with 0.
+fn send(context: ref<GpuContext>, stream: ref<GpuStream>, desk: ref<Desk>, target: ref<GpuMemory>, data: view<byte>) -> result<unit, string> effects {alloc, gpu} {
+  if gpu.memory_size(target) < view.len(data) {
+    // The old buffer may be in use.
+    try checked("upload", agpu.sync_stream(stream))
+    desk.used = 0
+    let _ = try grow(context, target, view.len(data))
+  }
+  let room: u64 = gpu.host_size(struct.borrow(desk, field=memory))
+  var from: u64 = 0
+  loop {
+    if from >= view.len(data) { break }
+    if desk.used + 64 > room or (desk.used > 0 and view.len(data) - from > room - desk.used) {
+      try checked("upload", agpu.sync_stream(stream))
+      desk.used = 0
+    }
+    let part: u64 = lower(view.len(data) - from, room - desk.used)
+    try checked("upload", agpu.write_pinned_bytes(struct.borrow(desk, field=memory), desk.used, view.slice(data, from, from + part)))
+    try checked("upload", gpu.copy_h2d_async(stream, target, from, struct.borrow(desk, field=memory), desk.used, part))
+    desk.used = desk.used + (part + 63) / 64 * 64
+    from = from + part
+  }
+  result.ok(())
+}
+fn put(a: ref<GpuArgs>, memory: ref<GpuMemory>) -> result<unit, string> effects {alloc, gpu} { pushed(agpu.push_memory(a, memory)) }
+
+fn layer(context: ref<GpuContext>) -> result<Layer, string> effects {alloc, gpu} {
+  result.ok(Layer { visible: try device(context, 64), tris: try device(context, 64), transforms: try device(context, 64), info: try device(context, 64), triangles: 0, copies: 0, wet: false })
+}
+fn empty_room() -> sh.Room effects {} {
+  sh.Room { map: 0, spots: 0, nx: 2, ny: 2, nz: 2, seed: 1, sky: 0, windows: 0, ox: 0.0, oy: 0.0, oz: 0.0, ux: 1.0, uy: 0.0, uz: 0.0, vx: 0.0, vy: 1.0, vz: 0.0,
+    span: 1.0, soft: 0.0, low_x: 0.0, low_y: 0.0, low_z: 0.0, step_x: 1.0, step_y: 1.0, step_z: 1.0, reach: 0.15, sun_r: 0.0, sun_g: 0.0, sun_b: 0.0, sun_x: 0.0, sun_y: 1.0, sun_z: 0.0,
+    corners: 1.0, panes: 0, disc: 0.0, face_r: 0.0, face_g: 0.0, face_b: 0.0, sky_width: 0, sky_height: 0, volumes: 0, home_x: 0.0, home_y: 0.0, home_z: 0.0,
+    maps: 1, span1: 0.0, ox1: 0.0, oy1: 0.0, oz1: 0.0, span2: 0.0, ox2: 0.0, oy2: 0.0, oz2: 0.0,
+    outdoors: 0, close: 0, wide_nx: 0, wide_ny: 0, wide_nz: 0, wide_low_x: 0.0, wide_low_y: 0.0, wide_low_z: 0.0, wide_step_x: 1.0, wide_step_y: 1.0, wide_step_z: 1.0 }
+}
+
+/// Compile the kernels and make an empty view. `context` stays the caller's.
+pub fn open(context: ref<GpuContext>) -> result<Shaded, string> effects {alloc, gpu} {
+  let kernels: GpuModule = try checked("compiling the kernels", agpu.compile(context,
+    kernel.unit(sh.surfaces(contract=true), sh.edges(contract=true), sh.threads(contract=true), sh.sun_in_haze(contract=true), sh.smoke(contract=true), sh.smoke_over(contract=true), sh.discs(contract=true), sh.widest(contract=true), sh.soften(contract=true), sh.settle(contract=true), sh.more(contract=true),
+      sh.follow(ANY=0, contract=true), sh.follow(ANY=1, contract=true), sh.follow(ANY=2, contract=true), sh.ask(contract=true), sh.answered(contract=true), sh.ask_corners(contract=true), sh.answered_corners(contract=true), sh.close_rays(contract=true), sh.close_found(contract=true),
+      sh.shorten(contract=true), sh.smooth(WHAT=0, contract=true), sh.smooth(WHAT=1, contract=true), sh.look_around(contract=true), sh.lamp_rays(contract=true), sh.found(contract=true), sh.remember(contract=true), sh.blank(contract=true), sh.look_across(contract=true), sh.note_walls(contract=true), sh.whole_sky(contract=true), sh.window_rays(contract=true), sh.window_learn(contract=true), sh.facing(contract=true),
+      sh.mirror_rays(contract=true), sh.mirror_found(contract=true), sh.shade(contract=true), sh.join(contract=true), sh.glass_rays(contract=true), sh.glass_mirrors(contract=true),
+      sh.glass_over(contract=true), fk.develop(contract=true), fk.halo_rows(contract=true), fk.halo_columns(contract=true), opencl_options="-cl-intel-256-GRF-per-thread"), "air_scene3d_shaded"))
+  // Without the wide registers: they halve how many threads run, which these small kernels do not make up for.
+  let raster: GpuModule = try checked("compiling the kernels", agpu.compile(context, kernel.unit(rk.clear, rk.setup_listed(TILE=16), rk.tiles(TILE=16, RUN=16)), "air_scene3d_shaded_raster"))
+  let staging: GpuHostMemory = try checked("staging memory", agpu.pinned_empty_bytes(context, 1048576))
+  let counts: GpuHostMemory = try checked("staging memory", agpu.pinned_empty_bytes(context, 64))
+  result.ok(Shaded { desks: array.new(), kernels: kernels, raster: raster, studio: try studio.open(context), staging: Desk { memory: staging, used: 0 }, counts: counts, eye: try device(context, 64), spots: try device(context, 64),
+    queue: try device(context, 64), counter: try device(context, 64), everything: try device(context, 64), counters: try device(context, 64), view: try layer(context), glass: try layer(context), sun: try layer(context), panes: try layer(context),
+    ground: try device(context, 64), parts: try device(context, 64), others: try device(context, 64), rays: try device(context, 64), asked: try device(context, 64), through: try device(context, 64), given: try device(context, 64),
+    veil: try device(context, 64), nearby: try device(context, 64), spare: try device(context, 64), brief: try device(context, 64), sky_sh: try device(context, 512), beyond: try device(context, 64), openings: try device(context, 64), picks: [], windows_there: 0, fading: false, laps: [], lap_from: 0, less: 0, trouble: string.new(), probes: try device(context, 64), moments: try device(context, 64), hits: try device(context, 64), owners: try device(context, 64),
+    found: try device(context, 64), to_lamps: try device(context, 64), lamp_light: try device(context, 64), has_lamps: false, list: try device(context, 64), shine: try device(context, 64), dim: try device(context, 64), items: try device(context, 64), linear: try device(context, 64),
+    blurred: try device(context, 64), glow: try device(context, 64), behind: try device(context, 64), room: empty_room(), scene_print: 0, light_print: 0, lamp_print: 0, map_side: 0, rounds: 0, bounces: true,
+    fibres: try device(context, 64), bundle_of: try device(context, 64), bundles: try device(context, 64), segments: 0, fibre_print: 0, new_fibres: false, clouds: try device(context, 64), fog: try device(context, 64), fires: [], sizes: [], haze_print: 0, new_haze: false,
+    box_: no_box(), wide: no_box(), held: Held { kind: 0, room: no_box(), whole: no_box(), at: space.vec(0.0, 0.0, 0.0), copies: 0 }, reaches: [], times: [], clock: 0, small: SMALL,
+    stats: Stats { triangles: 0, copies: 0, probes: 0, extra: 0, mirrored: 0, glassy: 0, lost: 0, scene_us: 0 } })
+}
+/// Release everything. `r`, whose stream did the work, stays the caller's.
+pub fn close(shaded: Shaded own) -> result<unit, string> effects {alloc, gpu} {
+  var s: Shaded = shaded
+  checked("finishing", agpu.sync_stream(struct.borrow(struct.borrow(s, field=studio), field=stream)))
+}
+/// Forget meshes, pictures and light: before another scene, or the same one opened again.
+pub fn forget(s: ref<Shaded>) -> unit effects {alloc} {
+  studio.forget(struct.borrow(s, field=studio))
+  studio.forget_exposure(struct.borrow(s, field=studio))
+  s.scene_print = 0
+  s.light_print = 0
+  s.rounds = 0
+  s.held.kind = 0
+  s.picks = []
+  s.less = 0
+  s.trouble = string.new()
+}
+/// Materials of a look that name a `surface`, worked out wherever they are seen instead of from pictures: the answer of studio/live.ai `dress`.
+pub fn set_surfaces(s: ref<Shaded>, set: live.Set own) -> unit effects {} { studio.set_surfaces(struct.borrow(s, field=studio), set) }
+/// Measure the light anew at the next draw; otherwise the exposure of the first picture is kept.
+pub fn forget_exposure(s: ref<Shaded>) -> unit effects {} { studio.forget_exposure(struct.borrow(s, field=studio)) }
+/// Whether the bounced light has settled: until then a still scene drawn again changes a little.
+pub fn settled(s: ref<Shaded>) -> bool effects {} { (s.rounds >= ROUNDS and not s.fading) or not s.bounces }
+
+fn shrink_layer(context: ref<GpuContext>, l: ref<Layer>) -> result<unit, string> effects {alloc, gpu} {
+  l.triangles = 0
+  l.copies = 0
+  try shrink(context, struct.borrow(l, field=visible))
+  try shrink(context, struct.borrow(l, field=tris))
+  try shrink(context, struct.borrow(l, field=transforms))
+  shrink(context, struct.borrow(l, field=info))
+}
+/// Give back what depends on the scene and the size of the picture. The next draw makes it again.
+pub fn trim(context: ref<GpuContext>, s: ref<Shaded>) -> result<unit, string> effects {alloc, gpu} {
+  forget(s)
+  try studio.trim(context, struct.borrow(s, field=studio))
+  try shrink_layer(context, struct.borrow(s, field=view))
+  try shrink_layer(context, struct.borrow(s, field=glass))
+  try shrink_layer(context, struct.borrow(s, field=sun))
+  try shrink_layer(context, struct.borrow(s, field=panes))
+  try shrink(context, struct.borrow(s, field=queue))
+  try shrink(context, struct.borrow(s, field=ground))
+  try shrink(context, struct.borrow(s, field=parts))
+  try shrink(context, struct.borrow(s, field=others))
+  try shrink(context, struct.borrow(s, field=rays))
+  try shrink(context, struct.borrow(s, field=asked))
+  try shrink(context, struct.borrow(s, field=through))
+  try shrink(context, struct.borrow(s, field=given))
+  try shrink(context, struct.borrow(s, field=veil))
+  try shrink(context, struct.borrow(s, field=nearby))
+  try shrink(context, struct.borrow(s, field=spare))
+  try shrink(context, struct.borrow(s, field=brief))
+  try shrink(context, struct.borrow(s, field=hits))
+  try shrink(context, struct.borrow(s, field=owners))
+  try shrink(context, struct.borrow(s, field=found))
+  try shrink(context, struct.borrow(s, field=to_lamps))
+  try shrink(context, struct.borrow(s, field=lamp_light))
+  try shrink(context, struct.borrow(s, field=list))
+  try shrink(context, struct.borrow(s, field=shine))
+  try shrink(context, struct.borrow(s, field=dim))
+  try shrink(context, struct.borrow(s, field=items))
+  try shrink(context, struct.borrow(s, field=linear))
+  try shrink(context, struct.borrow(s, field=behind))
+  try shrink(context, struct.borrow(s, field=blurred))
+  shrink(context, struct.borrow(s, field=glow))
+}
+
+// ---- What changed --------------------------------------------------------------------------------------------------------
+
+fn stir(h: u64, x: u32) -> u64 effects {} {
+  let y: u64 = h ^ long(x)
+  let low: u64 = y & 4294967295
+  let high: u64 = y >> 32
+  // Two halves, each times an odd number below 2^31, put together the other way round.
+  let a: u64 = low * 1540483477
+  let b: u64 = high * 1103515245
+  ((a << 32) | (a >> 32)) ^ b ^ (a >> 13)
+}
+fn print_of(h: u64, values: view<f32>) -> u64 effects {} {
+  var out: u64 = stir(h, cast.wrap(view.len(values)))
+  var i: u64 = 0
+  loop {
+    if i >= view.len(values) { break }
+    out = stir(out, word(values, i))
+    i = i + 1
+  }
+  out
+}
+
+// ---- Triangles ---------------------------------------------------------------------------------------------------------------
+
+// The far side of a thing whose surface has no edge cannot be seen from outside: 1 to leave out the backs of its triangles, 2 the
+// fronts, as a mirrored copy has them, 0 neither. eye_at: where the eye is; none when it is far outside everything.
+fn hidden_sides(copies: view<f32>, at: u64, eye_at: option<space.Vec>) -> u32 effects {} {
+  if wide(copies, at + 58) != 1.0 { return 0 }
+  match eye_at {
+    some(p) => {
+      // Into the thing's own space, with a tenth of a metre to spare for what the near plane cuts open.
+      let x: f64 = wide(copies, at + 24) * p.x + wide(copies, at + 25) * p.y + wide(copies, at + 26) * p.z + wide(copies, at + 27)
+      let y: f64 = wide(copies, at + 28) * p.x + wide(copies, at + 29) * p.y + wide(copies, at + 30) * p.z + wide(copies, at + 31)
+      let z: f64 = wide(copies, at + 32) * p.x + wide(copies, at + 33) * p.y + wide(copies, at + 34) * p.z + wide(copies, at + 35)
+      let rx: f64 = 0.1 * (math.abs(wide(copies, at + 24)) + math.abs(wide(copies, at + 25)) + math.abs(wide(copies, at + 26)))
+      let ry: f64 = 0.1 * (math.abs(wide(copies, at + 28)) + math.abs(wide(copies, at + 29)) + math.abs(wide(copies, at + 30)))
+      let rz: f64 = 0.1 * (math.abs(wide(copies, at + 32)) + math.abs(wide(copies, at + 33)) + math.abs(wide(copies, at + 34)))
+      let inside: bool = x > wide(copies, at + 44) - rx and x < wide(copies, at + 44) + wide(copies, at + 48) + rx and
+        y > wide(copies, at + 45) - ry and y < wide(copies, at + 45) + wide(copies, at + 49) + ry and
+        z > wide(copies, at + 46) - rz and z < wide(copies, at + 46) + wide(copies, at + 50) + rz
+      if inside { return 0 }
+    },
+    none => {},
+  }
+  if word(copies, at + 39) & 2 != 0 { 2 } else { 1 }
+}
+// The copies that belong to a layer: thin or solid glass, or everything else. rows: 9 numbers, the turn from the world to
+// where it is seen from, whose eye is at `from`.
+fn fill_layer(context: ref<GpuContext>, stream: ref<GpuStream>, staging: ref<Desk>, l: ref<Layer>, copies: view<f32>, glass: bool, rows: view<f64>, from: space.Vec, eye_at: option<space.Vec>, hides: bool) -> result<unit, string>
+    effects {alloc, gpu} {
+  var transforms: array<f64> = []
+  var info: array<u32> = []
+  var triangles: u64 = 0
+  l.wet = false
+  var i: u64 = 0
+  loop {
+    if (i + 1) * 64 > view.len(copies) { break }
+    let at: u64 = i * 64
+    let is_glass: bool = word(copies, at + 39) & 12 != 0
+    let count: u64 = long(word(copies, at + 56))
+    // What the camera is not to see still throws its shadow.
+    let unseen: bool = option.is_some(eye_at) and word(copies, at + 39) & 16 != 0
+    if is_glass == glass and count > 0 and not unseen {
+      var y: u64 = 0
+      loop {
+        if y == 3 { break }
+        let a: f64 = view.get(rows, y * 3)
+        let b: f64 = view.get(rows, y * 3 + 1)
+        let c: f64 = view.get(rows, y * 3 + 2)
+        array.push(transforms, a * wide(copies, at) + b * wide(copies, at + 4) + c * wide(copies, at + 8))
+        array.push(transforms, a * wide(copies, at + 1) + b * wide(copies, at + 5) + c * wide(copies, at + 9))
+        array.push(transforms, a * wide(copies, at + 2) + b * wide(copies, at + 6) + c * wide(copies, at + 10))
+        array.push(transforms, a * (wide(copies, at + 3) - from.x) + b * (wide(copies, at + 7) - from.y) + c * (wide(copies, at + 11) - from.z))
+        y = y + 1
+      }
+      array.push(info, short(triangles))
+      array.push(info, word(copies, at + 47))
+      array.push(info, short(i))
+      array.push(info, if hides { hidden_sides(copies, at, eye_at) } else { 0 })
+      array.push(info, 0)
+      array.push(info, 0)
+      array.push(info, 0)
+      array.push(info, 0)
+      triangles = triangles + count
+      if is_glass and word(copies, at + 39) & 64 != 0 { l.wet = true }
+    }
+    i = i + 1
+  }
+  l.triangles = triangles
+  l.copies = short(array.len(info) / 8)
+  if triangles == 0 { return result.ok(()) }
+  if triangles > 2147483647 { return result.err(wrong("more than 2147483647 triangles")) }
+  match raw_f64(array.view(transforms)) { some(data) => { let _ = try send(context, stream, staging, struct.borrow(l, field=transforms), data) }, none => {}, }
+  match raw_u32(array.view(info)) { some(data) => { let _ = try send(context, stream, staging, struct.borrow(l, field=info), data) }, none => {}, }
+  grow_idle(context, stream, struct.borrow(l, field=tris), triangles * 72)
+}
+// Which triangle every point shows. at: where in the layer's points these begin.
+fn cover(context: ref<GpuContext>, stream: ref<GpuStream>, kernels: ref<GpuModule>, counts: ref<GpuHostMemory>, corners: ref<GpuMemory>, counter: ref<GpuMemory>, queue: ref<GpuMemory>, l: ref<Layer>, eye: rk.View, at: u64)
+    -> result<unit, string> effects {alloc, gpu} {
+  let points: u64 = long(eye.columns) * long(eye.rows)
+  try grow_idle(context, stream, struct.borrow(l, field=visible), (at + points) * 8)
+  let batch: u64 = lower(lower(BATCH, (TILE_NUMBERS - 1) / ((long(eye.columns / TILE) + 1) * (long(eye.rows / TILE) + 1))), l.triangles)
+  try grow_idle(context, stream, queue, batch * 24)
+  var first: u64 = 0
+  loop {
+    var z: GpuArgs = try checked("kernel arguments", agpu.arguments(context))
+    try pushed(agpu.push_memory_at(z, struct.borrow(l, field=visible), at * 8))
+    try put(z, counter)
+    try pushed(agpu.push_u64(z, if first == 0 { points } else { 0 }))
+    try checked("clearing", gpu.launch(kernels, stream, z, kernel.entry(rk.clear), if first == 0 { groups((points + rk.CLEARED - 1) / rk.CLEARED) } else { 1 }, 1, 1, 256, 1, 1, 0))
+    if first >= l.triangles { break }
+    let some_triangles: u64 = lower(batch, l.triangles - first)
+    let base_triangle: u32 = short(first)
+    let batch_count: u32 = short(some_triangles)
+    var b: GpuArgs = try checked("kernel arguments", agpu.arguments(context))
+    try pushed(agpu.push_value(b, eye))
+    try pushed(agpu.push_value(b, base_triangle))
+    try pushed(agpu.push_value(b, batch_count))
+    try put(b, corners)
+    try put(b, struct.borrow(l, field=transforms))
+    try put(b, struct.borrow(l, field=info))
+    try put(b, struct.borrow(l, field=tris))
+    try pushed(agpu.push_memory_at(b, struct.borrow(l, field=visible), at * 8))
+    try put(b, counter)
+    try pushed(agpu.push_memory_at(b, queue, batch * 16))
+    try put(b, queue)
+    try checked("triangle setup", gpu.launch(kernels, stream, b, kernel.entry(rk.setup_listed, TILE=16), groups(some_triangles), 1, 1, 256, 1, 1, 0))
+    try checked("triangle setup", gpu.copy_d2h_async(stream, counts, 0, counter, 0, 8))
+    try checked("triangle setup", agpu.sync_stream(stream))
+    let raw: bytes = try checked("triangle setup", agpu.read_pinned_bytes(counts, 0, 8))
+    let taken: u64 = view.read_u64_le(bytes.view(raw), 0)
+    let slots: u32 = short(taken >> 38)
+    let total: u64 = taken & (TILE_NUMBERS - 1)
+    var base: u64 = 0
+    var launches: u64 = 0
+    loop {
+      if base >= total { break }
+      let some_tiles: u64 = lower(BATCH, total - base)
+      var c: GpuArgs = try checked("kernel arguments", agpu.arguments(context))
+      try pushed(agpu.push_value(c, eye))
+      try put(c, struct.borrow(l, field=tris))
+      try pushed(agpu.push_memory_at(c, struct.borrow(l, field=visible), at * 8))
+      try pushed(agpu.push_memory_at(c, queue, batch * 16))
+      try put(c, queue)
+      try pushed(agpu.push_value(c, slots))
+      try pushed(agpu.push_u64(c, base))
+      try pushed(agpu.push_u64(c, total))
+      try checked("drawing tiles", gpu.launch(kernels, stream, c, kernel.entry(rk.tiles, TILE=16, RUN=16), short((some_tiles + RUN - 1) / RUN), 1, 1, TILE * TILE, 1, 1, 0))
+      base = base + some_tiles
+      launches = launches + 1
+      if launches % 32 == 0 { let _ = try checked("drawing tiles", agpu.sync_stream(stream)) }
+    }
+    first = first + some_triangles
+    if first >= l.triangles { break }
+  }
+  result.ok(())
+}
+
+// ---- The room -----------------------------------------------------------------------------------------------------------------
+
+// The box around everything, in the world, no farther from the camera than AROUND; then in steps of 4 m, so that it stays
+// put while the camera moves a little.
+fn bounds_of(copies: view<f32>, home: space.Vec) -> Box effects {} { near_part(whole_box(copies, home), home) }
+fn whole_box(copies: view<f32>, home: space.Vec) -> Box effects {} {
+  var b: Box = Box { x0: 1.0e30, y0: 1.0e30, z0: 1.0e30, x1: -1.0e30, y1: -1.0e30, z1: -1.0e30 }
+  var i: u64 = 0
+  loop {
+    if (i + 1) * 64 > view.len(copies) { break }
+    let at: u64 = i * 64
+    var k: u64 = 0
+    loop {
+      if k == 8 { break }
+      let x: f64 = wide(copies, at + 44) + (if k % 2 == 0 { 0.0 } else { wide(copies, at + 48) })
+      let y: f64 = wide(copies, at + 45) + (if k / 2 % 2 == 0 { 0.0 } else { wide(copies, at + 49) })
+      let z: f64 = wide(copies, at + 46) + (if k / 4 == 0 { 0.0 } else { wide(copies, at + 50) })
+      let px: f64 = wide(copies, at) * x + wide(copies, at + 1) * y + wide(copies, at + 2) * z + wide(copies, at + 3) + home.x
+      let py: f64 = wide(copies, at + 4) * x + wide(copies, at + 5) * y + wide(copies, at + 6) * z + wide(copies, at + 7) + home.y
+      let pz: f64 = wide(copies, at + 8) * x + wide(copies, at + 9) * y + wide(copies, at + 10) * z + wide(copies, at + 11) + home.z
+      b.x0 = math.min(b.x0, px)
+      b.y0 = math.min(b.y0, py)
+      b.z0 = math.min(b.z0, pz)
+      b.x1 = math.max(b.x1, px)
+      b.y1 = math.max(b.y1, py)
+      b.z1 = math.max(b.z1, pz)
+      k = k + 1
+    }
+    i = i + 1
+  }
+  if b.x1 < b.x0 { return Box { x0: -1.0, y0: -1.0, z0: -1.0, x1: 1.0, y1: 1.0, z1: 1.0 } }
+  b
+}
+fn near_part(b: Box, home: space.Vec) -> Box effects {} {
+  // To whole centimetres: the places count from the camera, and rounding would move the box a hair whenever it moves.
+  let x: Span = cut(math.floor(b.x0 * 100.0 + 0.1) * 0.01, math.ceil(b.x1 * 100.0 - 0.1) * 0.01, home.x)
+  let y: Span = cut(math.floor(b.y0 * 100.0 + 0.1) * 0.01, math.ceil(b.y1 * 100.0 - 0.1) * 0.01, home.y)
+  let z: Span = cut(math.floor(b.z0 * 100.0 + 0.1) * 0.01, math.ceil(b.z1 * 100.0 - 0.1) * 0.01, home.z)
+  Box { x0: x.low, y0: y.low, z0: z.low, x1: x.high, y1: y.high, z1: z.high }
+}
+type Span = struct { low: f64, high: f64 }
+fn cut(low: f64, high: f64, at: f64) -> Span effects {} {
+  if high - low <= 2.0 * AROUND { return Span { low: low, high: high } }
+  // A camera outside the scene looks at the near side of it.
+  let middle: f64 = math.floor(math.max(math.min(at, high), low) / 4.0 + 0.5) * 4.0
+  Span { low: math.max(low, middle - AROUND), high: math.min(high, middle + AROUND) }
+}
+fn ball_of(b: Box) -> Reach effects {} {
+  Reach { x: (b.x0 + b.x1) * 0.5, y: (b.y0 + b.y1) * 0.5, z: (b.z0 + b.z1) * 0.5, radius: 0.5 * space.length(space.vec(b.x1 - b.x0, b.y1 - b.y0, b.z1 - b.z0)) * 1.01 + 0.01 }
+}
+fn same_reach(a: Reach, b: Reach) -> bool effects {} { a.x == b.x and a.y == b.y and a.z == b.z and a.radius == b.radius }
+// The sun's maps: one over everything when the scene is small; else a fine one around the camera and one or two wider ones. A map moves
+// with the camera by whole cells, an eighth of its reach at a time, so that shadow edges do not crawl.
+fn reaches_of(all_: Reach, home: space.Vec, ahead: space.Vec, u: space.Vec, v: space.Vec, sun: space.Vec, cells: f64) -> array<Reach> effects {alloc} {
+  let sizes: array<f64> = [9.0, 50.0, 400.0]
+  var out: array<Reach> = []
+  var i: u64 = 0
+  loop {
+    if i == 3 { break }
+    let radius: f64 = array.get(sizes, i)
+    if all_.radius <= radius * 1.2 {
+      array.push(out, all_)
+      return out
+    }
+    let c: space.Vec = space.plus(home, space.times(ahead, radius * 0.6))
+    let step: f64 = math.floor(cells / 16.0) * 2.0 * radius / cells
+    let a: f64 = math.floor(space.dot(c, u) / step + 0.5) * step
+    let b: f64 = math.floor(space.dot(c, v) / step + 0.5) * step
+    let d: f64 = math.floor(space.dot(c, sun) / step + 0.5) * step
+    let at: space.Vec = space.plus(space.times(u, a), space.plus(space.times(v, b), space.times(sun, d)))
+    array.push(out, Reach { x: at.x, y: at.y, z: at.z, radius: radius })
+    i = i + 1
+  }
+  out
+}
+fn same_box(a: Box, b: Box) -> bool effects {} { a.x0 == b.x0 and a.y0 == b.y0 and a.z0 == b.z0 and a.x1 == b.x1 and a.y1 == b.y1 and a.z1 == b.z1 }
+
+// Six metres around a room and no more than there is: over a whole lawn the probes would stand so far apart that some seem to see through walls.
+fn beside(b: Box, all_: Box) -> Box effects {} {
+  Box { x0: math.max(b.x0 - 6.0, all_.x0), y0: math.max(b.y0 - 1.0, all_.y0), z0: math.max(b.z0 - 6.0, all_.z0),
+    x1: math.min(b.x1 + 6.0, all_.x1), y1: math.min(b.y1 + 3.0, all_.y1), z1: math.min(b.z1 + 6.0, all_.z1) }
+}
+fn no_box() -> Box effects {} { Box { x0: 0.0, y0: 0.0, z0: 0.0, x1: 0.0, y1: 0.0, z1: 0.0 } }
+fn holds(b: Box, p: space.Vec) -> bool effects {} { p.x > b.x0 and p.x < b.x1 and p.y > b.y0 and p.y < b.y1 and p.z > b.z0 and p.z < b.z1 }
+fn about(a: Box, b: Box) -> bool effects {} {
+  math.abs(a.x0 - b.x0) < 1.0 and math.abs(a.y0 - b.y0) < 1.0 and math.abs(a.z0 - b.z0) < 1.0 and math.abs(a.x1 - b.x1) < 1.0 and math.abs(a.y1 - b.y1) < 1.0 and math.abs(a.z1 - b.z1) < 1.0
+}
+// The room the camera stands in. Probes spread over a garden too would stand metres apart in the room, and some under its floor.
+// Rays go out all around. The wall on each side is the flat thing across that axis of which most square metres are seen: by its share of the
+// view a cupboard would pass for the wall behind it. What a window shows does not count. Floor, ceiling and two walls make a room, and a side
+// without one ends where nine tenths of its rays have.
+const WAYS: u64 = 1536
+const CELL: f64 = 0.15
+const CELLS: u64 = 100
+fn room_around(context: ref<GpuContext>, stream: ref<GpuStream>, s: ref<Shaded>, home: space.Vec, openings: view<f32>) -> result<option<Box>, string> effects {alloc, gpu} {
+  try grow_idle(context, stream, struct.borrow(s, field=rays), WAYS * 32)
+  try grow_idle(context, stream, struct.borrow(s, field=hits), WAYS * 16)
+  try grow_idle(context, stream, struct.borrow(s, field=owners), WAYS * 4)
+  var room: sh.Room = s.room
+  room.nx = 1
+  room.ny = 1
+  room.nz = 1
+  room.wide_nx = 0
+  room.low_x = 0.0
+  room.low_y = 0.0
+  room.low_z = 0.0
+  room.seed = 1
+  let each: u32 = short(WAYS)
+  var a: GpuArgs = try checked("kernel arguments", agpu.arguments(context))
+  try pushed(agpu.push_value(a, room))
+  try pushed(agpu.push_value(a, each))
+  try put(a, struct.borrow(s, field=rays))
+  try checked("the room", gpu.launch(struct.borrow(s, field=kernels), stream, a, kernel.entry(sh.look_around, contract=true), groups(WAYS), 1, 1, 256, 1, 1, 0))
+  let raw: bytes = try answers(context, stream, s)
+  var ends: array<f64> = []
+  var walls: u32 = 0
+  var side: u64 = 0
+  loop {
+    if side == 6 { break }
+    let axis: u64 = side / 2
+    let sign: f64 = if side % 2 == 0 { -1.0 } else { 1.0 }
+    // Square metres seen in each slice, and how many rays.
+    var seen: array<f64> = array.repeat(0.0, CELLS + 1)
+    var met: array<u64> = array.repeat(0, CELLS + 1)
+    var farthest: array<f64> = array.repeat(0.0, CELLS + 1)
+    var all: u64 = 0
+    var i: u64 = 0
+    loop {
+      if i == WAYS { break }
+      let d: f64 = sign * number_at(bytes.view(raw), i * 32 + 16 + axis * 4)
+      if d > 0.1 {
+        let ahead: bool = d > math.abs(number_at(bytes.view(raw), i * 32 + 16 + (axis + 1) % 3 * 4)) and d >= math.abs(number_at(bytes.view(raw), i * 32 + 16 + (axis + 2) % 3 * 4))
+        if ahead { all = all + 1 }
+        if view.read_u32_le(bytes.view(raw), WAYS * 48 + i * 4) != 4294967295 {
+          let long_: f64 = number_at(bytes.view(raw), WAYS * 32 + i * 16 + 12)
+          let far: f64 = d * long_
+          let way: space.Vec = space.vec(number_at(bytes.view(raw), i * 32 + 16), number_at(bytes.view(raw), i * 32 + 20), number_at(bytes.view(raw), i * 32 + 24))
+          if far < cast.float(CELLS) * CELL and not through_window(openings, way, long_) {
+            let cell: u64 = cast.trunc(far / CELL)
+            // Only what stands square to this axis can be its wall. As large as it is, not as large as it looks.
+            let square: f64 = math.abs(number_at(bytes.view(raw), WAYS * 32 + i * 16 + axis * 4))
+            if square > 0.95 { array.set(seen, cell, array.get(seen, cell) + long_ * long_ / d * 4.0 * PI / cast.float(WAYS)) }
+            array.set(farthest, cell, math.max(array.get(farthest, cell), far))
+            if ahead { array.set(met, cell, array.get(met, cell) + 1) }
+          }
+        }
+      }
+      i = i + 1
+    }
+    var end: f64 = 0.0
+    var most_seen: f64 = 1.5
+    var cell: u64 = 0
+    loop {
+      if cell == CELLS { break }
+      // A wall may lie on the border of two slices.
+      let both: f64 = array.get(seen, cell) + array.get(seen, cell + 1)
+      if both > most_seen {
+        most_seen = both
+        end = math.max(array.get(farthest, cell), array.get(farthest, cell + 1))
+      }
+      cell = cell + 1
+    }
+    if end > 0.0 { walls = walls + 1 } else {
+      if axis == 1 { return result.ok(option.none()) }
+      var sum: u64 = 0
+      cell = 0
+      loop {
+        if cell == CELLS or sum * 10 >= all * 9 { break }
+        sum = sum + array.get(met, cell)
+        cell = cell + 1
+      }
+      end = cast.float(cell) * CELL
+    }
+    array.push(ends, end * sign)
+    side = side + 1
+  }
+  if walls < 4 { return result.ok(option.none()) }
+  // A stairwell or a shaft in the ceiling belongs to the room: straight up from below the ceiling, evenly over all of it.
+  let top: f64 = array.get(ends, 3)
+  var up: array<f32> = []
+  var k: u64 = 0
+  loop {
+    if k == WAYS { break }
+    let x: f64 = (cast.float(k % 32) + 0.5) / 32.0
+    let z: f64 = (cast.float(k / 32) + 0.5) / 48.0
+    let words: array<f64> = [array.get(ends, 0) + (array.get(ends, 1) - array.get(ends, 0)) * x, top - 0.05, array.get(ends, 4) + (array.get(ends, 5) - array.get(ends, 4)) * z, 1.0e30, 0.0, 1.0, 0.0, 0.0]
+    var j: u64 = 0
+    loop {
+      if j == 8 { break }
+      array.push(up, narrow(array.get(words, j)))
+      j = j + 1
+    }
+    k = k + 1
+  }
+  match raw_f32(array.view(up)) { some(data) => { let _ = try send(context, stream, struct.borrow(s, field=staging), struct.borrow(s, field=rays), data) }, none => {}, }
+  let above: bytes = try answers(context, stream, s)
+  var higher_: u64 = 0
+  var most: f64 = 0.0
+  k = 0
+  loop {
+    if k == WAYS { break }
+    let far: f64 = number_at(bytes.view(above), WAYS * 32 + k * 16 + 12)
+    if view.read_u32_le(bytes.view(above), WAYS * 48 + k * 4) != 4294967295 and far > 0.35 and far < 4.0 {
+      higher_ = higher_ + 1
+      most = math.max(most, far)
+    }
+    k = k + 1
+  }
+  if higher_ >= 8 { array.set(ends, 3, top - 0.05 + most) }
+  // To whole centimetres.
+  let b: Box = Box { x0: math.floor((array.get(ends, 0) + home.x) * 100.0 + 0.5) * 0.01, y0: math.floor((array.get(ends, 2) + home.y) * 100.0 + 0.5) * 0.01, z0: math.floor((array.get(ends, 4) + home.z) * 100.0 + 0.5) * 0.01,
+    x1: math.floor((array.get(ends, 1) + home.x) * 100.0 + 0.5) * 0.01, y1: math.floor((array.get(ends, 3) + home.y) * 100.0 + 0.5) * 0.01, z1: math.floor((array.get(ends, 5) + home.z) * 100.0 + 0.5) * 0.01 }
+  result.ok(option.some(b))
+}
+// Whether a line from the camera goes through one of the windows before its end.
+fn through_window(openings: view<f32>, way: space.Vec, far: f64) -> bool effects {} {
+  var i: u64 = 0
+  var through: bool = false
+  loop {
+    if (i + 1) * 16 > view.len(openings) or through { break }
+    let c: space.Vec = space.vec(wide(openings, i * 16), wide(openings, i * 16 + 1), wide(openings, i * 16 + 2))
+    let u: space.Vec = space.vec(wide(openings, i * 16 + 4), wide(openings, i * 16 + 5), wide(openings, i * 16 + 6))
+    let v: space.Vec = space.vec(wide(openings, i * 16 + 8), wide(openings, i * 16 + 9), wide(openings, i * 16 + 10))
+    let n: space.Vec = space.cross(u, v)
+    let slant: f64 = space.dot(n, way)
+    if math.abs(slant) > 0.0000000001 {
+      let dist: f64 = space.dot(c, n) / slant
+      if dist > 0.0 and dist < far {
+        let on: space.Vec = space.minus(space.times(way, dist), c)
+        if math.abs(space.dot(on, u)) <= space.dot(u, u) * 1.02 and math.abs(space.dot(on, v)) <= space.dot(v, v) * 1.02 { through = true }
+      }
+    }
+    i = i + 1
+  }
+  through
+}
+// Where the rays in `rays` end: the rays themselves, then which way the thing met faces and how far it is, then whose it is.
+fn answers(context: ref<GpuContext>, stream: ref<GpuStream>, s: ref<Shaded>) -> result<bytes, string> effects {alloc, gpu} {
+  try follow(context, stream, s, Rays.Hits, WAYS, option.none())
+  try grow_idle(context, stream, struct.borrow(s, field=found), WAYS * 16)
+  let many: u32 = short(WAYS)
+  var a: GpuArgs = try checked("kernel arguments", agpu.arguments(context))
+  try pushed(agpu.push_value(a, many))
+  try put(a, struct.borrow(s, field=hits))
+  try put(a, struct.borrow(s, field=owners))
+  try put(a, struct.borrow(struct.borrow(s, field=studio), field=copies))
+  try put(a, struct.borrow(struct.borrow(s, field=studio), field=tris))
+  try put(a, struct.borrow(s, field=found))
+  try checked("the room", gpu.launch(struct.borrow(s, field=kernels), stream, a, kernel.entry(sh.facing, contract=true), groups(WAYS), 1, 1, 256, 1, 1, 0))
+  var held: GpuHostMemory = try checked("staging memory", agpu.pinned_empty_bytes(context, WAYS * 52))
+  try checked("the room", gpu.copy_d2h_async(stream, held, 0, struct.borrow(s, field=rays), 0, WAYS * 32))
+  try checked("the room", gpu.copy_d2h_async(stream, held, WAYS * 32, struct.borrow(s, field=found), 0, WAYS * 16))
+  try checked("the room", gpu.copy_d2h_async(stream, held, WAYS * 48, struct.borrow(s, field=owners), 0, WAYS * 4))
+  try checked("the room", agpu.sync_stream(stream))
+  let raw: bytes = try checked("the room", agpu.read_pinned_bytes(held, 0, WAYS * 52))
+  try checked("staging memory", agpu.close_pinned(held))
+  result.ok(raw)
+}
+fn number_at(raw: view<byte>, at: u64) -> f64 effects {} {
+  let x: f32 = cast.bits(view.read_u32_le(raw, at))
+  cast.float(x)
+}
+
+fn probes_in(room: sh.Room) -> u64 effects {} { long(room.nx) * long(room.ny) * long(room.nz) + long(room.wide_nx) * long(room.wide_ny) * long(room.wide_nz) }
+
+// How many probes along a side, and how far apart.
+fn along_side(size: f64, step: f64) -> u32 effects {} {
+  let n: f64 = math.ceil(size / step) + 1.0
+  cast.sat(math.max(n, 2.0))
+}
+fn set_probes(room: ref<sh.Room>, b: Box, home: space.Vec, most: u64) -> unit effects {} {
+  let x: f64 = math.max(b.x1 - b.x0, 0.1)
+  let y: f64 = math.max(b.y1 - b.y0, 0.1)
+  let z: f64 = math.max(b.z1 - b.z0, 0.1)
+  var step: f64 = 0.5
+  loop {
+    if long(along_side(x, step)) * long(along_side(y, step)) * long(along_side(z, step)) <= most { break }
+    step = step * 1.1
+  }
+  room.nx = along_side(x, step)
+  room.ny = along_side(y, step)
+  room.nz = along_side(z, step)
+  // The outer ones stand a little inside: walls are where a room ends.
+  let inset: f64 = math.min(0.12, 0.1 * math.min(x, math.min(y, z)))
+  let nx: f64 = cast.float(room.nx - 1)
+  let ny: f64 = cast.float(room.ny - 1)
+  let nz: f64 = cast.float(room.nz - 1)
+  room.step_x = narrow((x - 2.0 * inset) / nx)
+  room.step_y = narrow((y - 2.0 * inset) / ny)
+  room.step_z = narrow((z - 2.0 * inset) / nz)
+  room.low_x = narrow(b.x0 + inset - home.x)
+  room.low_y = narrow(b.y0 + inset - home.y)
+  room.low_z = narrow(b.z0 + inset - home.z)
+}
+
+// Lamps as they are, and glowing things as lamps in their middle: a flat one shines forward, any other all round.
+fn spots_of(shown: ref<studio.Shown>) -> array<f32> effects {alloc} {
+  var out: array<f32> = array.copy(array.view(struct.borrow(shown, field=lamps)))
+  var i: u64 = 0
+  loop {
+    if i * 16 >= array.len(out) { break }
+    // Lamps cannot be seen in mirrors, so their shine is added.
+    array.set(out, i * 16 + 7, 1.0)
+    i = i + 1
+  }
+  let copies: view<f32> = array.view(struct.borrow(shown, field=copies))
+  let materials: view<f32> = array.view(struct.borrow(shown, field=materials))
+  i = 0
+  loop {
+    if (i + 1) * 64 > view.len(copies) { break }
+    let at: u64 = i * 64
+    let area: f64 = wide(copies, at + 57)
+    if area > 0.0 {
+      let m: u64 = long(word(copies, at + 37)) * 48
+      let sx: f64 = wide(copies, at + 48)
+      let sy: f64 = wide(copies, at + 49)
+      let sz: f64 = wide(copies, at + 50)
+      let x: space.Vec = space.vec(wide(copies, at) * sx, wide(copies, at + 4) * sx, wide(copies, at + 8) * sx)
+      let y: space.Vec = space.vec(wide(copies, at + 1) * sy, wide(copies, at + 5) * sy, wide(copies, at + 9) * sy)
+      let z: space.Vec = space.vec(wide(copies, at + 2) * sz, wide(copies, at + 6) * sz, wide(copies, at + 10) * sz)
+      let mx: f64 = wide(copies, at + 44) + sx * 0.5
+      let my: f64 = wide(copies, at + 45) + sy * 0.5
+      let mz: f64 = wide(copies, at + 46) + sz * 0.5
+      let c: space.Vec = space.vec(wide(copies, at) * mx + wide(copies, at + 1) * my + wide(copies, at + 2) * mz + wide(copies, at + 3),
+        wide(copies, at + 4) * mx + wide(copies, at + 5) * my + wide(copies, at + 6) * mz + wide(copies, at + 7),
+        wide(copies, at + 8) * mx + wide(copies, at + 9) * my + wide(copies, at + 10) * mz + wide(copies, at + 11))
+      let flat: bool = sy <= 0.0001 * math.max(sx, sz)
+      // Of a round thing a quarter of its surface shows from anywhere (Cauchy); of a flat one, all of it from the front.
+      let shows: f64 = if flat { area } else { area * 0.25 }
+      // Large flat ones are four small ones.
+      let parts: u64 = if flat and space.length(x) * space.length(z) > 0.25 { 2 } else { 1 }
+      let n: f64 = cast.float(parts)
+      let front: space.Vec = space.times(space.unit_or(space.cross(z, x), space.vec(0.0, -1.0, 0.0)), if word(copies, at + 39) & 2 != 0 { -1.0 } else { 1.0 })
+      var k: u64 = 0
+      loop {
+        if k == parts * parts { break }
+        let u: f64 = (cast.float(k % parts) + 0.5) / n - 0.5
+        let v: f64 = (cast.float(k / parts) + 0.5) / n - 0.5
+        let p: space.Vec = space.plus(c, space.plus(space.times(x, if flat { u } else { 0.0 }), space.times(z, if flat { v } else { 0.0 })))
+        let radius: f64 = math.sqrt(shows / (n * n) / PI)
+        array.push(out, narrow(p.x))
+        array.push(out, narrow(p.y))
+        array.push(out, narrow(p.z))
+        array.push(out, narrow(radius))
+        array.push(out, narrow(wide(materials, m + 16) * shows / (n * n)))
+        array.push(out, narrow(wide(materials, m + 17) * shows / (n * n)))
+        array.push(out, narrow(wide(materials, m + 18) * shows / (n * n)))
+        array.push(out, 0.0)
+        array.push(out, narrow(front.x))
+        array.push(out, narrow(front.y))
+        array.push(out, narrow(front.z))
+        array.push(out, if flat { 1.0 } else { 0.0 })
+        array.push(out, 0.0)
+        array.push(out, 0.0)
+        // Rays stop before they reach the thing itself.
+        array.push(out, narrow(if flat { 0.001 } else { 0.55 * space.length(space.plus(x, space.plus(y, z))) }))
+        array.push(out, 0.0)
+        k = k + 1
+      }
+    }
+    i = i + 1
+  }
+  out
+}
+
+/// Hair and rope for the pictures from now on, until the next call; an empty list for none. Numbers that did not change
+/// (key and version, or with key 0 the numbers themselves) are not sent again. They are seen, throw shadows in the sun and take
+/// light and shadow like everything else; mirrors, and the shadows of windows and lamps, do not know them.
+pub fn set_strands(context: ref<GpuContext>, s: ref<Shaded>, r: ref<render.Renderer>, list: ref<array<shared.Strands>>) -> result<unit, string> effects {alloc, gpu} {
+  var print: u64 = stir(11, short(array.len(list)))
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { break }
+    let one: ref<shared.Strands> = array.borrow(list, i)
+    let points: u64 = array.len(struct.borrow(one, field=points))
+    let starts: view<u32> = array.view(struct.borrow(one, field=starts))
+    if points % 3 != 0 { return result.err(wrong("strands: their points are not 3 numbers each")) }
+    if not (one.root_radius >= 0.0 and one.root_radius <= 1000.0 and one.tip_radius >= 0.0 and one.tip_radius <= 1000.0) { return result.err(wrong("strands: a radius must be 0 to 1000 metres")) }
+    var k: u64 = 0
+    loop {
+      if k >= view.len(starts) { break }
+      let at: u32 = view.get(starts, k)
+      let before: u32 = if k == 0 { 0 } else { view.get(starts, k - 1) }
+      if (k == 0 and at != 0) or (k > 0 and at < before + 2) or long(at) > points / 3 { return result.err(wrong("strands: `starts` must begin with 0, rise by at least 2 and stay within the points")) }
+      k = k + 1
+    }
+    if one.key == 0 { print = print_of(print, array.view(struct.borrow(one, field=points))) } else {
+      print = stir(stir(stir(stir(print, short(one.key)), short(one.key >> 32)), short(one.version)), short(one.version >> 32))
+    }
+    let r_: u32 = cast.wrap(one.r)
+    let g_: u32 = cast.wrap(one.g)
+    let b_: u32 = cast.wrap(one.b)
+    print = stir(stir(stir(stir(print, r_ | (g_ << 8) | (b_ << 16)), one.object_id), cast.bits(one.root_radius)), cast.bits(one.tip_radius))
+    print = stir(stir(print, short(points)), short(view.len(starts)))
+    i = i + 1
+  }
+  if print == s.fibre_print { return result.ok(()) }
+  var fibres: array<f32> = []
+  var owners: array<u32> = []
+  var bundles: array<f32> = []
+  i = 0
+  loop {
+    if i == array.len(list) { break }
+    let one: ref<shared.Strands> = array.borrow(list, i)
+    let p: view<f32> = array.view(struct.borrow(one, field=points))
+    let starts: view<u32> = array.view(struct.borrow(one, field=starts))
+    let level_r: f64 = cast.float(one.r)
+    let level_g: f64 = cast.float(one.g)
+    let level_b: f64 = cast.float(one.b)
+    array.push(bundles, narrow(look.to_linear(level_r / 255.0)))
+    array.push(bundles, narrow(look.to_linear(level_g / 255.0)))
+    array.push(bundles, narrow(look.to_linear(level_b / 255.0)))
+    array.push(bundles, bits(one.object_id))
+    let root: f64 = cast.float(one.root_radius)
+    let tip: f64 = cast.float(one.tip_radius)
+    var k: u64 = 0
+    loop {
+      if k + 1 >= view.len(starts) { break }
+      let first: u64 = long(view.get(starts, k))
+      let last: u64 = long(view.get(starts, k + 1))
+      let steps: f64 = cast.float(last - first - 1)
+      var q: u64 = first
+      loop {
+        if q + 1 >= last { break }
+        var e: u64 = 0
+        loop {
+          if e == 2 { break }
+          let at: u64 = (q + e) * 3
+          let along: f64 = cast.float(q + e - first)
+          array.push(fibres, view.get(p, at))
+          array.push(fibres, view.get(p, at + 1))
+          array.push(fibres, view.get(p, at + 2))
+          array.push(fibres, narrow(root + (tip - root) * along / steps))
+          e = e + 1
+        }
+        array.push(owners, short(i))
+        q = q + 1
+      }
+      k = k + 1
+    }
+    i = i + 1
+  }
+  let stream: ref<GpuStream> = struct.borrow(r, field=stream)
+  if array.len(owners) > 0 {
+    match raw_f32(array.view(fibres)) { some(data) => { let _ = try send(context, stream, struct.borrow(s, field=staging), struct.borrow(s, field=fibres), data) }, none => {}, }
+    match raw_u32(array.view(owners)) { some(data) => { let _ = try send(context, stream, struct.borrow(s, field=staging), struct.borrow(s, field=bundle_of), data) }, none => {}, }
+    match raw_f32(array.view(bundles)) { some(data) => { let _ = try send(context, stream, struct.borrow(s, field=staging), struct.borrow(s, field=bundles), data) }, none => {}, }
+  }
+  s.segments = array.len(owners)
+  s.fibre_print = print
+  s.new_fibres = true
+  result.ok(())
+}
+/// Smoke and fire for the pictures from now on, until the next call; an empty list for none. Smoke is lit by the sun, by lamps (without
+/// shadows from them) and by the room, throws a shadow in the sun, and hides what is behind it; fire glows as hot things do
+/// and lights the room like a lamp in its middle. Mirrors do not know them.
+pub fn set_smoke(context: ref<GpuContext>, s: ref<Shaded>, r: ref<render.Renderer>, list: ref<array<shared.Volume>>) -> result<unit, string> effects {alloc, gpu} {
+  var print: u64 = stir(13, short(array.len(list)))
+  var i: u64 = 0
+  var all: u64 = 0
+  if array.len(list) > 16 { return result.err(wrong("smoke: at most 16 volumes at a time")) }
+  loop {
+    if i == array.len(list) { break }
+    let one: ref<shared.Volume> = array.borrow(list, i)
+    let cells: u64 = long(one.nx) * long(one.ny)
+    if one.nx == 0 or one.ny == 0 or one.nz == 0 or cells > 268435456 or cells * long(one.nz) > 268435456 { return result.err(wrong("smoke: a grid needs 1 to 268435456 cells")) }
+    let whole: u64 = cells * long(one.nz)
+    if array.len(struct.borrow(one, field=density)) != whole { return result.err(wrong("smoke: its density does not have one number per cell")) }
+    if array.len(struct.borrow(one, field=heat)) != 0 and array.len(struct.borrow(one, field=heat)) != whole { return result.err(wrong("smoke: its heat must be empty or have one number per cell")) }
+    if not (one.cell > 0.0 and one.cell <= 1000.0) { return result.err(wrong("smoke: the cells' side must be above 0 and at most 1000 metres")) }
+    all = all + whole
+    if one.key == 0 {
+      print = print_of(print, array.view(struct.borrow(one, field=density)))
+      print = print_of(print, array.view(struct.borrow(one, field=heat)))
+    } else { print = stir(stir(stir(stir(print, short(one.key)), short(one.key >> 32)), short(one.version)), short(one.version >> 32)) }
+    let place: array<f32> = [one.cell, one.x, one.y, one.z]
+    print = stir(stir(stir(print_of(print, array.view(place)), one.nx), one.ny), one.nz)
+    i = i + 1
+  }
+  if all > 268435456 { return result.err(wrong("smoke: more than 268435456 cells together")) }
+  if print == s.haze_print { return result.ok(()) }
+  var clouds: array<f32> = []
+  var fog: array<f32> = []
+  array.reserve(fog, all * 4)
+  var fires: array<f64> = []
+  var sizes: array<u64> = []
+  i = 0
+  loop {
+    if i == array.len(list) { break }
+    let one: ref<shared.Volume> = array.borrow(list, i)
+    let density: view<f32> = array.view(struct.borrow(one, field=density))
+    let heat: view<f32> = array.view(struct.borrow(one, field=heat))
+    let burns: bool = view.len(heat) > 0
+    let first: u32 = short(array.len(fog) / 4)
+    let soot: f64 = 2.0
+    let cell: f64 = cast.float(one.cell)
+    array.push(clouds, one.x)
+    array.push(clouds, one.y)
+    array.push(clouds, one.z)
+    array.push(clouds, one.cell)
+    array.push(clouds, bits(one.nx))
+    array.push(clouds, bits(one.ny))
+    array.push(clouds, bits(one.nz))
+    array.push(clouds, bits(first))
+    array.push(clouds, if burns { 1.0 } else { 0.0 })
+    array.push(clouds, narrow(soot))
+    array.push(clouds, 0.0)
+    array.push(clouds, 0.0)
+    var glow: f64 = 0.0
+    var gx: f64 = 0.0
+    var gy: f64 = 0.0
+    var gz: f64 = 0.0
+    var hot: f64 = 0.0
+    var k: u64 = 0
+    loop {
+      if k == view.len(density) { break }
+      let dense: f64 = wide(density, k)
+      let warm: f64 = if burns { wide(heat, k) } else { 0.0 }
+      if not (dense >= 0.0 and dense <= 1000000.0) or not (warm >= -300.0 and warm <= 20000.0) { return result.err(wrong("smoke: density must be 0 to 1000000 per metre, heat -300 to 20000 kelvin")) }
+      array.push(fog, narrow(dense))
+      array.push(fog, narrow(warm))
+      array.push(fog, 1.0)
+      array.push(fog, 0.0)
+      if warm > 505.0 {
+        // Candela from this cell: brightness times soot times volume (shaded_air_kernels.glowing).
+        let kelvin: f64 = warm + 295.0
+        let share: f64 = math.max(dense, soot * math.min((warm - 500.0) / 400.0, 1.0))
+        let gives: f64 = math.pow(10.0, 11.17 - 11010.0 / kelvin) * share * cell * cell * cell
+        let nx: u64 = long(one.nx)
+        let ny: u64 = long(one.ny)
+        glow = glow + gives
+        gx = gx + gives * cast.float(k % nx)
+        gy = gy + gives * cast.float(k / nx % ny)
+        gz = gz + gives * cast.float(k / nx / ny)
+        hot = hot + gives * kelvin
+      }
+      k = k + 1
+    }
+    if glow > 0.001 {
+      let tone: look.Tone = look.warmth(math.max(hot / glow, 1000.0))
+      let level: f64 = math.max(look.brightness(tone), 0.000001)
+      array.push(fires, cast.float(one.x) + (gx / glow + 0.5) * cell)
+      array.push(fires, cast.float(one.y) + (gy / glow + 0.5) * cell)
+      array.push(fires, cast.float(one.z) + (gz / glow + 0.5) * cell)
+      array.push(fires, 0.05)
+      array.push(fires, tone.r / level * glow)
+      array.push(fires, tone.g / level * glow)
+      array.push(fires, tone.b / level * glow)
+    }
+    array.push(sizes, view.len(density))
+    i = i + 1
+  }
+  let stream: ref<GpuStream> = struct.borrow(r, field=stream)
+  if array.len(sizes) > 0 {
+    match raw_f32(array.view(clouds)) { some(data) => { let _ = try send(context, stream, struct.borrow(s, field=staging), struct.borrow(s, field=clouds), data) }, none => {}, }
+    match raw_f32(array.view(fog)) { some(data) => { let _ = try send(context, stream, struct.borrow(s, field=staging), struct.borrow(s, field=fog), data) }, none => {}, }
+  }
+  s.fires = fires
+  s.sizes = sizes
+  s.haze_print = print
+  s.new_haze = true
+  result.ok(())
+}
+// Strands over the triangles already in `visible`.
+fn draw_strands(context: ref<GpuContext>, stream: ref<GpuStream>, kernels: ref<GpuModule>, fibres: ref<GpuMemory>, visible: ref<GpuMemory>, at: u64, count: u64, eye: rk.View, rows: view<f64>, from: space.Vec) -> result<unit, string>
+    effects {alloc, gpu} {
+  if count == 0 { return result.ok(()) }
+  let far: f64 = if eye.flat != 0 { cast.float(eye.far_key) } else { 1.0 / cast.float(eye.far_key) }
+  let see: sh.Seer = sh.Seer { count: short(count), columns: eye.columns, rows: eye.rows, flat: eye.flat, kx: narrow(eye.kx), ky: narrow(eye.ky), ax: narrow(eye.ax), ay: narrow(eye.ay), near: narrow(eye.near),
+    far: narrow(far), ox: from.x, oy: from.y, oz: from.z, xx: narrow(view.get(rows, 0)), xy: narrow(view.get(rows, 1)), xz: narrow(view.get(rows, 2)), yx: narrow(view.get(rows, 3)), yy: narrow(view.get(rows, 4)),
+    yz: narrow(view.get(rows, 5)), zx: narrow(view.get(rows, 6)), zy: narrow(view.get(rows, 7)), zz: narrow(view.get(rows, 8)) }
+  var a: GpuArgs = try checked("kernel arguments", agpu.arguments(context))
+  try pushed(agpu.push_value(a, see))
+  try put(a, fibres)
+  try pushed(agpu.push_memory_at(a, visible, at * 8))
+  checked("strands", gpu.launch(kernels, stream, a, kernel.entry(sh.threads, contract=true), groups(count), 1, 1, 256, 1, 1, 0))
+}
+
+fn mark(stream: ref<GpuStream>, s: ref<Shaded>, timed: bool, name: str) -> result<unit, string> effects {alloc, gpu, time} {
+  if not timed { return result.ok(()) }
+  try checked("waiting", agpu.sync_stream(stream))
+  let now: u64 = time.monotonic_ns()
+  array.push(struct.borrow(s, field=times), Step { name: string.copy(name), microseconds: (now - s.clock) / 1000 })
+  s.clock = now
+  result.ok(())
+}
+
+// Counters 0: other surfaces, 1: mirror rays, 2: glass.
+fn zero_counters(context: ref<GpuContext>, stream: ref<GpuStream>, s: ref<Shaded>) -> result<unit, string> effects {alloc, gpu} {
+  let nothing: array<u32> = [0, 0, 0, 0]
+  match raw_u32(array.view(nothing)) { some(data) => send(context, stream, struct.borrow(s, field=staging), struct.borrow(s, field=counters), data), none => result.ok(()), }
+}
+
+// ---- Rays ------------------------------------------------------------------------------------------------------------------------
+
+type Rays = enum { Hits, Through, Glass, Lamps }
+
+fn follow(context: ref<GpuContext>, stream: ref<GpuStream>, s: ref<Shaded>, kind: Rays, count: u64, counted: option<u64>) -> result<unit, string> effects {alloc, gpu} {
+  let toward_lamps: bool = match kind { Lamps => true, _ => false, }
+  let whole: u32 = short(count)
+  let root: u32 = s.studio.root
+  var a: GpuArgs = try checked("kernel arguments", agpu.arguments(context))
+  try pushed(agpu.push_value(a, whole))
+  match counted {
+    some(number) => { let _ = try pushed(agpu.push_memory_at(a, struct.borrow(s, field=counters), number * 4)) },
+    none => { let _ = try put(a, struct.borrow(s, field=everything)) },
+  }
+  try pushed(agpu.push_value(a, root))
+  if toward_lamps { let _ = try put(a, struct.borrow(s, field=to_lamps)) } else { let _ = try put(a, struct.borrow(s, field=rays)) }
+  try put(a, struct.borrow(struct.borrow(s, field=studio), field=top))
+  try put(a, struct.borrow(struct.borrow(s, field=studio), field=nodes))
+  try put(a, struct.borrow(struct.borrow(s, field=studio), field=tris))
+  try put(a, struct.borrow(struct.borrow(s, field=studio), field=copies))
+  match kind { Through => { let _ = try put(a, struct.borrow(s, field=through)) }, Hits => { let _ = try put(a, struct.borrow(s, field=hits)) }, Glass => { let _ = try put(a, struct.borrow(s, field=hits)) }, Lamps => { let _ = try put(a, struct.borrow(s, field=lamp_light)) }, }
+  try put(a, struct.borrow(s, field=owners))
+  checked("following rays", match kind {
+    Hits => gpu.launch(struct.borrow(s, field=kernels), stream, a, kernel.entry(sh.follow, ANY=0, contract=true), groups(count), 1, 1, 256, 1, 1, 0),
+    Through => gpu.launch(struct.borrow(s, field=kernels), stream, a, kernel.entry(sh.follow, ANY=1, contract=true), groups(count), 1, 1, 256, 1, 1, 0),
+    Lamps => gpu.launch(struct.borrow(s, field=kernels), stream, a, kernel.entry(sh.follow, ANY=1, contract=true), groups(count), 1, 1, 256, 1, 1, 0),
+    Glass => gpu.launch(struct.borrow(s, field=kernels), stream, a, kernel.entry(sh.follow, ANY=2, contract=true), groups(count), 1, 1, 256, 1, 1, 0),
+  })
+}
+fn put_sun(a: ref<GpuArgs>, s: ref<Shaded>) -> result<unit, string> effects {alloc, gpu} {
+  try put(a, struct.borrow(struct.borrow(s, field=sun), field=visible))
+  try put(a, struct.borrow(struct.borrow(s, field=panes), field=visible))
+  put(a, struct.borrow(struct.borrow(s, field=panes), field=info))
+}
+fn put_shapes(a: ref<GpuArgs>, s: ref<Shaded>) -> result<unit, string> effects {alloc, gpu} {
+  try put(a, struct.borrow(struct.borrow(s, field=studio), field=copies))
+  try put(a, struct.borrow(struct.borrow(s, field=studio), field=tris))
+  try put(a, struct.borrow(struct.borrow(s, field=studio), field=corners))
+  put(a, struct.borrow(struct.borrow(s, field=studio), field=materials))
+}
+fn put_pictures(a: ref<GpuArgs>, s: ref<Shaded>) -> result<unit, string> effects {alloc, gpu} {
+  try put(a, struct.borrow(struct.borrow(s, field=studio), field=records))
+  try put(a, struct.borrow(struct.borrow(s, field=studio), field=texels))
+  pushed(agpu.push_memory_at(a, struct.borrow(array.borrow(struct.borrow(struct.borrow(s, field=studio), field=kernels), 0), field=tables), 794624))
+}
+fn put_strands(a: ref<GpuArgs>, s: ref<Shaded>) -> result<unit, string> effects {alloc, gpu} {
+  try put(a, struct.borrow(s, field=fibres))
+  try put(a, struct.borrow(s, field=bundle_of))
+  put(a, struct.borrow(s, field=bundles))
+}
+// The light at the ends of the rays just followed, into `found`.
+fn light_ends(context: ref<GpuContext>, stream: ref<GpuStream>, s: ref<Shaded>, count: u64, counted: option<u64>, asked_lamps: u32) -> result<unit, string> effects {alloc, gpu} {
+  let whole: u32 = short(count)
+  let room: sh.Room = s.room
+  var a: GpuArgs = try checked("kernel arguments", agpu.arguments(context))
+  try pushed(agpu.push_value(a, room))
+  try pushed(agpu.push_value(a, whole))
+  match counted {
+    some(number) => { let _ = try pushed(agpu.push_memory_at(a, struct.borrow(s, field=counters), number * 4)) },
+    none => { let _ = try put(a, struct.borrow(s, field=everything)) },
+  }
+  try put(a, struct.borrow(s, field=rays))
+  try put(a, struct.borrow(s, field=hits))
+  try put(a, struct.borrow(s, field=owners))
+  try put_sun(a, s)
+  try put_shapes(a, s)
+  try put_pictures(a, s)
+  try put(a, struct.borrow(struct.borrow(s, field=studio), field=sky))
+  try put(a, struct.borrow(s, field=openings))
+  try put(a, struct.borrow(s, field=probes))
+  try put(a, struct.borrow(s, field=moments))
+  try put(a, struct.borrow(s, field=spots))
+  try pushed(agpu.push_value(a, asked_lamps))
+  try put(a, struct.borrow(s, field=lamp_light))
+  try put(a, struct.borrow(s, field=beyond))
+  try put(a, struct.borrow(s, field=sky_sh))
+  try put(a, struct.borrow(s, field=found))
+  checked("lighting what rays met", gpu.launch(struct.borrow(s, field=kernels), stream, a, kernel.entry(sh.found, contract=true), groups(count), 1, 1, 256, 1, 1, 0))
+}
+// Whether a lamp shines on what the rays just followed have met: 1 when the answers are in `lamp_light`, 0 when there is no lamp.
+fn ask_lamps(context: ref<GpuContext>, stream: ref<GpuStream>, s: ref<Shaded>, count: u64, counted: option<u64>, learning: bool) -> result<u32, string> effects {alloc, gpu} {
+  // Probes average many rays; in a mirror a window picked by chance would be noise.
+  let windows_too: u32 = if learning and s.room.windows > 0 { 1 } else { 0 }
+  if not s.has_lamps and windows_too == 0 { return result.ok(0) }
+  let room: sh.Room = s.room
+  let rays: u32 = short(count)
+  try grow_idle(context, stream, struct.borrow(s, field=to_lamps), count * 32)
+  try grow_idle(context, stream, struct.borrow(s, field=lamp_light), count * 16)
+  var a: GpuArgs = try checked("kernel arguments", agpu.arguments(context))
+  try pushed(agpu.push_value(a, room))
+  try pushed(agpu.push_value(a, rays))
+  match counted {
+    some(number) => { let _ = try pushed(agpu.push_memory_at(a, struct.borrow(s, field=counters), number * 4)) },
+    none => { let _ = try put(a, struct.borrow(s, field=everything)) },
+  }
+  try put(a, struct.borrow(s, field=rays))
+  try put(a, struct.borrow(s, field=hits))
+  try put(a, struct.borrow(s, field=owners))
+  try put(a, struct.borrow(struct.borrow(s, field=studio), field=copies))
+  try put(a, struct.borrow(struct.borrow(s, field=studio), field=tris))
+  try put(a, struct.borrow(s, field=spots))
+  try put(a, struct.borrow(s, field=beyond))
+  try put(a, struct.borrow(s, field=openings))
+  try pushed(agpu.push_value(a, windows_too))
+  try put(a, struct.borrow(s, field=to_lamps))
+  try checked("lamps", gpu.launch(struct.borrow(s, field=kernels), stream, a, kernel.entry(sh.lamp_rays, contract=true), groups(count), 1, 1, 256, 1, 1, 0))
+  try follow(context, stream, s, Rays.Lamps, count, counted)
+  result.ok(1 + windows_too)
+}
+// A street has hundreds of windows, and each costs every pixel. MOST_WINDOWS are lit through exactly: those that give the camera's room most,
+// by size, brightness and distance. What the others let through is not lost: the probes carry it, inside and outside, only less finely.
+// On open ground they do so for all, unless there are very few.
+const MOST_WINDOWS: u64 = 8
+const MOST_ASKED: u64 = 48
+const FADE: f64 = 0.0833333333333
+fn how_far(b: Box, p: space.Vec) -> f64 effects {} {
+  let dx: f64 = math.max(math.max(b.x0 - p.x, p.x - b.x1), 0.0)
+  let dy: f64 = math.max(math.max(b.y0 - p.y, p.y - b.y1), 0.0)
+  let dz: f64 = math.max(math.max(b.z0 - p.z, p.z - b.z1), 0.0)
+  math.sqrt(dx * dx + dy * dy + dz * dz)
+}
+fn middle_of(all_: view<f32>, i: u64, home: space.Vec) -> space.Vec effects {} { space.vec(wide(all_, i * 16) + home.x, wide(all_, i * 16 + 1) + home.y, wide(all_, i * 16 + 2) + home.z) }
+fn put_opening(out: ref<array<f32>>, all_: view<f32>, i: u64, weight: f64) -> unit effects {alloc} {
+  var k: u64 = 0
+  loop {
+    if k == 16 { break }
+    array.push(out, if k == 13 { narrow(weight) } else { view.get(all_, i * 16 + k) })
+    k = k + 1
+  }
+}
+// The best numbers of a list, best first; a tie goes to the lower number.
+fn best_of(scores: ref<array<f64>>, most: u64) -> array<u64> effects {alloc} {
+  var out: array<u64> = []
+  var left: array<f64> = array.copy(array.view(scores))
+  loop {
+    if array.len(out) == most { break }
+    var at: u64 = array.len(left)
+    var top: f64 = 0.0
+    var i: u64 = 0
+    loop {
+      if i == array.len(left) { break }
+      if array.get(left, i) > top {
+        top = array.get(left, i)
+        at = i
+      }
+      i = i + 1
+    }
+    if at == array.len(left) { break }
+    array.push(out, at)
+    array.set(left, at, 0.0)
+  }
+  out
+}
+// How bright it is behind some windows as the room sees them: sky and whatever glows there, by one look in every direction. The probes'
+// memory is used for it, so they have to begin anew afterwards.
+fn behind(context: ref<GpuContext>, stream: ref<GpuStream>, s: ref<Shaded>, all_: view<f32>, asked: ref<array<u64>>, home: space.Vec, room: Box) -> result<array<f64>, string> effects {alloc, gpu} {
+  let count: u64 = array.len(asked)
+  var list: array<f32> = []
+  var i: u64 = 0
+  loop {
+    if i == count { break }
+    put_opening(list, all_, array.get(asked, i), 1.0)
+    i = i + 1
+  }
+  match raw_f32(array.view(list)) { some(data) => { let _ = try send(context, stream, struct.borrow(s, field=staging), struct.borrow(s, field=openings), data) }, none => {}, }
+  try grow_idle(context, stream, struct.borrow(s, field=rays), count * VIEW * 32)
+  try grow_idle(context, stream, struct.borrow(s, field=hits), count * VIEW * 16)
+  try grow_idle(context, stream, struct.borrow(s, field=owners), count * VIEW * 4)
+  try grow_idle(context, stream, struct.borrow(s, field=found), count * VIEW * 32)
+  try grow_idle(context, stream, struct.borrow(s, field=beyond), count * VIEW * 16)
+  try grow_idle(context, stream, struct.borrow(s, field=probes), 2560)
+  try grow_idle(context, stream, struct.borrow(s, field=moments), 4096)
+  try blanked(context, stream, struct.borrow(s, field=kernels), struct.borrow(s, field=probes), 160)
+  try blanked(context, stream, struct.borrow(s, field=kernels), struct.borrow(s, field=moments), 256)
+  let was: sh.Room = s.room
+  s.room.nx = 2
+  s.room.ny = 2
+  s.room.nz = 2
+  s.room.wide_nx = 0
+  s.room.map = 0
+  s.room.panes = 0
+  s.room.windows = short(count)
+  s.room.spots = 0
+  s.room.sky_width = s.studio.lights.sky_width
+  s.room.sky_height = s.studio.lights.sky_height
+  s.room.sky = if s.room.sky_width > 0 { 1 } else { 0 }
+  try look_out(context, stream, s, 1.0, false)
+  s.room = was
+  let size: u64 = count * VIEW * 16
+  var held: GpuHostMemory = try checked("staging memory", agpu.pinned_empty_bytes(context, size))
+  try checked("windows", gpu.copy_d2h_async(stream, held, 0, struct.borrow(s, field=beyond), 0, size))
+  try checked("windows", agpu.sync_stream(stream))
+  let raw: bytes = try checked("windows", agpu.read_pinned_bytes(held, 0, size))
+  try checked("staging memory", agpu.close_pinned(held))
+  let mid: space.Vec = space.vec((room.x0 + room.x1) * 0.5, (room.y0 + room.y1) * 0.5, (room.z0 + room.z1) * 0.5)
+  var out: array<f64> = []
+  i = 0
+  loop {
+    if i == count { break }
+    let at: u64 = array.get(asked, i) * 16
+    let u: space.Vec = space.vec(wide(all_, at + 4), wide(all_, at + 5), wide(all_, at + 6))
+    let v: space.Vec = space.vec(wide(all_, at + 8), wide(all_, at + 9), wide(all_, at + 10))
+    var n: space.Vec = space.unit_or(space.cross(u, v), space.vec(0.0, 1.0, 0.0))
+    if space.dot(n, space.minus(middle_of(all_, array.get(asked, i), home), mid)) < 0.0 { n = space.times(n, -1.0) }
+    var sum: f64 = 0.0
+    var all: f64 = 0.0
+    var k: u64 = 0
+    loop {
+      if k == VIEW { break }
+      // As way_of has it.
+      let a: f64 = (cast.float(k % 16) + 0.5) / 8.0 - 1.0
+      let b: f64 = (cast.float(k / 16) + 0.5) / 8.0 - 1.0
+      let z: f64 = 1.0 - math.abs(a) - math.abs(b)
+      let over: f64 = math.max(-z, 0.0)
+      let d: space.Vec = space.unit_or(space.vec(a + (if a >= 0.0 { -over } else { over }), b + (if b >= 0.0 { -over } else { over }), z), n)
+      let facing: f64 = space.dot(d, n)
+      if facing > 0.0 {
+        let from: u64 = (i * VIEW + k) * 16
+        sum = sum + facing * (0.2126 * number_at(bytes.view(raw), from) + 0.7152 * number_at(bytes.view(raw), from + 4) + 0.0722 * number_at(bytes.view(raw), from + 8))
+        all = all + facing
+      }
+      k = k + 1
+    }
+    array.push(out, sum / math.max(all, 0.000001))
+    i = i + 1
+  }
+  result.ok(out)
+}
+// Chooses anew after `asked_anew` (another room, scene or light), else goes on fading: a new one comes in and an old one goes over a dozen pictures.
+// Returns the list for the card.
+fn windows_now(context: ref<GpuContext>, stream: ref<GpuStream>, s: ref<Shaded>, asked_anew: bool, home: space.Vec) -> result<array<f32>, string> effects {alloc, gpu} {
+  let all_: array<f32> = array.copy(array.view(struct.borrow(struct.borrow(struct.borrow(s, field=studio), field=shown), field=openings)))
+  let count: u64 = array.len(all_) / 16
+  if asked_anew {
+    let had: array<Pick> = array.copy(array.view(struct.borrow(s, field=picks)))
+    let fresh: bool = s.windows_there != count or s.scene_print == 0
+    var scores: array<f64> = array.repeat(0.0, count)
+    var i: u64 = 0
+    if count <= MOST_WINDOWS {
+      loop {
+        if i == count { break }
+        array.set(scores, i, 1.0)
+        i = i + 1
+      }
+    } else if s.held.kind == 1 {
+      let room: Box = s.held.room
+      var near: array<f64> = array.repeat(0.0, count)
+      loop {
+        if i == count { break }
+        // To whole millimetres: which of two alike comes first must not change with the camera. Beyond the wide grid it is another house's.
+        let far: f64 = math.floor(how_far(room, middle_of(array.view(all_), i, home)) * 1000.0 + 0.5) * 0.001
+        if far <= 6.0 { array.set(near, i, wide(array.view(all_), i * 16 + 12) / ((1.0 + far) * (1.0 + far))) }
+        i = i + 1
+      }
+      let some_: array<u64> = best_of(near, MOST_ASKED)
+      if array.len(some_) > 0 {
+        let bright: array<f64> = try behind(context, stream, s, array.view(all_), some_, home, room)
+        i = 0
+        loop {
+          if i == array.len(some_) { break }
+          let which: u64 = array.get(some_, i)
+          array.set(scores, which, array.get(near, which) * (array.get(bright, i) + 0.000001))
+          i = i + 1
+        }
+      }
+    }
+    // One that is in already stays unless another gives clearly more.
+    i = 0
+    loop {
+      if i == array.len(had) or fresh { break }
+      let p: Pick = array.get(had, i)
+      if p.wanted and p.number < count { array.set(scores, p.number, array.get(scores, p.number) * 1.3) }
+      i = i + 1
+    }
+    let best: array<u64> = best_of(scores, MOST_WINDOWS)
+    var out: array<Pick> = []
+    i = 0
+    loop {
+      if i == array.len(best) { break }
+      var weight: f64 = if fresh or array.len(had) == 0 { 1.0 } else { 0.0 }
+      var k: u64 = 0
+      loop {
+        if k == array.len(had) or fresh { break }
+        if array.get(had, k).number == array.get(best, i) { weight = array.get(had, k).weight }
+        k = k + 1
+      }
+      array.push(out, Pick { number: array.get(best, i), weight: weight, wanted: true })
+      i = i + 1
+    }
+    i = 0
+    loop {
+      if i == array.len(had) or fresh or array.len(out) >= 2 * MOST_WINDOWS { break }
+      let p: Pick = array.get(had, i)
+      var stays: bool = p.weight <= 0.0 or p.number >= count
+      var k: u64 = 0
+      loop {
+        if k == array.len(best) { break }
+        if array.get(best, k) == p.number { stays = true }
+        k = k + 1
+      }
+      if not stays { array.push(out, Pick { number: p.number, weight: p.weight, wanted: false }) }
+      i = i + 1
+    }
+    s.picks = out
+    s.windows_there = count
+  }
+  var list: array<f32> = []
+  s.fading = false
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(s, field=picks)) { break }
+    let p: Pick = array.get(struct.borrow(s, field=picks), i)
+    let goal: f64 = if p.wanted { 1.0 } else { 0.0 }
+    let now: f64 = if math.abs(goal - p.weight) <= FADE { goal } else if goal > p.weight { p.weight + FADE } else { p.weight - FADE }
+    if now != p.weight { s.fading = true }
+    array.set(struct.borrow(s, field=picks), i, Pick { number: p.number, weight: now, wanted: p.wanted })
+    put_opening(list, array.view(all_), p.number, now)
+    i = i + 1
+  }
+  result.ok(list)
+}
+fn blanked(context: ref<GpuContext>, stream: ref<GpuStream>, kernels: ref<GpuModule>, what: ref<GpuMemory>, count: u64) -> result<unit, string> effects {alloc, gpu} {
+  let numbers: u32 = short(count)
+  var a: GpuArgs = try checked("kernel arguments", agpu.arguments(context))
+  try pushed(agpu.push_value(a, numbers))
+  try put(a, what)
+  checked("probes", gpu.launch(kernels, stream, a, kernel.entry(sh.blank, contract=true), groups(count), 1, 1, 256, 1, 1, 0))
+}
+
+// ---- The guard ------------------------------------------------------------------------------------------------------
+// No picture may hold up a window: work on the card cannot be broken off, so it is looked at between its parts. When a picture has taken more
+// than Options.most_ms, what is left of it is done without extras, `trouble` says what was too much, and the next ones are drawn with less, step by step.
+fn with_less(wished: Options, less: u32) -> Options effects {} {
+  var o: Options = wished
+  if less >= 1 {
+    o.light_rays = 1
+    o.close = false
+  }
+  if less >= 2 { o.points = 1 }
+  if less >= 3 {
+    o.mirrors = false
+    o.sun_map = if o.sun_map > 1024 { 1024 } else { o.sun_map }
+  }
+  if less >= 4 {
+    o.glass = false
+    o.corners = 0.0
+    o.blur = 0.0
+  }
+  if less >= 5 { o.bounce = false }
+  o
+}
+const LEAST: u32 = 5
+fn lap(stream: ref<GpuStream>, s: ref<Shaded>, name: str) -> result<unit, string> effects {alloc, gpu, time} {
+  try checked("waiting", agpu.sync_stream(stream))
+  let now: u64 = time.monotonic_ns()
+  array.push(struct.borrow(s, field=laps), Step { name: string.copy(name), microseconds: (now - s.lap_from) / 1000 })
+  s.lap_from = now
+  result.ok(())
+}
+fn spent(s: ref<Shaded>) -> f64 effects {} {
+  var sum: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(s, field=laps)) { break }
+    sum = sum + array.borrow(struct.borrow(s, field=laps), i).microseconds
+    i = i + 1
+  }
+  cast.float(sum) / 1000.0
+}
+fn judge(s: ref<Shaded>, most_ms: f64) -> unit effects {alloc} {
+  let took: f64 = spent(s)
+  if took <= most_ms or s.less >= LEAST { return () }
+  var worst: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(s, field=laps)) { break }
+    if array.borrow(struct.borrow(s, field=laps), i).microseconds > array.borrow(struct.borrow(s, field=laps), worst).microseconds { worst = i }
+    i = i + 1
+  }
+  s.less = s.less + 1
+  let whole: u64 = cast.trunc(took + 0.5)
+  let part: u64 = array.borrow(struct.borrow(s, field=laps), worst).microseconds / 1000
+  var words: string = string.copy("A shaded picture took ")
+  string.append(words, str.view(string.from_int(whole)))
+  string.append(words, " ms, most of it (")
+  string.append(words, str.view(string.from_int(part)))
+  string.append(words, " ms) for ")
+  string.append(words, str.view(array.borrow(struct.borrow(s, field=laps), worst).name))
+  string.append(words, if s.less == 1 { ". It goes on with one ray for each light and without the light of what is close." } else if s.less == 2 { ". It goes on with one sample for each pixel." }
+    else if s.less == 3 { ". It goes on without reflections and with a coarser sun." } else if s.less == 4 { ". It goes on without glass, dark corners and lens." } else { ". It goes on without bounced light." })
+  s.trouble = words
+}
+/// The room the camera was found to stand in: its lowest and highest corner in the world, x y z x y z; empty on open ground.
+pub fn room_found(s: ref<Shaded>) -> array<f64> effects {alloc} {
+  if s.held.kind != 1 { return [] }
+  let b: Box = s.held.room
+  [b.x0, b.y0, b.z0, b.x1, b.y1, b.z1]
+}
+/// How many windows were lit through exactly in the last picture; what the others let through is carried by the probes.
+pub fn exact_windows(s: ref<Shaded>) -> u64 effects {} { array.len(struct.borrow(s, field=picks)) }
+/// Empty as long as pictures come in time; else what took too long and what is left out since. `forget` tries everything again.
+pub fn trouble(s: ref<Shaded>) -> string effects {alloc} { string.copy(str.view(struct.borrow(s, field=trouble))) }
+
+// What lies beyond each window, one ray for every direction of its map.
+const VIEW: u64 = 256
+fn teach_windows(context: ref<GpuContext>, stream: ref<GpuStream>, s: ref<Shaded>, fresh: f64) -> result<unit, string> effects {alloc, gpu} { look_out(context, stream, s, fresh, true) }
+fn look_out(context: ref<GpuContext>, stream: ref<GpuStream>, s: ref<Shaded>, fresh: f64, with_lamps: bool) -> result<unit, string> effects {alloc, gpu} {
+  let count: u64 = long(s.room.windows) * VIEW
+  if count == 0 { return result.ok(()) }
+  let rays: u32 = short(count)
+  let share: f32 = narrow(fresh)
+  s.room.seed = short(s.rounds) + 1
+  let room: sh.Room = s.room
+  var a: GpuArgs = try checked("kernel arguments", agpu.arguments(context))
+  try pushed(agpu.push_value(a, room))
+  try put(a, struct.borrow(s, field=openings))
+  try put(a, struct.borrow(s, field=rays))
+  try checked("windows", gpu.launch(struct.borrow(s, field=kernels), stream, a, kernel.entry(sh.window_rays, contract=true), groups(count), 1, 1, 256, 1, 1, 0))
+  try follow(context, stream, s, Rays.Hits, count, option.none())
+  let asked_lamps: u32 = if with_lamps { try ask_lamps(context, stream, s, count, option.none(), true) } else { 0 }
+  try light_ends(context, stream, s, count, option.none(), asked_lamps)
+  var b: GpuArgs = try checked("kernel arguments", agpu.arguments(context))
+  try pushed(agpu.push_value(b, rays))
+  try pushed(agpu.push_value(b, share))
+  try put(b, struct.borrow(s, field=found))
+  try put(b, struct.borrow(s, field=beyond))
+  try checked("windows", gpu.launch(struct.borrow(s, field=kernels), stream, b, kernel.entry(sh.window_learn, contract=true), groups(count), 1, 1, 256, 1, 1, 0))
+  s.room.seed = 1
+  result.ok(())
+}
+fn teach_probes(context: ref<GpuContext>, stream: ref<GpuStream>, s: ref<Shaded>, fresh: f64) -> result<unit, string> effects {alloc, gpu} {
+  let count: u64 = probes_in(s.room)
+  let each: u32 = PROBE_RAYS
+  let share: f32 = narrow(fresh)
+  s.room.seed = short(s.rounds) + 1
+  let room: sh.Room = s.room
+  var a: GpuArgs = try checked("kernel arguments", agpu.arguments(context))
+  try pushed(agpu.push_value(a, room))
+  try pushed(agpu.push_value(a, each))
+  try put(a, struct.borrow(s, field=rays))
+  try checked("probes", gpu.launch(struct.borrow(s, field=kernels), stream, a, kernel.entry(sh.look_around, contract=true), groups(count * long(each)), 1, 1, 256, 1, 1, 0))
+  try follow(context, stream, s, Rays.Hits, count * long(each), option.none())
+  let asked_lamps: u32 = try ask_lamps(context, stream, s, count * long(each), option.none(), true)
+  try light_ends(context, stream, s, count * long(each), option.none(), asked_lamps)
+  var b: GpuArgs = try checked("kernel arguments", agpu.arguments(context))
+  try pushed(agpu.push_value(b, room))
+  try pushed(agpu.push_value(b, each))
+  try pushed(agpu.push_value(b, share))
+  try put(b, struct.borrow(s, field=rays))
+  try put(b, struct.borrow(s, field=found))
+  try put(b, struct.borrow(s, field=probes))
+  try put(b, struct.borrow(s, field=moments))
+  try checked("probes", gpu.launch(struct.borrow(s, field=kernels), stream, b, kernel.entry(sh.remember, contract=true), short(count), 1, 1, 64, 1, 1, 0))
+  s.room.seed = 1
+  result.ok(())
+}
+
+// ---- The picture -------------------------------------------------------------------------------------------------------------------
+
+/// Draw `picture` in its look into r. width, height: pixels, 1 to 16384. After an error `r` shows nothing and both stay usable.
+pub fn draw(context: ref<GpuContext>, s: ref<Shaded>, r: ref<render.Renderer>, picture: ref<frame.Frame>, a_look: ref<look.Look>, windows: view<u64>, width: u32, height: u32, wished: Options)
+    -> result<unit, string> effects {alloc, fs.read, gpu, thread, time} {
+  var options: Options = with_less(wished, s.less)
+  if width == 0 or height == 0 or width > 16384 or height > 16384 { return result.err(wrong("width and height must be 1 to 16384")) }
+  if options.points != 1 and options.points != 3 and options.points != 5 { return result.err(wrong("points per axis must be 1, 3 or 5")) }
+  if options.sun_map < 256 or options.sun_map > 16384 { return result.err(wrong("the side of the sun's map must be 256 to 16384")) }
+  if options.light_rays == 0 or options.light_rays > 8 { return result.err(wrong("light rays must be 1 to 8")) }
+  if options.sun_points == 0 or options.sun_points > 64 { return result.err(wrong("the sun's points must be 1 to 64")) }
+  if not (options.corners >= 0.0 and options.corners <= 2.0) { return result.err(wrong("corners must be 0 to 2")) }
+  if not (options.focus >= 0.0 and options.focus <= 1.0e12 and options.blur >= 0.0 and options.blur <= 1.0e6) { return result.err(wrong("the lens needs a focus of 0 to 1000000000000 metres and a blur of 0 to 1000000")) }
+  r.width = 0
+  r.height = 0
+  s.times = []
+  let began: u64 = time.monotonic_ns()
+  s.clock = began
+  // ---- The scene, by the studio. It measures the light on a small picture of the same shape, once; after that its own picture
+  // is as small as can be.
+  let w: f64 = cast.float(long(width))
+  let h: f64 = cast.float(long(height))
+  let measuring: bool = not s.studio.exposed
+  let big: f64 = if measuring { 480.0 } else { 16.0 }
+  let shrunk: f64 = math.min(big / math.max(w, h), 1.0)
+  let small_w: u32 = cast.sat(math.max(w * shrunk, 1.0))
+  let small_h: u32 = cast.sat(math.max(h * shrunk, 1.0))
+  try studio.start(context, struct.borrow(s, field=studio), picture, picture, a_look, windows, studio.Settings { width: small_w, height: small_h, bend: true })
+  let home: space.Vec = s.studio.shown.home
+  s.has_lamps = array.len(struct.borrow(s, field=fires)) > 0 or array.len(struct.borrow(struct.borrow(struct.borrow(s, field=studio), field=shown), field=lamps)) > 0
+  let uploaded: u64 = s.studio.stats.uploaded
+  let stream: ref<GpuStream> = struct.borrow(r, field=stream)
+  try checked("waiting", agpu.sync_stream(stream))
+  s.staging.used = 0
+  if gpu.memory_size(struct.borrow(s, field=everything)) == 64 {
+    let most: array<u32> = [4294967295, 4294967295, 4294967295, 4294967295]
+    match raw_u32(array.view(most)) { some(data) => { let _ = try send(context, stream, struct.borrow(s, field=staging), struct.borrow(s, field=everything), data) }, none => {}, }
+  }
+  try zero_counters(context, stream, s)
+
+  // ---- What moved
+  var scene_print: u64 = 1469598103934665603
+  let copies: array<f32> = array.copy(array.view(struct.borrow(struct.borrow(struct.borrow(s, field=studio), field=shown), field=copies)))
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(picture, field=instances)) { break }
+    let it: ref<frame.Instance> = array.borrow(struct.borrow(picture, field=instances), i)
+    scene_print = print_of(scene_print, array.view(struct.borrow(it, field=model)))
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if (i + 1) * 64 > array.len(copies) { break }
+    // Which mesh, material, flags and colour.
+    scene_print = print_of(scene_print, view.slice(array.view(copies), i * 64 + 36, i * 64 + 52))
+    i = i + 1
+  }
+  scene_print = print_of(scene_print, array.view(struct.borrow(struct.borrow(struct.borrow(s, field=studio), field=shown), field=materials)))
+  var spots: array<f32> = spots_of(struct.borrow(struct.borrow(s, field=studio), field=shown))
+  i = 0
+  loop {
+    if (i + 1) * 7 > array.len(struct.borrow(s, field=fires)) { break }
+    let f: view<f64> = array.view(struct.borrow(s, field=fires))
+    let words: array<f64> = [view.get(f, i * 7) - home.x, view.get(f, i * 7 + 1) - home.y, view.get(f, i * 7 + 2) - home.z, view.get(f, i * 7 + 3), view.get(f, i * 7 + 4), view.get(f, i * 7 + 5),
+      view.get(f, i * 7 + 6), 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.02, 1.0]
+    var k: u64 = 0
+    loop {
+      if k == 16 { break }
+      array.push(spots, narrow(array.get(words, k)))
+      k = k + 1
+    }
+    i = i + 1
+  }
+  let lights: array<f32> = [s.studio.lights.sun_x, s.studio.lights.sun_y, s.studio.lights.sun_z, s.studio.lights.sun_r, s.studio.lights.sun_g, s.studio.lights.sun_b, s.studio.lights.sun_cone]
+  var light_print: u64 = print_of(7, array.view(lights))
+  var lamp_print: u64 = 5
+  // Lamps by their strength, not their place, which counts from the camera; a lamp that moves without anything else is told by its place in the world.
+  i = 0
+  loop {
+    if (i + 1) * 16 > array.len(spots) { break }
+    lamp_print = print_of(lamp_print, view.slice(array.view(spots), i * 16 + 3, i * 16 + 16))
+    let gx: i64 = cast.sat(math.floor((wide(array.view(spots), i * 16) + home.x) * 1000.0 + 0.5))
+    let gy: i64 = cast.sat(math.floor((wide(array.view(spots), i * 16 + 1) + home.y) * 1000.0 + 0.5))
+    let gz: i64 = cast.sat(math.floor((wide(array.view(spots), i * 16 + 2) + home.z) * 1000.0 + 0.5))
+    lamp_print = stir(stir(stir(lamp_print, cast.wrap(gx)), cast.wrap(gy)), cast.wrap(gz))
+    i = i + 1
+  }
+  let sky_name: string = string.copy(str.view(struct.borrow(struct.borrow(s, field=studio), field=sky_name)))
+  let sky_bytes: view<byte> = str.bytes(str.view(sky_name))
+  i = 0
+  loop {
+    if i == view.len(sky_bytes) { break }
+    let b: u8 = cast.bits(view.get(sky_bytes, i))
+    light_print = stir(light_print, cast.wrap(b))
+    i = i + 1
+  }
+  let whole_scene: Box = whole_box(array.view(copies), home)
+  // Asked again when the camera leaves the room, a metre on where there is none, and when the scene is another.
+  let known: bool = s.held.kind != 0 and s.held.copies == array.len(copies) and about(s.held.whole, whole_scene) and
+    (if s.held.kind == 1 { holds(s.held.room, home) } else { space.length(space.minus(s.held.at, home)) < 1.0 })
+  if not known and options.bounce {
+    let panes_: array<f32> = array.copy(array.view(struct.borrow(struct.borrow(struct.borrow(s, field=studio), field=shown), field=openings)))
+    match try room_around(context, stream, s, home, array.view(panes_)) {
+      some(b) => { s.held = Held { kind: 1, room: b, whole: whole_scene, at: home, copies: array.len(copies) } },
+      none => { s.held = Held { kind: 2, room: no_box(), whole: whole_scene, at: home, copies: array.len(copies) } },
+    }
+  }
+  let box_: Box = if s.held.kind == 1 { s.held.room } else { near_part(whole_scene, home) }
+  let wide_box: Box = if s.held.kind == 1 { beside(s.held.room, near_part(whole_scene, home)) } else { box_ }
+  let same_boxes: bool = same_box(box_, s.box_) and same_box(wide_box, s.wide)
+  let relit: bool = light_print != s.light_print
+  let there: u64 = array.len(struct.borrow(struct.borrow(struct.borrow(s, field=studio), field=shown), field=openings)) / 16
+  let choose: bool = not same_boxes or relit or there != s.windows_there or s.scene_print == 0
+  if choose { s.rounds = 0 }
+  let openings: array<f32> = try windows_now(context, stream, s, choose, home)
+  if array.len(openings) > 0 {
+    match raw_f32(array.view(openings)) { some(data) => { let _ = try send(context, stream, struct.borrow(s, field=staging), struct.borrow(s, field=openings), data) }, none => {}, }
+  }
+  let new_box: bool = choose
+  let moved: bool = scene_print != s.scene_print or uploaded > 0
+  let combed: bool = s.new_fibres
+  s.new_fibres = false
+  let shines: bool = s.studio.lights.sun_cone > 0.0
+
+  // ---- The room
+  var room: sh.Room = s.room
+  room.seed = 1
+  room.sky_width = s.studio.lights.sky_width
+  room.sky_height = s.studio.lights.sky_height
+  room.sky = if room.sky_width > 0 { 1 } else { 0 }
+  room.windows = short(array.len(openings) / 16)
+  room.spots = short(array.len(spots) / 16)
+  room.volumes = short(array.len(struct.borrow(s, field=sizes)))
+  room.home_x = home.x
+  room.home_y = home.y
+  room.home_z = home.z
+  room.corners = narrow(options.corners)
+  room.outdoors = if s.held.kind == 1 { 0 } else { 1 }
+  // In a room the probes stand close enough, and corners darkened by rule come nearer to the truth (shaded_test bands).
+  let asks_close: bool = options.close and options.bounce and options.corners > 0.0 and s.held.kind != 1
+  room.close = if asks_close { 1 } else { 0 }
+  room.disc = s.studio.lights.sun_cone
+  room.face_r = if shines { s.studio.lights.sun_r } else { 0.0 }
+  room.face_g = if shines { s.studio.lights.sun_g } else { 0.0 }
+  room.face_b = if shines { s.studio.lights.sun_b } else { 0.0 }
+  let cone: f64 = cast.float(s.studio.lights.sun_cone)
+  // The whole disc on a surface that faces it: brightness times pi times the square of the sine of its radius.
+  let square: f64 = cone * (2.0 - cone)
+  let face_r: f64 = cast.float(room.face_r)
+  let face_g: f64 = cast.float(room.face_g)
+  let face_b: f64 = cast.float(room.face_b)
+  room.sun_r = narrow(face_r * PI * square)
+  room.sun_g = narrow(face_g * PI * square)
+  room.sun_b = narrow(face_b * PI * square)
+  room.sun_x = s.studio.lights.sun_x
+  room.sun_y = s.studio.lights.sun_y
+  room.sun_z = s.studio.lights.sun_z
+  room.soft = narrow(math.sqrt(square) / math.max(1.0 - cone, 0.01))
+  // Outside the camera's room, if there is more than the room, the wide grid goes on: what a door or a window shows has its light from there.
+  let around_it: Box = wide_box
+  room.wide_nx = 0
+  room.wide_ny = 0
+  room.wide_nz = 0
+  if s.held.kind == 1 and not about(s.held.room, around_it) {
+    set_probes(room, around_it, home, MOST_WIDE)
+    room.wide_nx = room.nx
+    room.wide_ny = room.ny
+    room.wide_nz = room.nz
+    room.wide_low_x = room.low_x
+    room.wide_low_y = room.low_y
+    room.wide_low_z = room.low_z
+    room.wide_step_x = room.step_x
+    room.wide_step_y = room.step_y
+    room.wide_step_z = room.step_z
+  }
+  set_probes(room, box_, home, MOST_PROBES)
+  if array.len(spots) == 0 { spots = array.repeat(0.0, 16) }
+  match raw_f32(array.view(spots)) { some(data) => { let _ = try send(context, stream, struct.borrow(s, field=staging), struct.borrow(s, field=spots), data) }, none => {}, }
+  try mark(stream, s, options.timed, "scene")
+  s.stats.scene_us = (time.monotonic_ns() - began) / 1000
+  // From here on the card works; loading a scene for the first time is not a slow picture.
+  try checked("waiting", agpu.sync_stream(stream))
+  s.laps = []
+  s.lap_from = time.monotonic_ns()
+
+  // ---- The sun's map
+  let sun: space.Vec = space.vec(cast.float(room.sun_x), cast.float(room.sun_y), cast.float(room.sun_z))
+  let u: space.Vec = space.unit_or(space.cross(if math.abs(sun.y) > 0.99 { space.vec(0.0, 0.0, -1.0) } else { space.vec(0.0, 1.0, 0.0) }, sun), space.vec(1.0, 0.0, 0.0))
+  let v: space.Vec = space.cross(sun, u)
+  if shines {
+    let cells: f64 = cast.float(long(options.sun_map))
+    let all_: Reach = ball_of(whole_scene)
+    let ahead: space.Vec = space.vec(-wide(array.view(struct.borrow(struct.borrow(picture, field=camera), field=view)), 8), -wide(array.view(struct.borrow(struct.borrow(picture, field=camera), field=view)), 9),
+      -wide(array.view(struct.borrow(struct.borrow(picture, field=camera), field=view)), 10))
+    var reaches: array<Reach> = reaches_of(all_, home, ahead, u, v, sun, cells)
+    room.map = options.sun_map
+    room.maps = short(array.len(reaches))
+    room.ux = narrow(u.x)
+    room.uy = narrow(u.y)
+    room.uz = narrow(u.z)
+    room.vx = narrow(v.x)
+    room.vy = narrow(v.y)
+    room.vz = narrow(v.z)
+    let points: u64 = long(options.sun_map) * long(options.sun_map)
+    let anew: bool = moved or relit or combed or s.map_side != options.sun_map or array.len(reaches) != array.len(struct.borrow(s, field=reaches))
+    if anew { let _ = try grow_idle(context, stream, struct.borrow(struct.borrow(s, field=sun), field=visible), points * 8 * array.len(reaches)) }
+    let rows: array<f64> = [u.x, u.y, u.z, v.x, v.y, v.z, sun.x, sun.y, sun.z]
+    i = 0
+    loop {
+      if i == array.len(reaches) { break }
+      let one: Reach = array.get(reaches, i)
+      let middle: space.Vec = space.vec(one.x, one.y, one.z)
+      // So far out that nothing of the scene is behind it.
+      let out_: f64 = math.max(space.dot(space.minus(space.vec(all_.x, all_.y, all_.z), middle), sun) + all_.radius, one.radius) + 1.0
+      let sun_from: space.Vec = space.plus(middle, space.times(sun, out_))
+      let from: space.Vec = space.minus(sun_from, home)
+      if i == 0 {
+        room.span = narrow(one.radius)
+        room.ox = narrow(from.x)
+        room.oy = narrow(from.y)
+        room.oz = narrow(from.z)
+      } else if i == 1 {
+        room.span1 = narrow(one.radius)
+        room.ox1 = narrow(from.x)
+        room.oy1 = narrow(from.y)
+        room.oz1 = narrow(from.z)
+      } else {
+        room.span2 = narrow(one.radius)
+        room.ox2 = narrow(from.x)
+        room.oy2 = narrow(from.y)
+        room.oz2 = narrow(from.z)
+      }
+      if anew or not same_reach(one, array.get(struct.borrow(s, field=reaches), i)) {
+        try fill_layer(context, stream, struct.borrow(s, field=staging), struct.borrow(s, field=sun), array.view(copies), false, array.view(rows), from, option.none(), true)
+        try fill_layer(context, stream, struct.borrow(s, field=staging), struct.borrow(s, field=panes), array.view(copies), true, array.view(rows), from, option.none(), true)
+        var eye: rk.View = rk.View { kx: 2.0 * one.radius / cells, ky: 2.0 * one.radius / cells, ax: one.radius, ay: one.radius, near: 0.001, near_key: 0.001,
+          far_key: narrow(out_ + 2.0 * all_.radius + one.radius + 1.0), columns: options.sun_map, rows: options.sun_map, small: s.small, instances: s.sun.copies, flat: 1 }
+        try cover(context, stream, struct.borrow(s, field=raster), struct.borrow(s, field=counts), struct.borrow(struct.borrow(s, field=studio), field=tris), struct.borrow(s, field=counter),
+          struct.borrow(s, field=queue), struct.borrow(s, field=sun), eye, i * points)
+        try draw_strands(context, stream, struct.borrow(s, field=kernels), struct.borrow(s, field=fibres), struct.borrow(struct.borrow(s, field=sun), field=visible), i * points, s.segments, eye, array.view(rows), sun_from)
+        if s.panes.triangles > 0 {
+          if anew { let _ = try grow_idle(context, stream, struct.borrow(struct.borrow(s, field=panes), field=visible), points * 8 * array.len(reaches)) }
+          eye.instances = s.panes.copies
+          let _ = try cover(context, stream, struct.borrow(s, field=raster), struct.borrow(s, field=counts), struct.borrow(struct.borrow(s, field=studio), field=tris), struct.borrow(s, field=counter),
+            struct.borrow(s, field=queue), struct.borrow(s, field=panes), eye, i * points)
+        }
+      }
+      i = i + 1
+    }
+    s.reaches = reaches
+    s.map_side = options.sun_map
+    room.panes = if s.panes.triangles > 0 { s.panes.copies } else { 0 }
+  } else {
+    room.map = 0
+    room.panes = 0
+    s.map_side = 0
+  }
+  s.room = room
+  if s.new_haze or (relit and room.volumes > 0) {
+    var first: u64 = 0
+    i = 0
+    loop {
+      if i == array.len(struct.borrow(s, field=sizes)) { break }
+      let which: u32 = short(i)
+      let count: u32 = short(array.get(struct.borrow(s, field=sizes), i))
+      var a: GpuArgs = try checked("kernel arguments", agpu.arguments(context))
+      try pushed(agpu.push_value(a, room))
+      try pushed(agpu.push_value(a, which))
+      try pushed(agpu.push_value(a, count))
+      try put(a, struct.borrow(s, field=clouds))
+      try put(a, struct.borrow(s, field=fog))
+      try checked("smoke", gpu.launch(struct.borrow(s, field=kernels), stream, a, kernel.entry(sh.sun_in_haze, contract=true), groups(long(count)), 1, 1, 256, 1, 1, 0))
+      first = first + long(count)
+      i = i + 1
+    }
+    s.new_haze = false
+  }
+  try mark(stream, s, options.timed, "sun map")
+  try lap(stream, s, "the sun's shadows")
+
+  // ---- Buffers
+  let pixels: u64 = long(width) * long(height)
+  let quarter: u64 = long((width + 1) / 2) * long((height + 1) / 2)
+  let extra: u64 = if options.points == 1 { 0 } else { pixels / 2 + 4096 }
+  let probes: u64 = probes_in(room)
+  let most_rays: u64 = higher(long(room.windows) * VIEW, higher(pixels + quarter, probes * long(PROBE_RAYS)))
+  try checked("waiting", agpu.sync_stream(stream))
+  try grow(context, struct.borrow(s, field=ground), (pixels + extra) * 80)
+  try grow(context, struct.borrow(s, field=parts), pixels * 16)
+  try grow(context, struct.borrow(s, field=others), extra * 16)
+  try grow(context, struct.borrow(s, field=rays), most_rays * 32)
+  try grow(context, struct.borrow(s, field=hits), most_rays * 16)
+  try grow(context, struct.borrow(s, field=owners), most_rays * 4)
+  try grow(context, struct.borrow(s, field=found), most_rays * 32)
+  try grow(context, struct.borrow(s, field=asked), quarter * 16)
+  try grow(context, struct.borrow(s, field=through), quarter * 16)
+  try grow(context, struct.borrow(s, field=given), quarter * 48)
+  try grow(context, struct.borrow(s, field=veil), quarter * 16)
+  if asks_close { let _ = try grow(context, struct.borrow(s, field=nearby), quarter * 16) }
+  try grow(context, struct.borrow(s, field=spare), quarter * 16)
+  try grow(context, struct.borrow(s, field=dim), quarter * 16)
+  try grow(context, struct.borrow(s, field=brief), quarter * 32)
+  try grow(context, struct.borrow(s, field=shine), pixels * 16)
+  try grow(context, struct.borrow(s, field=list), (pixels + quarter) * 16)
+  try grow(context, struct.borrow(s, field=items), (pixels + extra) * 16)
+  try grow(context, struct.borrow(s, field=linear), pixels * 16)
+  try grow(context, struct.borrow(r, field=rgba), pixels * 4)
+  try grow(context, struct.borrow(r, field=bgr), pixels * 3)
+  try grow(context, struct.borrow(r, field=ids), pixels * 4)
+  try grow(context, struct.borrow(r, field=distance), pixels * 4)
+  let new_probes: bool = gpu.memory_size(struct.borrow(s, field=probes)) < probes * 320 or gpu.memory_size(struct.borrow(s, field=beyond)) < long(room.windows) * VIEW * 16
+  try grow(context, struct.borrow(s, field=beyond), long(room.windows) * VIEW * 16)
+  try grow(context, struct.borrow(s, field=probes), probes * 320)
+  try grow(context, struct.borrow(s, field=moments), probes * 512)
+
+  // ---- What bounces. After a change the probes learn quickly, then ever more slowly, and stop.
+  if relit or s.rounds == 0 {
+    var a: GpuArgs = try checked("kernel arguments", agpu.arguments(context))
+    try pushed(agpu.push_value(a, room))
+    try put(a, struct.borrow(struct.borrow(s, field=studio), field=sky))
+    try put(a, struct.borrow(s, field=sky_sh))
+    let _ = try checked("the sky", gpu.launch(struct.borrow(s, field=kernels), stream, a, kernel.entry(sh.whole_sky, contract=true), 1, 1, 1, 256, 1, 1, 0))
+  }
+  if new_box or new_probes or relit or not options.bounce { s.rounds = 0 }
+  s.bounces = options.bounce
+  // A lamp switched on fades in over some pictures, as eyes would have it.
+  if (moved or s.fading or lamp_print != s.lamp_print) and s.rounds > 8 { s.rounds = 8 }
+  if s.rounds == 0 {
+    let numbers: u32 = short(probes * 20)
+    let ways_: u32 = short(probes * 32)
+    var a: GpuArgs = try checked("kernel arguments", agpu.arguments(context))
+    try pushed(agpu.push_value(a, numbers))
+    try put(a, struct.borrow(s, field=probes))
+    try checked("probes", gpu.launch(struct.borrow(s, field=kernels), stream, a, kernel.entry(sh.blank, contract=true), groups(probes * 20), 1, 1, 256, 1, 1, 0))
+    var b: GpuArgs = try checked("kernel arguments", agpu.arguments(context))
+    try pushed(agpu.push_value(b, ways_))
+    try put(b, struct.borrow(s, field=moments))
+    let _ = try checked("probes", gpu.launch(struct.borrow(s, field=kernels), stream, b, kernel.entry(sh.blank, contract=true), groups(probes * 32), 1, 1, 256, 1, 1, 0))
+    if room.windows > 0 {
+      let views: u32 = room.windows * 256
+      var c: GpuArgs = try checked("kernel arguments", agpu.arguments(context))
+      try pushed(agpu.push_value(c, views))
+      try put(c, struct.borrow(s, field=beyond))
+      let _ = try checked("windows", gpu.launch(struct.borrow(s, field=kernels), stream, c, kernel.entry(sh.blank, contract=true), groups(long(views)), 1, 1, 256, 1, 1, 0))
+    }
+  }
+  if (moved or s.rounds == 0) and options.bounce {
+    // Which probes have a wall between them.
+    let many: u32 = short(probes)
+    var a: GpuArgs = try checked("kernel arguments", agpu.arguments(context))
+    try pushed(agpu.push_value(a, room))
+    try put(a, struct.borrow(s, field=rays))
+    try checked("probes", gpu.launch(struct.borrow(s, field=kernels), stream, a, kernel.entry(sh.look_across, contract=true), groups(probes * 13), 1, 1, 256, 1, 1, 0))
+    try grow_idle(context, stream, struct.borrow(s, field=through), probes * 13 * 16)
+    try follow(context, stream, s, Rays.Through, probes * 13, option.none())
+    var b: GpuArgs = try checked("kernel arguments", agpu.arguments(context))
+    try pushed(agpu.push_value(b, many))
+    try put(b, struct.borrow(s, field=through))
+    try put(b, struct.borrow(s, field=probes))
+    let _ = try checked("probes", gpu.launch(struct.borrow(s, field=kernels), stream, b, kernel.entry(sh.note_walls, contract=true), groups(probes), 1, 1, 256, 1, 1, 0))
+  }
+  let many_rounds: bool = s.rounds == 0
+  var turns: u64 = if not options.bounce { 0 } else if s.rounds == 0 { 24 } else if s.rounds < ROUNDS { 1 } else { 0 }
+  loop {
+    if turns == 0 { break }
+    // Four rounds carry light four surfaces far; from then on rounds are averaged.
+    let n: f64 = cast.float(s.rounds)
+    let part: f64 = if s.rounds < 4 { 1.0 } else { math.max(1.0 / (n - 2.0), 0.04) }
+    try teach_windows(context, stream, s, part)
+    try teach_probes(context, stream, s, part)
+    s.rounds = s.rounds + 1
+    turns = turns - 1
+    if many_rounds {
+      // All of them at once, always the same, unless that alone would take most of the time a picture may: then the others come with the next.
+      try checked("waiting", agpu.sync_stream(stream))
+      let since: f64 = cast.float(time.monotonic_ns() - s.lap_from)
+      if since / 1000000.0 > 0.6 * options.most_ms and s.rounds >= 4 { turns = 0 }
+    }
+  }
+  if not options.bounce {
+    // Without bounced light the windows still show what is outside, lit by sun and sky.
+    var round: u64 = 0
+    loop {
+      if round == 8 { break }
+      s.rounds = round
+      try teach_windows(context, stream, s, 1.0 / cast.float(round + 1))
+      round = round + 1
+    }
+    s.rounds = 0
+  }
+  s.stats.probes = if options.bounce { probes } else { 0 }
+  s.scene_print = scene_print
+  s.light_print = light_print
+  s.lamp_print = lamp_print
+  s.box_ = box_
+  s.wide = around_it
+  try mark(stream, s, options.timed, "bounced light")
+  try lap(stream, s, "bounced light and windows")
+  if spent(s) > options.most_ms { options = with_less(options, LEAST - 1) }
+
+  // ---- What the camera sees
+  let camera: ref<frame.Camera> = struct.borrow(picture, field=camera)
+  let flat: f64 = cast.float(camera.flat_height)
+  let angle: f64 = cast.float(camera.fov_y)
+  let half: f64 = if flat > 0.0 { flat * 0.5 } else { math.sin(angle * 0.5) / math.cos(angle * 0.5) }
+  let near: f64 = cast.float(camera.near)
+  let far: f64 = cast.float(camera.far)
+  let n: u32 = options.points
+  let points: f64 = cast.float(long(n))
+  let look_: sh.Picture = sh.Picture { width: width, height: height, points: n, flat: if flat > 0.0 { 1 } else { 0 }, ax: narrow(half * w / h), ay: narrow(half), near: narrow(near), far: narrow(far),
+    cone: narrow(2.0 * half / h) }
+  let e: view<f32> = array.view(struct.borrow(camera, field=view))
+  let rows: array<f64> = [wide(e, 0), wide(e, 1), wide(e, 2), wide(e, 4), wide(e, 5), wide(e, 6), wide(e, 8), wide(e, 9), wide(e, 10)]
+  // The camera is the middle of the world here; back from it by the turned-over matrix, whose rows have length 1.
+  let back: array<f32> = [view.get(e, 0), view.get(e, 4), view.get(e, 8), 0.0, view.get(e, 1), view.get(e, 5), view.get(e, 9), 0.0, view.get(e, 2), view.get(e, 6), view.get(e, 10), 0.0]
+  match raw_f32(array.view(back)) { some(data) => { let _ = try send(context, stream, struct.borrow(s, field=staging), struct.borrow(s, field=eye), data) }, none => {}, }
+  // In a parallel view the eye is as wide as the picture, and with a far near plane it is not where it stands: then nothing is hidden.
+  let whole_view: bool = flat > 0.0 or near > 0.1
+  let eye_at: option<space.Vec> = option.some(space.zero())
+  try fill_layer(context, stream, struct.borrow(s, field=staging), struct.borrow(s, field=view), array.view(copies), false, array.view(rows), space.zero(), eye_at, not whole_view)
+  try fill_layer(context, stream, struct.borrow(s, field=staging), struct.borrow(s, field=glass), array.view(copies), true, array.view(rows), space.zero(), eye_at, not whole_view)
+  try mark(stream, s, options.timed, "lists of copies")
+  var eye: rk.View = rk.View { kx: 2.0 * half * w / h / (w * points), ky: 2.0 * half / (h * points), ax: half * w / h, ay: half, near: near,
+    near_key: narrow(if flat > 0.0 { near } else { 1.0 / near }), far_key: narrow(if flat > 0.0 { far } else { 1.0 / far }), columns: width * n, rows: height * n, small: s.small,
+    instances: s.view.copies, flat: look_.flat }
+  try cover(context, stream, struct.borrow(s, field=raster), struct.borrow(s, field=counts), struct.borrow(struct.borrow(s, field=studio), field=tris), struct.borrow(s, field=counter),
+    struct.borrow(s, field=queue), struct.borrow(s, field=view), eye, 0)
+  try mark(stream, s, options.timed, "triangles")
+  if s.segments > 0 {
+    try draw_strands(context, stream, struct.borrow(s, field=kernels), struct.borrow(s, field=fibres), struct.borrow(struct.borrow(s, field=view), field=visible), 0, s.segments, eye, array.view(rows), home)
+    let _ = try mark(stream, s, options.timed, "strands")
+  }
+  let glassy: bool = options.glass and s.glass.triangles > 0
+  if glassy {
+    eye.instances = s.glass.copies
+    let _ = try cover(context, stream, struct.borrow(s, field=raster), struct.borrow(s, field=counts), struct.borrow(struct.borrow(s, field=studio), field=tris), struct.borrow(s, field=counter),
+      struct.borrow(s, field=queue), struct.borrow(s, field=glass), eye, 0)
+  }
+  try mark(stream, s, options.timed, "triangles of glass")
+  var a: GpuArgs = try checked("kernel arguments", agpu.arguments(context))
+  try pushed(agpu.push_value(a, look_))
+  try put(a, struct.borrow(s, field=eye))
+  try put(a, struct.borrow(struct.borrow(s, field=view), field=tris))
+  try put(a, struct.borrow(struct.borrow(s, field=view), field=visible))
+  try put(a, struct.borrow(struct.borrow(s, field=view), field=info))
+  try put_shapes(a, s)
+  try put_pictures(a, s)
+  try put_strands(a, s)
+  try put(a, struct.borrow(s, field=ground))
+  try put(a, struct.borrow(r, field=ids))
+  try put(a, struct.borrow(r, field=distance))
+  try checked("surfaces", gpu.launch(struct.borrow(s, field=kernels), stream, a, kernel.entry(sh.surfaces, contract=true), groups(pixels), 1, 1, 256, 1, 1, 0))
+  let others: u32 = short(extra)
+  var b: GpuArgs = try checked("kernel arguments", agpu.arguments(context))
+  try pushed(agpu.push_value(b, look_))
+  try pushed(agpu.push_value(b, others))
+  try put(b, struct.borrow(struct.borrow(s, field=view), field=tris))
+  try put(b, struct.borrow(struct.borrow(s, field=view), field=visible))
+  try put(b, struct.borrow(struct.borrow(s, field=view), field=info))
+  try put(b, struct.borrow(struct.borrow(s, field=studio), field=tris))
+  try put(b, struct.borrow(s, field=counters))
+  try put(b, struct.borrow(s, field=parts))
+  try put(b, struct.borrow(s, field=others))
+  try mark(stream, s, options.timed, "surfaces")
+  try checked("edges", gpu.launch(struct.borrow(s, field=kernels), stream, b, kernel.entry(sh.edges, contract=true), groups(pixels), 1, 1, 256, 1, 1, 0))
+  if extra > 0 {
+    var c: GpuArgs = try checked("kernel arguments", agpu.arguments(context))
+    try pushed(agpu.push_value(c, look_))
+    try pushed(agpu.push_value(c, others))
+    try put(c, struct.borrow(s, field=counters))
+    try put(c, struct.borrow(s, field=others))
+    try put(c, struct.borrow(s, field=eye))
+    try put(c, struct.borrow(struct.borrow(s, field=view), field=tris))
+    try put(c, struct.borrow(struct.borrow(s, field=view), field=visible))
+    try put(c, struct.borrow(struct.borrow(s, field=view), field=info))
+    try put_shapes(c, s)
+    try put_pictures(c, s)
+    try put_strands(c, s)
+    try put(c, struct.borrow(s, field=ground))
+    let _ = try checked("edges", gpu.launch(struct.borrow(s, field=kernels), stream, c, kernel.entry(sh.more, contract=true), groups(extra), 1, 1, 256, 1, 1, 0))
+  }
+  try mark(stream, s, options.timed, "edges")
+
+  // ---- Materials that are worked out where they are seen; none in most scenes
+  if s.studio.live_on {
+    if array.len(struct.borrow(s, field=desks)) == 0 { array.push(struct.borrow(s, field=desks), try painted.desk(context)) }
+    let asks: painted.View = painted.View { pixels: pixels, extra: extra, cone: look_.cone, flat: look_.flat, home_y: narrow(home.y) }
+    try painted.work(context, stream, array.borrow(struct.borrow(s, field=desks), 0), array.borrow(struct.borrow(struct.borrow(s, field=studio), field=live_room), 0), asks,
+      struct.borrow(s, field=counters), struct.borrow(s, field=ground), struct.borrow(struct.borrow(s, field=studio), field=copies), struct.borrow(struct.borrow(s, field=studio), field=materials))
+    let _ = try mark(stream, s, options.timed, "materials")
+  }
+
+  try lap(stream, s, "surfaces and materials")
+  if spent(s) > options.most_ms { options = with_less(options, LEAST - 1) }
+  // ---- Windows, sky and lamps, and corners
+  let turns_of: u32 = options.light_rays
+  let ways: u32 = short(quarter)
+  var turn: u32 = 0
+  loop {
+    if turn == turns_of { break }
+    var q: GpuArgs = try checked("kernel arguments", agpu.arguments(context))
+    try pushed(agpu.push_value(q, look_))
+    try put(q, struct.borrow(s, field=eye))
+    try pushed(agpu.push_value(q, room))
+    try put(q, struct.borrow(s, field=ground))
+    try put(q, struct.borrow(struct.borrow(s, field=studio), field=sky))
+    try put(q, struct.borrow(s, field=beyond))
+    try put(q, struct.borrow(s, field=sky_sh))
+    try put(q, struct.borrow(s, field=openings))
+    try put(q, struct.borrow(s, field=spots))
+    try put(q, struct.borrow(s, field=probes))
+    try put(q, struct.borrow(s, field=moments))
+    try pushed(agpu.push_value(q, turn))
+    try put(q, struct.borrow(s, field=rays))
+    try put(q, struct.borrow(s, field=asked))
+    try put(q, struct.borrow(s, field=given))
+    try checked("light", gpu.launch(struct.borrow(s, field=kernels), stream, q, kernel.entry(sh.ask, contract=true), groups(quarter), 1, 1, 256, 1, 1, 0))
+    try mark(stream, s, options.timed, "windows, sky and lamps")
+    try follow(context, stream, s, Rays.Through, quarter, option.none())
+    var t: GpuArgs = try checked("kernel arguments", agpu.arguments(context))
+    try pushed(agpu.push_value(t, ways))
+    try pushed(agpu.push_value(t, turn))
+    try pushed(agpu.push_value(t, turns_of))
+    try put(t, struct.borrow(s, field=asked))
+    try put(t, struct.borrow(s, field=through))
+    try put(t, struct.borrow(s, field=veil))
+    try checked("light", gpu.launch(struct.borrow(s, field=kernels), stream, t, kernel.entry(sh.answered, contract=true), groups(quarter), 1, 1, 256, 1, 1, 0))
+    try mark(stream, s, options.timed, "their shadows")
+    turn = turn + 1
+  }
+  if room.close != 0 {
+    let strength: f32 = narrow(options.corners)
+    var q: GpuArgs = try checked("kernel arguments", agpu.arguments(context))
+    try pushed(agpu.push_value(q, look_))
+    try pushed(agpu.push_value(q, room))
+    try put(q, struct.borrow(s, field=ground))
+    try put(q, struct.borrow(s, field=rays))
+    try checked("what is close", gpu.launch(struct.borrow(s, field=kernels), stream, q, kernel.entry(sh.close_rays, contract=true), groups(quarter), 1, 1, 256, 1, 1, 0))
+    try follow(context, stream, s, Rays.Hits, quarter, option.none())
+    let asked_lamps: u32 = try ask_lamps(context, stream, s, quarter, option.none(), true)
+    try light_ends(context, stream, s, quarter, option.none(), asked_lamps)
+    var t: GpuArgs = try checked("kernel arguments", agpu.arguments(context))
+    try pushed(agpu.push_value(t, look_))
+    try pushed(agpu.push_value(t, room))
+    try pushed(agpu.push_value(t, strength))
+    try put(t, struct.borrow(s, field=eye))
+    try put(t, struct.borrow(s, field=ground))
+    try put(t, struct.borrow(s, field=rays))
+    try put(t, struct.borrow(s, field=hits))
+    try put(t, struct.borrow(s, field=owners))
+    try put(t, struct.borrow(s, field=found))
+    try put(t, struct.borrow(s, field=probes))
+    try put(t, struct.borrow(s, field=moments))
+    try put(t, struct.borrow(s, field=veil))
+    try put(t, struct.borrow(s, field=nearby))
+    try checked("what is close", gpu.launch(struct.borrow(s, field=kernels), stream, t, kernel.entry(sh.close_found, contract=true), groups(quarter), 1, 1, 256, 1, 1, 0))
+    let _ = try mark(stream, s, options.timed, "what is close")
+  } else if options.corners > 0.0 {
+    let strength: f32 = narrow(options.corners)
+    var q: GpuArgs = try checked("kernel arguments", agpu.arguments(context))
+    try pushed(agpu.push_value(q, look_))
+    try pushed(agpu.push_value(q, room))
+    try put(q, struct.borrow(s, field=ground))
+    try put(q, struct.borrow(s, field=rays))
+    try checked("corners", gpu.launch(struct.borrow(s, field=kernels), stream, q, kernel.entry(sh.ask_corners, contract=true), groups(quarter), 1, 1, 256, 1, 1, 0))
+    try follow(context, stream, s, Rays.Through, quarter, option.none())
+    var t: GpuArgs = try checked("kernel arguments", agpu.arguments(context))
+    try pushed(agpu.push_value(t, ways))
+    try pushed(agpu.push_value(t, strength))
+    try put(t, struct.borrow(s, field=through))
+    try put(t, struct.borrow(s, field=veil))
+    try checked("corners", gpu.launch(struct.borrow(s, field=kernels), stream, t, kernel.entry(sh.answered_corners, contract=true), groups(quarter), 1, 1, 256, 1, 1, 0))
+    let _ = try mark(stream, s, options.timed, "corners")
+  }
+  var x: GpuArgs = try checked("kernel arguments", agpu.arguments(context))
+  try pushed(agpu.push_value(x, look_))
+  try put(x, struct.borrow(s, field=ground))
+  try put(x, struct.borrow(s, field=brief))
+  try checked("smoothing", gpu.launch(struct.borrow(s, field=kernels), stream, x, kernel.entry(sh.shorten, contract=true), groups(quarter), 1, 1, 256, 1, 1, 0))
+  try smoothed(context, stream, s, look_, quarter, false)
+  if room.close != 0 {
+    // Less far than shadows: what is close is small.
+    var pass: u64 = 0
+    loop {
+      if pass == 2 { break }
+      let step: i32 = if pass == 0 { 1 } else { 2 }
+      var a: GpuArgs = try checked("kernel arguments", agpu.arguments(context))
+      try pushed(agpu.push_value(a, look_))
+      try pushed(agpu.push_value(a, step))
+      try put(a, struct.borrow(s, field=brief))
+      if pass == 0 { let _ = try put(a, struct.borrow(s, field=nearby)) } else { let _ = try put(a, struct.borrow(s, field=spare)) }
+      if pass == 0 { let _ = try put(a, struct.borrow(s, field=spare)) } else { let _ = try put(a, struct.borrow(s, field=nearby)) }
+      try checked("smoothing", gpu.launch(struct.borrow(s, field=kernels), stream, a, kernel.entry(sh.smooth, WHAT=0, contract=true), groups(quarter), 1, 1, 256, 1, 1, 0))
+      pass = pass + 1
+    }
+  }
+  try mark(stream, s, options.timed, "smoothing shadows")
+
+  // ---- Mirrors
+  let limit: f32 = if options.mirrors { 0.03 } else { 1000.0 }
+  let all_rays: u64 = pixels + quarter
+  var m: GpuArgs = try checked("kernel arguments", agpu.arguments(context))
+  try pushed(agpu.push_value(m, look_))
+  try put(m, struct.borrow(s, field=eye))
+  try pushed(agpu.push_value(m, room))
+  try pushed(agpu.push_value(m, limit))
+  try put(m, struct.borrow(s, field=ground))
+  try put(m, struct.borrow(struct.borrow(s, field=studio), field=materials))
+  try put(m, struct.borrow(array.borrow(struct.borrow(struct.borrow(s, field=studio), field=kernels), 0), field=tables))
+  try pushed(agpu.push_memory_at(m, struct.borrow(s, field=counters), 4))
+  try put(m, struct.borrow(s, field=list))
+  try put(m, struct.borrow(s, field=rays))
+  try put(m, struct.borrow(s, field=shine))
+  try put(m, struct.borrow(s, field=dim))
+  try checked("mirrors", gpu.launch(struct.borrow(s, field=kernels), stream, m, kernel.entry(sh.mirror_rays, contract=true), groups(pixels), 1, 1, 256, 1, 1, 0))
+  try mark(stream, s, options.timed, "choosing reflections")
+  if options.mirrors {
+    try follow(context, stream, s, Rays.Hits, all_rays, option.some(1))
+    let asked_lamps: u32 = try ask_lamps(context, stream, s, all_rays, option.some(1), false)
+    try light_ends(context, stream, s, all_rays, option.some(1), asked_lamps)
+    let count: u32 = short(all_rays)
+    var f: GpuArgs = try checked("kernel arguments", agpu.arguments(context))
+    try pushed(agpu.push_value(f, count))
+    try pushed(agpu.push_memory_at(f, struct.borrow(s, field=counters), 4))
+    try put(f, struct.borrow(s, field=list))
+    try put(f, struct.borrow(s, field=rays))
+    try put(f, struct.borrow(s, field=found))
+    try put(f, struct.borrow(s, field=shine))
+    try put(f, struct.borrow(s, field=dim))
+    try checked("mirrors", gpu.launch(struct.borrow(s, field=kernels), stream, f, kernel.entry(sh.mirror_found, contract=true), groups(all_rays), 1, 1, 256, 1, 1, 0))
+    try mark(stream, s, options.timed, "reflections")
+    let _ = try smoothed(context, stream, s, look_, quarter, true)
+  }
+  try mark(stream, s, options.timed, "smoothing reflections")
+
+  // ---- All of it
+  let first_item: u32 = 0
+  let items: u32 = short(pixels + extra)
+  let blockers: u32 = 16
+  let taps: u32 = options.sun_points
+  let show: u32 = options.show
+  var g: GpuArgs = try checked("kernel arguments", agpu.arguments(context))
+  try pushed(agpu.push_value(g, look_))
+  try pushed(agpu.push_value(g, room))
+  try pushed(agpu.push_value(g, first_item))
+  try pushed(agpu.push_value(g, items))
+  try pushed(agpu.push_value(g, others))
+  try pushed(agpu.push_value(g, blockers))
+  try pushed(agpu.push_value(g, taps))
+  try pushed(agpu.push_value(g, show))
+  try put(g, struct.borrow(s, field=counters))
+  try put(g, struct.borrow(s, field=others))
+  try put(g, struct.borrow(s, field=eye))
+  try put(g, struct.borrow(s, field=ground))
+  try put(g, struct.borrow(struct.borrow(s, field=studio), field=materials))
+  try put(g, struct.borrow(array.borrow(struct.borrow(struct.borrow(s, field=studio), field=kernels), 0), field=tables))
+  try put(g, struct.borrow(struct.borrow(s, field=studio), field=sky))
+  try put(g, struct.borrow(s, field=spots))
+  try put_sun(g, s)
+  try put(g, struct.borrow(struct.borrow(s, field=studio), field=copies))
+  try put(g, struct.borrow(s, field=veil))
+  if room.close != 0 { let _ = try put(g, struct.borrow(s, field=nearby)) } else { let _ = try put(g, struct.borrow(s, field=veil)) }
+  try put(g, struct.borrow(s, field=given))
+  try put(g, struct.borrow(s, field=shine))
+  try put(g, struct.borrow(s, field=dim))
+  try put(g, struct.borrow(s, field=clouds))
+  try put(g, struct.borrow(s, field=fog))
+  try put(g, struct.borrow(s, field=beyond))
+  try put(g, struct.borrow(s, field=sky_sh))
+  try put(g, struct.borrow(s, field=openings))
+  try put(g, struct.borrow(s, field=probes))
+  try put(g, struct.borrow(s, field=moments))
+  try put(g, struct.borrow(s, field=items))
+  try checked("shading", gpu.launch(struct.borrow(s, field=kernels), stream, g, kernel.entry(sh.shade, contract=true), groups(pixels + extra), 1, 1, 256, 1, 1, 0))
+  var j: GpuArgs = try checked("kernel arguments", agpu.arguments(context))
+  let exposure: f32 = narrow(s.studio.scale)
+  try pushed(agpu.push_value(j, look_))
+  try pushed(agpu.push_value(j, exposure))
+  try put(j, struct.borrow(s, field=parts))
+  try put(j, struct.borrow(s, field=items))
+  try put(j, struct.borrow(s, field=linear))
+  try checked("shading", gpu.launch(struct.borrow(s, field=kernels), stream, j, kernel.entry(sh.join, contract=true), groups(pixels), 1, 1, 256, 1, 1, 0))
+  try mark(stream, s, options.timed, "materials and sun")
+  if glassy {
+    try lay_glass(context, stream, s, look_, pixels)
+    let _ = try mark(stream, s, options.timed, "glass")
+  }
+
+  if room.volumes > 0 {
+    var k: GpuArgs = try checked("kernel arguments", agpu.arguments(context))
+    try pushed(agpu.push_value(k, look_))
+    try pushed(agpu.push_value(k, room))
+    try put(k, struct.borrow(s, field=eye))
+    try put(k, struct.borrow(s, field=ground))
+    try put(k, struct.borrow(s, field=clouds))
+    try put(k, struct.borrow(s, field=fog))
+    try put(k, struct.borrow(s, field=spots))
+    try put(k, struct.borrow(s, field=probes))
+    try put(k, struct.borrow(s, field=moments))
+    try put_sun(k, s)
+    try put(k, struct.borrow(struct.borrow(s, field=studio), field=copies))
+    try put(k, struct.borrow(s, field=spare))
+    try checked("smoke", gpu.launch(struct.borrow(s, field=kernels), stream, k, kernel.entry(sh.smoke, contract=true), groups(quarter), 1, 1, 256, 1, 1, 0))
+    var o: GpuArgs = try checked("kernel arguments", agpu.arguments(context))
+    try pushed(agpu.push_value(o, look_))
+    try put(o, struct.borrow(s, field=ground))
+    try put(o, struct.borrow(s, field=spare))
+    try put(o, struct.borrow(s, field=linear))
+    try checked("smoke", gpu.launch(struct.borrow(s, field=kernels), stream, o, kernel.entry(sh.smoke_over, contract=true), groups(pixels), 1, 1, 256, 1, 1, 0))
+    let _ = try mark(stream, s, options.timed, "smoke")
+  }
+
+  if options.focus > 0.0 and options.blur > 0.0 {
+    let lens: sh.Lens = sh.Lens { width: width, height: height, focus: narrow(options.focus), spot: narrow(math.min(0.5 * options.blur * math.max(w, h), 1.0e9)), most: narrow(math.max(0.03 * h, 1.0)), cap: narrow(16.0 / math.max(s.studio.scale, 1.0e-30)) }
+    let squares: u64 = long((width + 15) / 16) * long((height + 15) / 16)
+    try grow_idle(context, stream, struct.borrow(s, field=blurred), pixels * 16)
+    // The squares, and behind them every pixel's disc.
+    let discs_at: u64 = (squares * 4 + 63) / 64 * 64
+    try grow_idle(context, stream, struct.borrow(s, field=glow), discs_at + pixels * 4)
+    var d: GpuArgs = try checked("kernel arguments", agpu.arguments(context))
+    try pushed(agpu.push_value(d, lens))
+    try put(d, struct.borrow(r, field=distance))
+    try pushed(agpu.push_memory_at(d, struct.borrow(s, field=glow), discs_at))
+    try checked("the lens", gpu.launch(struct.borrow(s, field=kernels), stream, d, kernel.entry(sh.discs, contract=true), groups(pixels), 1, 1, 256, 1, 1, 0))
+    var k: GpuArgs = try checked("kernel arguments", agpu.arguments(context))
+    try pushed(agpu.push_value(k, lens))
+    try pushed(agpu.push_memory_at(k, struct.borrow(s, field=glow), discs_at))
+    try put(k, struct.borrow(s, field=glow))
+    try checked("the lens", gpu.launch(struct.borrow(s, field=kernels), stream, k, kernel.entry(sh.widest, contract=true), groups(squares), 1, 1, 256, 1, 1, 0))
+    var o: GpuArgs = try checked("kernel arguments", agpu.arguments(context))
+    try pushed(agpu.push_value(o, lens))
+    try put(o, struct.borrow(r, field=distance))
+    try pushed(agpu.push_memory_at(o, struct.borrow(s, field=glow), discs_at))
+    try put(o, struct.borrow(s, field=glow))
+    try put(o, struct.borrow(s, field=linear))
+    try put(o, struct.borrow(s, field=blurred))
+    try checked("the lens", gpu.launch(struct.borrow(s, field=kernels), stream, o, kernel.entry(sh.soften, contract=true), groups(pixels), 1, 1, 256, 1, 1, 0))
+    var e: GpuArgs = try checked("kernel arguments", agpu.arguments(context))
+    try pushed(agpu.push_value(e, lens))
+    try pushed(agpu.push_memory_at(e, struct.borrow(s, field=glow), discs_at))
+    try put(e, struct.borrow(s, field=blurred))
+    try put(e, struct.borrow(s, field=linear))
+    try checked("the lens", gpu.launch(struct.borrow(s, field=kernels), stream, e, kernel.entry(sh.settle, contract=true), groups(pixels), 1, 1, 256, 1, 1, 0))
+    let _ = try mark(stream, s, options.timed, "the lens")
+  }
+
+  // ---- For the screen
+  try develop(context, stream, s, struct.borrow(r, field=rgba), struct.borrow(r, field=bgr), width, height, options.bloom)
+  try checked("reading counts", gpu.copy_d2h_async(stream, struct.borrow(s, field=counts), 0, struct.borrow(s, field=counters), 0, 16))
+  try checked("developing", agpu.sync_stream(stream))
+  try mark(stream, s, options.timed, if options.bloom { "bloom and film" } else { "film" })
+  try lap(stream, s, "light, reflections and glass")
+  judge(s, wished.most_ms)
+  let raw: bytes = try checked("reading counts", agpu.read_pinned_bytes(struct.borrow(s, field=counts), 0, 16))
+  let found: u64 = long(view.read_u32_le(bytes.view(raw), 0))
+  s.stats.extra = lower(found, extra)
+  s.stats.lost = found - lower(found, extra)
+  s.stats.mirrored = long(view.read_u32_le(bytes.view(raw), 4))
+  s.stats.glassy = long(view.read_u32_le(bytes.view(raw), 8))
+  s.stats.triangles = s.studio.stats.triangles
+  s.stats.copies = s.studio.stats.copies
+  struct.set(r, frame.Camera { view: array.copy(e), fov_y: camera.fov_y, near: camera.near, far: camera.far, flat_height: camera.flat_height }, field=camera)
+  r.width = width
+  r.height = height
+  r.samples = n
+  result.ok(())
+}
+
+// Three passes over the quarter picture, each twice as wide as the last, to and fro between two buffers; the result ends up where it began.
+fn smoothed(context: ref<GpuContext>, stream: ref<GpuStream>, s: ref<Shaded>, look_: sh.Picture, quarter: u64, mirrors: bool) -> result<unit, string> effects {alloc, gpu} {
+  var pass: u64 = 0
+  loop {
+    if pass == 4 { break }
+    let step: i32 = if pass == 0 { 1 } else if pass == 1 { 2 } else if pass == 2 { 4 } else { 1 }
+    let forth: bool = pass % 2 == 0
+    var a: GpuArgs = try checked("kernel arguments", agpu.arguments(context))
+    try pushed(agpu.push_value(a, look_))
+    try pushed(agpu.push_value(a, step))
+    try put(a, struct.borrow(s, field=brief))
+    if not forth { let _ = try put(a, struct.borrow(s, field=spare)) } else if mirrors { let _ = try put(a, struct.borrow(s, field=dim)) } else { let _ = try put(a, struct.borrow(s, field=veil)) }
+    if forth { let _ = try put(a, struct.borrow(s, field=spare)) } else if mirrors { let _ = try put(a, struct.borrow(s, field=dim)) } else { let _ = try put(a, struct.borrow(s, field=veil)) }
+    try checked("smoothing", if mirrors { gpu.launch(struct.borrow(s, field=kernels), stream, a, kernel.entry(sh.smooth, WHAT=1, contract=true), groups(quarter), 1, 1, 256, 1, 1, 0) }
+      else { gpu.launch(struct.borrow(s, field=kernels), stream, a, kernel.entry(sh.smooth, WHAT=0, contract=true), groups(quarter), 1, 1, 256, 1, 1, 0) })
+    pass = pass + 1
+  }
+  result.ok(())
+}
+
+fn lay_glass(context: ref<GpuContext>, stream: ref<GpuStream>, s: ref<Shaded>, look_: sh.Picture, pixels: u64) -> result<unit, string> effects {alloc, gpu} {
+  let room: sh.Room = s.room
+  var a: GpuArgs = try checked("kernel arguments", agpu.arguments(context))
+  try pushed(agpu.push_value(a, look_))
+  try put(a, struct.borrow(s, field=eye))
+  try put(a, struct.borrow(struct.borrow(s, field=view), field=visible))
+  try put(a, struct.borrow(struct.borrow(s, field=glass), field=visible))
+  try pushed(agpu.push_memory_at(a, struct.borrow(s, field=counters), 8))
+  try put(a, struct.borrow(s, field=list))
+  try put(a, struct.borrow(s, field=rays))
+  try checked("glass", gpu.launch(struct.borrow(s, field=kernels), stream, a, kernel.entry(sh.glass_rays, contract=true), groups(pixels), 1, 1, 256, 1, 1, 0))
+  // How many there are decides how much room the layers need.
+  try checked("glass", gpu.copy_d2h_async(stream, struct.borrow(s, field=counts), 0, struct.borrow(s, field=counters), 8, 4))
+  try checked("glass", agpu.sync_stream(stream))
+  let raw: bytes = try checked("glass", agpu.read_pinned_bytes(struct.borrow(s, field=counts), 0, 4))
+  let count: u64 = long(view.read_u32_le(bytes.view(raw), 0))
+  if count == 0 { return result.ok(()) }
+  let whole: u32 = short(count)
+  try grow(context, struct.borrow(s, field=hits), count * 96)
+  try grow(context, struct.borrow(s, field=owners), count * 24)
+  try grow(context, struct.borrow(s, field=blurred), count * 128)
+  try grow(context, struct.borrow(s, field=glow), count * 24)
+  try follow(context, stream, s, Rays.Glass, count, option.none())
+  // The layers move aside, since the mirror rays use the same buffers.
+  try checked("glass", gpu.copy_d2d_async(stream, struct.borrow(s, field=blurred), 0, struct.borrow(s, field=hits), 0, count * 96))
+  try checked("glass", gpu.copy_d2d_async(stream, struct.borrow(s, field=blurred), count * 96, struct.borrow(s, field=rays), 0, count * 32))
+  try checked("glass", gpu.copy_d2d_async(stream, struct.borrow(s, field=glow), 0, struct.borrow(s, field=owners), 0, count * 24))
+  var b: GpuArgs = try checked("kernel arguments", agpu.arguments(context))
+  try pushed(agpu.push_value(b, whole))
+  try put(b, struct.borrow(s, field=everything))
+  try pushed(agpu.push_memory_at(b, struct.borrow(s, field=blurred), count * 96))
+  try put(b, struct.borrow(s, field=blurred))
+  try put(b, struct.borrow(s, field=glow))
+  try put(b, struct.borrow(struct.borrow(s, field=studio), field=copies))
+  try put(b, struct.borrow(struct.borrow(s, field=studio), field=tris))
+  try put(b, struct.borrow(struct.borrow(s, field=studio), field=corners))
+  try put(b, struct.borrow(s, field=rays))
+  try checked("glass", gpu.launch(struct.borrow(s, field=kernels), stream, b, kernel.entry(sh.glass_mirrors, contract=true), groups(count), 1, 1, 256, 1, 1, 0))
+  try follow(context, stream, s, Rays.Hits, count, option.none())
+  let asked_lamps: u32 = try ask_lamps(context, stream, s, count, option.none(), false)
+  try light_ends(context, stream, s, count, option.none(), asked_lamps)
+  var c: GpuArgs = try checked("kernel arguments", agpu.arguments(context))
+  try pushed(agpu.push_value(c, whole))
+  let bends: u32 = if s.glass.wet { 1 } else { 0 }
+  try pushed(agpu.push_value(c, bends))
+  try pushed(agpu.push_value(c, look_))
+  try put(c, struct.borrow(s, field=eye))
+  try put(c, struct.borrow(s, field=ground))
+  // Water looks things up in the picture that this changes, so it gets a copy.
+  if s.glass.wet {
+    try grow(context, struct.borrow(s, field=behind), pixels * 16)
+    try checked("glass", gpu.copy_d2d_async(stream, struct.borrow(s, field=behind), 0, struct.borrow(s, field=linear), 0, pixels * 16))
+    let _ = try put(c, struct.borrow(s, field=behind))
+  } else { let _ = try put(c, struct.borrow(s, field=linear)) }
+  try pushed(agpu.push_value(c, room))
+  try put(c, struct.borrow(s, field=everything))
+  try put(c, struct.borrow(s, field=list))
+  try pushed(agpu.push_memory_at(c, struct.borrow(s, field=blurred), count * 96))
+  try put(c, struct.borrow(s, field=blurred))
+  try put(c, struct.borrow(s, field=glow))
+  try put_shapes(c, s)
+  try put(c, struct.borrow(s, field=found))
+  try put(c, struct.borrow(s, field=probes))
+  try put(c, struct.borrow(s, field=moments))
+  try put_sun(c, s)
+  try put(c, struct.borrow(s, field=linear))
+  checked("glass", gpu.launch(struct.borrow(s, field=kernels), stream, c, kernel.entry(sh.glass_over, contract=true), groups(count), 1, 1, 256, 1, 1, 0))
+}
+
+// The studio's own exposure and film.
+fn develop(context: ref<GpuContext>, stream: ref<GpuStream>, s: ref<Shaded>, rgba: ref<GpuMemory>, bgr: ref<GpuMemory>, width: u32, height: u32, bloom: bool) -> result<unit, string> effects {alloc, gpu} {
+  let pixels: u64 = long(width) * long(height)
+  let scale: f32 = narrow(s.studio.scale)
+  let contrast: f32 = narrow(s.studio.contrast)
+  let filmic: u32 = if s.studio.filmic { 1 } else { 0 }
+  let halo: f32 = if not bloom { 0.0 } else if s.studio.halo > 0.0 { narrow(s.studio.halo) } else { 0.08 }
+  let vignette: f32 = narrow(s.studio.vignette)
+  let grain: f32 = narrow(s.studio.grain)
+  let seed: u32 = 0
+  if bloom {
+    try checked("bloom", agpu.sync_stream(stream))
+    try grow(context, struct.borrow(s, field=blurred), pixels * 48)
+    try grow(context, struct.borrow(s, field=glow), pixels * 16)
+    var a: GpuArgs = try checked("kernel arguments", agpu.arguments(context))
+    try pushed(agpu.push_value(a, width))
+    try pushed(agpu.push_value(a, height))
+    try pushed(agpu.push_value(a, scale))
+    try put(a, struct.borrow(s, field=linear))
+    try put(a, struct.borrow(s, field=blurred))
+    try checked("bloom", gpu.launch(struct.borrow(s, field=kernels), stream, a, kernel.entry(fk.halo_rows, contract=true), groups(pixels), 1, 1, 256, 1, 1, 0))
+    var b: GpuArgs = try checked("kernel arguments", agpu.arguments(context))
+    try pushed(agpu.push_value(b, width))
+    try pushed(agpu.push_value(b, height))
+    try put(b, struct.borrow(s, field=blurred))
+    try put(b, struct.borrow(s, field=glow))
+    let _ = try checked("bloom", gpu.launch(struct.borrow(s, field=kernels), stream, b, kernel.entry(fk.halo_columns, contract=true), groups(pixels), 1, 1, 256, 1, 1, 0))
+  }
+  var a: GpuArgs = try checked("kernel arguments", agpu.arguments(context))
+  try pushed(agpu.push_value(a, width))
+  try pushed(agpu.push_value(a, height))
+  try pushed(agpu.push_value(a, scale))
+  try pushed(agpu.push_value(a, contrast))
+  try pushed(agpu.push_value(a, filmic))
+  try pushed(agpu.push_value(a, halo))
+  try pushed(agpu.push_value(a, vignette))
+  try pushed(agpu.push_value(a, grain))
+  try pushed(agpu.push_value(a, seed))
+  try put(a, struct.borrow(s, field=linear))
+  try put(a, struct.borrow(s, field=glow))
+  try put(a, rgba)
+  try put(a, bgr)
+  checked("developing", gpu.launch(struct.borrow(s, field=kernels), stream, a, kernel.entry(fk.develop, contract=true), groups(pixels), 1, 1, 256, 1, 1, 0))
+}
+
+/// The picture's light before exposure and film, 3 numbers per pixel, row by row; for tests.
+pub fn light_of(context: ref<GpuContext>, s: ref<Shaded>, r: ref<render.Renderer>) -> result<array<f32>, string> effects {alloc, gpu} {
+  let size: u64 = long(r.width) * long(r.height) * 16
+  if size == 0 { return result.err(wrong("nothing has been drawn")) }
+  let stream: ref<GpuStream> = struct.borrow(r, field=stream)
+  var held: GpuHostMemory = try checked("staging memory", agpu.pinned_empty_bytes(context, size))
+  try checked("reading the picture", gpu.copy_d2h_async(stream, held, 0, struct.borrow(s, field=linear), 0, size))
+  try checked("reading the picture", agpu.sync_stream(stream))
+  let raw: bytes = try checked("reading the picture", agpu.read_pinned_bytes(held, 0, size))
+  try checked("staging memory", agpu.close_pinned(held))
+  var out: array<f32> = []
+  array.reserve(out, size / 16 * 3)
+  var i: u64 = 0
+  loop {
+    if i >= size { break }
+    array.push(out, cast.bits(view.read_u32_le(bytes.view(raw), i)))
+    array.push(out, cast.bits(view.read_u32_le(bytes.view(raw), i + 4)))
+    array.push(out, cast.bits(view.read_u32_le(bytes.view(raw), i + 8)))
+    i = i + 16
+  }
+  result.ok(out)
+}

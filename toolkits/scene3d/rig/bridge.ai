@@ -1,0 +1,364 @@
+// Between characters and glTF models (gltf/model.ai): an imported model becomes a character that everything here
+// works on, and a character becomes a model that the glTF writer takes. Places, turns, scales, bind places, weights,
+// targets and keys are the same numbers on both sides; only lists are put in another order.
+module toolkit.scene3d.rig.bridge
+import "../space.ai" as space
+import "../gltf/model.ai" as model
+import "skeleton.ai" as skeleton
+import "skin.ai" as skin
+import "clip.ai" as clip
+import "character.ai" as character
+import std.float as fl
+import std.text as text
+
+// notes: what a character has no place for.
+pub type Brought = struct { character: character.Character, notes: array<string> }
+
+fn shade(linear: f64) -> u8 effects {} {
+  let v: f64 = space.clamp(linear, 0.0, 1.0)
+  let s: f64 = if v <= 0.0031308 { v * 12.92 } else { 1.055 * fl.pow(v, 1.0 / 2.4) - 0.055 }
+  let n: u32 = cast.trunc(s * 255.0 + 0.5)
+  cast.wrap(n)
+}
+fn light(shown: u8) -> f64 effects {} {
+  let n: f64 = cast.float(shown)
+  let v: f64 = n / 255.0
+  if v <= 0.04045 { v / 12.92 } else { fl.pow((v + 0.055) / 1.055, 2.4) }
+}
+type Parts = struct { at: space.Vec, turn: space.Quat, scale: space.Vec }
+// A matrix as place, turn and scale; none when it also slants.
+fn taken_apart(m: space.Place) -> option<Parts> effects {} {
+  var x: f64 = space.length(m.x)
+  let y: f64 = space.length(m.y)
+  let z: f64 = space.length(m.z)
+  if not (x > 1.0e-9 and y > 1.0e-9 and z > 1.0e-9) { return option.none() }
+  if space.dot(m.x, space.cross(m.y, m.z)) < 0.0 { x = -x }
+  let a: space.Vec = space.times(m.x, 1.0 / x)
+  let b: space.Vec = space.times(m.y, 1.0 / y)
+  let c: space.Vec = space.times(m.z, 1.0 / z)
+  if fl.abs(space.dot(a, b)) > 0.0001 or fl.abs(space.dot(b, c)) > 0.0001 or fl.abs(space.dot(c, a)) > 0.0001 { return option.none() }
+  option.some(Parts {at: m.at, turn: space.rotation(space.Place {x: a, y: b, z: c, at: m.at}), scale: space.vec(x, y, z)})
+}
+
+// Every joint, every node with a surface, and all they hang on become bones. Surfaces without a skin are held wholly
+// by the bone of their node.
+pub fn from_model(m: ref<model.Model>) -> result<Brought, string> effects {alloc} {
+  let nodes: ref<array<model.Node>> = struct.borrow(m, field=nodes)
+  let count: u64 = array.len(nodes)
+  let none: u64 = model.NONE
+  var wanted: array<bool> = array.repeat(false, count)
+  var i: u64 = 0
+  loop {
+    if i == count { break }
+    let n: ref<model.Node> = array.borrow(nodes, i)
+    if n.mesh != none {
+      want(m, wanted, i)
+      if n.skin != none {
+        let joints: ref<array<u64>> = struct.borrow(array.borrow(struct.borrow(m, field=skins), n.skin), field=joints)
+        var j: u64 = 0
+        loop {
+          if j == array.len(joints) { break }
+          want(m, wanted, array.get(joints, j))
+          j = j + 1
+        }
+      }
+    }
+    i = i + 1
+  }
+  var out: Brought = Brought {character: character.create(str.view(struct.borrow(m, field=name))), notes: array.new()}
+  var ids: array<u64> = array.repeat(0, count)
+  var slots: array<u64> = array.repeat(skeleton.NONE, count)
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(m, field=order)) { break }
+    let at: u64 = array.get(struct.borrow(m, field=order), i)
+    i = i + 1
+    if not array.get(wanted, at) { continue }
+    let n: ref<model.Node> = array.borrow(nodes, at)
+    var here: Parts = Parts {at: n.at, turn: space.quat_unit(n.turn), scale: n.scale}
+    if n.fixed { here = match taken_apart(n.matrix) { some(value) => value, none => { return result.err(text.concat("This model cannot become a character: a part of it is slanted by a matrix: ", str.view(struct.borrow(n, field=name)))) }, } }
+    var b: skeleton.Bone = skeleton.bone(str.view(struct.borrow(n, field=name)), here.at, here.turn, space.zero())
+    b.scale = here.scale
+    let parent: u64 = n.parent
+    let bones: ref<skeleton.Skeleton> = struct.borrow(struct.borrow(out, field=character), field=bones)
+    if (skeleton.count(bones) >= skeleton.MOST_BONES) { return result.err(string.copy("This model has more than 4096 parts that would become bones.")) }
+    let slot: u64 = skeleton.add(bones, if parent == none { skeleton.NONE } else { array.get(slots, parent) }, b)
+    array.set(slots, at, slot)
+    array.set(ids, at, array.borrow(struct.borrow(bones, field=bones), slot).id)
+  }
+  give_tails(struct.borrow(struct.borrow(out, field=character), field=bones))
+  // Surfaces, and for each node the ids of its surfaces.
+  var owners: array<u64> = array.new()
+  var surfaces: array<u64> = array.new()
+  i = 0
+  loop {
+    if i == count { break }
+    let n: ref<model.Node> = array.borrow(nodes, i)
+    let mesh: u64 = n.mesh
+    let held_by: u64 = n.skin
+    if mesh != none {
+      let source: ref<model.Mesh> = array.borrow(struct.borrow(m, field=meshes), mesh)
+      var j: u64 = 0
+      loop {
+        if j == array.len(struct.borrow(source, field=parts)) { break }
+        var s: skin.Surface = surface_of(m, source, j, struct.borrow(n, field=weights))
+        if held_by != none and s.holds > 0 {
+          let skin_of: ref<model.Skin> = array.borrow(struct.borrow(m, field=skins), held_by)
+          var k: u64 = 0
+          loop {
+            if k == array.len(struct.borrow(skin_of, field=joints)) { break }
+            array.push(struct.borrow(s, field=bones), array.get(ids, array.get(struct.borrow(skin_of, field=joints), k)))
+            array.push(struct.borrow(s, field=inverse), array.get(struct.borrow(skin_of, field=inverse), k))
+            k = k + 1
+          }
+        } else {
+          let vertices: u64 = skin.vertices(s)
+          s.holds = 4
+          s.joints = array.repeat(0, vertices * 4)
+          s.weights = array.repeat(0.0, vertices * 4)
+          var k: u64 = 0
+          loop {
+            if k == vertices { break }
+            array.set(struct.borrow(s, field=weights), k * 4, 1.0)
+            k = k + 1
+          }
+          array.push(struct.borrow(s, field=bones), array.get(ids, i))
+          array.push(struct.borrow(s, field=inverse), space.here())
+        }
+        array.push(owners, i)
+        array.push(surfaces, character.add_surface(struct.borrow(out, field=character), s))
+        j = j + 1
+      }
+    }
+    i = i + 1
+  }
+  var passed: bool = false
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(m, field=clips)) { break }
+    let source: ref<model.Clip> = array.borrow(struct.borrow(m, field=clips), i)
+    var c: clip.Clip = clip.create(str.view(struct.borrow(source, field=name)), source.seconds)
+    var j: u64 = 0
+    loop {
+      if j == array.len(struct.borrow(source, field=channels)) { break }
+      let ch: ref<model.Channel> = array.borrow(struct.borrow(source, field=channels), j)
+      j = j + 1
+      if ch.path == 4 or array.len(struct.borrow(ch, field=times)) == 0 or ch.width == 0 { continue }
+      if ch.path == 3 {
+        var k: u64 = 0
+        loop {
+          if k == array.len(owners) { break }
+          if array.get(owners, k) == ch.node { array.push(struct.borrow(c, field=channels), channel_of(ch, array.get(surfaces, k))) }
+          k = k + 1
+        }
+        continue
+      }
+      if array.get(ids, ch.node) == 0 {
+        passed = true
+        continue
+      }
+      array.push(struct.borrow(c, field=channels), channel_of(ch, array.get(ids, ch.node)))
+    }
+    let _ = character.add_clip(struct.borrow(out, field=character), c)
+    i = i + 1
+  }
+  // As the file means it to bend.
+  let made: ref<character.Character> = struct.borrow(out, field=character)
+  made.volume = 0.0
+  if passed { array.push(struct.borrow(out, field=notes), string.copy("Movements of parts that carry no surface were left out.")) }
+  if array.len(struct.borrow(m, field=images)) > 0 { array.push(struct.borrow(out, field=notes), string.copy("A character has one colour a surface: the model's pictures were left out.")) }
+  match character.problem(struct.borrow(out, field=character)) { some(words) => result.err(words), none => result.ok(out), }
+}
+fn want(m: ref<model.Model>, wanted: ref<array<bool>>, node: u64) -> unit effects {} {
+  var at: u64 = node
+  loop {
+    if at >= array.len(wanted) { break }
+    if array.get(wanted, at) { break }
+    array.set(wanted, at, true)
+    at = array.borrow(struct.borrow(m, field=nodes), at).parent
+  }
+  ()
+}
+fn channel_of(ch: ref<model.Channel>, owner: u64) -> clip.Channel effects {alloc} {
+  clip.Channel {bone: owner, path: ch.path, way: ch.way, width: ch.width, times: array.copy(array.view(struct.borrow(ch, field=times))), values: array.copy(array.view(struct.borrow(ch, field=values)))}
+}
+fn surface_of(m: ref<model.Model>, source: ref<model.Mesh>, part: u64, node_weights: ref<array<f32>>) -> skin.Surface effects {alloc} {
+  let p: ref<model.Part> = array.borrow(struct.borrow(source, field=parts), part)
+  var s: skin.Surface = skin.surface(str.view(struct.borrow(source, field=name)))
+  s.positions = array.copy(array.view(struct.borrow(p, field=positions)))
+  s.normals = array.copy(array.view(struct.borrow(p, field=normals)))
+  s.indices = array.copy(array.view(struct.borrow(p, field=indices)))
+  s.holds = p.holds
+  s.joints = array.copy(array.view(struct.borrow(p, field=joints)))
+  s.weights = array.copy(array.view(struct.borrow(p, field=weights)))
+  if p.material < array.len(struct.borrow(m, field=materials)) {
+    let paint: ref<model.Material> = array.borrow(struct.borrow(m, field=materials), p.material)
+    s.r = shade(paint.r)
+    s.g = shade(paint.g)
+    s.b = shade(paint.b)
+  }
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(p, field=targets)) { break }
+    let t: ref<model.Target> = array.borrow(struct.borrow(p, field=targets), i)
+    var name: string = string.copy("shape ")
+    string.append(name, string.from_int(i + 1))
+    if i < array.len(struct.borrow(source, field=target_names)) { name = string.copy(str.view(array.borrow(struct.borrow(source, field=target_names), i))) }
+    var positions: array<f32> = array.copy(array.view(struct.borrow(t, field=positions)))
+    if array.len(positions) == 0 { positions = array.repeat(0.0, array.len(struct.borrow(p, field=positions))) }
+    array.push(struct.borrow(s, field=targets), skin.Target {name: name, positions: positions, normals: array.copy(array.view(struct.borrow(t, field=normals)))})
+    var share: f64 = 0.0
+    if i < array.len(node_weights) { share = cast.float(array.get(node_weights, i)) } else if i < array.len(struct.borrow(source, field=weights)) { share = cast.float(array.get(struct.borrow(source, field=weights), i)) }
+    array.push(struct.borrow(s, field=shares), share)
+    i = i + 1
+  }
+  s
+}
+// Files say where bones begin, not where they end: a bone goes to the one that hangs on it; with several, to their
+// middle; at the end of a limb half as far again as the bone before.
+pub fn give_tails(s: ref<skeleton.Skeleton>) -> unit effects {alloc} {
+  let count: u64 = skeleton.count(s)
+  var sums: array<space.Vec> = array.repeat(space.zero(), count)
+  var many: array<f64> = array.repeat(0.0, count)
+  var i: u64 = 0
+  loop {
+    if i == count { break }
+    let b: ref<skeleton.Bone> = array.borrow(struct.borrow(s, field=bones), i)
+    let parent: u64 = b.parent
+    if (parent != skeleton.NONE) and space.length(b.at) > 1.0e-9 {
+      array.set(sums, parent, space.plus(array.get(sums, parent), b.at))
+      array.set(many, parent, array.get(many, parent) + 1.0)
+    }
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == count { break }
+    let b: ref<skeleton.Bone> = array.borrow(struct.borrow(s, field=bones), i)
+    let n: f64 = array.get(many, i)
+    if n > 0.0 { b.tail = space.times(array.get(sums, i), 1.0 / n) } else {
+      let on: space.Vec = space.turned(space.back(b.turn), b.at)
+      b.tail = space.vec(on.x * 0.5 / b.scale.x, on.y * 0.5 / b.scale.y, on.z * 0.5 / b.scale.z)
+    }
+    i = i + 1
+  }
+  ()
+}
+
+// The character with its movements, as a model for the glTF writer. glTF has no joint limits, layers, rules or
+// stretch: use character.baked first to put what those do into a plain movement.
+pub fn to_model(c: ref<character.Character>) -> result<model.Model, string> effects {alloc} {
+  match character.problem(c) { some(words) => { return result.err(words) }, none => {}, }
+  var out: model.Model = model.create(str.view(struct.borrow(c, field=name)))
+  let bones: ref<skeleton.Skeleton> = struct.borrow(c, field=bones)
+  var i: u64 = 0
+  loop {
+    if i == skeleton.count(bones) { break }
+    let b: ref<skeleton.Bone> = array.borrow(struct.borrow(bones, field=bones), i)
+    var n: model.Node = model.node(str.view(struct.borrow(b, field=name)))
+    n.at = b.at
+    n.turn = b.turn
+    n.scale = b.scale
+    let parent: u64 = b.parent
+    let _ = model.add(out, if (parent == skeleton.NONE) { model.NONE } else { parent }, n)
+    i = i + 1
+  }
+  // Nodes of the surfaces, by the surfaces' ids.
+  var ids: array<u64> = array.new()
+  var nodes: array<u64> = array.new()
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(c, field=surfaces)) { break }
+    let s: ref<skin.Surface> = array.borrow(struct.borrow(c, field=surfaces), i)
+    i = i + 1
+    if skin.triangles(s) == 0 { continue }
+    let name: str = str.view(struct.borrow(s, field=name))
+    var paint: model.Material = model.material(name)
+    paint.r = light(s.r)
+    paint.g = light(s.g)
+    paint.b = light(s.b)
+    paint.metal = 0.0
+    paint.rough = 0.85
+    let material: u64 = array.len(struct.borrow(out, field=materials))
+    array.push(struct.borrow(out, field=materials), paint)
+    var p: model.Part = model.part(material)
+    p.positions = array.copy(array.view(struct.borrow(s, field=positions)))
+    p.normals = array.copy(array.view(struct.borrow(s, field=normals)))
+    p.indices = array.copy(array.view(struct.borrow(s, field=indices)))
+    var node: model.Node = model.node(name)
+    if s.holds > 0 {
+      // Holds stand in sets of four there.
+      let holds: u64 = (s.holds + 3) / 4 * 4
+      let vertices: u64 = skin.vertices(s)
+      p.holds = holds
+      p.joints = array.repeat(0, vertices * holds)
+      p.weights = array.repeat(0.0, vertices * holds)
+      var v: u64 = 0
+      loop {
+        if v == vertices { break }
+        var k: u64 = 0
+        loop {
+          if k == s.holds { break }
+          array.set(struct.borrow(p, field=joints), v * holds + k, array.get(struct.borrow(s, field=joints), v * s.holds + k))
+          array.set(struct.borrow(p, field=weights), v * holds + k, array.get(struct.borrow(s, field=weights), v * s.holds + k))
+          k = k + 1
+        }
+        v = v + 1
+      }
+      var joints: array<u64> = array.new()
+      var k: u64 = 0
+      loop {
+        if k == array.len(struct.borrow(s, field=bones)) { break }
+        array.push(joints, option.unwrap(skeleton.slot_of(bones, array.get(struct.borrow(s, field=bones), k))))
+        k = k + 1
+      }
+      node.skin = array.len(struct.borrow(out, field=skins))
+      array.push(struct.borrow(out, field=skins), model.Skin {name: string.copy(name), joints: joints, inverse: array.copy(array.view(struct.borrow(s, field=inverse))), skeleton: model.NONE})
+    }
+    var mesh: model.Mesh = model.mesh(name)
+    var t: u64 = 0
+    loop {
+      if t == array.len(struct.borrow(s, field=targets)) { break }
+      let target: ref<skin.Target> = array.borrow(struct.borrow(s, field=targets), t)
+      array.push(struct.borrow(p, field=targets), model.Target {positions: array.copy(array.view(struct.borrow(target, field=positions))), normals: array.copy(array.view(struct.borrow(target, field=normals)))})
+      array.push(struct.borrow(mesh, field=target_names), string.copy(str.view(struct.borrow(target, field=name))))
+      array.push(struct.borrow(mesh, field=weights), cast.float(array.get(struct.borrow(s, field=shares), t)))
+      t = t + 1
+    }
+    array.push(struct.borrow(mesh, field=parts), p)
+    node.mesh = array.len(struct.borrow(out, field=meshes))
+    array.push(struct.borrow(out, field=meshes), mesh)
+    let id: u64 = s.id
+    array.push(ids, id)
+    array.push(nodes, model.add(out, model.NONE, node))
+  }
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(c, field=clips)) { break }
+    let source: ref<clip.Clip> = array.borrow(struct.borrow(c, field=clips), i)
+    i = i + 1
+    var made: model.Clip = model.Clip {name: string.copy(str.view(struct.borrow(source, field=name))), seconds: source.seconds, channels: array.new()}
+    var j: u64 = 0
+    loop {
+      if j == array.len(struct.borrow(source, field=channels)) { break }
+      let ch: ref<clip.Channel> = array.borrow(struct.borrow(source, field=channels), j)
+      j = j + 1
+      if ch.path > 3 { continue }
+      var node: option<u64> = option.none()
+      if ch.path == 3 {
+        var k: u64 = 0
+        loop {
+          if k == array.len(ids) { break }
+          if array.get(ids, k) == ch.bone { node = option.some(array.get(nodes, k)) }
+          k = k + 1
+        }
+      } else { node = skeleton.slot_of(bones, ch.bone) }
+      match node {
+        some(at) => { array.push(struct.borrow(made, field=channels), model.Channel {node: at, path: ch.path, way: ch.way, width: ch.width, times: array.copy(array.view(struct.borrow(ch, field=times))), values: array.copy(array.view(struct.borrow(ch, field=values)))}) },
+        none => {},
+      }
+    }
+    if array.len(struct.borrow(made, field=channels)) > 0 { array.push(struct.borrow(out, field=clips), made) }
+  }
+  result.ok(out)
+}

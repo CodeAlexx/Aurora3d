@@ -1,0 +1,131 @@
+// Two channels of sound that lie in memory, and what is done to them: cut, go round, dull, turn down what is too loud. For programs that lay
+// sounds after one another by themselves, such as the cutting of a film; a scene heard from its camera is mix.ai. `looped` and `dulled`
+// come from the compositing area.
+module toolkit.scene3d.sound.track
+import "guard.ai" as keeper
+import "store.ai" as store
+import "tap.ai" as tap
+import std.float as fl
+import std.media.fft as fft
+
+pub const RATE: u64 = 48000
+const PI: f64 = 3.141592653589793
+// left and right have the same length.
+pub type Track = struct { left: array<f64>, right: array<f64> }
+pub fn quiet(count: u64) -> Track effects {alloc} { Track {left: array.repeat(0.0, count), right: array.repeat(0.0, count)} }
+pub fn len(t: ref<Track>) -> u64 effects {} { array.len(t.left) }
+fn whole(v: u64) -> f64 effects {} { cast.float(v) }
+
+// A recording at the rate of a track; one channel is heard on both sides. The conversion is made here, so it gives the same bits everywhere.
+pub fn of_wave(w: ref<store.Wave>) -> Track effects {alloc} {
+  var out: Track = quiet(0)
+  let count: u64 = store.frames(w)
+  let had: f64 = whole(cast.wrap(w.rate))
+  var side: u64 = 0
+  loop {
+    if side == 2 { break }
+    var samples: array<f32> = array.new()
+    var i: u64 = 0
+    loop {
+      if i == count { break }
+      array.push(samples, array.get(w.samples, i * w.channels + (if w.channels == 2 { side } else { 0 })))
+      i += 1
+    }
+    var reel: tap.Reel = tap.slower(tap.Reel {rate: had, samples: samples}, whole(RATE))
+    var made: array<f64> = array.new()
+    let long: u64 = cast.sat(fl.round(tap.long(reel) * whole(RATE)))
+    var t: tap.Table = tap.table()
+    let step: f64 = reel.rate / whole(RATE)
+    i = 0
+    loop {
+      if i == long { break }
+      array.push(made, tap.read(t, reel, whole(i) * step, false, 0, 0))
+      i += 1
+    }
+    if side == 0 { out.left = made } else { out.right = made }
+    side += 1
+  }
+  out
+}
+// The sound of any file, clips too.
+pub fn read(name: str) -> result<Track, string> effects {alloc, env, fs.meta, fs.read, fs.write, process, time} {
+  var found: store.Heard = try store.read_any(name)
+  result.ok(of_wave(struct.borrow(found, field=wave)))
+}
+// So many values from one place on; quiet where there are none.
+pub fn piece(t: ref<Track>, from: u64, count: u64) -> Track effects {alloc} {
+  var out: Track = quiet(count)
+  var i: u64 = 0
+  loop {
+    if i == count or from + i >= len(t) { break }
+    array.set(out.left, i, array.get(t.left, from + i))
+    array.set(out.right, i, array.get(t.right, from + i))
+    i += 1
+  }
+  out
+}
+// Everything above `hz` goes, over half an octave.
+pub fn dulled(side: ref<array<f64>>, hz: f64) -> array<f64> effects {alloc} {
+  let n: u64 = array.len(side)
+  if n < 2 or not (hz > 0.0) { return array.copy(array.view(side)) }
+  var s: fft.Complex = fft.rfft(array.view(side))
+  var i: u64 = 0
+  loop {
+    if i == array.len(s.re) { break }
+    let f: f64 = whole(i) * whole(RATE) / whole(n)
+    let over: f64 = if f <= 0.0 { 1.0 } else { 1.0 - fl.log2(f / hz) * 2.0 }
+    let keep: f64 = if over < 0.0 { 0.0 } else if over > 1.0 { 1.0 } else { over }
+    array.set(s.re, i, array.get(s.re, i) * keep)
+    array.set(s.im, i, array.get(s.im, i) * keep)
+    i += 1
+  }
+  fft.irfft(s, n)
+}
+// The piece again and again, each time over the end of the one before, equally loud where they cross.
+pub fn looped(t: ref<Track>, count: u64, join_wish: u64) -> Track effects {alloc} {
+  let long: u64 = len(t)
+  var out: Track = quiet(count)
+  if long == 0 { return out }
+  let join: u64 = if join_wish > long / 2 { long / 2 } else { join_wish }
+  var at: u64 = 0
+  loop {
+    if at >= count { break }
+    var i: u64 = 0
+    loop {
+      if i == long or at + i >= count { break }
+      var m: f64 = 1.0
+      if join > 1 {
+        if i < join and at > 0 { m = fl.sin(PI * 0.5 * whole(i) / whole(join - 1)) }
+        if i >= long - join { m = m * fl.cos(PI * 0.5 * whole(i + join - long) / whole(join - 1)) }
+      }
+      array.set(out.left, at + i, array.get(out.left, at + i) + array.get(t.left, i) * m)
+      array.set(out.right, at + i, array.get(out.right, at + i) + array.get(t.right, i) * m)
+      i += 1
+    }
+    at += long - join
+  }
+  out
+}
+// Turn down what is above `top`, five milliseconds ahead of it, and let go within `release` seconds. The answer is by how many decibels at most; 0
+// when nothing was too loud, and then no value has changed.
+pub fn limited(t: ref<Track>, top: f64, release: f64) -> f64 effects {alloc} {
+  var g: keeper.Guard = keeper.guard(RATE, top, release)
+  let ahead: u64 = keeper.ahead(g)
+  let count: u64 = len(t)
+  var lowest: f64 = 1.0
+  var pair: array<f64> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == count + ahead { break }
+    let gain: f64 = keeper.pass(g, if i < count { array.get(t.left, i) } else { 0.0 }, if i < count { array.get(t.right, i) } else { 0.0 }, pair)
+    if gain < lowest { lowest = gain }
+    let right: f64 = option.unwrap(array.pop(pair))
+    let left: f64 = option.unwrap(array.pop(pair))
+    if i >= ahead {
+      array.set(t.left, i - ahead, left)
+      array.set(t.right, i - ahead, right)
+    }
+    i += 1
+  }
+  if lowest == 1.0 { 0.0 } else { -20.0 * fl.log10(lowest) }
+}

@@ -1,0 +1,346 @@
+// A way to go: a smooth line on the ground or through the air, asked for by the metres gone along it. The bend of the line changes
+// without jumps, so whoever steers along it turns the wheel instead of tearing it round.
+//
+// Two ways to make one: through given places (a cubic spline with an unbroken second derivative, spaced by the square root of the
+// distances so that it does not loop), or from pieces whose bend goes evenly from one value to another (straights, arcs and the
+// easing curves between them). Bend is one over the radius, above 0 to the left. Yaw in degrees, 0 toward +Z, 90 toward +X.
+module toolkit.scene3d.movers.road
+import "../space.ai" as space
+import std.float as fl
+
+// Every `step` metres: where, which way (radians, never jumping back by a turn), and how it bends.
+pub type Road = struct { step: f64, long: f64, at: array<space.Vec>, way: array<f64>, bend: array<f64> }
+pub type Spot = struct { at: space.Vec, way: f64, bend: f64, climb: f64 }
+// long metres whose bend goes evenly from `from` to `to`.
+pub type Piece = struct { long: f64, from: f64, to: f64 }
+
+pub fn least(a: f64, b: f64) -> f64 effects {} { if b < a { b } else { a } }
+pub fn most_of(a: f64, b: f64) -> f64 effects {} { if b > a { b } else { a } }
+pub fn empty() -> Road effects {alloc} { Road {step: 0.1, long: 0.0, at: array.new(), way: array.new(), bend: array.new()} }
+pub fn heading(way: f64) -> space.Vec effects {} { space.vec(fl.sin(way), 0.0, fl.cos(way)) }
+pub fn copy(r: ref<Road>) -> Road effects {alloc} { Road {step: r.step, long: r.long, at: array.copy(array.view(r.at)), way: array.copy(array.view(r.way)), bend: array.copy(array.view(r.bend))} }
+
+// ---------------------------------------------------------------- through places
+// One number of the spline: the second derivatives at the knots. begin and end: the slope there, none for a natural end.
+fn curve_of(times: ref<array<f64>>, values: ref<array<f64>>, begin: option<f64>, end: option<f64>) -> array<f64> effects {alloc} {
+  let n: u64 = array.len(values)
+  let nothing: f64 = 0.0
+  var out: array<f64> = array.repeat(nothing, n)
+  var upper: array<f64> = array.repeat(nothing, n)
+  var i: u64 = 0
+  loop {
+    if i == n { break }
+    var low: f64 = 0.0
+    var mid: f64 = 1.0
+    var high: f64 = 0.0
+    var right: f64 = 0.0
+    if i == 0 {
+      match begin { some(slope) => {
+        let h: f64 = array.get(times, 1) - array.get(times, 0)
+        mid = 2.0 * h
+        high = h
+        right = 6.0 * ((array.get(values, 1) - array.get(values, 0)) / h - slope) }, none => {}, }
+    } else if i == n - 1 {
+      match end { some(slope) => {
+        let h: f64 = array.get(times, i) - array.get(times, i - 1)
+        mid = 2.0 * h
+        low = h
+        right = 6.0 * (slope - (array.get(values, i) - array.get(values, i - 1)) / h) }, none => {}, }
+    } else {
+      let a: f64 = array.get(times, i) - array.get(times, i - 1)
+      let b: f64 = array.get(times, i + 1) - array.get(times, i)
+      low = a
+      mid = 2.0 * (a + b)
+      high = b
+      right = 6.0 * ((array.get(values, i + 1) - array.get(values, i)) / b - (array.get(values, i) - array.get(values, i - 1)) / a)
+    }
+    let before_upper: f64 = if i == 0 { 0.0 } else { array.get(upper, i - 1) }
+    let before: f64 = if i == 0 { 0.0 } else { array.get(out, i - 1) }
+    let under: f64 = mid - low * before_upper
+    array.set(upper, i, high / under)
+    array.set(out, i, (right - low * before) / under)
+    i += 1
+  }
+  i = n - 1
+  loop {
+    if i == 0 { break }
+    i -= 1
+    array.set(out, i, array.get(out, i) - array.get(upper, i) * array.get(out, i + 1))
+  }
+  out
+}
+// The value and its slope and bending in the stretch after knot i, `u` past it.
+fn on_curve(times: ref<array<f64>>, values: ref<array<f64>>, second: ref<array<f64>>, i: u64, u: f64) -> space.Vec effects {} {
+  let h: f64 = array.get(times, i + 1) - array.get(times, i)
+  let a: f64 = (h - u) / h
+  let b: f64 = u / h
+  let y0: f64 = array.get(values, i)
+  let y1: f64 = array.get(values, i + 1)
+  let m0: f64 = array.get(second, i)
+  let m1: f64 = array.get(second, i + 1)
+  space.vec(a * y0 + b * y1 + ((a * a * a - a) * m0 + (b * b * b - b) * m1) * h * h / 6.0,
+    (y1 - y0) / h + ((1.0 - 3.0 * a * a) * m0 + (3.0 * b * b - 1.0) * m1) * h / 6.0,
+    a * m0 + b * m1)
+}
+// Through all these places in order, starting in the direction `from` and arriving in the direction `to` (degrees; none: as it comes).
+// Places closer than 5 mm to the one before are left out. Fewer than two different places: nowhere to go.
+pub fn through(places: ref<array<space.Vec>>, from: option<f64>, to: option<f64>, step: f64) -> option<Road> effects {alloc} {
+  var x: array<f64> = array.new()
+  var y: array<f64> = array.new()
+  var z: array<f64> = array.new()
+  var times: array<f64> = array.new()
+  var time: f64 = 0.0
+  var before: space.Vec = space.zero()
+  var i: u64 = 0
+  loop {
+    if i == array.len(places) { break }
+    let p: space.Vec = array.get(places, i)
+    i += 1
+    if not space.finite(p) or fl.abs(p.x) > 100000.0 or fl.abs(p.y) > 100000.0 or fl.abs(p.z) > 100000.0 { return option.none() }
+    if array.len(times) > 0 {
+      let far: f64 = space.distance(p, before)
+      if far < 0.005 { continue }
+      time += fl.sqrt(far)
+    }
+    array.push(x, p.x)
+    array.push(y, p.y)
+    array.push(z, p.z)
+    array.push(times, time)
+    before = p
+  }
+  let n: u64 = array.len(times)
+  if n < 2 or not (step > 0.0) { return option.none() }
+  // How fast the line goes at its ends, for the slopes there: the first and last distance over their time.
+  let first: f64 = fl.sqrt(space.distance(space.vec(array.get(x, 0), array.get(y, 0), array.get(z, 0)), space.vec(array.get(x, 1), array.get(y, 1), array.get(z, 1))))
+  let last: f64 = fl.sqrt(space.distance(space.vec(array.get(x, n - 2), array.get(y, n - 2), array.get(z, n - 2)), space.vec(array.get(x, n - 1), array.get(y, n - 1), array.get(z, n - 1))))
+  var ax: option<f64> = option.none()
+  var az: option<f64> = option.none()
+  var bx: option<f64> = option.none()
+  var bz: option<f64> = option.none()
+  match from { some(yaw) => {
+    let d: space.Vec = heading(space.radians(yaw))
+    ax = option.some(d.x * first)
+    az = option.some(d.z * first) }, none => {}, }
+  match to { some(yaw) => {
+    let d: space.Vec = heading(space.radians(yaw))
+    bx = option.some(d.x * last)
+    bz = option.some(d.z * last) }, none => {}, }
+  var sx: array<f64> = curve_of(times, x, ax, bx)
+  var sy: array<f64> = curve_of(times, y, option.none(), option.none())
+  var sz: array<f64> = curve_of(times, z, az, bz)
+  // Finely along the spline, then evenly along its length.
+  var out: Road = empty()
+  let parts: u64 = 64
+  var gone: f64 = 0.0
+  var fine_s: array<f64> = array.new()
+  var fine: array<Spot> = array.new()
+  var way: f64 = 0.0
+  i = 0
+  loop {
+    if i + 1 == n { break }
+    let h: f64 = array.get(times, i + 1) - array.get(times, i)
+    let pieces: u64 = parts + cast.sat(fl.ceil(h * h / 0.5))
+    var k: u64 = 0
+    loop {
+      if k == pieces and i + 2 < n { break }
+      if k > pieces { break }
+      let u: f64 = h * cast.float(k) / cast.float(pieces)
+      let cx: space.Vec = on_curve(times, x, sx, i, u)
+      let cy: space.Vec = on_curve(times, y, sy, i, u)
+      let cz: space.Vec = on_curve(times, z, sz, i, u)
+      let flat: f64 = fl.sqrt(cx.y * cx.y + cz.y * cz.y)
+      let now: f64 = if flat > 1.0e-9 { fl.atan2(cx.y, cz.y) } else { way }
+      way = if array.len(fine) == 0 { now } else { way + space.radians(space.wrap_degrees(space.degrees(now - way))) }
+      let p: space.Vec = space.vec(cx.x, cy.x, cz.x)
+      if array.len(fine) > 0 { gone += space.distance(p, array.get(fine, array.len(fine) - 1).at) }
+      array.push(fine_s, gone)
+      array.push(fine, Spot {at: p, way: way, bend: if flat > 1.0e-6 { (cx.z * cz.y - cz.z * cx.y) / (flat * flat * flat) } else { 0.0 }, climb: 0.0})
+      k += 1
+    }
+    i += 1
+  }
+  if not (gone > 0.0) or not (gone < 100000.0) { return option.none() }
+  let count: u64 = cast.sat(most_of(1.0, fl.ceil(gone / step)))
+  out.long = gone
+  out.step = gone / cast.float(count)
+  var j: u64 = 0
+  i = 0
+  loop {
+    if i > count { break }
+    let s: f64 = if i == count { gone } else { out.step * cast.float(i) }
+    loop {
+      if j + 2 >= array.len(fine) or array.get(fine_s, j + 1) >= s { break }
+      j += 1
+    }
+    let a: Spot = array.get(fine, j)
+    let b: Spot = array.get(fine, j + 1)
+    let wide: f64 = array.get(fine_s, j + 1) - array.get(fine_s, j)
+    let t: f64 = if wide > 0.0 { space.clamp((s - array.get(fine_s, j)) / wide, 0.0, 1.0) } else { 0.0 }
+    array.push(out.at, space.between(a.at, b.at, t))
+    array.push(out.way, space.mix(a.way, b.way, t))
+    array.push(out.bend, space.mix(a.bend, b.bend, t))
+    i += 1
+  }
+  option.some(out)
+}
+
+// ---------------------------------------------------------------- from pieces
+// The line that starts at `at` in the direction yaw and bends as the pieces say.
+pub fn of_pieces(at: space.Vec, yaw: f64, pieces: ref<array<Piece>>, step: f64) -> Road effects {alloc} {
+  var out: Road = empty()
+  var i: u64 = 0
+  loop {
+    if i == array.len(pieces) { break }
+    out.long += most_of(0.0, array.get(pieces, i).long)
+    i += 1
+  }
+  let count: u64 = cast.sat(most_of(1.0, fl.ceil(out.long / step)))
+  out.step = out.long / cast.float(count)
+  var here: space.Vec = at
+  let start: f64 = space.radians(yaw)
+  i = 0
+  loop {
+    if i > count { break }
+    let s: f64 = out.step * cast.float(i)
+    array.push(out.at, here)
+    array.push(out.way, start + turned_by(pieces, s))
+    array.push(out.bend, bend_of(pieces, s))
+    // Three-point Gauss over the next step: exact far beyond what anybody sees.
+    let h: f64 = out.step * 0.5
+    var k: u64 = 0
+    var sum: space.Vec = space.zero()
+    loop {
+      if k == 3 { break }
+      let node: f64 = if k == 0 { -0.7745966692414834 } else if k == 1 { 0.0 } else { 0.7745966692414834 }
+      let share: f64 = if k == 1 { 0.8888888888888888 } else { 0.5555555555555556 }
+      sum = space.plus(sum, space.times(heading(start + turned_by(pieces, s + h + h * node)), share * h))
+      k += 1
+    }
+    here = space.plus(here, sum)
+    i += 1
+  }
+  out
+}
+fn turned_by(pieces: ref<array<Piece>>, s: f64) -> f64 effects {} {
+  var left: f64 = s
+  var sum: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == array.len(pieces) { return sum }
+    let p: Piece = array.get(pieces, i)
+    if left <= p.long { return if p.long > 0.0 { sum + p.from * left + 0.5 * (p.to - p.from) * left * left / p.long } else { sum } }
+    sum += 0.5 * (p.from + p.to) * p.long
+    left -= p.long
+    i += 1
+  }
+  sum
+}
+fn bend_of(pieces: ref<array<Piece>>, s: f64) -> f64 effects {} {
+  var left: f64 = s
+  var i: u64 = 0
+  loop {
+    if i == array.len(pieces) { return if i == 0 { 0.0 } else { array.get(pieces, i - 1).to } }
+    let p: Piece = array.get(pieces, i)
+    if left <= p.long and p.long > 0.0 { return space.mix(p.from, p.to, left / p.long) }
+    left -= p.long
+    i += 1
+  }
+  0.0
+}
+// The pieces of one turn by so many degrees (above 0: left) with this radius at its tightest and an easing curve of `ease` metres at
+// both ends. A turn too small for that gets a wider one.
+pub fn turn_pieces(out: ref<array<Piece>>, degrees: f64, radius: f64, ease: f64) -> unit effects {alloc} {
+  let angle: f64 = fl.abs(space.radians(degrees))
+  if angle < 1.0e-6 { return () }
+  let side: f64 = if degrees > 0.0 { 1.0 } else { -1.0 }
+  var tight: f64 = 1.0 / radius
+  var soft: f64 = ease
+  if soft * tight > angle {
+    // No room for the arc: only the two easing curves, meeting in the middle.
+    let scale: f64 = fl.sqrt(angle / (soft * tight))
+    soft = soft / scale * scale * scale
+    tight = angle / soft
+    if tight > 1.0 / radius {
+      tight = 1.0 / radius
+      soft = angle / tight
+    }
+  }
+  array.push(out, Piece {long: soft, from: 0.0, to: side * tight})
+  let rest: f64 = angle / tight - soft
+  if rest > 1.0e-9 { array.push(out, Piece {long: rest, from: side * tight, to: side * tight}) }
+  array.push(out, Piece {long: soft, from: side * tight, to: 0.0})
+  ()
+}
+
+// ---------------------------------------------------------------- asking
+// Past its ends a road goes straight on.
+pub fn spot(r: ref<Road>, gone: f64) -> Spot effects {} {
+  let last: u64 = array.len(r.at) - 1
+  if gone <= 0.0 or gone >= r.long {
+    let i: u64 = if gone <= 0.0 { 0 } else { last }
+    let over: f64 = if gone <= 0.0 { gone } else { gone - r.long }
+    let way: f64 = array.get(r.way, i)
+    return Spot {at: space.plus(array.get(r.at, i), space.times(heading(way), over)), way: way, bend: if over == 0.0 { array.get(r.bend, i) } else { 0.0 }, climb: 0.0}
+  }
+  let part: f64 = gone / r.step
+  var i: u64 = cast.sat(fl.floor(part))
+  if i >= last { i = last - 1 }
+  let t: f64 = part - cast.float(i)
+  let a: space.Vec = array.get(r.at, i)
+  let b: space.Vec = array.get(r.at, i + 1)
+  let wa: f64 = array.get(r.way, i)
+  let wb: f64 = array.get(r.way, i + 1)
+  // A cubic between the two places, along both directions: straight pieces would make a wheel nod at every one of them.
+  let flat: f64 = space.length(space.flat(space.minus(b, a)))
+  let da: space.Vec = space.times(heading(wa), flat)
+  let db: space.Vec = space.times(heading(wb), flat)
+  let t2: f64 = t * t
+  let t3: f64 = t2 * t
+  var at: space.Vec = space.plus(space.plus(space.times(a, 2.0 * t3 - 3.0 * t2 + 1.0), space.times(da, t3 - 2.0 * t2 + t)), space.plus(space.times(b, 3.0 * t2 - 2.0 * t3), space.times(db, t3 - t2)))
+  at.y = space.mix(a.y, b.y, t)
+  Spot {at: at, way: space.mix(wa, wb, t), bend: space.mix(array.get(r.bend, i), array.get(r.bend, i + 1), t), climb: (b.y - a.y) / r.step}
+}
+// The tightest bend, by its size.
+pub fn tightest(r: ref<Road>) -> f64 effects {} {
+  var most: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == array.len(r.bend) { return most }
+    most = most_of(most, fl.abs(array.get(r.bend, i)))
+    i += 1
+  }
+  most
+}
+// The metres gone at the place nearest to p.
+pub fn nearest(r: ref<Road>, p: space.Vec) -> f64 effects {} {
+  var best: f64 = 1.0e300
+  var where: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i == array.len(r.at) { break }
+    let far: f64 = space.distance(space.flat(array.get(r.at, i)), space.flat(p))
+    if far < best {
+      best = far
+      where = i
+    }
+    i += 1
+  }
+  r.step * cast.float(where)
+}
+// The same way `aside` metres to its left, which is longer round the outside of a bend. Tight bends it cannot follow are rounded.
+pub fn beside(r: ref<Road>, aside: f64) -> Road effects {alloc} {
+  var places: array<space.Vec> = array.new()
+  let every: f64 = most_of(1.0, fl.abs(aside) * 0.7)
+  let count: u64 = cast.sat(most_of(1.0, fl.round(r.long / every)))
+  var i: u64 = 0
+  loop {
+    if i > count { break }
+    let e: Spot = spot(r, r.long * cast.float(i) / cast.float(count))
+    let h: space.Vec = heading(e.way)
+    // On the inside of a bend tighter than `aside` there is no way beside.
+    let room: f64 = if e.bend * aside > 0.6 { 0.6 / e.bend } else { aside }
+    array.push(places, space.plus(e.at, space.vec(h.z * room, 0.0, -h.x * room)))
+    i += 1
+  }
+  match through(places, option.some(space.degrees(array.get(r.way, 0))), option.some(space.degrees(array.get(r.way, array.len(r.way) - 1))), r.step) { some(made) => made, none => copy(r), }
+}

@@ -1,0 +1,843 @@
+// A picture of a plan made on the graphics card: the same steps in the same order as layers.ai, with the kernels of card_air_kernels.ai.
+// What a step needs besides pixels (weights, curves, drawn masks, letters) is worked out by the same functions the processor's path uses and
+// sent over. There is no quiet way back to the processor: when the card cannot do something, that is an error with its reason.
+module toolkit.scene3d.compose.card
+import "kinds.ai" as kinds
+import "plan.ai" as plan
+import "plane.ai" as plane
+import "place.ai" as place
+import "mask.ai" as mask
+import "steps.ai" as steps
+import "title.ai" as title
+import "layers.ai" as layers
+import "card_air_kernels.ai" as ck
+import std.float as fl
+import std.gpu as agpu
+
+// A picture on the card. side: its distances and object numbers, kept on the processor's side, without pixels.
+type Slab = struct { hold: array<GpuMemory>, wide: u64, high: u64, coded: bool, side: plane.Plane }
+// What was sent once and is used again: still pictures by name, titles by everything that is said about them.
+type Known = struct { name: string, slab: array<Slab>, used: u64 }
+pub type Card = struct { stream: GpuStream, code: GpuModule, staging: GpuHostMemory, reading: GpuHostMemory, free: array<GpuMemory>, table: GpuMemory, known: array<Known>, turn: u64 }
+
+fn checked<T>(what: str, outcome: result<T, gpu.error> own) -> result<T, string> effects {alloc} {
+  match outcome {
+    ok(value) => result.ok(value),
+    err(problem) => {
+      var out: string = string.copy("the graphics card: ")
+      string.append(out, what)
+      string.append(out, ": ")
+      string.append(out, problem.message)
+      result.err(out) },
+  }
+}
+fn short(v: u64) -> u32 effects {} { cast.wrap(v) }
+fn small(v: f64) -> f32 effects {} { cast.float(v) }
+fn yes(b: bool) -> u32 effects {} { if b { 1 } else { 0 } }
+
+/// Opens the card's part: compiles the kernels.
+pub fn open(context: ref<GpuContext>) -> result<Card, string> effects {alloc, gpu} {
+  let code: GpuModule = try checked("compiling the kernels", agpu.compile(context,
+    kernel.unit(ck.fill, ck.copy, ck.unpack, ck.pack, ck.recode, ck.grade, ck.curve, ck.times, ck.limit, ck.vignette, ck.key, ck.grain, ck.blur, ck.halve, ck.halve_far, ck.double, ck.bright, ck.shine, ck.sharpen, ck.masked, ck.lens,
+      ck.lay_across, ck.lay_down, ck.lay_turned, ck.over, ck.instead), "air_scene3d_compose"))
+  var c: Card = Card {stream: try checked("a stream", agpu.compute_stream(context)), code: code, staging: try checked("staging memory", agpu.pinned_empty_bytes(context, 33554432)), reading: try checked("staging memory", agpu.pinned_empty_bytes(context, 64)),
+    free: array.new(), table: try checked("memory", gpu.alloc(context, 64)), known: array.new(), turn: 0}
+  var table: array<f32> = plane.table()
+  let raw: option<view<byte>> = view.cast(array.view(table))
+  var lights: GpuMemory = try checked("memory", gpu.alloc(context, 262144))
+  try send(c, lights, option.unwrap(raw))
+  let _ = ref.swap(struct.borrow(c, field=table), lights)
+  result.ok(c)
+}
+// Memory is kept and used again: pictures of a film ask for the same sizes over and over.
+fn take(context: ref<GpuContext>, c: ref<Card>, size_: u64) -> result<GpuMemory, string> effects {alloc, gpu} {
+  let size: u64 = if size_ < 64 { 64 } else { (size_ + 63) / 64 * 64 }
+  var i: u64 = 0
+  loop {
+    if i == array.len(c.free) { break }
+    if gpu.memory_size(array.borrow(c.free, i)) == size {
+      let last: u64 = array.len(c.free) - 1
+      if i != last { array.swap(c.free, i, last) }
+      return result.ok(option.unwrap(array.pop(c.free)))
+    }
+    i += 1
+  }
+  // Sizes nobody asks for any more go, so that a plan with many of them does not fill the card.
+  if array.len(c.free) > 24 { let _ = try let_go(c) }
+  match gpu.alloc(context, size) {
+    ok(memory) => result.ok(memory),
+    err(_) => {
+      try let_go(c)
+      checked("memory", gpu.alloc(context, size)) },
+  }
+}
+fn let_go(c: ref<Card>) -> result<unit, string> effects {alloc, gpu} {
+  try checked("waiting", agpu.sync_stream(struct.borrow(c, field=stream)))
+  loop {
+    match array.pop(c.free) { some(one) => { let _ = try checked("memory", gpu.memory_close(one)) }, none => { return result.ok(()) }, }
+  }
+  result.ok(())
+}
+fn give(c: ref<Card>, l: GpuMemory own) -> unit effects {alloc} { array.push(c.free, l) }
+fn drop_slab(c: ref<Card>, s: Slab own) -> unit effects {alloc} {
+  var old: Slab = s
+  if array.len(old.hold) > 0 { give(c, option.unwrap(array.pop(old.hold))) }
+}
+fn hold(s: ref<Slab>) -> ref<GpuMemory> from s effects {} { array.borrow(struct.borrow(s, field=hold), 0) }
+// Bytes into memory of the card. The stream is waited for, so the staging memory is free again.
+fn send(c: ref<Card>, to: ref<GpuMemory>, data: view<byte>) -> result<unit, string> effects {alloc, gpu} {
+  let room: u64 = gpu.host_size(struct.borrow(c, field=staging))
+  var from: u64 = 0
+  loop {
+    if from >= view.len(data) { break }
+    let part: u64 = if view.len(data) - from < room { view.len(data) - from } else { room }
+    try checked("sending", agpu.write_pinned_bytes(struct.borrow(c, field=staging), 0, view.slice(data, from, from + part)))
+    try checked("sending", gpu.copy_h2d_async(struct.borrow(c, field=stream), to, from, struct.borrow(c, field=staging), 0, part))
+    try checked("sending", agpu.sync_stream(struct.borrow(c, field=stream)))
+    from += part
+  }
+  result.ok(())
+}
+fn sent(context: ref<GpuContext>, c: ref<Card>, values: ref<array<f32>>) -> result<GpuMemory, string> effects {alloc, gpu} {
+  var l: GpuMemory = try take(context, c, array.len(values) * 4)
+  let raw: option<view<byte>> = view.cast(array.view(values))
+  try send(c, l, option.unwrap(raw))
+  result.ok(l)
+}
+fn sent_whole(context: ref<GpuContext>, c: ref<Card>, values: ref<array<u32>>) -> result<GpuMemory, string> effects {alloc, gpu} {
+  var l: GpuMemory = try take(context, c, array.len(values) * 4)
+  let raw: option<view<byte>> = view.cast(array.view(values))
+  try send(c, l, option.unwrap(raw))
+  result.ok(l)
+}
+fn fetched(context: ref<GpuContext>, c: ref<Card>, from: ref<GpuMemory>, size: u64) -> result<bytes, string> effects {alloc, gpu} {
+  if gpu.host_size(struct.borrow(c, field=reading)) < size {
+    let old: GpuHostMemory = ref.swap(struct.borrow(c, field=reading), try checked("staging memory", agpu.pinned_empty_bytes(context, size)))
+    let _ = try checked("staging memory", agpu.close_pinned(old))
+  }
+  try checked("reading", gpu.copy_d2h_async(struct.borrow(c, field=stream), struct.borrow(c, field=reading), 0, from, 0, size))
+  try checked("reading", agpu.sync_stream(struct.borrow(c, field=stream)))
+  checked("reading", agpu.read_pinned_bytes(struct.borrow(c, field=reading), 0, size))
+}
+fn floats(raw: view<byte>) -> array<f32> effects {alloc} {
+  var out: array<f32> = array.new()
+  array.reserve(out, view.len(raw) / 4)
+  var i: u64 = 0
+  loop {
+    if i >= view.len(raw) { return out }
+    array.push(out, cast.bits(view.read_u32_le(raw, i)))
+    i += 4
+  }
+  out
+}
+// Arguments, one after another.
+fn words(a: ref<GpuArgs>, list: ref<array<u32>>) -> result<unit, string> effects {alloc, gpu} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { return result.ok(()) }
+    try checked("arguments", agpu.push_value(a, array.get(list, i)))
+    i += 1
+  }
+  result.ok(())
+}
+fn reals(a: ref<GpuArgs>, list: ref<array<f64>>) -> result<unit, string> effects {alloc, gpu} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { return result.ok(()) }
+    try checked("arguments", agpu.push_value(a, small(array.get(list, i))))
+    i += 1
+  }
+  result.ok(())
+}
+fn memory(a: ref<GpuArgs>, m: ref<GpuMemory>) -> result<unit, string> effects {alloc, gpu} { checked("arguments", agpu.push_memory(a, m)) }
+fn begun(context: ref<GpuContext>, counts: array<u32> own, values: array<f64> own) -> result<GpuArgs, string> effects {alloc, gpu} {
+  var a: GpuArgs = try checked("arguments", agpu.arguments(context))
+  var n: array<u32> = counts
+  var v: array<f64> = values
+  try words(a, n)
+  try reals(a, v)
+  result.ok(a)
+}
+fn run(c: ref<Card>, a: GpuArgs own, entry: str, count: u64) -> result<unit, string> effects {alloc, gpu} {
+  checked(entry, gpu.launch(struct.borrow(c, field=code), struct.borrow(c, field=stream), a, entry, short((count + 255) / 256), 1, 1, 256, 1, 1, 0))
+}
+
+// ---------------------------------------------------------------- pictures there and back
+fn shadow(wide: u64, high: u64) -> plane.Plane effects {alloc} { plane.Plane {wide: wide, high: high, px: array.new(), far: array.new(), ids: array.new(), coded: false} }
+fn blank(context: ref<GpuContext>, c: ref<Card>, wide: u64, high: u64) -> result<Slab, string> effects {alloc, gpu} {
+  result.ok(Slab {hold: [try take(context, c, wide * high * 16)], wide: wide, high: high, coded: false, side: shadow(wide, high)})
+}
+fn size_of(s: ref<Slab>) -> u64 effects {} { s.wide * s.high }
+fn filled(context: ref<GpuContext>, c: ref<Card>, wide: u64, high: u64, r: f64, g: f64, b: f64, a_: f64) -> result<Slab, string> effects {alloc, gpu} {
+  var s: Slab = try blank(context, c, wide, high)
+  var a: GpuArgs = try begun(context, [short(wide * high)], [r, g, b, a_])
+  try memory(a, hold(s))
+  try run(c, a, kernel.entry(ck.fill), wide * high)
+  result.ok(s)
+}
+fn copied(context: ref<GpuContext>, c: ref<Card>, from: ref<Slab>) -> result<Slab, string> effects {alloc, gpu} {
+  var s: Slab = try blank(context, c, from.wide, from.high)
+  s.coded = from.coded
+  s.side = plane.copy(struct.borrow(from, field=side))
+  var a: GpuArgs = try begun(context, [short(size_of(from))], [])
+  try memory(a, hold(from))
+  try memory(a, hold(s))
+  try run(c, a, kernel.entry(ck.copy), size_of(from))
+  result.ok(s)
+}
+fn of_plane(context: ref<GpuContext>, c: ref<Card>, p: ref<plane.Plane>) -> result<Slab, string> effects {alloc, gpu} {
+  var side: plane.Plane = shadow(p.wide, p.high)
+  side.far = array.copy(array.view(p.far))
+  side.ids = array.copy(array.view(p.ids))
+  result.ok(Slab {hold: [try sent(context, c, struct.borrow(p, field=px))], wide: p.wide, high: p.high, coded: p.coded, side: side})
+}
+fn of_raw(context: ref<GpuContext>, c: ref<Card>, raw: view<byte>, wide: u64, high: u64) -> result<Slab, string> effects {alloc, gpu} {
+  var s: Slab = try blank(context, c, wide, high)
+  var l: GpuMemory = try take(context, c, view.len(raw) + 4)
+  try send(c, l, raw)
+  var a: GpuArgs = try begun(context, [short(wide * high)], [])
+  try memory(a, l)
+  try checked("arguments", agpu.push_memory(a, struct.borrow(c, field=table)))
+  try memory(a, hold(s))
+  try run(c, a, kernel.entry(ck.unpack), wide * high)
+  give(c, l)
+  result.ok(s)
+}
+fn to_plane(context: ref<GpuContext>, c: ref<Card>, s: ref<Slab>) -> result<plane.Plane, string> effects {alloc, gpu} {
+  let raw: bytes = try fetched(context, c, hold(s), size_of(s) * 16)
+  var p: plane.Plane = plane.copy(struct.borrow(s, field=side))
+  p.px = floats(bytes.view(raw))
+  p.coded = s.coded
+  result.ok(p)
+}
+fn as_coded(context: ref<GpuContext>, c: ref<Card>, s: ref<Slab>, want: bool) -> result<unit, string> effects {alloc, gpu} {
+  if s.coded == want { return result.ok(()) }
+  s.coded = want
+  var a: GpuArgs = try begun(context, [short(size_of(s)), yes(want)], [])
+  try memory(a, hold(s))
+  run(c, a, kernel.entry(ck.recode), size_of(s))
+}
+
+// ---------------------------------------------------------------- effects
+fn halved(context: ref<GpuContext>, c: ref<Card>, from: ref<GpuMemory>, wide: u64, high: u64) -> result<GpuMemory, string> effects {alloc, gpu} {
+  let all: u64 = ((wide + 1) / 2) * ((high + 1) / 2)
+  var out: GpuMemory = try take(context, c, all * 16)
+  var a: GpuArgs = try begun(context, [short(wide), short(high)], [])
+  try memory(a, from)
+  try memory(a, out)
+  try run(c, a, kernel.entry(ck.halve), all)
+  result.ok(out)
+}
+fn pass(context: ref<GpuContext>, c: ref<Card>, from: ref<GpuMemory>, wide: u64, high: u64, size: f64, across: bool) -> result<GpuMemory, string> effects {alloc, gpu} {
+  var bell: array<f64> = steps.bell(size)
+  var part: array<f32> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(bell) { break }
+    array.push(part, small(array.get(bell, i)))
+    i += 1
+  }
+  var weights: GpuMemory = try sent(context, c, part)
+  var out: GpuMemory = try take(context, c, wide * high * 16)
+  var a: GpuArgs = try begun(context, [short(wide), short(high), yes(across), short(array.len(part) - 1)], [])
+  try memory(a, weights)
+  try memory(a, from)
+  try memory(a, out)
+  try run(c, a, kernel.entry(ck.blur), wide * high)
+  give(c, weights)
+  result.ok(out)
+}
+// As steps.blurred: wide blurs on a picture made smaller.
+fn blurred(context: ref<GpuContext>, c: ref<Card>, from: ref<GpuMemory>, wide: u64, high: u64, size: f64, across: bool, down: bool) -> result<GpuMemory, string> effects {alloc, gpu} {
+  if size < 0.05 {
+    var out: GpuMemory = try take(context, c, wide * high * 16)
+    var a: GpuArgs = try begun(context, [short(wide * high)], [])
+    try memory(a, from)
+    try memory(a, out)
+    try run(c, a, kernel.entry(ck.copy), wide * high)
+    return result.ok(out)
+  }
+  if size > 10.0 and across and down and wide > 16 and high > 16 {
+    let w: u64 = (wide + 1) / 2
+    let h: u64 = (high + 1) / 2
+    var little: GpuMemory = try halved(context, c, from, wide, high)
+    let left: f64 = fl.sqrt(plane.greater(0.0, size * size - 0.9))
+    var soft: GpuMemory = try blurred(context, c, little, w, h, left * 0.5, true, true)
+    give(c, little)
+    var out: GpuMemory = try take(context, c, wide * high * 16)
+    var a: GpuArgs = try begun(context, [short(w), short(h), short(wide), short(high)], [])
+    try memory(a, soft)
+    try memory(a, out)
+    try run(c, a, kernel.entry(ck.double), wide * high)
+    give(c, soft)
+    return result.ok(out)
+  }
+  if not across { return pass(context, c, from, wide, high, size, false) }
+  var first: GpuMemory = try pass(context, c, from, wide, high, size, true)
+  if not down { return result.ok(first) }
+  let out: GpuMemory = try pass(context, c, first, wide, high, size, false)
+  give(c, first)
+  result.ok(out)
+}
+fn grade(context: ref<GpuContext>, c: ref<Card>, s: ref<Slab>, n: ref<plan.Now>) -> result<unit, string> effects {alloc, gpu} {
+  let coded: bool = plan.is(n, "light", "display")
+  try as_coded(context, c, s, coded)
+  var set: array<f32> = [small(fl.pow(2.0, plan.one(n, "exposure"))), small(plan.one(n, "contrast")), small(plan.one(n, "saturation")), small(if coded { plane.shown(0.18) } else { 0.18 }), if coded { 1.0 } else { 0.0 }]
+  let names: array<str> = ["gain", "gamma", "lift"]
+  var i: u64 = 0
+  loop {
+    if i == 9 { break }
+    array.push(set, small(plan.nth(n, array.get(names, i / 3), i % 3)))
+    i += 1
+  }
+  over_all(context, c, s, set, kernel.entry(ck.grade))
+}
+fn over_all(context: ref<GpuContext>, c: ref<Card>, s: ref<Slab>, set: ref<array<f32>>, entry: str) -> result<unit, string> effects {alloc, gpu} {
+  var l: GpuMemory = try sent(context, c, set)
+  var a: GpuArgs = try begun(context, [short(size_of(s))], [])
+  try memory(a, l)
+  try memory(a, hold(s))
+  try run(c, a, entry, size_of(s))
+  give(c, l)
+  result.ok(())
+}
+fn curve(context: ref<GpuContext>, c: ref<Card>, s: ref<Slab>, n: ref<plan.Now>) -> result<unit, string> effects {alloc, gpu} {
+  let names: array<str> = ["all", "red", "green", "blue"]
+  var set: array<f32> = array.repeat(0.0, 8)
+  var i: u64 = 0
+  loop {
+    if i == 4 { break }
+    var points: array<f64> = plan.many(n, array.get(names, i))
+    var b: steps.Bend = try steps.bend(points)
+    array.set(set, i * 2, small(plane.count_f(array.len(set))))
+    array.set(set, i * 2 + 1, small(plane.count_f(array.len(b.x))))
+    var k: u64 = 0
+    loop {
+      if k == array.len(b.x) { break }
+      array.push(set, small(array.get(b.x, k)))
+      array.push(set, small(array.get(b.y, k)))
+      array.push(set, small(array.get(b.slope, k)))
+      k += 1
+    }
+    i += 1
+  }
+  try as_coded(context, c, s, true)
+  over_all(context, c, s, set, kernel.entry(ck.curve))
+}
+fn glow(context: ref<GpuContext>, c: ref<Card>, s: ref<Slab>, n: ref<plan.Now>, k: f64) -> result<unit, string> effects {alloc, gpu} {
+  try as_coded(context, c, s, false)
+  let all: u64 = size_of(s)
+  var top: GpuMemory = try take(context, c, all * 16)
+  var a: GpuArgs = try begun(context, [short(all)], [plan.one(n, "from")])
+  try memory(a, hold(s))
+  try memory(a, top)
+  try run(c, a, kernel.entry(ck.bright), all)
+  let sizes: array<f64> = steps.glow_sizes()
+  let shares: array<f64> = steps.glow_shares()
+  let strength: f64 = plan.one(n, "strength")
+  var j: u64 = 0
+  loop {
+    if j == 3 { break }
+    var soft: GpuMemory = try blurred(context, c, top, s.wide, s.high, plan.one(n, "size") * k * array.get(sizes, j), true, true)
+    let m: f64 = strength * array.get(shares, j)
+    var b: GpuArgs = try begun(context, [short(all)], [m * plane.light(plan.nth(n, "colour", 0)), m * plane.light(plan.nth(n, "colour", 1)), m * plane.light(plan.nth(n, "colour", 2))])
+    try memory(b, soft)
+    try memory(b, hold(s))
+    try run(c, b, kernel.entry(ck.shine), all)
+    give(c, soft)
+    j += 1
+  }
+  give(c, top)
+  result.ok(())
+}
+fn sharpen(context: ref<GpuContext>, c: ref<Card>, s: ref<Slab>, n: ref<plan.Now>, k: f64) -> result<unit, string> effects {alloc, gpu} {
+  try as_coded(context, c, s, true)
+  var soft: GpuMemory = try blurred(context, c, hold(s), s.wide, s.high, plan.one(n, "size") * k, true, true)
+  var a: GpuArgs = try begun(context, [short(size_of(s))], [plan.one(n, "amount")])
+  try memory(a, soft)
+  try memory(a, hold(s))
+  try run(c, a, kernel.entry(ck.sharpen), size_of(s))
+  give(c, soft)
+  result.ok(())
+}
+fn lens(context: ref<GpuContext>, c: ref<Card>, s: ref<Slab>, n: ref<plan.Now>, k: f64) -> result<unit, string> effects {alloc, gpu} {
+  if array.len(s.side.far) == 0 { return result.err("blur by distance needs a picture that says how far away each pixel is (depth.Z in an EXR file)") }
+  try as_coded(context, c, s, false)
+  let focus: f64 = plan.one(n, "focus")
+  let size: f64 = plan.one(n, "size") * k
+  let most: f64 = plan.one(n, "most") * k
+  if size <= 0.0 or most <= 0.0 { return result.ok(()) }
+  var largest: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == array.len(s.side.far) { break }
+    largest = plane.greater(largest, steps.radius_of(plane.real(array.get(s.side.far, i)), focus, size, most))
+    i += 1
+  }
+  let all: u64 = size_of(s)
+  var far: GpuMemory = try sent(context, c, struct.borrow(struct.borrow(s, field=side), field=far))
+  // Smaller pictures one after another, as in steps.lens; the first is the picture itself.
+  var there: GpuMemory = try halved_or_same(context, c, hold(s), all)
+  var ways: GpuMemory = try sent(context, c, struct.borrow(struct.borrow(s, field=side), field=far))
+  var wide: u64 = s.wide
+  var high: u64 = s.high
+  var step: f64 = 1.0
+  var level: u32 = 0
+  loop {
+    if largest / step <= 16.0 or wide < 4 or high < 4 { break }
+    let next: GpuMemory = try halved(context, c, there, wide, high)
+    give(c, ref.swap(there, next))
+    let count: u64 = ((wide + 1) / 2) * ((high + 1) / 2)
+    var less: GpuMemory = try take(context, c, count * 4)
+    var a: GpuArgs = try begun(context, [short(wide), short(high)], [])
+    try memory(a, ways)
+    try memory(a, less)
+    try run(c, a, kernel.entry(ck.halve_far), count)
+    give(c, ref.swap(ways, less))
+    wide = (wide + 1) / 2
+    high = (high + 1) / 2
+    step *= 2.0
+    level += 1
+  }
+  var out: GpuMemory = try take(context, c, all * 16)
+  // A quarter of a million pixels at a time.
+  var first: u64 = 0
+  loop {
+    if first >= all { break }
+    let count: u64 = if all - first < 262144 { all - first } else { 262144 }
+    var a: GpuArgs = try begun(context, [short(first), short(count), short(s.wide), short(s.high), short(wide), short(high), level], [step, largest + 0.5, focus, size, most])
+    try memory(a, hold(s))
+    try memory(a, far)
+    try memory(a, there)
+    try memory(a, ways)
+    try memory(a, out)
+    try run(c, a, kernel.entry(ck.lens), count)
+    first += count
+  }
+  give(c, ref.swap(hold(s), out))
+  give(c, far)
+  give(c, there)
+  give(c, ways)
+  result.ok(())
+}
+fn halved_or_same(context: ref<GpuContext>, c: ref<Card>, from: ref<GpuMemory>, all: u64) -> result<GpuMemory, string> effects {alloc, gpu} {
+  var out: GpuMemory = try take(context, c, all * 16)
+  var a: GpuArgs = try begun(context, [short(all)], [])
+  try memory(a, from)
+  try memory(a, out)
+  try run(c, a, kernel.entry(ck.copy), all)
+  result.ok(out)
+}
+fn one(context: ref<GpuContext>, c: ref<Card>, s: ref<Slab>, n: ref<plan.Now>, k: f64, frame: u64) -> result<unit, string> effects {alloc, gpu} {
+  let word: string = string.copy(str.view(n.kind))
+  let kind: str = str.view(word)
+  if str.eq(kind, "grade") { return grade(context, c, s, n) }
+  if str.eq(kind, "curve") { return curve(context, c, s, n) }
+  if str.eq(kind, "glow") { return glow(context, c, s, n, k) }
+  if str.eq(kind, "sharpen") { return sharpen(context, c, s, n, k) }
+  if str.eq(kind, "lens") { return lens(context, c, s, n, k) }
+  if str.eq(kind, "blur") {
+    try as_coded(context, c, s, false)
+    let out: GpuMemory = try blurred(context, c, hold(s), s.wide, s.high, plan.one(n, "size") * k, not plan.is(n, "way", "down"), not plan.is(n, "way", "across"))
+    give(c, ref.swap(hold(s), out))
+    return result.ok(())
+  }
+  let all: u64 = size_of(s)
+  if str.eq(kind, "grain") {
+    try as_coded(context, c, s, true)
+    var a: GpuArgs = try begun(context, [short(s.wide), short(s.high), short(frame), cast.sat(plan.one(n, "seed"))], [plan.one(n, "strength"), plane.greater(1.0, plan.one(n, "size") * k), plan.one(n, "colour")])
+    try memory(a, hold(s))
+    return run(c, a, kernel.entry(ck.grain), all)
+  }
+  if str.eq(kind, "vignette") {
+    try as_coded(context, c, s, false)
+    var a: GpuArgs = try begun(context, [short(s.wide), short(s.high)], [plan.one(n, "strength"), plan.one(n, "size"), plan.one(n, "round")])
+    try memory(a, hold(s))
+    return run(c, a, kernel.entry(ck.vignette), all)
+  }
+  if str.eq(kind, "key") {
+    try as_coded(context, c, s, true)
+    var a: GpuArgs = try begun(context, [short(all)], [plan.nth(n, "colour", 0), plan.nth(n, "colour", 1), plan.nth(n, "colour", 2), plan.one(n, "within"), plan.one(n, "soft"), plan.one(n, "spill")])
+    try memory(a, hold(s))
+    return run(c, a, kernel.entry(ck.key), all)
+  }
+  if str.eq(kind, "limit") {
+    var a: GpuArgs = try begun(context, [short(all)], [])
+    try memory(a, hold(s))
+    return run(c, a, kernel.entry(ck.limit), all)
+  }
+  if str.eq(kind, "fade") {
+    let to: f64 = plan.one(n, "to")
+    if to == 1.0 { return result.ok(()) }
+    try as_coded(context, c, s, plan.is(n, "light", "display"))
+    return multiplied(context, c, s, to)
+  }
+  var problem: string = string.copy("the graphics card: this effect is not made for it yet: ")
+  string.append(problem, kind)
+  result.err(problem)
+}
+fn multiplied(context: ref<GpuContext>, c: ref<Card>, s: ref<Slab>, by: f64) -> result<unit, string> effects {alloc, gpu} {
+  var a: GpuArgs = try begun(context, [short(size_of(s))], [by])
+  try memory(a, hold(s))
+  run(c, a, kernel.entry(ck.times), size_of(s))
+}
+
+// ---------------------------------------------------------------- masks and places
+// Masks are drawn by the processor. Only those that go by the colours of the picture need it back from the card.
+fn mask_for(context: ref<GpuContext>, c: ref<Card>, r: ref<layers.Room>, masks: ref<array<plan.Part>>, at: f64, s: ref<Slab>, k: f64) -> result<array<f32>, string> effects {alloc, gpu} {
+  if array.len(masks) == 0 { return result.ok(array.new()) }
+  var by_colour: bool = false
+  var i: u64 = 0
+  loop {
+    if i == array.len(masks) { break }
+    let kind: str = str.view(struct.borrow(array.borrow(masks, i), field=kind))
+    if str.eq(kind, "hue") or str.eq(kind, "bright") { by_colour = true }
+    i += 1
+  }
+  if by_colour {
+    var p: plane.Plane = try to_plane(context, c, s)
+    return mask.joined(r.kinds, masks, at, p, k, struct.borrow(r, field=stills))
+  }
+  mask.joined(r.kinds, masks, at, struct.borrow(s, field=side), k, struct.borrow(r, field=stills))
+}
+fn sent_rows(context: ref<GpuContext>, c: ref<Card>, r: ref<place.Row>) -> result<GpuMemory, string> effects {alloc, gpu} {
+  var list: array<u32> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(r.first) { break }
+    array.push(list, short(array.get(r.first, i)))
+    array.push(list, short(array.get(r.count, i)))
+    array.push(list, short(array.get(r.from, i)))
+    i += 1
+  }
+  sent_whole(context, c, list)
+}
+fn sent_real(context: ref<GpuContext>, c: ref<Card>, v: ref<array<f64>>) -> result<GpuMemory, string> effects {alloc, gpu} {
+  var list: array<f32> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(v) { break }
+    array.push(list, small(array.get(v, i)))
+    i += 1
+  }
+  if array.len(list) == 0 { array.push(list, 0.0) }
+  sent(context, c, list)
+}
+fn upright(context: ref<GpuContext>, c: ref<Card>, s: ref<Slab>, w: place.Way, wide: u64, high: u64) -> result<Slab, string> effects {alloc, gpu} {
+  var across: place.Row = place.row(s.wide, w.crop_x, w.crop_w, wide, w.at_x - w.wide * 0.5, w.wide, w.filter)
+  var down: place.Row = place.row(s.high, w.crop_y, w.crop_h, high, w.at_y - w.high * 0.5, w.high, w.filter)
+  let span: place.Span = place.span(down, s.high)
+  if span.end <= span.top {
+    var none: Slab = try filled(context, c, wide, high, 0.0, 0.0, 0.0, 0.0)
+    none.coded = s.coded
+    return result.ok(none)
+  }
+  let rows: u64 = span.end - span.top
+  var x_rows: GpuMemory = try sent_rows(context, c, across)
+  var x_part: GpuMemory = try sent_real(context, c, struct.borrow(across, field=part))
+  var half: GpuMemory = try take(context, c, wide * rows * 16)
+  var a: GpuArgs = try begun(context, [short(wide), short(rows), short(span.top), short(s.wide)], [])
+  try memory(a, x_rows)
+  try memory(a, x_part)
+  try memory(a, hold(s))
+  try memory(a, half)
+  try run(c, a, kernel.entry(ck.lay_across), wide * rows)
+  var y_rows: GpuMemory = try sent_rows(context, c, down)
+  var y_part: GpuMemory = try sent_real(context, c, struct.borrow(down, field=part))
+  var x_cover: GpuMemory = try sent_real(context, c, struct.borrow(across, field=cover))
+  var y_cover: GpuMemory = try sent_real(context, c, struct.borrow(down, field=cover))
+  var out: Slab = try blank(context, c, wide, high)
+  out.coded = s.coded
+  var b: GpuArgs = try begun(context, [short(wide), short(high), short(span.top)], [])
+  try memory(b, y_rows)
+  try memory(b, y_part)
+  try memory(b, x_cover)
+  try memory(b, y_cover)
+  try memory(b, half)
+  try memory(b, hold(out))
+  try run(c, b, kernel.entry(ck.lay_down), wide * high)
+  give(c, x_rows)
+  give(c, x_part)
+  give(c, half)
+  give(c, y_rows)
+  give(c, y_part)
+  give(c, x_cover)
+  give(c, y_cover)
+  result.ok(out)
+}
+// What each column (or row) of the new picture adds to the place in the old one, each split into its whole pixels and the rest.
+fn places(count: u64, middle: f64, x_step: f64, y_step: f64, x_first: f64, y_first: f64) -> array<f32> effects {alloc} {
+  var out: array<f32> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == count { return out }
+    let d: f64 = plane.count_f(i) + 0.5 - middle
+    let x: f64 = d * x_step + x_first
+    let y: f64 = d * y_step + y_first
+    array.push(out, small(fl.floor(x)))
+    array.push(out, small(x - fl.floor(x)))
+    array.push(out, small(fl.floor(y)))
+    array.push(out, small(y - fl.floor(y)))
+    i += 1
+  }
+  out
+}
+fn looked(context: ref<GpuContext>, c: ref<Card>, s: ref<Slab>, w: place.Way, wide: u64, high: u64) -> result<Slab, string> effects {alloc, gpu} {
+  let e: place.Edges = place.edges(s.wide, s.high, w)
+  if e.x1 < e.x0 or e.y1 < e.y0 {
+    var none: Slab = try filled(context, c, wide, high, 0.0, 0.0, 0.0, 0.0)
+    none.coded = s.coded
+    return result.ok(none)
+  }
+  let angle: f64 = w.turn * 0.017453292519943295
+  var numbers: array<f64> = [w.crop_x, w.crop_y, w.crop_w, w.crop_h, w.at_x, w.at_y, w.wide, w.high, fl.cos(angle), fl.sin(angle), e.x0, e.x1, e.y0, e.y1]
+  var way: GpuMemory = try sent_real(context, c, numbers)
+  let across_x: f64 = w.crop_w / w.wide
+  let across_y: f64 = w.crop_h / w.high
+  var column_places: array<f32> = places(wide, w.at_x, fl.cos(angle) * across_x, -fl.sin(angle) * across_y, 0.0, 0.0)
+  var row_places: array<f32> = places(high, w.at_y, fl.sin(angle) * across_x, fl.cos(angle) * across_y, w.crop_x + 0.5 * w.crop_w + place.HALF_PLACE, w.crop_y + 0.5 * w.crop_h + place.HALF_PLACE)
+  var columns: GpuMemory = try sent(context, c, column_places)
+  var rows: GpuMemory = try sent(context, c, row_places)
+  var weights: array<f32> = place.kernel(w.filter)
+  var part: GpuMemory = try sent(context, c, weights)
+  var out: Slab = try blank(context, c, wide, high)
+  out.coded = s.coded
+  var a: GpuArgs = try begun(context, [short(wide), short(high), short(s.wide), yes(w.filter == place.PLAIN)], [])
+  try memory(a, way)
+  try memory(a, columns)
+  try memory(a, rows)
+  try memory(a, part)
+  try memory(a, hold(s))
+  try memory(a, hold(out))
+  try run(c, a, kernel.entry(ck.lay_turned), wide * high)
+  give(c, way)
+  give(c, columns)
+  give(c, rows)
+  give(c, part)
+  result.ok(out)
+}
+fn put(context: ref<GpuContext>, c: ref<Card>, s: ref<Slab>, w: place.Way, wide: u64, high: u64) -> result<Slab, string> effects {alloc, gpu} {
+  if not (w.crop_w > 0.0 and w.crop_h > 0.0 and w.wide > 0.0 and w.high > 0.0) { return filled(context, c, wide, high, 0.0, 0.0, 0.0, 0.0) }
+  if place.changes_nothing(s.wide, s.high, w, wide, high) { return copied(context, c, s) }
+  try as_coded(context, c, s, w.coded)
+  var out: Slab = if place.is_level(w) { try upright(context, c, s, w, wide, high) } else if place.shrinks(w) {
+    let less: place.Way = place.smaller(w)
+    var small_one: Slab = try upright(context, c, s, less, cast.sat(less.wide), cast.sat(less.high))
+    let made: Slab = try looked(context, c, small_one, place.after(w, less), wide, high)
+    drop_slab(c, small_one)
+    made
+  } else { try looked(context, c, s, w, wide, high) }
+  var side: plane.Plane = shadow(wide, high)
+  place.carried(struct.borrow(s, field=side), side, w)
+  out.side = side
+  result.ok(out)
+}
+
+// ---------------------------------------------------------------- layers
+fn said_all(n: ref<plan.Now>, wide: u64, high: u64) -> string effects {alloc} {
+  var out: string = string.copy(str.view(n.kind))
+  string.append(out, string.from_int(wide))
+  string.append(out, "x")
+  string.append(out, string.from_int(high))
+  var i: u64 = 0
+  loop {
+    if i == array.len(n.names) { return out }
+    string.append(out, "|")
+    string.append(out, str.view(array.borrow(n.words, i)))
+    let v: ref<array<f64>> = array.borrow(n.values, i)
+    var k: u64 = 0
+    loop {
+      if k == array.len(v) { break }
+      string.append(out, " ")
+      string.append(out, string.from_float(array.get(v, k)))
+      k += 1
+    }
+    i += 1
+  }
+  out
+}
+fn known_at(c: ref<Card>, name: str) -> option<u64> effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(c.known) { return option.none() }
+    if str.eq(str.view(struct.borrow(array.borrow(c.known, i), field=name)), name) { return option.some(i) }
+    i += 1
+  }
+  option.none()
+}
+// Sends a picture that stays the same over many pictures once. The one not used for longest makes room.
+fn remembered(context: ref<GpuContext>, c: ref<Card>, name: str, p: ref<plane.Plane>) -> result<Slab, string> effects {alloc, gpu} {
+  var s: Slab = try of_plane(context, c, p)
+  let again: Slab = try copied(context, c, s)
+  if array.len(c.known) >= 12 {
+    var oldest: u64 = 0
+    var i: u64 = 1
+    loop {
+      if i == array.len(c.known) { break }
+      if struct.get(array.borrow(c.known, i), field=used) < struct.get(array.borrow(c.known, oldest), field=used) { oldest = i }
+      i += 1
+    }
+    let last: u64 = array.len(c.known) - 1
+    if oldest != last { array.swap(c.known, oldest, last) }
+    var old: Known = option.unwrap(array.pop(c.known))
+    match array.pop(old.slab) { some(one) => { drop_slab(c, one) }, none => {}, }
+  }
+  array.push(c.known, Known {name: string.copy(name), slab: [s], used: c.turn})
+  result.ok(again)
+}
+fn from_known(context: ref<GpuContext>, c: ref<Card>, at: u64) -> result<Slab, string> effects {alloc, gpu} {
+  var last: u64 = array.len(c.known) - 1
+  if at != last { array.swap(c.known, at, last) }
+  // Taken out while it is copied, because the copy needs the card itself.
+  var k: Known = option.unwrap(array.pop(c.known))
+  k.used = c.turn
+  let out: result<Slab, string> = copied(context, c, array.borrow(k.slab, 0))
+  array.push(c.known, k)
+  out
+}
+/// What a film shows in this picture, as FFmpeg gave it, or a picture already read. By the number of its layer.
+pub type Shot = struct { number: u64, raw: bytes, plane: plane.Plane, wide: u64, high: u64 }
+
+fn stack(context: ref<GpuContext>, c: ref<Card>, r: ref<layers.Room>, list: ref<array<plan.Layer>>, frame: u64, canvas: ref<Slab>, films: ref<array<Shot>>, first: u64, design: f64) -> result<unit, string> effects {alloc, gpu} {
+  var number: u64 = first
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { return result.ok(()) }
+    let l: ref<plan.Layer> = array.borrow(list, i)
+    if layers.is_on(l, frame) { let _ = try single(context, c, r, l, frame - l.from, canvas, films, number, design) }
+    number += 1 + layers.count(struct.borrow(l, field=layers))
+    i += 1
+  }
+  result.ok(())
+}
+fn source_of(context: ref<GpuContext>, c: ref<Card>, r: ref<layers.Room>, l: ref<plan.Layer>, said: ref<plan.Now>, frame: u64, canvas: ref<Slab>, films: ref<array<Shot>>, number: u64, design: f64) -> result<Slab, string> effects {alloc, gpu} {
+  let word: string = string.copy(str.view(said.kind))
+  let kind: str = str.view(word)
+  if str.eq(kind, "below") { return copied(context, c, canvas) }
+  if str.eq(kind, "colour") { return filled(context, c, canvas.wide, canvas.high, plane.light(plan.nth(said, "colour", 0)), plane.light(plan.nth(said, "colour", 1)), plane.light(plan.nth(said, "colour", 2)), 1.0) }
+  if str.eq(kind, "group") {
+    var g: Slab = try filled(context, c, canvas.wide, canvas.high, 0.0, 0.0, 0.0, 0.0)
+    let _ = try stack(context, c, r, struct.borrow(l, field=layers), frame, g, films, number + 1, design)
+    return result.ok(g)
+  }
+  if str.eq(kind, "title") {
+    let name: string = said_all(said, canvas.wide, canvas.high)
+    match known_at(c, str.view(name)) { some(at) => { return from_known(context, c, at) }, none => {}, }
+    var p: plane.Plane = try layers.titled(r, said, canvas.wide, canvas.high)
+    return remembered(context, c, str.view(name), p)
+  }
+  var i: u64 = 0
+  loop {
+    if i == array.len(films) { break }
+    let f: ref<Shot> = array.borrow(films, i)
+    if f.number == number {
+      if f.wide > 0 { return of_raw(context, c, bytes.view(struct.borrow(f, field=raw)), f.wide, f.high) }
+      return of_plane(context, c, struct.borrow(f, field=plane))
+    }
+    i += 1
+  }
+  let name: string = plan.words(said, "file")
+  match known_at(c, str.view(name)) { some(at) => { return from_known(context, c, at) }, none => {}, }
+  match mask.find(struct.borrow(r, field=stills), str.view(name)) { some(slot) => remembered(context, c, str.view(name), array.borrow(r.stills.planes, slot)), none => result.err("its picture was not read"), }
+}
+fn single(context: ref<GpuContext>, c: ref<Card>, r: ref<layers.Room>, l: ref<plan.Layer>, frame: u64, canvas: ref<Slab>, films: ref<array<Shot>>, number: u64, design: f64) -> result<unit, string> effects {alloc, gpu} {
+  let at: f64 = plane.count_f(frame)
+  var mix: plan.Now = plan.now(r.kinds, "layer", struct.borrow(l, field=mix), at)
+  let opacity: f64 = plan.one(mix, "opacity")
+  if opacity <= 0.0 { return result.ok(()) }
+  var said: plan.Now = plan.now(r.kinds, "source", struct.borrow(l, field=source), at)
+  let below: bool = str.eq(str.view(said.kind), "below")
+  var s: Slab = match source_of(context, c, r, l, said, frame, canvas, films, number, design) { ok(v) => v, err(words) => { return result.err(layers.named(l, str.view(words))) }, }
+  if str.eq(str.view(said.kind), "picture") {
+    let stops: f64 = plan.one(said, "exposure")
+    if stops != 0.0 {
+      try as_coded(context, c, s, false)
+      let _ = try multiplied(context, c, s, fl.pow(2.0, stops))
+    }
+  }
+  let unit: f64 = plane.count_f(s.wide) / design
+  var i: u64 = 0
+  loop {
+    if i == array.len(l.steps) { break }
+    let e: ref<plan.Part> = array.borrow(l.steps, i)
+    i += 1
+    if e.off { continue }
+    var n: plan.Now = plan.now(r.kinds, "effect", e, at)
+    var m: array<f32> = match mask_for(context, c, r, struct.borrow(e, field=masks), at, s, unit) { ok(v) => v, err(words) => { return result.err(layers.named(l, str.view(words))) }, }
+    if array.len(m) == 0 {
+      match one(context, c, s, n, unit, frame) { ok(_) => {}, err(words) => { return result.err(layers.named(l, str.view(words))) }, }
+      continue
+    }
+    var before: Slab = try copied(context, c, s)
+    match one(context, c, s, n, unit, frame) { ok(_) => {}, err(words) => { return result.err(layers.named(l, str.view(words))) }, }
+    try as_coded(context, c, before, s.coded)
+    var where: GpuMemory = try sent(context, c, m)
+    var a: GpuArgs = try begun(context, [short(size_of(s))], [])
+    try memory(a, where)
+    try memory(a, hold(before))
+    try memory(a, hold(s))
+    try run(c, a, kernel.entry(ck.masked), size_of(s))
+    give(c, where)
+    drop_slab(c, before)
+  }
+  var where: plan.Now = plan.now(r.kinds, "layer", struct.borrow(l, field=place), at)
+  let way: place.Way = layers.way_of(where, s.wide, s.high, canvas.wide, canvas.high, r.scale, design)
+  if not below or array.len(l.place.fields) > 0 {
+    let there: Slab = try put(context, c, s, way, canvas.wide, canvas.high)
+    drop_slab(c, ref.swap(s, there))
+  }
+  var m: array<f32> = match mask_for(context, c, r, struct.borrow(l, field=masks), at, s, r.scale) { ok(v) => v, err(words) => { return result.err(layers.named(l, str.view(words))) }, }
+  let masks: bool = array.len(m) > 0
+  if not masks { array.push(m, 1.0) }
+  let kind: u64 = layers.blend_number(mix)
+  let whole: bool = below and kind == 0
+  let coded: bool = if whole { s.coded } else { plan.is(mix, "light", "display") }
+  // Distances and object numbers go on to the layers above, where this one covers.
+  if not whole and (array.len(s.side.far) > 0 or array.len(s.side.ids) > 0) {
+    var p: plane.Plane = try to_plane(context, c, s)
+    layers.leave_behind(struct.borrow(canvas, field=side), p)
+  }
+  try as_coded(context, c, canvas, coded)
+  try as_coded(context, c, s, coded)
+  var weights: GpuMemory = try sent(context, c, m)
+  var a: GpuArgs = try checked("arguments", agpu.arguments(context))
+  try checked("arguments", agpu.push_value(a, short(size_of(canvas))))
+  if not whole { let _ = try checked("arguments", agpu.push_value(a, short(kind))) }
+  try checked("arguments", agpu.push_value(a, small(opacity)))
+  try checked("arguments", agpu.push_value(a, yes(masks)))
+  try memory(a, weights)
+  try memory(a, hold(s))
+  try memory(a, hold(canvas))
+  try run(c, a, if whole { kernel.entry(ck.instead) } else { kernel.entry(ck.over) }, size_of(canvas))
+  give(c, weights)
+  drop_slab(c, s)
+  result.ok(())
+}
+fn made(context: ref<GpuContext>, c: ref<Card>, r: ref<layers.Room>, p: ref<plan.Plan>, frame: u64, films: ref<array<Shot>>) -> result<Slab, string> effects {alloc, gpu} {
+  c.turn += 1
+  var canvas: Slab = try filled(context, c, layers.wide_of(p, r.scale), layers.high_of(p, r.scale), plane.light(array.get(p.back, 0)), plane.light(array.get(p.back, 1)), plane.light(array.get(p.back, 2)), 1.0)
+  try stack(context, c, r, struct.borrow(p, field=layers), frame, canvas, films, 0, plane.count_f(p.width))
+  result.ok(canvas)
+}
+/// Picture `frame` of a plan, back in the processor's memory.
+pub fn picture(context: ref<GpuContext>, c: ref<Card>, r: ref<layers.Room>, p: ref<plan.Plan>, frame: u64, films: ref<array<Shot>>) -> result<plane.Plane, string> effects {alloc, gpu} {
+  var s: Slab = try made(context, c, r, p, frame, films)
+  let out: plane.Plane = try to_plane(context, c, s)
+  drop_slab(c, s)
+  result.ok(out)
+}
+/// The same as the bytes a film takes: 16 bits for red, green and blue, over black.
+pub fn deep(context: ref<GpuContext>, c: ref<Card>, r: ref<layers.Room>, p: ref<plan.Plan>, frame: u64, films: ref<array<Shot>>) -> result<bytes, string> effects {alloc, gpu} {
+  var s: Slab = try made(context, c, r, p, frame, films)
+  let all: u64 = size_of(s)
+  let count: u64 = (all * 3 + 1) / 2
+  var out: GpuMemory = try take(context, c, count * 4)
+  var a: GpuArgs = try begun(context, [short(count), short(all), yes(s.coded)], [])
+  try memory(a, hold(s))
+  try memory(a, out)
+  try run(c, a, kernel.entry(ck.pack), count)
+  let raw: bytes = try fetched(context, c, out, all * 6)
+  give(c, out)
+  drop_slab(c, s)
+  result.ok(raw)
+}

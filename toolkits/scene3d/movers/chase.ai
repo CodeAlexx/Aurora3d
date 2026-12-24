@@ -1,0 +1,604 @@
+// Several movers as one: a chase, in which the others come after the first as fast as they can and keep a little behind it; and a formation, in
+// which each keeps its place beside or behind the first. For vehicles, ships, animals and people, also mixed.
+module toolkit.scene3d.movers.chase
+import "../space.ai" as space
+import "../scene.ai" as scene
+import "../motion.ai" as motion
+import "../library/acts.ai" as acts
+import "drive.ai" as drive
+import "frame.ai" as frame
+import "fly.ai" as fly
+import "gaits.ai" as gaits
+import "go.ai" as go
+import "keys.ai" as keys
+import "pace.ai" as pace
+import "road.ai" as road
+import "ship.ai" as ship
+import "wings.ai" as wings
+import std.codec as codec
+import std.float as fl
+
+// How something goes: 0 on wheels or rails, 1 a ship, 2 an animal on its legs, 3 an animal in the air, 4 a plane, helicopter, drone, 5 a person, 6 a boat.
+pub type Sort = struct { way: u64, up: f64, down: f64, side: f64, top: f64, long: f64, wide: f64 }
+pub fn sort_of(world: ref<scene.Scene>, who: u64, time: f64) -> result<Sort, codec.Error> effects {alloc} {
+  match scene.slot_of(world, scene.ACTORS, who) { some(slot) => {
+    let h: f64 = array.borrow(world.actors, slot).height
+    return result.ok(Sort {way: 5, up: 3.0, down: 3.5, side: 4.0, top: 3.6 * h, long: 0.4, wide: 0.6}) }, none => {}, }
+  match gaits.of(world, who) { ok(found) => {
+    let b: f64 = found.build.hip
+    let wing: f64 = found.build.wing
+    let long: f64 = found.build.long * 1.9
+    let high: f64 = found.build.high
+    let run: f64 = gaits.usual_speed(found.build, "run")
+    let slot: u64 = try keys.slot_of(world, who)
+    if wing > 0.0 and motion.object_place(world, slot, time).at.y > 1.5 * high { return result.ok(Sort {way: 3, up: 8.0, down: 8.0, side: 12.0, top: 1.6 * wings.cruise(found.build), long: long, wide: wing}) }
+    return result.ok(Sort {way: 2, up: 4.0 * fl.sqrt(b) + 1.0, down: 5.0 * fl.sqrt(b) + 1.0, side: 6.0, top: 1.5 * run, long: long, wide: 0.5 * long}) }, err(_) => {}, }
+  var f: frame.Frame = try frame.of(world, who)
+  let way: u64 = if frame.is_ship(f) { 1 } else if frame.flies(f) { 4 } else if str.eq(str.view(f.kind.way), "boat") { 6 } else { 0 }
+  result.ok(Sort {way: way, up: 1.4 * f.kind.up, down: 1.6 * f.kind.down, side: 1.5 * f.kind.side, top: 2.4 * f.kind.top, long: f.high.z - f.low.z, wide: f.high.x - f.low.x})
+}
+// Does a thing go anywhere by itself? Everything can be pushed about, but a house or a chair is no vehicle.
+pub fn is_mover(world: ref<scene.Scene>, id: u64) -> bool effects {alloc} {
+  if result.is_ok(gaits.of(world, id)) { return true }
+  match frame.of(world, id) { ok(found) => {
+    var f: frame.Frame = found
+    frame.is_vehicle(f) }, err(_) => false, }
+}
+// Where somebody or something is and which way it looks.
+type Pose = struct { at: space.Vec, way: f64 }
+fn pose_of(world: ref<scene.Scene>, who: u64, time: f64) -> Pose effects {alloc} {
+  match scene.slot_of(world, scene.ACTORS, who) { some(slot) => {
+    let s: acts.Stand = acts.stand_of(world, slot, time)
+    return Pose {at: s.at, way: space.radians(s.yaw)} }, none => {}, }
+  match scene.slot_of(world, scene.OBJECTS, who) { some(slot) => {
+    let p: space.Place = motion.object_place(world, slot, time)
+    return Pose {at: p.at, way: fl.atan2(p.z.x, p.z.z)} }, none => {}, }
+  Pose {at: space.zero(), way: 0.0}
+}
+// from: how fast they all go already at the start. How somebody is told to go; what does not apply to a kind is left aside.
+// softer, reversed: what a drive did of its own accord (go.Trip), told back.
+pub type Order = struct { start: f64, seconds: f64, speed: f64, places: array<space.Vec>, face: option<f64>, weight: f64, seed: u64, from: f64 = 0.0, softer: bool = false, reversed: bool = false, swerve: bool = false, swerved: bool = false }
+pub fn order(start: f64) -> Order effects {alloc} { Order {start: start, seconds: 0.0, speed: 0.0, places: array.new(), face: option.none(), weight: 0.4, seed: 1} }
+fn style_of(o: ref<Order>) -> ship.Style effects {} {
+  var s: ship.Style = ship.plain()
+  s.weight = o.weight
+  s.seed = o.seed
+  s
+}
+// Send anything along these places at once, whatever it is, and say when it is over. hurry: as somebody who is after or before somebody.
+pub fn send(world: ref<scene.Scene>, who: u64, o: ref<Order>, hurry: bool) -> result<f64, codec.Error> effects {alloc} {
+  var untouched: scene.Scene = scene.copy(world)
+  keys.settled(world, untouched, now_send(world, who, o, hurry))
+}
+fn now_send(world: ref<scene.Scene>, who: u64, o: ref<Order>, hurry: bool) -> result<f64, codec.Error> effects {alloc} {
+  let s: Sort = try sort_of(world, who, o.start)
+  let fast: f64 = if o.speed > 0.0 { o.speed } else if hurry { s.top / 1.5 } else { 0.0 }
+  if s.way == 5 {
+    let slot: u64 = try keys.person_of(world, who)
+    let h: f64 = array.borrow(world.actors, slot).height
+    return walk(world, who, o.places, o.start, o.seconds, if o.speed > 0.0 { o.speed } else { acts.usual_speed(h, hurry) }, o.face)
+  }
+  if s.way == 2 or s.way == 3 {
+    var g: gaits.Order = gaits.order(o.start)
+    g.places = array.copy(array.view(o.places))
+    g.seconds = o.seconds
+    g.speed = fast
+    g.face = o.face
+    let trip: go.Trip = if s.way == 2 { try gaits.go_to(world, who, g) } else { try wings.flight(world, who, g, false, false) }
+    return result.ok(trip.finish)
+  }
+  var g: go.Order = go.order(o.start)
+  g.places = array.copy(array.view(o.places))
+  g.seconds = o.seconds
+  g.speed = fast
+  g.face = o.face
+  g.style.seed = o.seed
+  g.from = o.from
+  g.swerve = o.swerve
+  if s.way == 1 or s.way == 4 { g.to_speed = if fast > 0.0 { fast } else { s.top / 2.4 } }
+  let trip: go.Trip = if s.way == 1 { try ship.fly(world, who, g, style_of(o)) } else if s.way == 4 { try fly.through(world, who, g) } else if s.way == 6 { try fly.sail(world, who, 0.3, g) } else { try go.to_mark(world, who, g) }
+  o.softer = trip.softer
+  o.reversed = trip.reversed
+  o.swerved = trip.swerved
+  result.ok(trip.finish)
+}
+fn walk(world: ref<scene.Scene>, who: u64, places: ref<array<space.Vec>>, start: f64, seconds: f64, speed: f64, face: option<f64>) -> result<f64, codec.Error> effects {alloc} {
+  let slot: u64 = try keys.person_of(world, who)
+  let from: acts.Stand = acts.stand_of(world, slot, start)
+  var path: array<f64> = array.new()
+  var long: f64 = 0.0
+  var before: space.Vec = space.flat(from.at)
+  var i: u64 = 0
+  loop {
+    if i == array.len(places) { break }
+    let p: space.Vec = space.flat(array.get(places, i))
+    i += 1
+    if space.distance(p, before) < 0.05 { continue }
+    long += space.distance(p, before)
+    before = p
+    array.push(path, p.x)
+    array.push(path, p.z)
+  }
+  if array.len(path) == 0 { return result.err(keys.no("somewhere else to go than where they stand", "the same place")) }
+  let time: f64 = if seconds > 0.0 { seconds } else { long / speed + 0.3 }
+  let h: f64 = array.borrow(world.actors, slot).height
+  let runs: bool = long / time > 1.35 * h
+  let _ = try scene.add_walk(world, scene.Walk {id: 0, actor: who, start: start, duration: time, path: path, face: face, step: 0.0, pace: if runs { string.copy("run") } else { string.new() }})
+  result.ok(start + time)
+}
+
+// ---------------------------------------------------------------- a chase
+// first goes through the places of `o`, swerving by up to `jink` metres; the others come after it, `gap` seconds behind when they have caught up, each a little
+// beside its line by up to `weave` metres. Over when the first has arrived.
+pub fn chase(world: ref<scene.Scene>, first: u64, others: ref<array<u64>>, o: ref<Order>, gap: f64, jink: f64, weave: f64) -> result<f64, codec.Error> effects {alloc} {
+  let before: scene.Scene = scene.copy(world)
+  keys.settled(world, before, chased(world, first, others, o, gap, jink, weave))
+}
+fn chased(world: ref<scene.Scene>, first: u64, others: ref<array<u64>>, o: ref<Order>, gap: f64, jink: f64, weave: f64) -> result<f64, codec.Error> effects {alloc} {
+  try keys.a_start(o.start)
+  if array.len(others) == 0 { return result.err(keys.no("somebody who comes after", "nobody")) }
+  if not (gap >= 0.2 and gap <= 30.0) { return result.err(keys.no("a gap from 0.2 to 30 seconds", string.from_float(gap))) }
+  if not (jink >= 0.0 and jink <= 200.0 and weave >= 0.0 and weave <= 200.0) { return result.err(keys.no("swerves of 0 to 200 metres", "more")) }
+  let lead: Sort = try sort_of(world, first, o.start)
+  var mine: Order = order(o.start)
+  mine.speed = o.speed
+  mine.seconds = o.seconds
+  mine.face = o.face
+  mine.weight = o.weight
+  mine.seed = o.seed
+  mine.from = o.from
+  mine.places = swerving(pose_of(world, first, o.start).at, o.places, jink, lead.way == 1 or lead.way == 3 or lead.way == 4, o.seed)
+  let finish: f64 = try send(world, first, mine, true)
+  try named_so(world, first, o.start, "flees")
+  var ahead: u64 = first
+  var i: u64 = 0
+  loop {
+    if i == array.len(others) { return result.ok(finish) }
+    let who: u64 = array.get(others, i)
+    if who == first { return result.err(keys.no("others than the first", "the first itself")) }
+    try after(world, who, ahead, o, finish, gap, weave, i + 1)
+    var words: string = string.copy("chases {")
+    string.append(words, string.from_int(first))
+    string.append(words, "}")
+    try named_so(world, who, o.start, str.view(words))
+    ahead = who
+    i += 1
+  }
+  result.ok(finish)
+}
+// What the prompt says they do.
+fn named_so(world: ref<scene.Scene>, who: u64, start: f64, words: str) -> result<unit, codec.Error> effects {alloc} {
+  go.name_leg(world, who, start, words)
+  var i: u64 = 0
+  loop {
+    if i == array.len(world.walks) { return result.ok(()) }
+    let e: ref<scene.Walk> = array.borrow(world.walks, i)
+    let id: u64 = e.id
+    let ours: bool = e.actor == who and e.start >= start - 0.01
+    if ours { let _ = try acts.does(world, id, words) }
+    i += 1
+  }
+  result.ok(())
+}
+// Places between the places, off to alternate sides.
+fn swerving(from: space.Vec, places: ref<array<space.Vec>>, jink: f64, up: bool, seed: u64) -> array<space.Vec> effects {alloc} {
+  if jink <= 0.0 { return array.copy(array.view(places)) }
+  var out: array<space.Vec> = array.new()
+  var before: space.Vec = from
+  var count: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i == array.len(places) { return out }
+    let p: space.Vec = array.get(places, i)
+    let long: f64 = space.distance(p, before)
+    let pieces: u64 = 1 + cast.sat(fl.floor(long / road.most_of(8.0, 9.0 * jink)))
+    let side: space.Vec = space.unit_or(space.cross(space.vec(0.0, 1.0, 0.0), space.minus(p, before)), space.vec(1.0, 0.0, 0.0))
+    var k: u64 = 1
+    loop {
+      if k == pieces { break }
+      let off: f64 = jink * (0.5 + 0.5 * drive.chance(seed, count * 2)) * (if count % 2 == 0 { 1.0 } else { -1.0 })
+      let high: f64 = if up { 0.6 * jink * (2.0 * drive.chance(seed, count * 2 + 1) - 1.0) } else { 0.0 }
+      array.push(out, space.plus(space.between(before, p, cast.float(k) / cast.float(pieces)), space.plus(space.times(side, off), space.vec(0.0, high, 0.0))))
+      count += 1
+      k += 1
+    }
+    array.push(out, p)
+    before = p
+    i += 1
+  }
+  out
+}
+// One that comes after another: along its line, as fast as it can until it is `gap` seconds behind, never nearer than a length.
+fn after(world: ref<scene.Scene>, who: u64, ahead: u64, o: ref<Order>, finish: f64, gap: f64, weave: f64, number: u64) -> result<unit, codec.Error> effects {alloc} {
+  let start: f64 = o.start
+  let s: Sort = try sort_of(world, who, start)
+  let front: Sort = try sort_of(world, ahead, start)
+  let here: Pose = pose_of(world, who, start)
+  let up: bool = s.way == 1 or s.way == 3 or s.way == 4
+  // The line of the one ahead, every so many metres, from where this one can join it.
+  var places: array<space.Vec> = array.new()
+  array.push(places, here.at)
+  let every: f64 = if s.way == 1 { road.most_of(25.0, 2.4 * s.long) } else if up { 8.0 } else if s.way == 0 { road.most_of(7.0, 1.6 * s.long) } else { 2.5 }
+  var last: space.Vec = here.at
+  let count: u64 = cast.sat(fl.ceil((finish - start) * 20.0))
+  var i: u64 = 0
+  loop {
+    if i > count { break }
+    let time: f64 = start + (finish - start) * cast.float(i) / cast.float(count)
+    let p: Pose = pose_of(world, ahead, time)
+    let far: f64 = space.distance(p.at, last)
+    let ahead_of_me: bool = space.dot(space.minus(p.at, last), if array.len(places) == 1 { road.heading(here.way) } else { road.heading(p.way) }) > 0.0
+    if (far >= every and ahead_of_me) or i == count {
+      let h: space.Vec = road.heading(p.way)
+      let swing: f64 = if i == count { 0.0 } else { weave * drive.wave(o.seed + number, 1, time * 0.8) }
+      let rise: f64 = if up and i < count { 0.5 * weave * drive.wave(o.seed + number, 2, time * 0.7) } else { 0.0 }
+      let point: space.Vec = space.plus(p.at, space.vec(h.z * swing, rise, -h.x * swing))
+      array.push(places, if up { point } else { space.vec(point.x, here.at.y, point.z) })
+      last = p.at
+    }
+    i += 1
+  }
+  if array.len(places) < 2 { return result.err(keys.no("a chase that goes somewhere", "one that stands")) }
+  let moving: f64 = if start > 0.03 { space.distance(here.at, pose_of(world, who, start - 0.025).at) / 0.025 } else { 0.0 }
+  let hangs: bool = up and moving < 0.5
+  var r: road.Road = match road.through(places, if hangs { option.none() } else { option.some(space.degrees(here.way)) }, option.none(), 0.1) { some(value) => value, none => { return result.err(keys.no("a chase that goes somewhere", "one that stands")) }, }
+  var run: pace.Run = behind(world, ahead, r, s, front, start, finish, gap, if moving < 0.5 { road.least(o.from, s.top) } else { moving })
+  if array.get(run.gone, array.len(run.gone) - 1) < 0.5 { return result.ok(()) }
+  shorten(r, array.get(run.gone, array.len(run.gone) - 1))
+  if s.way == 1 {
+    var style: ship.Style = style_of(o)
+    style.seed = o.seed + number
+    var lowest: f64 = 1.0e9
+    i = 0
+    loop {
+      if i == array.len(places) { break }
+      lowest = road.least(lowest, array.get(places, i).y)
+      i += 1
+    }
+    let _ = try ship.fly_run(world, who, r, run, start, lowest, s.top, 0.0, style)
+    return result.ok(())
+  }
+  if s.way == 2 {
+    var a: gaits.Beast = try gaits.of(world, who)
+    let _ = try gaits.go_run(world, a, r, run, try gaits.stand_first(world, a, start), here.at.y, "")
+    return result.ok(())
+  }
+  // What takes places only: the line cut to where it ends, and the same time.
+  var short: array<space.Vec> = array.new()
+  let pieces: u64 = 1 + cast.sat(fl.floor(r.long / every))
+  i = 1
+  loop {
+    if i > pieces { break }
+    array.push(short, road.spot(r, r.long * cast.float(i) / cast.float(pieces)).at)
+    i += 1
+  }
+  if s.way == 0 {
+    var g: go.Order = go.order(start)
+    g.places = short
+    let _ = try go.through_run(world, who, run, g)
+    return result.ok(())
+  }
+  var plain: Order = order(start)
+  plain.places = short
+  plain.seconds = finish - start
+  let _ = try send(world, who, plain, true)
+  result.ok(())
+}
+fn shorten(r: ref<road.Road>, long: f64) -> unit effects {} {
+  loop {
+    if array.len(r.at) < 3 or r.long - r.step < long { return () }
+    let _ = array.pop(r.at)
+    let _ = array.pop(r.way)
+    let _ = array.pop(r.bend)
+    r.long -= r.step
+  }
+  ()
+}
+// The speeds of somebody who comes after: a driver's rule, 20 times a second, with what the bends allow.
+fn behind(world: ref<scene.Scene>, ahead: u64, r: ref<road.Road>, s: Sort, front: Sort, start: f64, finish: f64, gap: f64, from: f64) -> pace.Run effects {alloc} {
+  // How fast it may be anywhere, in time for the bends to come.
+  var free: pace.Run = pace.along(r, pace.Wish {top: s.top, up: 60.0, down: s.down, side: s.side, from: s.top, to: s.top})
+  var out: pace.Run = pace.empty()
+  let dt: f64 = 0.05
+  let steps: u64 = cast.sat(fl.ceil((finish - start) / dt))
+  let room: f64 = 0.5 * s.long + 0.5 * front.long + 0.25 * s.wide + 0.6
+  var gone: f64 = 0.0
+  var speed: f64 = from
+  var near: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    array.push(out.times, dt * cast.float(i))
+    array.push(out.gone, gone)
+    array.push(out.speed, speed)
+    if i == steps { return out }
+    let time: f64 = start + dt * cast.float(i)
+    // How far along this line the one ahead is now; it only ever gets further.
+    let p: space.Vec = pose_of(world, ahead, time).at
+    var best: f64 = space.distance(road.spot(r, near).at, p)
+    var look: f64 = near
+    loop {
+      if look > r.long or look > near + 12.0 { break }
+      let far: f64 = space.distance(road.spot(r, look).at, p)
+      if far < best {
+        best = far
+        near = look
+      }
+      look += 0.4
+    }
+    let theirs: f64 = space.distance(pose_of(world, ahead, time + dt).at, p) / dt
+    let want: f64 = theirs + (near - room - gap * theirs - gone) / 0.9
+    let most: f64 = limit_at(free, gone)
+    var push: f64 = space.clamp((road.least(want, most) - speed) / 0.45, -s.down, s.up)
+    // It sets off a moment after the first.
+    if from <= 0.0 and dt * cast.float(i) < 0.35 { push = 0.0 }
+    var next: f64 = road.most_of(0.0, speed + push * dt)
+    if gone + 0.5 * (speed + next) * dt > r.long - 0.01 { next = 0.0 }
+    gone = road.least(r.long, gone + 0.5 * (speed + next) * dt)
+    speed = next
+    i += 1
+  }
+  out
+}
+fn limit_at(run: ref<pace.Run>, gone: f64) -> f64 effects {} {
+  let n: u64 = array.len(run.gone)
+  let every: f64 = array.get(run.gone, 1)
+  let i: u64 = cast.sat(gone / every)
+  array.get(run.speed, if i + 1 < n { i + 1 } else { n - 1 })
+}
+// Shots from one ship after another that miss it: bright bolts, `count` of them between start and finish.
+pub fn bolts(world: ref<scene.Scene>, name: str, from: u64, at: u64, start: f64, finish: f64, count: u64, seed: u64) -> result<u64, codec.Error> effects {alloc} {
+  var untouched: scene.Scene = scene.copy(world)
+  keys.settled(world, untouched, now_bolts(world, name, from, at, start, finish, count, seed))
+}
+fn now_bolts(world: ref<scene.Scene>, name: str, from: u64, at: u64, start: f64, finish: f64, count: u64, seed: u64) -> result<u64, codec.Error> effects {alloc} {
+  if count == 0 or count > 200 or not (finish > start) { return result.err(keys.no("1 to 200 shots in a time above 0 seconds", string.from_int(count))) }
+  let size: Sort = try sort_of(world, from, start)
+  let target: Sort = try sort_of(world, at, start)
+  let before: scene.Scene = scene.copy(world)
+  match bolts_in(world, name, from, at, start, finish, count, seed, size, target) { ok(id) => result.ok(id), err(failure) => {
+    let _ = ref.swap(world, before)
+    result.err(failure) }, }
+}
+fn bolts_in(world: ref<scene.Scene>, name: str, from: u64, at: u64, start: f64, finish: f64, count: u64, seed: u64, size: Sort, target: Sort) -> result<u64, codec.Error> effects {alloc} {
+  let holder: u64 = try scene.add_object(world, scene.object(name, "group", space.zero(), space.zero()))
+  let slot: u64 = try keys.slot_of(world, from)
+  var i: u64 = 0
+  loop {
+    if i == count { return result.ok(holder) }
+    let time: f64 = start + (finish - start) * (cast.float(i) + 0.8 * drive.chance(seed, i * 4)) / cast.float(count)
+    let gun: space.Place = motion.object_place(world, slot, time)
+    let side: f64 = if i % 2 == 0 { 1.0 } else { -1.0 }
+    let mouth: space.Vec = space.point(gun, space.vec(side * 0.22 * size.wide, 0.3 * size.wide, 0.5 * size.long))
+    let speed: f64 = 260.0
+    let flown: f64 = space.distance(mouth, pose_of(world, at, time).at) / speed
+    // Past it by a little more than its half width.
+    let there: space.Vec = pose_of(world, at, time + flown).at
+    let angle: f64 = 2.0 * space.pi() * drive.chance(seed, i * 4 + 1)
+    let miss: f64 = 0.5 * target.long * (1.05 + 0.5 * drive.chance(seed, i * 4 + 2))
+    let line: space.Vec = space.unit_or(space.minus(there, mouth), gun.z)
+    let right: space.Vec = space.unit_or(space.cross(line, space.vec(0.0, 1.0, 0.0)), gun.x)
+    let goal: space.Vec = space.plus(there, space.plus(space.times(right, miss * fl.cos(angle)), space.times(space.cross(right, line), miss * fl.sin(angle))))
+    let way: space.Vec = space.unit_or(space.minus(goal, mouth), line)
+    let end: space.Vec = space.plus(mouth, space.times(way, speed * (flown + 0.45)))
+    let long: f64 = 0.35 * size.long
+    // Out of sight, inside the ship that fires, until its moment.
+    var bolt: scene.Object = scene.object(name, "box", space.vec(0.028 * size.long, 0.028 * size.long, long), space.vec(0.0, -9000.0, 0.0))
+    string.append(bolt.name, "-bolt ")
+    string.append(bolt.name, string.from_int(i + 1))
+    bolt.parent = holder
+    bolt.turn = space.rotation(space.look_at(space.zero(), way, 0.0))
+    bolt.colored = true
+    bolt.lit = false
+    bolt.r = 255
+    bolt.g = 70
+    bolt.b = 40
+    let id: u64 = try scene.add_object(world, bolt)
+    var list: array<scene.Key> = array.new()
+    array.push(list, scene.Key {time: road.most_of(0.0, time - 0.001), ease: string.copy("hold"), value: [0.0, -9000.0, 0.0]})
+    array.push(list, scene.Key {time: road.most_of(0.0005, time), ease: string.copy("linear"), value: [mouth.x, mouth.y, mouth.z]})
+    array.push(list, scene.Key {time: time + flown + 0.45, ease: string.copy("hold"), value: [end.x, end.y, end.z]})
+    array.push(list, scene.Key {time: time + flown + 0.46, ease: string.copy("hold"), value: [0.0, -9000.0, 0.0]})
+    try keys.put(world, id, "position", list)
+    i += 1
+  }
+  result.ok(holder)
+}
+
+// ---------------------------------------------------------------- a formation
+// Where number `i` (from 1) keeps itself, seen from the first: to its left, and behind it, in lengths of `gap`.
+fn station(shape: str, i: u64) -> option<space.Vec> effects {} {
+  let row: f64 = cast.float((i + 1) / 2)
+  let side: f64 = if i % 2 == 1 { 1.0 } else { -1.0 }
+  if str.eq(shape, "v") { return option.some(space.vec(side * row, 0.0, -row)) }
+  if str.eq(shape, "column") { return option.some(space.vec(0.0, 0.0, -cast.float(i))) }
+  if str.eq(shape, "abreast") { return option.some(space.vec(side * row, 0.0, 0.0)) }
+  if str.eq(shape, "pairs") { return option.some(space.vec(if i % 2 == 1 { 1.0 } else { 0.0 }, 0.0, -cast.float(i / 2))) }
+  option.none()
+}
+pub fn formation(world: ref<scene.Scene>, first: u64, others: ref<array<u64>>, shape: str, gap: f64, o: ref<Order>) -> result<f64, codec.Error> effects {alloc} {
+  let before: scene.Scene = scene.copy(world)
+  keys.settled(world, before, formed(world, first, others, shape, gap, o))
+}
+fn formed(world: ref<scene.Scene>, first: u64, others: ref<array<u64>>, shape: str, gap: f64, o: ref<Order>) -> result<f64, codec.Error> effects {alloc} {
+  try keys.a_start(o.start)
+  if not option.is_some(station(shape, 1)) { return result.err(keys.no("v, column, abreast or pairs", shape)) }
+  let lead: Sort = try sort_of(world, first, o.start)
+  // Room for the largest of them.
+  var wide: f64 = lead.wide
+  var long: f64 = lead.long
+  var i: u64 = 0
+  loop {
+    if i == array.len(others) { break }
+    let s: Sort = try sort_of(world, array.get(others, i), o.start)
+    wide = road.most_of(wide, s.wide)
+    long = road.most_of(long, s.long)
+    if (s.way == 0) != (lead.way == 0) and (s.way == 1 or lead.way == 1) { return result.err(keys.no("movers that go the same way", "ships among cars")) }
+    i += 1
+  }
+  let apart: f64 = if gap > 0.0 { gap } else if lead.way == 5 { 0.9 } else { 0.0 }
+  let across: f64 = if apart > 0.0 { wide + apart } else { 1.9 * wide }
+  let behind_by: f64 = if apart > 0.0 { long + apart } else { 1.6 * long }
+  if not (gap >= 0.0 and gap <= 500.0) { return result.err(keys.no("0 to 500 metres between them", string.from_float(gap))) }
+  let at: Pose = pose_of(world, first, o.start)
+  let finish: f64 = try send(world, first, o, false)
+  i = 0
+  loop {
+    if i == array.len(others) { return result.ok(finish) }
+    let who: u64 = array.get(others, i)
+    i += 1
+    if who == first { return result.err(keys.no("others than the first", "the first itself")) }
+    let place: space.Vec = option.unwrap(station(shape, i))
+    let local: space.Vec = space.vec(place.x * across, 0.0, place.z * behind_by)
+    // It begins on its place.
+    let there: space.Vec = space.plus(at.at, space.turned(space.about(space.vec(0.0, 1.0, 0.0), at.way), local))
+    try stand_there(world, who, there, space.degrees(at.way), o.start)
+    let _ = try keep_station(world, who, first, local, o, finish)
+  }
+  result.ok(finish)
+}
+fn stand_there(world: ref<scene.Scene>, who: u64, at: space.Vec, yaw: f64, time: f64) -> result<unit, codec.Error> effects {alloc} {
+  match scene.slot_of(world, scene.ACTORS, who) { some(slot) => {
+    if space.distance(motion.ground_place(world, slot, time), at) < 0.05 { return result.ok(()) }
+    let e: ref<scene.Actor> = array.borrow(world.actors, slot)
+    e.at = at
+    e.yaw = yaw
+    return result.ok(()) }, none => {}, }
+  let slot: u64 = try keys.slot_of(world, who)
+  if motion.is_animated(world, who, "position") {
+    if space.distance(motion.object_place(world, slot, time).at, at) < 0.3 { return result.ok(()) }
+    return result.err(keys.no("one that has not moved yet, or stands on its place already", scene.name_at(world, scene.OBJECTS, slot)))
+  }
+  let parent: u64 = array.borrow(world.objects, slot).parent
+  var undo: space.Place = space.here()
+  match scene.slot_of(world, scene.OBJECTS, parent) { some(held) => { match space.inverse(motion.object_place(world, held, time)) { some(value) => { undo = value }, none => {}, } }, none => {}, }
+  let e: ref<scene.Object> = array.borrow(world.objects, slot)
+  e.at = space.point(undo, at)
+  e.turn = space.quat_unit(space.then_by(space.rotation(undo), space.yaw(yaw)))
+  result.ok(())
+}
+// Along the first one's way, always at the same place beside it.
+fn keep_station(world: ref<scene.Scene>, who: u64, first: u64, local: space.Vec, o: ref<Order>, finish: f64) -> result<unit, codec.Error> effects {alloc} {
+  let s: Sort = try sort_of(world, who, o.start)
+  let up: bool = s.way == 1 or s.way == 3 or s.way == 4
+  let every: f64 = if s.way == 1 { 10.0 } else if up { 6.0 } else if s.way == 0 { 5.0 } else { 1.2 }
+  var places: array<space.Vec> = array.new()
+  let here: Pose = pose_of(world, who, o.start)
+  let count: u64 = cast.sat(fl.ceil((finish - o.start) * 24.0))
+  var times: array<f64> = array.new()
+  var line: array<space.Vec> = array.new()
+  var i: u64 = 0
+  loop {
+    if i > count { break }
+    let time: f64 = o.start + (finish - o.start) * cast.float(i) / cast.float(count)
+    let p: Pose = pose_of(world, first, time)
+    array.push(times, time - o.start)
+    array.push(line, space.plus(p.at, space.turned(space.about(space.vec(0.0, 1.0, 0.0), p.way), local)))
+    i += 1
+  }
+  array.push(places, here.at)
+  i = 1
+  loop {
+    if i > count { break }
+    let p: space.Vec = array.get(line, i)
+    if space.distance(p, array.get(places, array.len(places) - 1)) >= every or i == count { array.push(places, if up { p } else { space.vec(p.x, here.at.y, p.z) }) }
+    i += 1
+  }
+  // The last step may be a very short one, which would bend the line sharply.
+  let n: u64 = array.len(places)
+  if n > 2 { if space.distance(array.get(places, n - 1), array.get(places, n - 2)) < 0.4 * every {
+    let end: space.Vec = array.get(places, n - 1)
+    let _ = array.pop(places)
+    array.set(places, n - 2, end)
+  } }
+  var r: road.Road = match road.through(places, option.some(space.degrees(here.way)), option.none(), 0.05) { some(value) => value, none => { return result.err(keys.no("a formation that goes somewhere", "one that stands")) }, }
+  // When it is where: the nearest place on its own line to its station.
+  var run: pace.Run = pace.empty()
+  var gone: f64 = 0.0
+  i = 0
+  loop {
+    if i > count { break }
+    let p: space.Vec = array.get(line, i)
+    if i == count { gone = r.long } else if i > 0 {
+      var best: f64 = space.distance(road.spot(r, gone).at, p)
+      var look: f64 = gone
+      loop {
+        look += 0.02
+        if look > r.long or look > gone + 6.0 { break }
+        let far: f64 = space.distance(road.spot(r, look).at, p)
+        if far < best {
+          best = far
+          gone = look
+        } else if far > best + 0.5 { break }
+      }
+    }
+    array.push(run.times, array.get(times, i))
+    array.push(run.gone, gone)
+    array.push(run.speed, 0.0)
+    i += 1
+  }
+  speeds(run)
+  if s.way == 1 {
+    var style: ship.Style = style_of(o)
+    style.seed = o.seed + cast.sat(fl.round(fl.abs(local.x) * 7.0 + fl.abs(local.z)))
+    let _ = try ship.fly_run(world, who, r, run, o.start, road.least(here.at.y, 1.0e6), s.top, 0.0, style)
+    return result.ok(())
+  }
+  if s.way == 2 {
+    var a: gaits.Beast = try gaits.of(world, who)
+    let _ = try gaits.go_run(world, a, r, run, o.start, here.at.y, "")
+    return result.ok(())
+  }
+  var own_places: array<space.Vec> = array.new()
+  i = 1
+  loop {
+    if i == array.len(places) { break }
+    array.push(own_places, array.get(places, i))
+    i += 1
+  }
+  if s.way == 0 {
+    var g: go.Order = go.order(o.start)
+    g.places = own_places
+    let _ = try go.through_run(world, who, run, g)
+    return result.ok(())
+  }
+  var plain: Order = order(o.start)
+  plain.places = own_places
+  plain.seconds = finish - o.start
+  let _ = try send(world, who, plain, false)
+  result.ok(())
+}
+// Speeds that go with the metres of a run, evened out over a third of a second; the metres follow them.
+fn speeds(run: ref<pace.Run>) -> unit effects {alloc} {
+  let n: u64 = array.len(run.gone)
+  var even: array<f64> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == n { break }
+    var sum: f64 = 0.0
+    var all: f64 = 0.0
+    var k: u64 = 0
+    loop {
+      if k > 8 { break }
+      let off: f64 = fl.abs(cast.float(k) - 4.0)
+      let j: u64 = if i + k < 4 { 0 } else if i + k - 4 >= n { n - 1 } else { i + k - 4 }
+      sum += (5.0 - off) * array.get(run.gone, j)
+      all += 5.0 - off
+      k += 1
+    }
+    array.push(even, sum / all)
+    i += 1
+  }
+  array.set(even, 0, array.get(run.gone, 0))
+  array.set(even, n - 1, array.get(run.gone, n - 1))
+  run.gone = even
+  i = 0
+  loop {
+    if i == n { return () }
+    let a: u64 = if i == 0 { 0 } else { i - 1 }
+    let b: u64 = if i + 1 == n { i } else { i + 1 }
+    let dt: f64 = array.get(run.times, b) - array.get(run.times, a)
+    array.set(run.speed, i, if dt > 0.0 { road.most_of(0.0, (array.get(run.gone, b) - array.get(run.gone, a)) / dt) } else { 0.0 })
+    i += 1
+  }
+  ()
+}

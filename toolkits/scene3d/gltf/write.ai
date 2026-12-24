@@ -1,0 +1,806 @@
+// Writes a model as one .glb file. Everything is in it, pictures too. Equal lists of numbers are stored once.
+// Extensions are only named when something uses them, and none is required, so any program can open the file.
+module toolkit.scene3d.gltf.write
+import "../space.ai" as space
+import "model.ai" as model
+import std.codec as codec
+import std.float_format as float_format
+import std.map as map
+import std.text as text
+
+type Block = struct { at: u64, long: u64, target: u64 }
+type List = struct { block: u64, kind: u64, count: u64, shape: string, low: array<f64>, high: array<f64>, few: u64 = 0, slots: u64 = 0 }
+// few: only so many entries are said, their numbers are in the block `slots`; all others are zero.
+type Out = struct { binary: bytes, blocks: array<Block>, lists: array<List>, held: map.Map, used: array<string> }
+
+fn spelled(value: f64) -> string effects {alloc} {
+  let long: string = float_format.repr(value)
+  if text.ends_with(long, ".0") { return string.copy(str.slice(str.view(long), 0, str.len(long) - 2)) }
+  long
+}
+fn number(w: ref<codec.Writer>, name: str, value: f64) -> unit effects {alloc} { codec.field_number(w, name, spelled(value)) }
+fn numbers(w: ref<codec.Writer>, name: str, values: ref<array<f64>>) -> unit effects {alloc} {
+  codec.key(w, name)
+  codec.begin_array(w)
+  var i: u64 = 0
+  loop {
+    if i == array.len(values) { break }
+    codec.number_value(w, spelled(array.get(values, i)))
+    i = i + 1
+  }
+  codec.end_array(w)
+}
+fn three(w: ref<codec.Writer>, name: str, x: f64, y: f64, z: f64) -> unit effects {alloc} {
+  var parts: array<f64> = [x, y, z]
+  numbers(w, name, parts)
+}
+fn name_out(w: ref<codec.Writer>, name: str) -> unit effects {alloc} { if str.len(name) > 0 { codec.field_text(w, "name", name) } }
+fn extras_out(w: ref<codec.Writer>, extras: str) -> unit effects {alloc} { if str.len(extras) > 0 { codec.field_json(w, "extras", extras) } }
+fn uses(o: ref<Out>, name: str) -> unit effects {alloc} {
+  let used: ref<array<string>> = struct.borrow(o, field=used)
+  var i: u64 = 0
+  loop {
+    if i == array.len(used) { break }
+    if str.eq(str.view(array.borrow(used, i)), name) { return () }
+    i = i + 1
+  }
+  array.push(used, string.copy(name))
+}
+
+// ---------------------------------------------------------------- numbers
+fn block(o: ref<Out>, data: view<byte>, target: u64) -> u64 effects {alloc} {
+  let at: u64 = view.len(bytes.view(struct.borrow(o, field=binary)))
+  bytes.append(struct.borrow(o, field=binary), data)
+  let past: u64 = view.len(data) % 4
+  if past != 0 { bytes.append(struct.borrow(o, field=binary), view.slice(b"\x{00}\x{00}\x{00}\x{00}", 0, 4 - past)) }
+  array.push(struct.borrow(o, field=blocks), Block {at: at, long: view.len(data), target: target})
+  array.len(struct.borrow(o, field=blocks)) - 1
+}
+fn list(o: ref<Out>, data: view<byte>, kind: u64, count: u64, shape: str, target: u64, low: array<f64> own, high: array<f64> own) -> u64 effects {alloc} {
+  let digest: bytes = hash.sha256(data)
+  var key: string = bytes.hex(bytes.view(digest))
+  string.append(key, shape)
+  string.append(key, string.from_int(kind))
+  string.append(key, " ")
+  string.append(key, string.from_int(target))
+  match map.get(struct.borrow(o, field=held), key) { some(found) => match text.parse_u64(found) { some(value) => { return value }, none => {}, }, none => {}, }
+  let made: List = List {block: block(o, data, target), kind: kind, count: count, shape: string.copy(shape), low: low, high: high}
+  array.push(struct.borrow(o, field=lists), made)
+  let id: u64 = array.len(struct.borrow(o, field=lists)) - 1
+  let _ = map.put(struct.borrow(o, field=held), key, string.from_int(id))
+  id
+}
+fn shape_name(width: u64) -> str effects {} {
+  if width == 1 { return "SCALAR" }
+  if width == 2 { return "VEC2" }
+  if width == 3 { return "VEC3" }
+  if width == 4 { return "VEC4" }
+  "MAT4"
+}
+const FOR_VERTICES: u64 = 34962
+const FOR_CORNERS: u64 = 34963
+// bounds: write the least and the greatest, which positions and times must have.
+fn floats(o: ref<Out>, values: ref<array<f32>>, width: u64, target: u64, bounds: bool) -> u64 effects {alloc} {
+  var low: array<f64> = array.new()
+  var high: array<f64> = array.new()
+  if bounds and array.len(values) > 0 {
+    var i: u64 = 0
+    loop {
+      if i == array.len(values) { break }
+      let v: f64 = cast.float(array.get(values, i))
+      if i < width {
+        array.push(low, v)
+        array.push(high, v)
+      } else {
+        if v < array.get(low, i % width) { array.set(low, i % width, v) }
+        if v > array.get(high, i % width) { array.set(high, i % width, v) }
+      }
+      i = i + 1
+    }
+  }
+  let count: u64 = array.len(values) / width
+  let raw: option<view<byte>> = view.cast(array.view(values))
+  match raw {
+    some(data) => list(o, data, 5126, count, shape_name(width), target, low, high),
+    none => { panic "floats that are not on four bytes" },
+  }
+}
+// How far each vertex goes for a shape. A shape of the face moves a small part of a body: then only those that move are written.
+fn moves(o: ref<Out>, values: ref<array<f32>>) -> u64 effects {alloc} {
+  let count: u64 = array.len(values) / 3
+  var slots: array<u32> = array.new()
+  var some: array<f32> = array.new()
+  var low: array<f64> = [0.0, 0.0, 0.0]
+  var high: array<f64> = [0.0, 0.0, 0.0]
+  var i: u64 = 0
+  loop {
+    if i == count { break }
+    let x: f32 = array.get(values, i * 3)
+    let y: f32 = array.get(values, i * 3 + 1)
+    let z: f32 = array.get(values, i * 3 + 2)
+    if x != 0.0 or y != 0.0 or z != 0.0 {
+      array.push(slots, cast.wrap(i))
+      var j: u64 = 0
+      loop {
+        if j == 3 { break }
+        let v: f64 = cast.float(array.get(values, i * 3 + j))
+        array.push(some, array.get(values, i * 3 + j))
+        if v < array.get(low, j) { array.set(low, j, v) }
+        if v > array.get(high, j) { array.set(high, j, v) }
+        j = j + 1
+      }
+    }
+    i = i + 1
+  }
+  let few: u64 = array.len(slots)
+  if few == 0 or few * 16 > count * 9 { return floats(o, values, 3, FOR_VERTICES, true) }
+  let numbers_raw: option<view<byte>> = view.cast(array.view(slots))
+  let values_raw: option<view<byte>> = view.cast(array.view(some))
+  let slots_at: u64 = match numbers_raw { some(data) => block(o, data, 0), none => { panic "numbers that are not on four bytes" }, }
+  let values_at: u64 = match values_raw { some(data) => block(o, data, 0), none => { panic "floats that are not on four bytes" }, }
+  array.push(struct.borrow(o, field=lists), List {block: values_at, kind: 5126, count: count, shape: string.copy("VEC3"), low: low, high: high, few: few, slots: slots_at})
+  array.len(struct.borrow(o, field=lists)) - 1
+}
+fn corners(o: ref<Out>, indices: ref<array<u32>>, vertices: u64) -> u64 effects {alloc} {
+  if vertices > 65535 {
+    let raw: option<view<byte>> = view.cast(array.view(indices))
+    match raw {
+      some(data) => { return list(o, data, 5125, array.len(indices), "SCALAR", FOR_CORNERS, array.new(), array.new()) },
+      none => { panic "corners that are not on four bytes" },
+    }
+  }
+  var small: array<u16> = array.new()
+  array.reserve(small, array.len(indices))
+  var i: u64 = 0
+  loop {
+    if i == array.len(indices) { break }
+    array.push(small, cast.wrap(array.get(indices, i)))
+    i = i + 1
+  }
+  let raw: option<view<byte>> = view.cast(array.view(small))
+  match raw {
+    some(data) => list(o, data, 5123, array.len(small), "SCALAR", FOR_CORNERS, array.new(), array.new()),
+    none => { panic "corners that are not on two bytes" },
+  }
+}
+// One set of four of what each vertex holds.
+fn joints(o: ref<Out>, p: ref<model.Part>, set: u64) -> u64 effects {alloc} {
+  let source: ref<array<u32>> = struct.borrow(p, field=joints)
+  let holds: u64 = p.holds
+  let count: u64 = model.vertices(p)
+  var out: array<u16> = array.new()
+  array.reserve(out, count * 4)
+  var i: u64 = 0
+  loop {
+    if i == count * 4 { break }
+    array.push(out, cast.wrap(array.get(source, i / 4 * holds + set * 4 + i % 4)))
+    i = i + 1
+  }
+  let raw: option<view<byte>> = view.cast(array.view(out))
+  match raw {
+    some(data) => list(o, data, 5123, count, "VEC4", FOR_VERTICES, array.new(), array.new()),
+    none => { panic "joints that are not on two bytes" },
+  }
+}
+fn weights(o: ref<Out>, p: ref<model.Part>, set: u64) -> u64 effects {alloc} {
+  let source: ref<array<f32>> = struct.borrow(p, field=weights)
+  let holds: u64 = p.holds
+  let count: u64 = model.vertices(p)
+  var out: array<f32> = array.new()
+  array.reserve(out, count * 4)
+  var i: u64 = 0
+  loop {
+    if i == count * 4 { break }
+    array.push(out, array.get(source, i / 4 * holds + set * 4 + i % 4))
+    i = i + 1
+  }
+  floats(o, out, 4, FOR_VERTICES, false)
+}
+
+// ---------------------------------------------------------------- the pieces
+fn numbered(name: str, i: u64) -> string effects {alloc} { text.concat(name, string.from_int(i)) }
+fn part_out(w: ref<codec.Writer>, o: ref<Out>, p: ref<model.Part>) -> unit effects {alloc} {
+  codec.begin_object(w)
+  codec.key(w, "attributes")
+  codec.begin_object(w)
+  codec.field_u64(w, "POSITION", floats(o, struct.borrow(p, field=positions), 3, FOR_VERTICES, true))
+  if array.len(struct.borrow(p, field=normals)) > 0 and has_all_normals(struct.borrow(p, field=normals)) {
+    codec.field_u64(w, "NORMAL", floats(o, struct.borrow(p, field=normals), 3, FOR_VERTICES, false))
+  }
+  if array.len(struct.borrow(p, field=tangents)) > 0 { codec.field_u64(w, "TANGENT", floats(o, struct.borrow(p, field=tangents), 4, FOR_VERTICES, false)) }
+  if array.len(struct.borrow(p, field=colours)) > 0 { codec.field_u64(w, "COLOR_0", floats(o, struct.borrow(p, field=colours), 4, FOR_VERTICES, false)) }
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(p, field=coords)) { break }
+    codec.field_u64(w, numbered("TEXCOORD_", i), floats(o, struct.borrow(array.borrow(struct.borrow(p, field=coords), i), field=values), 2, FOR_VERTICES, false))
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i * 4 >= p.holds { break }
+    codec.field_u64(w, numbered("JOINTS_", i), joints(o, p, i))
+    codec.field_u64(w, numbered("WEIGHTS_", i), weights(o, p, i))
+    i = i + 1
+  }
+  codec.end_object(w)
+  codec.field_u64(w, "indices", corners(o, struct.borrow(p, field=indices), model.vertices(p)))
+  if (p.material != model.NONE) { codec.field_u64(w, "material", p.material) }
+  let targets: u64 = array.len(struct.borrow(p, field=targets))
+  if targets > 0 {
+    codec.key(w, "targets")
+    codec.begin_array(w)
+    i = 0
+    loop {
+      if i == targets { break }
+      let t: ref<model.Target> = array.borrow(struct.borrow(p, field=targets), i)
+      codec.begin_object(w)
+      if array.len(struct.borrow(t, field=positions)) > 0 { codec.field_u64(w, "POSITION", moves(o, struct.borrow(t, field=positions))) }
+      if array.len(struct.borrow(t, field=normals)) > 0 { codec.field_u64(w, "NORMAL", floats(o, struct.borrow(t, field=normals), 3, FOR_VERTICES, false)) }
+      codec.end_object(w)
+      i = i + 1
+    }
+    codec.end_array(w)
+  }
+  codec.end_object(w)
+}
+// A normal of zero says "the triangle's own", which a file can only say by leaving all of them out.
+fn has_all_normals(values: ref<array<f32>>) -> bool effects {} {
+  var all: bool = true
+  var i: u64 = 0
+  loop {
+    if i + 2 >= array.len(values) { break }
+    if array.get(values, i) == 0.0 and array.get(values, i + 1) == 0.0 and array.get(values, i + 2) == 0.0 { all = false }
+    i = i + 3
+  }
+  all
+}
+fn weights_out(w: ref<codec.Writer>, values: ref<array<f32>>) -> unit effects {alloc} {
+  if array.len(values) == 0 { return () }
+  var wide: array<f64> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(values) { break }
+    array.push(wide, cast.float(array.get(values, i)))
+    i = i + 1
+  }
+  numbers(w, "weights", wide)
+}
+fn mesh_out(w: ref<codec.Writer>, o: ref<Out>, m: ref<model.Mesh>) -> unit effects {alloc} {
+  codec.begin_object(w)
+  name_out(w, str.view(struct.borrow(m, field=name)))
+  codec.key(w, "primitives")
+  codec.begin_array(w)
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(m, field=parts)) { break }
+    part_out(w, o, array.borrow(struct.borrow(m, field=parts), i))
+    i = i + 1
+  }
+  codec.end_array(w)
+  weights_out(w, struct.borrow(m, field=weights))
+  if array.len(struct.borrow(m, field=target_names)) > 0 {
+    codec.key(w, "extras")
+    codec.begin_object(w)
+    codec.field_text_array(w, "targetNames", struct.borrow(m, field=target_names))
+    codec.end_object(w)
+  } else { extras_out(w, str.view(struct.borrow(m, field=extras))) }
+  codec.end_object(w)
+}
+fn picture(w: ref<codec.Writer>, o: ref<Out>, name: str, p: model.Picture) -> unit effects {alloc} {
+  if (p.texture == model.NONE) { return () }
+  codec.key(w, name)
+  codec.begin_object(w)
+  codec.field_u64(w, "index", p.texture)
+  if p.coords != 0 { codec.field_u64(w, "texCoord", p.coords) }
+  if p.strength != 1.0 { number(w, if str.eq(name, "occlusionTexture") { "strength" } else { "scale" }, p.strength) }
+  if p.move_x != 0.0 or p.move_y != 0.0 or p.turn != 0.0 or p.scale_x != 1.0 or p.scale_y != 1.0 {
+    uses(o, "KHR_texture_transform")
+    codec.key(w, "extensions")
+    codec.begin_object(w)
+    codec.key(w, "KHR_texture_transform")
+    codec.begin_object(w)
+    var move: array<f64> = [p.move_x, p.move_y]
+    var size: array<f64> = [p.scale_x, p.scale_y]
+    numbers(w, "offset", move)
+    number(w, "rotation", p.turn)
+    numbers(w, "scale", size)
+    codec.end_object(w)
+    codec.end_object(w)
+  }
+  codec.end_object(w)
+}
+fn is_one(x: f64, y: f64, z: f64) -> bool effects {} { x == 1.0 and y == 1.0 and z == 1.0 }
+fn is_zero(x: f64, y: f64, z: f64) -> bool effects {} { x == 0.0 and y == 0.0 and z == 0.0 }
+fn begin(w: ref<codec.Writer>, o: ref<Out>, name: str) -> unit effects {alloc} {
+  uses(o, name)
+  codec.key(w, name)
+  codec.begin_object(w)
+}
+fn material_out(w: ref<codec.Writer>, o: ref<Out>, m: ref<model.Material>) -> unit effects {alloc} {
+  codec.begin_object(w)
+  name_out(w, str.view(struct.borrow(m, field=name)))
+  codec.key(w, "pbrMetallicRoughness")
+  codec.begin_object(w)
+  var colour: array<f64> = [m.r, m.g, m.b, m.a]
+  numbers(w, "baseColorFactor", colour)
+  number(w, "metallicFactor", m.metal)
+  number(w, "roughnessFactor", m.rough)
+  picture(w, o, "baseColorTexture", m.colour_map)
+  picture(w, o, "metallicRoughnessTexture", m.surface_map)
+  codec.end_object(w)
+  picture(w, o, "normalTexture", m.normal_map)
+  picture(w, o, "occlusionTexture", m.shade_map)
+  picture(w, o, "emissiveTexture", m.glow_map)
+  if not is_zero(m.glow_r, m.glow_g, m.glow_b) { three(w, "emissiveFactor", m.glow_r, m.glow_g, m.glow_b) }
+  if not str.eq(str.view(struct.borrow(m, field=see_through)), "OPAQUE") {
+    codec.field_text(w, "alphaMode", str.view(struct.borrow(m, field=see_through)))
+    if str.eq(str.view(struct.borrow(m, field=see_through)), "MASK") { number(w, "alphaCutoff", m.cutoff) }
+  }
+  if m.both_sides { codec.field_bool(w, "doubleSided", true) }
+  let coat: bool = m.coat != 0.0 or m.coat_rough != 0.0
+  let sheen: bool = not is_zero(m.sheen_r, m.sheen_g, m.sheen_b) or m.sheen_rough != 0.0
+  let shine: bool = m.shine != 1.0 or not is_one(m.shine_r, m.shine_g, m.shine_b) or m.shine_map.texture != model.NONE or m.shine_colour_map.texture != model.NONE
+  let inside: bool = m.thickness != 0.0 or m.clear != 0.0
+  if m.unlit or m.glow_strength != 1.0 or m.glass != 0.0 or m.index != 1.5 or coat or sheen or shine or inside {
+    codec.key(w, "extensions")
+    codec.begin_object(w)
+    if m.unlit {
+      begin(w, o, "KHR_materials_unlit")
+      codec.end_object(w)
+    }
+    if m.glow_strength != 1.0 {
+      begin(w, o, "KHR_materials_emissive_strength")
+      number(w, "emissiveStrength", m.glow_strength)
+      codec.end_object(w)
+    }
+    if m.glass != 0.0 {
+      begin(w, o, "KHR_materials_transmission")
+      number(w, "transmissionFactor", m.glass)
+      picture(w, o, "transmissionTexture", m.glass_map)
+      codec.end_object(w)
+    }
+    if m.index != 1.5 {
+      begin(w, o, "KHR_materials_ior")
+      number(w, "ior", m.index)
+      codec.end_object(w)
+    }
+    if coat {
+      begin(w, o, "KHR_materials_clearcoat")
+      number(w, "clearcoatFactor", m.coat)
+      picture(w, o, "clearcoatTexture", m.coat_map)
+      number(w, "clearcoatRoughnessFactor", m.coat_rough)
+      picture(w, o, "clearcoatRoughnessTexture", m.coat_rough_map)
+      picture(w, o, "clearcoatNormalTexture", m.coat_normal_map)
+      codec.end_object(w)
+    }
+    if sheen {
+      begin(w, o, "KHR_materials_sheen")
+      three(w, "sheenColorFactor", m.sheen_r, m.sheen_g, m.sheen_b)
+      picture(w, o, "sheenColorTexture", m.sheen_map)
+      number(w, "sheenRoughnessFactor", m.sheen_rough)
+      picture(w, o, "sheenRoughnessTexture", m.sheen_rough_map)
+      codec.end_object(w)
+    }
+    if shine {
+      begin(w, o, "KHR_materials_specular")
+      number(w, "specularFactor", m.shine)
+      picture(w, o, "specularTexture", m.shine_map)
+      three(w, "specularColorFactor", m.shine_r, m.shine_g, m.shine_b)
+      picture(w, o, "specularColorTexture", m.shine_colour_map)
+      codec.end_object(w)
+    }
+    if inside {
+      begin(w, o, "KHR_materials_volume")
+      number(w, "thicknessFactor", m.thickness)
+      picture(w, o, "thicknessTexture", m.thickness_map)
+      if m.clear > 0.0 { number(w, "attenuationDistance", m.clear) }
+      three(w, "attenuationColor", m.haze_r, m.haze_g, m.haze_b)
+      codec.end_object(w)
+    }
+    codec.end_object(w)
+  }
+  extras_out(w, str.view(struct.borrow(m, field=extras)))
+  codec.end_object(w)
+}
+fn node_out(w: ref<codec.Writer>, o: ref<Out>, n: ref<model.Node>) -> unit effects {alloc} {
+  codec.begin_object(w)
+  name_out(w, str.view(struct.borrow(n, field=name)))
+  if array.len(struct.borrow(n, field=children)) > 0 { codec.field_u64_array(w, "children", struct.borrow(n, field=children)) }
+  if n.fixed {
+    let m: space.Place = n.matrix
+    var parts: array<f64> = [m.x.x, m.x.y, m.x.z, 0.0, m.y.x, m.y.y, m.y.z, 0.0, m.z.x, m.z.y, m.z.z, 0.0, m.at.x, m.at.y, m.at.z, 1.0]
+    numbers(w, "matrix", parts)
+  } else {
+    if not is_zero(n.at.x, n.at.y, n.at.z) { three(w, "translation", n.at.x, n.at.y, n.at.z) }
+    if n.turn.x != 0.0 or n.turn.y != 0.0 or n.turn.z != 0.0 or n.turn.w != 1.0 {
+      var turn: array<f64> = [n.turn.x, n.turn.y, n.turn.z, n.turn.w]
+      numbers(w, "rotation", turn)
+    }
+    if not is_one(n.scale.x, n.scale.y, n.scale.z) { three(w, "scale", n.scale.x, n.scale.y, n.scale.z) }
+  }
+  if (n.mesh != model.NONE) { codec.field_u64(w, "mesh", n.mesh) }
+  if (n.skin != model.NONE) { codec.field_u64(w, "skin", n.skin) }
+  if (n.camera != model.NONE) { codec.field_u64(w, "camera", n.camera) }
+  weights_out(w, struct.borrow(n, field=weights))
+  if (n.lamp != model.NONE) {
+    codec.key(w, "extensions")
+    codec.begin_object(w)
+    begin(w, o, "KHR_lights_punctual")
+    codec.field_u64(w, "light", n.lamp)
+    codec.end_object(w)
+    codec.end_object(w)
+  }
+  extras_out(w, str.view(struct.borrow(n, field=extras)))
+  codec.end_object(w)
+}
+fn skin_out(w: ref<codec.Writer>, o: ref<Out>, s: ref<model.Skin>) -> unit effects {alloc} {
+  var m: array<f32> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(s, field=inverse)) { break }
+    let p: space.Place = array.get(struct.borrow(s, field=inverse), i)
+    column(m, p.x, 0.0)
+    column(m, p.y, 0.0)
+    column(m, p.z, 0.0)
+    column(m, p.at, 1.0)
+    i = i + 1
+  }
+  codec.begin_object(w)
+  name_out(w, str.view(struct.borrow(s, field=name)))
+  codec.field_u64(w, "inverseBindMatrices", floats(o, m, 16, 0, false))
+  codec.field_u64_array(w, "joints", struct.borrow(s, field=joints))
+  if (s.skeleton != model.NONE) { codec.field_u64(w, "skeleton", s.skeleton) }
+  codec.end_object(w)
+}
+fn column(m: ref<array<f32>>, v: space.Vec, last: f32) -> unit effects {alloc} {
+  array.push(m, cast.float(v.x))
+  array.push(m, cast.float(v.y))
+  array.push(m, cast.float(v.z))
+  array.push(m, last)
+  ()
+}
+fn path_name(path: u64) -> str effects {} {
+  if (path == model.MOVE) { return "translation" }
+  if (path == model.TURN) { return "rotation" }
+  if (path == model.SCALE) { return "scale" }
+  if (path == model.WEIGHTS) { return "weights" }
+  "pointer"
+}
+fn clip_out(w: ref<codec.Writer>, o: ref<Out>, c: ref<model.Clip>) -> unit effects {alloc} {
+  codec.begin_object(w)
+  name_out(w, str.view(struct.borrow(c, field=name)))
+  let count: u64 = array.len(struct.borrow(c, field=channels))
+  codec.key(w, "samplers")
+  codec.begin_array(w)
+  var i: u64 = 0
+  loop {
+    if i == count { break }
+    let channel: ref<model.Channel> = array.borrow(struct.borrow(c, field=channels), i)
+    codec.begin_object(w)
+    codec.field_u64(w, "input", floats(o, struct.borrow(channel, field=times), 1, 0, true))
+    let width: u64 = if (channel.path == model.WEIGHTS or channel.path == model.LENS) { 1 } else { channel.width }
+    codec.field_u64(w, "output", floats(o, struct.borrow(channel, field=values), width, 0, false))
+    codec.field_text(w, "interpolation", if (channel.way == model.STEP) { "STEP" } else if (channel.way == model.CUBIC) { "CUBICSPLINE" } else { "LINEAR" })
+    codec.end_object(w)
+    i = i + 1
+  }
+  codec.end_array(w)
+  codec.key(w, "channels")
+  codec.begin_array(w)
+  i = 0
+  loop {
+    if i == count { break }
+    let channel: ref<model.Channel> = array.borrow(struct.borrow(c, field=channels), i)
+    codec.begin_object(w)
+    codec.field_u64(w, "sampler", i)
+    codec.key(w, "target")
+    codec.begin_object(w)
+    codec.field_text(w, "path", path_name(channel.path))
+    if (channel.path == model.LENS) {
+      codec.key(w, "extensions")
+      codec.begin_object(w)
+      begin(w, o, "KHR_animation_pointer")
+      var pointer: string = numbered("/cameras/", channel.node)
+      string.append(pointer, "/perspective/yfov")
+      codec.field_text(w, "pointer", pointer)
+      codec.end_object(w)
+      codec.end_object(w)
+    } else { codec.field_u64(w, "node", channel.node) }
+    codec.end_object(w)
+    codec.end_object(w)
+    i = i + 1
+  }
+  codec.end_array(w)
+  codec.end_object(w)
+}
+fn camera_out(w: ref<codec.Writer>, c: ref<model.Camera>) -> unit effects {alloc} {
+  codec.begin_object(w)
+  name_out(w, str.view(struct.borrow(c, field=name)))
+  codec.field_text(w, "type", if c.flat { "orthographic" } else { "perspective" })
+  codec.key(w, if c.flat { "orthographic" } else { "perspective" })
+  codec.begin_object(w)
+  if c.flat {
+    number(w, "xmag", c.wide)
+    number(w, "ymag", c.high)
+  } else {
+    if c.aspect > 0.0 { number(w, "aspectRatio", c.aspect) }
+    number(w, "yfov", c.angle)
+  }
+  number(w, "znear", c.near)
+  if c.far > 0.0 or c.flat { number(w, "zfar", c.far) }
+  codec.end_object(w)
+  extras_out(w, str.view(struct.borrow(c, field=extras)))
+  codec.end_object(w)
+}
+fn lamp_out(w: ref<codec.Writer>, l: ref<model.Lamp>) -> unit effects {alloc} {
+  codec.begin_object(w)
+  name_out(w, str.view(struct.borrow(l, field=name)))
+  codec.field_text(w, "type", str.view(struct.borrow(l, field=kind)))
+  three(w, "color", l.r, l.g, l.b)
+  number(w, "intensity", l.strength)
+  if l.range > 0.0 { number(w, "range", l.range) }
+  if str.eq(str.view(struct.borrow(l, field=kind)), "spot") {
+    codec.key(w, "spot")
+    codec.begin_object(w)
+    number(w, "innerConeAngle", l.inner)
+    number(w, "outerConeAngle", l.outer)
+    codec.end_object(w)
+  }
+  codec.end_object(w)
+}
+fn textures_out(w: ref<codec.Writer>, o: ref<Out>, m: ref<model.Model>) -> unit effects {alloc} {
+  let textures: u64 = array.len(struct.borrow(m, field=textures))
+  if textures == 0 { return () }
+  codec.key(w, "samplers")
+  codec.begin_array(w)
+  var i: u64 = 0
+  loop {
+    if i == textures { break }
+    let t: ref<model.Texture> = array.borrow(struct.borrow(m, field=textures), i)
+    codec.begin_object(w)
+    codec.field_u64(w, "wrapS", t.wrap_x)
+    codec.field_u64(w, "wrapT", t.wrap_y)
+    if t.large != 0 { codec.field_u64(w, "magFilter", t.large) }
+    if t.small != 0 { codec.field_u64(w, "minFilter", t.small) }
+    codec.end_object(w)
+    i = i + 1
+  }
+  codec.end_array(w)
+  codec.key(w, "textures")
+  codec.begin_array(w)
+  i = 0
+  loop {
+    if i == textures { break }
+    let t: ref<model.Texture> = array.borrow(struct.borrow(m, field=textures), i)
+    codec.begin_object(w)
+    name_out(w, str.view(struct.borrow(t, field=name)))
+    codec.field_u64(w, "sampler", i)
+    if (t.image != model.NONE) { codec.field_u64(w, "source", t.image) }
+    codec.end_object(w)
+    i = i + 1
+  }
+  codec.end_array(w)
+  if array.len(struct.borrow(m, field=images)) == 0 { return () }
+  codec.key(w, "images")
+  codec.begin_array(w)
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(m, field=images)) { break }
+    let image: ref<model.Image> = array.borrow(struct.borrow(m, field=images), i)
+    codec.begin_object(w)
+    name_out(w, str.view(struct.borrow(image, field=name)))
+    let data: view<byte> = bytes.view(struct.borrow(image, field=data))
+    if view.len(data) > 0 {
+      codec.field_text(w, "mimeType", str.view(struct.borrow(image, field=kind)))
+      codec.field_u64(w, "bufferView", block(o, data, 0))
+    } else {
+      // The picture was missing already; an empty one keeps the file proper.
+      codec.field_text(w, "uri", "data:image/png;base64,")
+    }
+    codec.end_object(w)
+    i = i + 1
+  }
+  codec.end_array(w)
+}
+fn every(w: ref<codec.Writer>, name: str, count: u64) -> bool effects {alloc} {
+  if count == 0 { return false }
+  codec.key(w, name)
+  codec.begin_array(w)
+  true
+}
+
+// ---------------------------------------------------------------- the whole file
+pub fn to_bytes(m: ref<model.Model>) -> result<bytes, string> effects {alloc} {
+  var w: codec.Writer = codec.writer()
+  var o: Out = Out {binary: bytes.copy(b""), blocks: array.new(), lists: array.new(), held: map.new(), used: array.new()}
+  codec.begin_object(w)
+  codec.key(w, "asset")
+  codec.begin_object(w)
+  codec.field_text(w, "version", "2.0")
+  if str.len(str.view(struct.borrow(m, field=generator))) > 0 { codec.field_text(w, "generator", str.view(struct.borrow(m, field=generator))) }
+  if str.len(str.view(struct.borrow(m, field=copyright))) > 0 { codec.field_text(w, "copyright", str.view(struct.borrow(m, field=copyright))) }
+  codec.end_object(w)
+  codec.field_u64(w, "scene", 0)
+  codec.key(w, "scenes")
+  codec.begin_array(w)
+  codec.begin_object(w)
+  name_out(w, str.view(struct.borrow(m, field=name)))
+  if array.len(struct.borrow(m, field=roots)) > 0 { codec.field_u64_array(w, "nodes", struct.borrow(m, field=roots)) }
+  extras_out(w, str.view(struct.borrow(m, field=extras)))
+  codec.end_object(w)
+  codec.end_array(w)
+  var i: u64 = 0
+  if every(w, "nodes", array.len(struct.borrow(m, field=nodes))) {
+    loop {
+      if i == array.len(struct.borrow(m, field=nodes)) { break }
+      node_out(w, o, array.borrow(struct.borrow(m, field=nodes), i))
+      i = i + 1
+    }
+    codec.end_array(w)
+  }
+  i = 0
+  // A mesh may not be empty; the reader leaves none of those with a node.
+  if every(w, "meshes", array.len(struct.borrow(m, field=meshes))) {
+    loop {
+      if i == array.len(struct.borrow(m, field=meshes)) { break }
+      mesh_out(w, o, array.borrow(struct.borrow(m, field=meshes), i))
+      i = i + 1
+    }
+    codec.end_array(w)
+  }
+  i = 0
+  if every(w, "materials", array.len(struct.borrow(m, field=materials))) {
+    loop {
+      if i == array.len(struct.borrow(m, field=materials)) { break }
+      material_out(w, o, array.borrow(struct.borrow(m, field=materials), i))
+      i = i + 1
+    }
+    codec.end_array(w)
+  }
+  textures_out(w, o, m)
+  i = 0
+  if every(w, "skins", array.len(struct.borrow(m, field=skins))) {
+    loop {
+      if i == array.len(struct.borrow(m, field=skins)) { break }
+      skin_out(w, o, array.borrow(struct.borrow(m, field=skins), i))
+      i = i + 1
+    }
+    codec.end_array(w)
+  }
+  i = 0
+  if every(w, "cameras", array.len(struct.borrow(m, field=cameras))) {
+    loop {
+      if i == array.len(struct.borrow(m, field=cameras)) { break }
+      camera_out(w, array.borrow(struct.borrow(m, field=cameras), i))
+      i = i + 1
+    }
+    codec.end_array(w)
+  }
+  i = 0
+  // A movement without channels is not allowed.
+  var moving: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(m, field=clips)) { break }
+    if array.len(struct.borrow(array.borrow(struct.borrow(m, field=clips), i), field=channels)) > 0 { moving = moving + 1 }
+    i = i + 1
+  }
+  i = 0
+  if every(w, "animations", moving) {
+    loop {
+      if i == array.len(struct.borrow(m, field=clips)) { break }
+      let clip: ref<model.Clip> = array.borrow(struct.borrow(m, field=clips), i)
+      if array.len(struct.borrow(clip, field=channels)) > 0 { clip_out(w, o, clip) }
+      i = i + 1
+    }
+    codec.end_array(w)
+  }
+  i = 0
+  if array.len(struct.borrow(m, field=lamps)) > 0 {
+    codec.key(w, "extensions")
+    codec.begin_object(w)
+    begin(w, o, "KHR_lights_punctual")
+    codec.key(w, "lights")
+    codec.begin_array(w)
+    loop {
+      if i == array.len(struct.borrow(m, field=lamps)) { break }
+      lamp_out(w, array.borrow(struct.borrow(m, field=lamps), i))
+      i = i + 1
+    }
+    codec.end_array(w)
+    codec.end_object(w)
+    codec.end_object(w)
+  }
+  if array.len(struct.borrow(o, field=used)) > 0 { codec.field_text_array(w, "extensionsUsed", struct.borrow(o, field=used)) }
+  i = 0
+  if every(w, "accessors", array.len(struct.borrow(o, field=lists))) {
+    loop {
+      if i == array.len(struct.borrow(o, field=lists)) { break }
+      let l: ref<List> = array.borrow(struct.borrow(o, field=lists), i)
+      codec.begin_object(w)
+      if l.few == 0 { codec.field_u64(w, "bufferView", l.block) }
+      codec.field_u64(w, "componentType", l.kind)
+      codec.field_u64(w, "count", l.count)
+      codec.field_text(w, "type", str.view(struct.borrow(l, field=shape)))
+      if array.len(struct.borrow(l, field=low)) > 0 {
+        numbers(w, "min", struct.borrow(l, field=low))
+        numbers(w, "max", struct.borrow(l, field=high))
+      }
+      if l.few > 0 {
+        codec.key(w, "sparse")
+        codec.begin_object(w)
+        codec.field_u64(w, "count", l.few)
+        codec.key(w, "indices")
+        codec.begin_object(w)
+        codec.field_u64(w, "bufferView", l.slots)
+        codec.field_u64(w, "componentType", 5125)
+        codec.end_object(w)
+        codec.key(w, "values")
+        codec.begin_object(w)
+        codec.field_u64(w, "bufferView", l.block)
+        codec.end_object(w)
+        codec.end_object(w)
+      }
+      codec.end_object(w)
+      i = i + 1
+    }
+    codec.end_array(w)
+  }
+  i = 0
+  if every(w, "bufferViews", array.len(struct.borrow(o, field=blocks))) {
+    loop {
+      if i == array.len(struct.borrow(o, field=blocks)) { break }
+      let b: Block = array.get(struct.borrow(o, field=blocks), i)
+      codec.begin_object(w)
+      codec.field_u64(w, "buffer", 0)
+      codec.field_u64(w, "byteOffset", b.at)
+      codec.field_u64(w, "byteLength", b.long)
+      if b.target != 0 { codec.field_u64(w, "target", b.target) }
+      codec.end_object(w)
+      i = i + 1
+    }
+    codec.end_array(w)
+  }
+  let long: u64 = view.len(bytes.view(struct.borrow(o, field=binary)))
+  if every(w, "buffers", long) {
+    codec.begin_object(w)
+    codec.field_u64(w, "byteLength", long)
+    codec.end_object(w)
+    codec.end_array(w)
+  }
+  codec.end_object(w)
+  let words: string = match codec.finish(w) { ok(value) => value, err(failure) => { return result.err(codec.describe(failure)) }, }
+  container(str.view(words), bytes.view(struct.borrow(o, field=binary)))
+}
+fn word(out: ref<bytes>, value: u64) -> unit effects {alloc} {
+  var parts: array<byte> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == 4 { break }
+    let b: u8 = cast.wrap(value >> (i * 8))
+    array.push(parts, cast.bits(b))
+    i = i + 1
+  }
+  bytes.append(out, array.view(parts))
+}
+// A .glb of a description and its binary part.
+pub fn container(words: str, binary: view<byte>) -> result<bytes, string> effects {alloc} {
+  let text_long: u64 = (str.len(words) + 3) / 4 * 4
+  let data_long: u64 = (view.len(binary) + 3) / 4 * 4
+  let total: u64 = 20 + text_long + (if data_long > 0 { 8 + data_long } else { 0 })
+  if total > 4294967295 { return result.err(string.copy("The model does not fit in one .glb file, which ends at 4 GB.")) }
+  var out: bytes = bytes.copy(b"")
+  word(out, 0x46546C67)
+  word(out, 2)
+  word(out, total)
+  word(out, text_long)
+  word(out, 0x4E4F534A)
+  bytes.append(out, str.bytes(words))
+  bytes.append(out, view.slice(b"    ", 0, text_long - str.len(words)))
+  if data_long > 0 {
+    word(out, data_long)
+    word(out, 0x004E4942)
+    bytes.append(out, binary)
+    bytes.append(out, view.slice(b"\x{00}\x{00}\x{00}\x{00}", 0, data_long - view.len(binary)))
+  }
+  result.ok(out)
+}

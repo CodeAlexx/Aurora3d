@@ -1,0 +1,480 @@
+// Changing a plan the way one draws: a wall is dragged and the rooms on both sides follow, a door slides along its wall, a rectangle
+// becomes a room. Plan in, plan out; a change that makes no sense is refused with the reason and nothing is changed. No window here.
+module toolkit.scene3d.buildings.redraw
+import "area.ai" as area
+import "bent.ai" as bent
+import "plan.ai" as plan
+import "reshape.ai" as reshape
+import "walls.ai" as walls
+import std.text as text
+
+fn number(i: u64) -> i64 effects {} { cast.wrap(i) }
+// The plan again if it can be built, for changes that are made elsewhere.
+pub fn checked(p: plan.Plan own) -> result<plan.Plan, string> effects {alloc} { good(p) }
+// The plan again if it can be built.
+fn good(p: plan.Plan own) -> result<plan.Plan, string> effects {alloc} {
+  var held: plan.Plan = p
+  try plan.problem(held)
+  let _ = try walls.make(held)
+  result.ok(held)
+}
+
+// ---------------------------------------------------------------- walls
+// One side of one rectangle of a room. side: 0 west, 1 north, 2 east, 3 south.
+type Edge = struct { room: u64, rect: u64, side: u64, from: i64, to: i64, storey: u64 }
+fn edges_on(p: ref<plan.Plan>, upright: bool, line: i64) -> array<Edge> effects {alloc} {
+  var out: array<Edge> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(p.rooms) { return out }
+    let r: ref<plan.Room> = array.borrow(p.rooms, i)
+    // One drawn by its corners has no rectangles of its own.
+    var k: u64 = if option.is_some(bent.outline_of(p, r.key)) { array.len(r.rects) } else { 0 }
+    loop {
+      if k == array.len(r.rects) { break }
+      let a: area.Rect = array.get(r.rects, k)
+      if upright {
+        if a.x0 == line { array.push(out, Edge {room: i, rect: k, side: 0, from: a.z0, to: a.z1, storey: r.storey}) }
+        if a.x1 == line { array.push(out, Edge {room: i, rect: k, side: 2, from: a.z0, to: a.z1, storey: r.storey}) }
+      } else {
+        if a.z0 == line { array.push(out, Edge {room: i, rect: k, side: 1, from: a.x0, to: a.x1, storey: r.storey}) }
+        if a.z1 == line { array.push(out, Edge {room: i, rect: k, side: 3, from: a.x0, to: a.x1, storey: r.storey}) }
+      }
+      k += 1
+    }
+    i += 1
+  }
+  out
+}
+// Where each opening with a place of its own begins its measure, so that it can be kept where it is while walls move.
+fn starts(p: ref<plan.Plan>, shell: ref<walls.Shell>) -> array<i64> effects {alloc} {
+  var out: array<i64> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(p.openings) { return out }
+    array.push(out, match walls.wall_of(p, shell, array.borrow(p.openings, i)) { some(at) => array.borrow(shell.walls, at).from, none => 0, })
+    i += 1
+  }
+  out
+}
+// Doors and windows stay where they are in the house when the end of their wall has moved.
+fn hold_still(p: ref<plan.Plan>, before: ref<array<i64>>) -> result<unit, string> effects {alloc} {
+  // The walls as they are without openings, which may not fit yet.
+  var bare: plan.Plan = plan.copy(p)
+  var gaps: array<plan.Opening> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(p.openings) { break }
+    let o: ref<plan.Opening> = array.borrow(p.openings, i)
+    if str.eq(o.kind, "open") and o.wide == 0 { array.push(gaps, area.Opening {key: string.copy(str.view(o.key)), kind: string.copy(str.view(o.kind)), a: string.copy(str.view(o.a)), b: string.copy(str.view(o.b)), side: string.copy(str.view(o.side)), at: o.at, wide: o.wide, high: o.high, sill: o.sill, into: string.copy(str.view(o.into)), hinge: string.copy(str.view(o.hinge))}) }
+    i += 1
+  }
+  bare.openings = gaps
+  try plan.problem(bare)
+  var shell: walls.Shell = try walls.make(bare)
+  var after: array<i64> = starts(p, shell)
+  i = 0
+  loop {
+    if i == array.len(p.openings) { return result.ok(()) }
+    let o: ref<plan.Opening> = array.borrow(p.openings, i)
+    if (o.at != plan.AUTO) {
+      let at: i64 = o.at + array.get(before, i) - array.get(after, i)
+      o.at = if at < 0 { 0 } else { at }
+    }
+    i += 1
+  }
+  result.ok(())
+}
+// Move a wall sideways by so many millimetres, to the east or south when more than 0. Rooms on both sides follow, and so do walls in
+// line with it that share a room, and the same outer wall on other storeys. wall: its place in walls.make(p).walls.
+pub fn move_wall(p: ref<plan.Plan>, shell: ref<walls.Shell>, wall: u64, by: i64) -> result<plan.Plan, string> effects {alloc} {
+  if wall >= array.len(shell.walls) { return result.err("there is no such wall") }
+  if by > 200000 or by < -200000 { return result.err("that is too far") }
+  if needs_corners(p, shell, wall) { return move_slanting(p, shell, wall, by) }
+  let w: ref<walls.Wall> = array.borrow(shell.walls, wall)
+  var list: array<Edge> = edges_on(p, w.upright, w.line)
+  var going: array<bool> = array.repeat(false, array.len(list))
+  var again: bool = true
+  var first: bool = true
+  loop {
+    if not again { break }
+    again = false
+    var i: u64 = 0
+    loop {
+      if i == array.len(list) { break }
+      let e: Edge = array.get(list, i)
+      var join: bool = false
+      if not array.get(going, i) {
+        if e.storey == w.storey and e.from < w.to and e.to > w.from { join = true }
+        // An edge that lies against one that goes, goes too: rooms neither come apart nor lie on each other.
+        var k: u64 = 0
+        loop {
+          if k == array.len(list) or join { break }
+          let o: Edge = array.get(list, k)
+          if array.get(going, k) and e.from < o.to and e.to > o.from and (e.storey == o.storey or w.outer) { join = true }
+          k += 1
+        }
+      }
+      if join {
+        array.set(going, i, true)
+        again = true
+      }
+      i += 1
+    }
+    first = false
+  }
+  let _ = first
+  let before: array<i64> = starts(p, shell)
+  var out: plan.Plan = plan.copy(p)
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { break }
+    if array.get(going, i) {
+      let e: Edge = array.get(list, i)
+      let r: ref<plan.Room> = array.borrow(out.rooms, e.room)
+      var a: area.Rect = array.get(r.rects, e.rect)
+      if e.side == 0 { a.x0 += by } else if e.side == 1 { a.z0 += by } else if e.side == 2 { a.x1 += by } else { a.z1 += by }
+      if area.wide(a) < 400 or area.deep(a) < 400 { return result.err(plan.two(r.name, " would be too narrow")) }
+      array.set(struct.borrow(r, field=rects), e.rect, a)
+    }
+    i += 1
+  }
+  var held: array<i64> = before
+  try hold_still(out, held)
+  good(out)
+}
+// Whether a wall belongs to a room that is drawn by its corners, or lies in line with a wall of one.
+fn needs_corners(p: ref<plan.Plan>, shell: ref<walls.Shell>, wall: u64) -> bool effects {alloc} {
+  if not bent.is_free(p) { return false }
+  let w: ref<walls.Wall> = array.borrow(shell.walls, wall)
+  if w.slants { return true }
+  var i: u64 = 0
+  loop {
+    if i == array.len(shell.walls) { return false }
+    let o: ref<walls.Wall> = array.borrow(shell.walls, i)
+    if o.upright == w.upright and o.line == w.line and not o.slants and (by_corners(p, o.low) or by_corners(p, o.high)) { return true }
+    i += 1
+  }
+  false
+}
+fn by_corners(p: ref<plan.Plan>, room: i64) -> bool effects {} {
+  if (room == walls.OUT) { return false }
+  option.is_some(bent.outline_of(p, struct.borrow(array.borrow(p.rooms, walls.nth(room)), field=key)))
+}
+fn move_slanting(p: ref<plan.Plan>, shell: ref<walls.Shell>, wall: u64, by: i64) -> result<plan.Plan, string> effects {alloc} {
+  let w: ref<walls.Wall> = array.borrow(shell.walls, wall)
+  let l: ref<bent.Line> = array.borrow(shell.bent.lines, array.get(shell.bent.of, wall))
+  let mid: bent.Point = bent.place(l, l.long * 0.5)
+  let word: string = plan.three(text_of(mid.x), ",", text_of(mid.z))
+  var why: string = string.copy("this wall cannot be moved")
+  // The room whose wall it is from corner to corner, first one side and then the other; then with everything that meets its ends.
+  var turn: u64 = 0
+  loop {
+    if turn == 4 { return result.err(why) }
+    let high: bool = turn % 2 == 1
+    let room: i64 = if high { w.high } else { w.low }
+    let both: bool = turn >= 2
+    turn += 1
+    if (room == walls.OUT) { continue }
+    let key: string = string.copy(str.view(struct.borrow(array.borrow(p.rooms, walls.nth(room)), field=key)))
+    var out: plan.Plan = plan.copy(p)
+    let done: result<unit, string> = if both { reshape.move_both(out, key, word, if high { -by } else { by }) } else { reshape.move_wall(out, key, word, if high { -by } else { by }) }
+    match done { err(words) => { why = words }, ok(_) => { match good(out) { ok(made) => { return result.ok(made) }, err(words) => { why = words }, } }, }
+  }
+  result.err(why)
+}
+fn text_of(v: f64) -> string effects {alloc} {
+  let n: i64 = cast.sat(v)
+  if n < 0 { plan.two("-", string.from_int(walls.nth(-n))) } else { string.from_int(walls.nth(n)) }
+}
+// Put a corner of a room somewhere else; n counts from 0.
+pub fn put_corner(p: ref<plan.Plan>, room: str, n: u64, x: i64, z: i64) -> result<plan.Plan, string> effects {alloc} {
+  var out: plan.Plan = plan.copy(p)
+  try reshape.move_corner(out, room, string.from_int(n + 1), x, z)
+  good(out)
+}
+// As near to a place as a corner may be moved: the place itself, or the farthest good step on the way there. None when it cannot move.
+pub fn corner_toward(p: ref<plan.Plan>, room: str, n: u64, x: i64, z: i64, grain: i64) -> option<plan.Plan> effects {alloc} {
+  match put_corner(p, room, n, x, z) { ok(made) => { return option.some(made) }, err(_) => {}, }
+  var list: array<area.Corner> = reshape.corners_of(p, room)
+  if n >= array.len(list) { return option.none() }
+  let c: area.Corner = array.get(list, n)
+  let dx: i64 = x - c.x
+  let dz: i64 = z - c.z
+  let far: i64 = area.high(if dx < 0 { -dx } else { dx }, if dz < 0 { -dz } else { dz })
+  var low: i64 = 0
+  var high: i64 = far / grain + 1
+  var best: option<plan.Plan> = option.none()
+  loop {
+    if high - low <= 1 or far == 0 { return best }
+    let mid: i64 = (low + high) / 2
+    match put_corner(p, room, n, c.x + dx * mid * grain / far, c.z + dz * mid * grain / far) { ok(made) => {
+      best = option.some(made)
+      low = mid }, err(_) => { high = mid }, }
+  }
+  best
+}
+// How far a wall may be moved before something no longer fits: the wish, or the farthest step of `grain` toward it that is still good.
+// 0 when not even one step is.
+pub fn farthest(p: ref<plan.Plan>, shell: ref<walls.Shell>, wall: u64, wish: i64, grain: i64) -> i64 effects {alloc} {
+  if wish == 0 { return 0 }
+  if result.is_ok(move_wall(p, shell, wall, wish)) { return wish }
+  let sign: i64 = if wish < 0 { -1 } else { 1 }
+  // Good up to `low` steps, not at `high`.
+  var low: i64 = 0
+  var high: i64 = (wish * sign + grain - 1) / grain
+  loop {
+    if high - low <= 1 { return low * grain * sign }
+    let mid: i64 = (low + high) / 2
+    if result.is_ok(move_wall(p, shell, wall, mid * grain * sign)) { low = mid } else { high = mid }
+  }
+  0
+}
+
+// ---------------------------------------------------------------- doors and windows
+fn slot_of(p: ref<plan.Plan>, key: str) -> option<u64> effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(p.openings) { return option.none() }
+    if str.eq(str.view(struct.borrow(array.borrow(p.openings, i), field=key)), key) { return option.some(i) }
+    i += 1
+  }
+  option.none()
+}
+// Put the middle of a door or window at a place along its wall, in the plan's own millimetres, as near as it fits.
+pub fn slide(p: ref<plan.Plan>, shell: ref<walls.Shell>, key: str, to: i64) -> result<plan.Plan, string> effects {alloc} {
+  let at: u64 = match slot_of(p, key) { some(v) => v, none => { return result.err(plan.two("there is no opening ", key)) }, }
+  let wall_at: u64 = match walls.wall_of(p, shell, array.borrow(p.openings, at)) { some(v) => v, none => { return result.err("its wall is gone") }, }
+  let w: ref<walls.Wall> = array.borrow(shell.walls, wall_at)
+  var out: plan.Plan = pinned(p, shell, wall_at)
+  let o: ref<plan.Opening> = array.borrow(out.openings, at)
+  let half: i64 = o.wide / 2
+  // Between its neighbours on both sides, or the ends of the wall.
+  var low: i64 = w.clear0
+  var high: i64 = w.clear1
+  var mine: i64 = 0
+  var i: u64 = 0
+  loop {
+    if i == array.len(shell.holes) { break }
+    let h: walls.Hole = array.get(shell.holes, i)
+    if h.opening == at { mine = (h.from + h.to) / 2 }
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == array.len(shell.holes) { break }
+    let h: walls.Hole = array.get(shell.holes, i)
+    if h.wall == wall_at and h.opening != at {
+      if h.to <= mine { low = area.high(low, h.to) } else { high = area.low(high, h.from) }
+    }
+    i += 1
+  }
+  if high - low < o.wide { return result.err("there is no room to move it") }
+  let place: i64 = area.low(area.high(to, low + half), high - (o.wide - half))
+  o.at = place - w.from
+  good(out)
+}
+// Openings that share a wall evenly get the places they have now, so that moving one leaves the others alone.
+fn pinned(p: ref<plan.Plan>, shell: ref<walls.Shell>, wall: u64) -> plan.Plan effects {alloc} {
+  var out: plan.Plan = plan.copy(p)
+  var i: u64 = 0
+  loop {
+    if i == array.len(shell.holes) { return out }
+    let h: walls.Hole = array.get(shell.holes, i)
+    if h.wall == wall {
+      let from: i64 = array.borrow(shell.walls, wall).from
+      let o: ref<plan.Opening> = array.borrow(out.openings, h.opening)
+      if (o.at == plan.AUTO) { o.at = h.from + o.wide / 2 - from }
+    }
+    i += 1
+  }
+  out
+}
+// A new door, window or gap in a wall, its middle as near to `at` as it fits. kind "door" in an outer wall leads outside. Gives its key as well.
+pub type Added = struct { p: plan.Plan, key: string }
+pub fn cut(p: ref<plan.Plan>, shell: ref<walls.Shell>, wall: u64, kind: str, at: i64) -> result<Added, string> effects {alloc} {
+  if wall >= array.len(shell.walls) { return result.err("there is no such wall") }
+  let w: ref<walls.Wall> = array.borrow(shell.walls, wall)
+  if w.gone { return result.err("there is no wall between these rooms") }
+  let glazed: bool = str.eq(kind, "window") or str.eq(kind, "shopfront")
+  if glazed and not w.outer { return result.err("a window goes into an outer wall") }
+  let a: i64 = if walls.indoor(p, w.low) { w.low } else { w.high }
+  let b: i64 = if a == w.low { w.high } else { w.low }
+  let first: string = string.copy(str.view(struct.borrow(array.borrow(p.rooms, walls.nth(a)), field=key)))
+  let second: string = if (b == walls.OUT) { string.new() } else { string.copy(str.view(struct.borrow(array.borrow(p.rooms, walls.nth(b)), field=key))) }
+  var out: plan.Plan = pinned(p, shell, wall)
+  var o: plan.Opening = plan.usual(out, kind, first, second, walls.word_for(w, a))
+  // The widest gap at that place: between the openings beside it.
+  var low: i64 = w.clear0
+  var high: i64 = w.clear1
+  var i: u64 = 0
+  loop {
+    if i == array.len(shell.holes) { break }
+    let h: walls.Hole = array.get(shell.holes, i)
+    if h.wall == wall {
+      if h.from <= at and h.to >= at { return result.err("there is an opening already") }
+      if h.to < at { low = area.high(low, h.to) } else { high = area.low(high, h.from) }
+    }
+    i += 1
+  }
+  if str.eq(kind, "open") { o.wide = 1200 }
+  let least: i64 = if glazed { 400 } else { 700 }
+  // Rather a little narrower than not at all.
+  if o.wide > high - low - 100 { o.wide = (high - low - 100) / 50 * 50 }
+  if o.wide < least { return result.err("the wall is too short there") }
+  let half: i64 = o.wide / 2
+  o.at = area.low(area.high(at, low + half), high - (o.wide - half)) - w.from
+  if o.sill + o.high > array.borrow(p.storeys, w.storey).high { o.high = array.borrow(p.storeys, w.storey).high - o.sill }
+  let key: string = plan.free_key(out, o)
+  o.key = string.copy(str.view(key))
+  plan.add_opening(out, o)
+  result.ok(Added {p: try good(out), key: key})
+}
+// The door opens into the other room, or hangs on its other side.
+pub fn turn_door(p: ref<plan.Plan>, key: str, other_room: bool) -> result<plan.Plan, string> effects {alloc} {
+  let at: u64 = match slot_of(p, key) { some(v) => v, none => { return result.err(plan.two("there is no door ", key)) }, }
+  var out: plan.Plan = plan.copy(p)
+  let o: ref<plan.Opening> = array.borrow(out.openings, at)
+  if not plan.is_door(o.kind) { return result.err("only a door opens") }
+  if other_room {
+    if str.len(o.b) == 0 { return result.err("on the other side is the open air") }
+    let next: string = if str.eq(o.into, o.a) { string.copy(str.view(o.b)) } else { string.copy(str.view(o.a)) }
+    o.into = next
+  } else {
+    let next: string = string.copy(if str.eq(o.hinge, "low") { "high" } else { "low" })
+    o.hinge = next
+  }
+  good(out)
+}
+// wide, high, sill: millimetres; AUTO leaves one as it is.
+pub fn size_opening(p: ref<plan.Plan>, key: str, wide: i64, high: i64, sill: i64) -> result<plan.Plan, string> effects {alloc} {
+  let at: u64 = match slot_of(p, key) { some(v) => v, none => { return result.err(plan.two("there is no opening ", key)) }, }
+  var out: plan.Plan = plan.copy(p)
+  let o: ref<plan.Opening> = array.borrow(out.openings, at)
+  if (wide != plan.AUTO) { o.wide = wide }
+  if (high != plan.AUTO) { o.high = high }
+  if (sill != plan.AUTO) { o.sill = sill }
+  good(out)
+}
+
+// ---------------------------------------------------------------- rooms
+// A new room from a rectangle, on a storey. Gives its key.
+pub fn new_room(p: ref<plan.Plan>, storey: u64, r: area.Rect, use: str) -> result<Added, string> effects {alloc} {
+  if storey >= array.len(p.storeys) { return result.err("there is no such storey") }
+  var out: plan.Plan = plan.copy(p)
+  var n: u64 = 1
+  var key: string = string.copy(use)
+  loop {
+    if not option.is_some(plan.room_slot(out, key)) { break }
+    n += 1
+    key = plan.two(use, string.from_int(n))
+  }
+  plan.add_room(out, key, "", use, storey, r)
+  if n > 1 {
+    let one: ref<plan.Room> = array.borrow(out.rooms, array.len(out.rooms) - 1)
+    let name: string = plan.three(one.name, " ", string.from_int(n))
+    one.name = name
+  }
+  sorted(out)
+  result.ok(Added {p: try good(out), key: key})
+}
+// Rooms storey by storey, as the text form has them.
+fn sorted(p: ref<plan.Plan>) -> unit effects {} {
+  var i: u64 = 1
+  loop {
+    if i >= array.len(p.rooms) { return () }
+    var k: u64 = i
+    loop {
+      if k == 0 { break }
+      if array.borrow(p.rooms, k - 1).storey <= array.borrow(p.rooms, k).storey { break }
+      array.swap(p.rooms, k, k - 1)
+      k -= 1
+    }
+    i += 1
+  }
+}
+pub fn rename_room(p: ref<plan.Plan>, key: str, name: str) -> result<plan.Plan, string> effects {alloc} {
+  let at: u64 = match plan.room_slot(p, key) { some(v) => v, none => { return result.err(plan.two("there is no room ", key)) }, }
+  var out: plan.Plan = plan.copy(p)
+  let r: ref<plan.Room> = array.borrow(out.rooms, at)
+  r.name = text.trim(name)
+  good(out)
+}
+pub fn use_room(p: ref<plan.Plan>, key: str, use: str) -> result<plan.Plan, string> effects {alloc} {
+  let at: u64 = match plan.room_slot(p, key) { some(v) => v, none => { return result.err(plan.two("there is no room ", key)) }, }
+  var out: plan.Plan = plan.copy(p)
+  let r: ref<plan.Room> = array.borrow(out.rooms, at)
+  r.use = string.copy(use)
+  good(out)
+}
+// The wall on one side of a room: the longest there. For typing how wide a room is to be.
+pub fn wall_on(p: ref<plan.Plan>, shell: ref<walls.Shell>, room: u64, side: str) -> option<u64> effects {} {
+  let me: i64 = number(room)
+  var best: option<u64> = option.none()
+  var much: i64 = 0
+  var i: u64 = 0
+  loop {
+    if i == array.len(shell.walls) { return best }
+    let w: ref<walls.Wall> = array.borrow(shell.walls, i)
+    if w.storey == array.borrow(p.rooms, room).storey and (w.low == me or w.high == me) and w.to - w.from > much {
+      if str.eq(walls.side_of(w, me), side) {
+        much = w.to - w.from
+        best = option.some(i)
+      }
+    }
+    i += 1
+  }
+  best
+}
+// Make a room so wide (or deep) inside, by moving its east (or south) wall.
+pub fn size_room(p: ref<plan.Plan>, shell: ref<walls.Shell>, room: u64, along_x: bool, clear: i64) -> result<plan.Plan, string> effects {alloc} {
+  var floor: array<area.Rect> = walls.clear_floor(p, shell, room)
+  let b: area.Rect = area.bounds(floor)
+  let now: i64 = if along_x { area.wide(b) } else { area.deep(b) }
+  if clear == now { return result.ok(plan.copy(p)) }
+  if by_corners(p, number(room)) { return result.err("this room is drawn by its corners: drag them, or type where they are") }
+  let wall: u64 = match wall_on(p, shell, room, if along_x { "east" } else { "south" }) { some(v) => v, none => { return result.err("it has no wall there to move") }, }
+  move_wall(p, shell, wall, clear - now)
+}
+// A storey more on top, with the outline of the one below and no rooms divided off: one room to begin with.
+pub fn new_storey(p: ref<plan.Plan>, shell: ref<walls.Shell>) -> result<plan.Plan, string> effects {alloc} {
+  let top: u64 = array.len(p.storeys)
+  var out: plan.Plan = plan.copy(p)
+  array.push(out.storeys, area.Storey {high: array.borrow(p.storeys, top - 1).high, name: string.new()})
+  var made: array<area.Rect> = array.new()
+  var corners: array<area.Corner> = array.new()
+  if bent.is_free(p) {
+    corners = try reshape.outline_of_storey(p, top - 1)
+    array.push(made, area.rect(0, 0, 1, 1))
+  }
+  var i: u64 = 0
+  loop {
+    if i == array.len(p.rooms) { break }
+    let r: ref<plan.Room> = array.borrow(p.rooms, i)
+    var k: u64 = 0
+    loop {
+      if k == array.len(r.rects) or r.storey != top - 1 or plan.is_open_air(r.use) or array.len(corners) > 0 { break }
+      area.add_to(made, array.get(r.rects, k))
+      k += 1
+    }
+    i += 1
+  }
+  made = area.tidy(made)
+  if array.len(made) == 0 { return result.err("there is nothing to build on") }
+  var n: u64 = 1
+  var key: string = string.copy("room")
+  loop {
+    if not option.is_some(plan.room_slot(out, key)) { break }
+    n += 1
+    key = plan.two("room", string.from_int(n))
+  }
+  plan.add_room(out, key, "", "room", top, array.get(made, 0))
+  let last: ref<plan.Room> = array.borrow(out.rooms, array.len(out.rooms) - 1)
+  last.rects = made
+  if array.len(corners) > 0 {
+    array.push(out.outlines, area.Outline {room: key, corners: corners})
+    bent.settle(out)
+  }
+  let _ = shell
+  good(out)
+}

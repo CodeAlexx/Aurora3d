@@ -1,0 +1,405 @@
+// Realistic renders in a queue: stills and clips of shots, worked on in short pieces between the pictures of the
+// window. Each entry has its own copy of the scene, so a person can go on editing. A file that is there already is
+// never replaced: a new render gets the next free number.
+module toolkit.scene3d.editor.renders
+import "../clip.ai" as clips
+import "../gltf/library.ai" as library
+import "../scene.ai" as scene
+import "../studio/film.ai" as film
+import "../studio/look.ai" as look
+import "../studio/studio.ai" as studio
+import "looks.ai" as looks
+import "moving.ai" as moving
+import "photos.ai" as photos
+import "package.ai" as package
+import "slices.ai" as slices
+import "stage.ai" as stage
+import "sums.ai" as sums
+import std.draw as draw
+import std.files as files
+import std.float as fl
+import std.path as path
+import std.text as text
+
+// The numbers a person can write, in this order.
+pub const WIDTH: u64 = 0
+pub const HEIGHT: u64 = 1
+pub const SAMPLES: u64 = 2
+pub const BOUNCES: u64 = 3
+pub const SECONDS: u64 = 4
+pub const FIRST: u64 = 5
+pub const LAST: u64 = 6
+pub const NUMBERS: u64 = 7
+// What the Render panel asks for. quality: a preset's name, or empty when the numbers are a person's own. shot: the one
+// the size and the frames were filled in for.
+pub type Wish = struct { clip: bool, exr: bool, clean: bool, people: bool, clamp: f64, settle: f64, quality: string, numbers: array<string>, folder: string, shot: u64 }
+pub fn usual() -> Wish effects {alloc} {
+  var w: Wish = Wish {clip: false, exr: false, clean: true, people: true, clamp: 50.0, settle: 0.0, quality: string.new(), numbers: array.new(), folder: string.new(), shot: 0}
+  var i: u64 = 0
+  loop {
+    if (i == NUMBERS) { break }
+    array.push(struct.borrow(w, field=numbers), string.copy("0"))
+    i = i + 1
+  }
+  let _ = preset(w, "Good")
+  w
+}
+pub fn number(w: ref<Wish>, which: u64) -> str from w effects {} { str.view(array.borrow(struct.borrow(w, field=numbers), which)) }
+pub fn put(w: ref<Wish>, which: u64, words: str) -> unit effects {alloc} {
+  let _ = ref.swap(array.borrow(struct.borrow(w, field=numbers), which), string.copy(words))
+  if (which == SAMPLES) or (which == BOUNCES) { w.quality = string.new() }
+}
+pub fn label(which: u64) -> str effects {} {
+  if (which == WIDTH) { return "Width (px)" }
+  if (which == HEIGHT) { return "Height (px)" }
+  if (which == SAMPLES) { return "Samples (more: less noise)" }
+  if (which == BOUNCES) { return "Bounces of light" }
+  if (which == SECONDS) { return "Most seconds a picture (0: any)" }
+  if (which == FIRST) { return "From frame" }
+  "To frame"
+}
+pub fn preset(w: ref<Wish>, name: str) -> bool effects {alloc} {
+  match look.quality(name) {
+    some(value) => {
+      let q: look.Quality = value
+      put(w, SAMPLES, string.from_int(q.samples))
+      put(w, BOUNCES, string.from_int(q.bounces))
+      w.clamp = q.clamp
+      w.settle = q.settle
+      w.clean = q.clean
+      w.quality = string.copy(name)
+      true },
+    none => false,
+  }
+}
+// The shape of the shot with this many pixels on its long side; clips need even numbers.
+pub fn size(w: ref<Wish>, shot: ref<scene.Shot>, long_side: f64) -> unit effects {alloc} {
+  let wide: f64 = cast.float(shot.width)
+  let high: f64 = cast.float(shot.height)
+  let k: f64 = long_side / (if wide > high { wide } else { high })
+  let across: u64 = cast.sat(fl.round(wide * k * 0.5) * 2.0)
+  let down: u64 = cast.sat(fl.round(high * k * 0.5) * 2.0)
+  put(w, WIDTH, string.from_int(across))
+  put(w, HEIGHT, string.from_int(down))
+}
+// Fill in what depends on the shot, once for every shot that is looked at.
+pub fn follow(w: ref<Wish>, shot: ref<scene.Shot>) -> unit effects {alloc} {
+  if w.shot == shot.id { return }
+  w.shot = shot.id
+  size(w, shot, 1280.0)
+  put(w, FIRST, "1")
+  put(w, LAST, string.from_int(scene.frames(shot)))
+}
+
+// ---------------------------------------------------------------- the queue
+pub const WAITING: u64 = 0
+pub const WORKING: u64 = 1
+pub const DONE: u64 = 2
+pub const FAILED: u64 = 3
+pub const STOPPED: u64 = 4
+// note: the file when done, or why not.
+pub type Item = struct { world: scene.Scene, slot: u64, name: string, want: film.Wanted, clip: bool, exr: bool, first: u64, count: u64, folder: string, state: u64, note: string,
+  took_ns: u64, sim: string }
+// sim: the file with the movement of what falls, cloth and hair (moving.ai).
+// clip: the open video of the one at work; photo: how far its present picture is; made: its finished pictures.
+pub type Queue = struct { items: array<Item>, clip: option<clips.Clip>, photo: photos.Photo, made: u64, live: option<draw.Surface>, live_at: u64, fresh: bool,
+  slowest_ns: u64, done: u64, all: u64, samples: u64, of_samples: u64,
+  file: option<slices.Png>, reel: option<moving.Reel> }
+// reel: that movement, open, of the one at work.
+pub fn queue() -> Queue effects {alloc} {
+  Queue {items: array.new(), clip: option.none(), photo: photos.nothing(), made: 0, live: option.none(), live_at: 0, fresh: false, slowest_ns: 0, done: 0, all: 0,
+    samples: 0, of_samples: 0, file: option.none(), reel: option.none()}
+}
+// The quality alone, for clips exported at the shot's own size.
+pub fn quality_of(w: ref<Wish>) -> result<film.Wanted, string> effects {alloc} {
+  let samples: u64 = try whole(w, SAMPLES, 1.0, 1000000.0)
+  let bounces: u64 = try whole(w, BOUNCES, 1.0, 200.0)
+  result.ok(film.Wanted {width: 0, height: 0, samples: samples, bounces: bounces, clamp: w.clamp, settle: w.settle, clean: w.clean})
+}
+fn whole(w: ref<Wish>, which: u64, low: f64, high: f64) -> result<u64, string> effects {alloc} {
+  let value: f64 = match sums.value(number(w, which)) { some(found) => found, none => -1.0, }
+  if value >= low and value <= high and value == fl.round(value) { return result.ok(cast.sat(value)) }
+  var words: string = string.copy(label(which))
+  string.append(words, " needs a whole number from ")
+  string.append(words, looks.plain_number(low))
+  string.append(words, " to ")
+  string.append(words, looks.plain_number(high))
+  string.append(words, ".")
+  result.err(words)
+}
+// Put one shot at the end of the queue.
+pub fn add(q: ref<Queue>, w: ref<Wish>, world: ref<scene.Scene>, slot: u64, now_frame: u64, whole_shot: bool, sim: str) -> result<unit, string> effects {alloc} {
+  if str.len(str.view(struct.borrow(w, field=folder))) == 0 { return result.err("Choose the folder for the pictures first.") }
+  let wide: u64 = try whole(w, WIDTH, 2.0, 16384.0)
+  let high: u64 = try whole(w, HEIGHT, 2.0, 16384.0)
+  let samples: u64 = try whole(w, SAMPLES, 1.0, 1000000.0)
+  let bounces: u64 = try whole(w, BOUNCES, 1.0, 200.0)
+  let seconds: f64 = match sums.value(number(w, SECONDS)) { some(found) => found, none => -1.0, }
+  if not (seconds >= 0.0 and seconds < 1000000.0) { return result.err("The most seconds for a picture must be 0 or more.") }
+  let frames: u64 = scene.frames(array.borrow(struct.borrow(world, field=shots), slot))
+  var first: u64 = 0
+  var count: u64 = 1
+  if w.clip {
+    if wide % 2 != 0 or high % 2 != 0 { return result.err("A clip needs an even width and height.") }
+    count = frames
+    if not whole_shot {
+      let most: f64 = cast.float(frames)
+      let from: u64 = try whole(w, FIRST, 1.0, most)
+      let to: u64 = try whole(w, LAST, 1.0, most)
+      if to < from { return result.err("The last frame is before the first.") }
+      first = from - 1
+      count = to - from + 1
+    }
+  } else { first = if whole_shot { 0 } else if now_frame < frames { now_frame } else { frames - 1 } }
+  array.push(struct.borrow(q, field=items), Item {world: scene.copy(world), slot: slot, name: scene.name_at(world, scene.SHOTS, slot),
+    want: film.Wanted {width: cast.sat(wide), height: cast.sat(high), samples: samples, bounces: bounces, clamp: w.clamp, settle: w.settle, clean: w.clean, seconds: seconds, people: w.people},
+    clip: w.clip, exr: w.exr and not w.clip, first: first, count: count, folder: string.copy(str.view(struct.borrow(w, field=folder))), state: WAITING, note: string.new(), took_ns: 0, sim: string.copy(sim)})
+  result.ok(())
+}
+pub fn at_work(q: ref<Queue>) -> option<u64> effects {} {
+  var i: u64 = 0
+  var found: option<u64> = option.none()
+  loop {
+    if i == array.len(struct.borrow(q, field=items)) { break }
+    let state: u64 = struct.get(array.borrow(struct.borrow(q, field=items), i), field=state)
+    if (state == WORKING) or ((state == WAITING) and not option.is_some(found)) {
+      found = option.some(i)
+      if (state == WORKING) { break }
+    }
+    i = i + 1
+  }
+  found
+}
+pub fn waiting(q: ref<Queue>) -> u64 effects {} {
+  var i: u64 = 0
+  var many: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(q, field=items)) { break }
+    let state: u64 = struct.get(array.borrow(struct.borrow(q, field=items), i), field=state)
+    if (state <= WORKING) { many = many + 1 }
+    i = i + 1
+  }
+  many
+}
+// The next free name in the folder: Shot-1.png, Shot-1-2.png ...
+fn free_file(item: ref<Item>) -> result<string, string> effects {alloc, fs.meta, fs.write} {
+  let folder: string = string.copy(str.view(struct.borrow(item, field=folder)))
+  match files.mkdirs(folder) { ok(_) => {}, err(problem) => { return result.err(text.concat("The folder cannot be made: ", files.error_text(problem))) }, }
+  let stem: string = package.plain_name(str.view(struct.borrow(item, field=name)))
+  let ending: str = if item.clip { ".mp4" } else if item.exr { ".exr" } else { ".png" }
+  var number: u64 = 1
+  var file: string = string.new()
+  loop {
+    file = path.join(folder, text.concat(if number == 1 { string.copy(stem) } else { text.concat(text.concat(stem, "-"), string.from_int(number)) }, ending))
+    let taken: bool = match files.exists(file) { ok(value) => value, err(problem) => { return result.err(text.concat("The folder cannot be read: ", files.error_text(problem))) }, }
+    if not taken { break }
+    number = number + 1
+  }
+  result.ok(file)
+}
+fn begin(q: ref<Queue>, held: ref<stage.Gpu>, i: u64) -> result<unit, string> effects {alloc, env, fs.meta, fs.read, fs.write, gpu, io.write, process, time} {
+  let item: ref<Item> = array.borrow(struct.borrow(q, field=items), i)
+  let file: string = try free_file(item)
+  let want: film.Wanted = item.want
+  let reel: moving.Reel = try moving.reel_for(struct.borrow(item, field=world), str.view(struct.borrow(item, field=sim)))
+  let _ = struct.replace(q, option.some(reel), field=reel)
+  if item.clip {
+    let shot: ref<scene.Shot> = array.borrow(struct.borrow(struct.borrow(item, field=world), field=shots), item.slot)
+    match clips.begin(struct.borrow(held, field=context), file, photos.clip_settings(shot, want.width, want.height, item.count)) {
+      ok(open) => { let _ = struct.replace(q, option.some(open), field=clip) },
+      err(problem) => { return result.err(clip_words(problem)) },
+    }
+  }
+  item.state = WORKING
+  let _ = struct.replace(item, file, field=note)
+  q.photo = photos.nothing()
+  q.made = 0
+  q.done = 0
+  q.all = item.count
+  q.samples = 0
+  q.of_samples = want.samples
+  q.live_at = time.monotonic_ns()
+  result.ok(())
+}
+fn clip_words(problem: clips.Problem own) -> string effects {alloc} {
+  var held: clips.Problem = problem
+  clips.message(held)
+}
+// A look at the picture now and then: often enough to follow, seldom enough to cost little.
+fn look_at(q: ref<Queue>, context: ref<GpuContext>, s: ref<studio.Studio>) -> result<unit, string> effects {alloc, gpu, time} {
+  let picture: draw.Surface = try studio.surface(context, s)
+  let _ = struct.replace(q, option.some(picture), field=live)
+  q.live_at = time.monotonic_ns()
+  q.fresh = true
+  result.ok(())
+}
+fn one_piece(q: ref<Queue>, held: ref<stage.Gpu>, lib: ref<library.Library>, i: u64, milliseconds: u64) -> result<bool, string> effects {alloc, env, fs.meta, fs.read, fs.write, gpu, io.write, process, thread, time} {
+  let writing: bool = match struct.borrow(q, field=file) { some(_) => true, none => false, }
+  if writing {
+    let written: bool = match struct.borrow(q, field=file) { some(file) => try slices.step(file, milliseconds * 1000000), none => true, }
+    if written { let _ = struct.replace(q, option.none(), field=file) }
+    return result.ok(written)
+  }
+  let item: ref<Item> = array.borrow(struct.borrow(q, field=items), i)
+  let is_clip: bool = item.clip
+  let is_exr: bool = item.exr
+  let count: u64 = item.count
+  let slot: u64 = item.slot
+  let first: u64 = item.first
+  let want: film.Wanted = item.want
+  let path: string = string.copy(str.view(struct.borrow(item, field=note)))
+  let context: ref<GpuContext> = struct.borrow(held, field=context)
+  let s: ref<studio.Studio> = match struct.borrow(held, field=maker) { some(value) => value, none => { return result.err("There is no realistic renderer.") }, }
+  let which: photos.Which = photos.Which {shot: slot, number: first + q.made, people: want.people, wide: want.width, high: want.height, follows: q.made > 0}
+  let ready: bool = try photos.piece(struct.borrow(q, field=photo), context, s, struct.borrow(array.borrow(struct.borrow(q, field=items), i), field=world), lib, struct.borrow(q, field=reel), which, want, milliseconds)
+  q.samples = if q.photo.begun { cast.wrap(s.samples) } else { 0 }
+  let long_ago: bool = time.monotonic_ns() - q.live_at > 1000000000
+  if not ready {
+    // Without cleaning, which would hold the window up for long at large sizes; a clip shows its finished pictures.
+    if long_ago and not is_clip and q.photo.begun and not q.photo.cleaning and q.samples >= 4 {
+      let _ = try studio.develop(context, s, false)
+      let _ = try look_at(q, context, s)
+    }
+    return result.ok(false)
+  }
+  q.made = q.made + 1
+  q.done = q.made
+  if is_clip {
+    match struct.borrow(q, field=clip) { some(open) => { let _ = try photos.into_clip(context, s, open) }, none => { return result.err("The clip is closed.") }, }
+    if long_ago or q.made == count { let _ = try look_at(q, context, s) }
+    if q.made < count { return result.ok(false) }
+    match struct.replace(q, option.none(), field=clip) {
+      some(open) => { match clips.finish(open) { ok(_) => {}, err(problem) => { return result.err(clip_words(problem)) }, } },
+      none => {},
+    }
+    return result.ok(true)
+  }
+  let _ = try look_at(q, context, s)
+  if is_exr {
+    let _ = try film.save_exr(context, s, path)
+    return result.ok(true)
+  }
+  // A PNG file is written in slices.
+  let picture: draw.Surface = try studio.surface(context, s)
+  let writer: slices.Png = try slices.begin(picture, path)
+  let _ = struct.replace(q, option.some(writer), field=file)
+  result.ok(false)
+}
+// Is a clip of the list open, and with it a video encoder? Only one may be open on a machine at a time: some graphics
+// drivers fail with two. clip.finish and clip.abandon close it completely before they return.
+pub fn clip_open(q: ref<Queue>) -> bool effects {} {
+  match struct.borrow(q, field=clip) { some(_) => true, none => false, }
+}
+// may_open: no encoder is open anywhere else; until then a clip that is next waits.
+// Work for about this long on what is next. True when something in the list changed its state.
+pub fn step(q: ref<Queue>, on: ref<stage.Stage>, milliseconds: u64, may_open: bool) -> bool effects {alloc, env, fs.meta, fs.read, fs.write, gpu, io.write, process, thread, time} {
+  let i: u64 = match at_work(q) { some(value) => value, none => { return false }, }
+  let next: ref<Item> = array.borrow(struct.borrow(q, field=items), i)
+  if not may_open and next.clip and next.state == WAITING { return false }
+  if on.warming { return false }
+  // Nobody goes into a picture as a stand-in.
+  if not stage.people_ready(on, struct.borrow(next, field=world)) {
+    let _ = stage.make_people(on, struct.borrow(next, field=world), milliseconds * 1000000)
+    return false
+  }
+  if stage.ready(on) and not stage.maker_awake(on) {
+    match struct.borrow(on, field=gpu) { some(held) => { let _ = stage.wake_maker(held) }, none => {}, }
+    if stage.maker_awake(on) { return false }
+  }
+  let start: u64 = time.monotonic_ns()
+  let begun: bool = struct.get(array.borrow(struct.borrow(q, field=items), i), field=state) == WORKING
+  let outcome: result<bool, string> = match struct.borrow(on, field=gpu) {
+    some(held) => match stage.wake_maker(held) {
+      ok(_) => if begun { one_piece(q, held, struct.borrow(on, field=lib), i, milliseconds) } else { match begin(q, held, i) { ok(_) => result.ok(false), err(problem) => result.err(problem), } },
+      err(problem) => result.err(problem), },
+    none => result.err(string.copy(str.view(struct.borrow(on, field=trouble)))),
+  }
+  let took: u64 = time.monotonic_ns() - start
+  if took > q.slowest_ns { q.slowest_ns = took }
+  let item: ref<Item> = array.borrow(struct.borrow(q, field=items), i)
+  item.took_ns = item.took_ns + took
+  match outcome {
+    ok(finished) => {
+      if finished {
+        item.state = DONE
+        let _ = struct.replace(q, option.none(), field=reel)
+      }
+      finished or not begun },
+    err(problem) => {
+      item.state = FAILED
+      let _ = struct.replace(item, problem, field=note)
+      drop_take(q)
+      true },
+  }
+}
+fn drop_take(q: ref<Queue>) -> unit effects {alloc, fs.write, gpu, process, time} {
+  match struct.replace(q, option.none(), field=clip) { some(open) => { clips.abandon(open) }, none => {}, }
+  let _ = struct.replace(q, option.none(), field=file)
+  let _ = struct.replace(q, option.none(), field=reel)
+  ()
+}
+// Stop one: nothing half finished is left. One that is over is taken off the list.
+pub fn stop(q: ref<Queue>, i: u64) -> unit effects {alloc, fs.write, gpu, process, time} {
+  if i >= array.len(struct.borrow(q, field=items)) { return }
+  let state: u64 = struct.get(array.borrow(struct.borrow(q, field=items), i), field=state)
+  if (state == WORKING) { drop_take(q) }
+  if (state <= WORKING) {
+    let item: ref<Item> = array.borrow(struct.borrow(q, field=items), i)
+    item.state = STOPPED
+    let _ = struct.replace(item, string.new(), field=note)
+    return
+  }
+  var rest: array<Item> = array.new()
+  var old: array<Item> = struct.replace(q, array.new(), field=items)
+  loop {
+    let at: u64 = array.len(old)
+    match array.pop(old) { some(item) => { if at != i + 1 { array.push(rest, item) } }, none => { break }, }
+  }
+  // They came off the end first.
+  var low: u64 = 0
+  loop {
+    if low * 2 + 1 >= array.len(rest) { break }
+    array.swap(rest, low, array.len(rest) - 1 - low)
+    low = low + 1
+  }
+  let _ = struct.replace(q, rest, field=items)
+  ()
+}
+pub fn stop_all(q: ref<Queue>) -> unit effects {alloc, fs.write, gpu, process, time} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(q, field=items)) { break }
+    if struct.get(array.borrow(struct.borrow(q, field=items), i), field=state) <= WORKING { stop(q, i) }
+    i = i + 1
+  }
+}
+// One line about an entry of the list.
+pub fn told(q: ref<Queue>, i: u64, warming: bool) -> string effects {alloc} {
+  let item: ref<Item> = array.borrow(struct.borrow(q, field=items), i)
+  var out: string = string.copy(str.view(struct.borrow(item, field=name)))
+  string.append(out, if item.clip { ", clip: " } else { ", still: " })
+  let state: u64 = item.state
+  if (state == WAITING) { string.append(out, if warming { "preparing" } else { "waiting" }) }
+  if (state == WORKING) {
+    if item.clip {
+      string.append(out, "frame ")
+      string.append(out, string.from_int(if q.done < q.all { q.done + 1 } else { q.all }))
+      string.append(out, " of ")
+      string.append(out, string.from_int(item.count))
+      string.append(out, ", ")
+    }
+    string.append(out, string.from_int(q.samples))
+    string.append(out, " of ")
+    string.append(out, string.from_int(item.want.samples))
+    string.append(out, " samples")
+  }
+  if (state == DONE) {
+    string.append(out, path.basename(str.view(struct.borrow(item, field=note))))
+    string.append(out, ", ")
+    string.append(out, string.from_int((item.took_ns + 999999999) / 1000000000))
+    string.append(out, " s")
+  }
+  if (state == FAILED) { string.append(out, str.view(struct.borrow(item, field=note))) }
+  if (state == STOPPED) { string.append(out, "stopped") }
+  out
+}

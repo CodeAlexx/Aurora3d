@@ -1,0 +1,694 @@
+// The binary form of USD (.usdc, inside most .usdz packages) taken apart into the same stage the text form gives (usda_parse.ai), so that
+// usda_read.ai needs to know nothing of it. After the public specification of the Alliance for OpenUSD, "USD Core Specification" 1.0.1,
+// chapter "Binary". In one thing files differ from its words: the number of pieces before pressed data takes one byte, not eight; so it
+// is read as files have it, and data in more than one piece is refused.
+//
+// A file names its things by a tree of paths; what is told of each path are fields, a name and a value; a value is told in the eight bytes
+// of the field or lies elsewhere in the file. Nothing here calls itself, and every place in the file is looked at before it is read.
+module toolkit.scene3d.formats.usdc_parse
+import "../gltf/model.ai" as model
+import "usda_parse.ai" as usda
+import std.float as fl
+import std.format.lz4 as lz4
+import std.text as text
+
+// tokens: all names; strings: which of them are texts. names and reps: the fields. sets: lists of fields one after the other, each
+// ended by ENDED. spent: numbers taken so far.
+type Parts = struct { tokens: array<string>, strings: array<u64>, names: array<u64>, reps: array<u64>, sets: array<u64>, spent: u64 }
+const ENDED: u64 = 4294967295
+const MOST_LIST: u64 = 20000000
+// One place in the tree: the whole path, the place over it, its own word. order: when it was met. inside: below something that is one of
+// several variants.
+type Path = struct { whole: string, parent: u64, word: u64, property: bool, order: u64, inside: bool }
+
+fn bad(words: str) -> string effects {alloc} { text.concat("The file is damaged: ", words) }
+fn fits(data: view<byte>, at: u64, long: u64) -> bool effects {} { at <= view.len(data) and long <= view.len(data) - at }
+fn four(data: view<byte>, at: u64) -> u64 effects {} { cast.wrap(view.read_u32_le(data, at)) }
+fn one(data: view<byte>, at: u64) -> u64 effects {} {
+  let v: u8 = cast.bits(view.get(data, at))
+  cast.wrap(v)
+}
+fn eight(data: view<byte>, at: u64) -> result<u64, string> effects {alloc} { if fits(data, at, 8) { result.ok(view.read_u64_le(data, at)) } else { result.err(bad("it points beyond its end")) } }
+
+// ---------------------------------------------------------------- pressed data
+fn opened(data: view<byte>, at: u64, long: u64, most: u64) -> result<bytes, string> effects {alloc} {
+  if not fits(data, at, long) or long == 0 { return result.err(bad("pressed data goes beyond its end")) }
+  if one(data, at) != 0 { return result.err(string.copy("The file has data in pieces of a kind this program does not read.")) }
+  match lz4.decompress(view.slice(data, at + 1, at + long), most) { ok(plain) => result.ok(plain), err(_) => result.err(bad("pressed data cannot be opened")), }
+}
+// A list of whole numbers, kept as how each differs from the one before. next: where the file goes on.
+type Wholes = struct { list: array<i64>, next: u64 }
+fn wholes(data: view<byte>, at: u64, count: u64, long_ones: bool) -> result<Wholes, string> effects {alloc} {
+  let size: u64 = try eight(data, at)
+  if count > MOST_LIST { return result.err(string.copy("The file has a list that is too long for this program.")) }
+  let full: u64 = if long_ones { 8 } else { 4 }
+  var out: Wholes = Wholes {list: array.new(), next: 0}
+  if not fits(data, at + 8, size) { return result.err(bad("pressed data goes beyond its end")) }
+  out.next = at + 8 + size
+  if count == 0 { return result.ok(out) }
+  let codes: u64 = (count + 3) / 4
+  let plain: bytes = try opened(data, at + 8, size, full + codes + count * full)
+  let p: view<byte> = bytes.view(plain)
+  if view.len(p) < full + codes { return result.err(bad("a list is shorter than it says")) }
+  let usual: i64 = signed(p, 0, full)
+  var from: u64 = full + codes
+  var now: i64 = 0
+  array.reserve(out.list, count)
+  var i: u64 = 0
+  loop {
+    if i == count { return result.ok(out) }
+    let code: u64 = (one(p, full + i / 4) >> (i % 4 * 2)) & 3
+    var step: i64 = usual
+    if code != 0 {
+      let width: u64 = if code == 3 { full } else if code == 2 { full / 2 } else { full / 4 }
+      if not fits(p, from, width) { return result.err(bad("a list is shorter than it says")) }
+      step = signed(p, from, width)
+      from = from + width
+    }
+    now = add.wrap(now, step)
+    if not long_ones {
+      let small: i32 = cast.wrap(now)
+      now = cast.wrap(small)
+    }
+    array.push(out.list, now)
+    i = i + 1
+  }
+  result.ok(out)
+}
+fn signed(p: view<byte>, at: u64, width: u64) -> i64 effects {} {
+  if width == 1 {
+    let v: i8 = cast.bits(view.get(p, at))
+    return cast.wrap(v)
+  }
+  if width == 2 {
+    let v: i16 = cast.bits(view.read_u16_le(p, at))
+    return cast.wrap(v)
+  }
+  if width == 4 {
+    let v: i32 = cast.bits(view.read_u32_le(p, at))
+    return cast.wrap(v)
+  }
+  let v: i64 = cast.bits(view.read_u64_le(p, at))
+  v
+}
+// The number as an index; one that is below 0 is far too large then.
+fn index(v: i64) -> u64 effects {} { if v < 0 { ENDED } else { cast.wrap(v) } }
+
+// ---------------------------------------------------------------- the parts of the file
+type Part = struct { at: u64, long: u64 }
+fn part(data: view<byte>, contents: u64, name: str) -> result<Part, string> effects {alloc} {
+  let count: u64 = try eight(data, contents)
+  if count > 1000 or not fits(data, contents + 8, count * 32) { return result.err(string.copy("The file is cut short, or damaged: its table of contents is not whole.")) }
+  var i: u64 = 0
+  loop {
+    if i == count { return result.err(bad("a part of it is missing")) }
+    let row: u64 = contents + 8 + i * 32
+    var same: bool = one(data, row + str.len(name)) == 0
+    var k: u64 = 0
+    loop {
+      if k == str.len(name) { break }
+      let c: u8 = cast.bits(view.get(str.bytes(name), k))
+      if one(data, row + k) != cast.wrap(c) { same = false }
+      k = k + 1
+    }
+    if same {
+      let at: u64 = view.read_u64_le(data, row + 16)
+      let long: u64 = view.read_u64_le(data, row + 24)
+      if not fits(data, at, long) or long < 8 { return result.err(bad("a part of it goes beyond its end")) }
+      return result.ok(Part {at: at, long: long})
+    }
+    i = i + 1
+  }
+  result.err(string.new())
+}
+fn counted(data: view<byte>, p: Part) -> result<u64, string> effects {alloc} {
+  let count: u64 = view.read_u64_le(data, p.at)
+  if count > MOST_LIST { return result.err(string.copy("The file has more things than this program takes.")) }
+  result.ok(count)
+}
+fn read_parts(data: view<byte>, contents: u64) -> result<Parts, string> effects {alloc} {
+  var f: Parts = Parts {tokens: array.new(), strings: array.new(), names: array.new(), reps: array.new(), sets: array.new(), spent: 0}
+  let t: Part = try part(data, contents, "TOKENS")
+  let tokens: u64 = try counted(data, t)
+  if t.long < 24 { return result.err(bad("its names are not whole")) }
+  let plain: u64 = view.read_u64_le(data, t.at + 8)
+  let long: u64 = view.read_u64_le(data, t.at + 16)
+  if (plain > model.MOST_BYTES) { return result.err(string.copy("The file is too large for this program.")) }
+  let names: bytes = if tokens == 0 { bytes.copy(b"") } else { try opened(data, t.at + 24, long, plain) }
+  let n: view<byte> = bytes.view(names)
+  var from: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i == view.len(n) or array.len(f.tokens) == tokens { break }
+    if one(n, i) == 0 {
+      array.push(f.tokens, match str.from_bytes(view.slice(n, from, i)) { some(word) => string.copy(word), none => string.new(), })
+      from = i + 1
+    }
+    i = i + 1
+  }
+  if array.len(f.tokens) != tokens { return result.err(bad("some of its names are missing")) }
+  let s: Part = try part(data, contents, "STRINGS")
+  let strings: u64 = try counted(data, s)
+  if strings * 4 > s.long - 8 { return result.err(bad("its texts are not whole")) }
+  i = 0
+  loop {
+    if i == strings { break }
+    array.push(f.strings, four(data, s.at + 8 + i * 4))
+    i = i + 1
+  }
+  let d: Part = try part(data, contents, "FIELDS")
+  let fields: u64 = try counted(data, d)
+  var which: Wholes = try wholes(data, d.at + 8, fields, false)
+  let pressed: u64 = try eight(data, which.next)
+  let reps: bytes = if fields == 0 { bytes.copy(b"") } else { try opened(data, which.next + 8, pressed, fields * 8) }
+  if view.len(bytes.view(reps)) < fields * 8 { return result.err(bad("its values are not whole")) }
+  i = 0
+  loop {
+    if i == fields { break }
+    array.push(f.names, index(array.get(which.list, i)))
+    array.push(f.reps, view.read_u64_le(bytes.view(reps), i * 8))
+    i = i + 1
+  }
+  let g: Part = try part(data, contents, "FIELDSETS")
+  let sets: u64 = try counted(data, g)
+  var lists: Wholes = try wholes(data, g.at + 8, sets, false)
+  i = 0
+  loop {
+    if i == sets { return result.ok(f) }
+    array.push(f.sets, index(array.get(lists.list, i)))
+    i = i + 1
+  }
+  result.ok(f)
+}
+fn token(f: ref<Parts>, i: u64) -> string effects {alloc} { if i < array.len(struct.borrow(f, field=tokens)) { string.copy(str.view(array.borrow(struct.borrow(f, field=tokens), i))) } else { string.new() } }
+fn string_at(f: ref<Parts>, i: u64) -> string effects {alloc} { if i < array.len(struct.borrow(f, field=strings)) { token(f, array.get(struct.borrow(f, field=strings), i)) } else { string.new() } }
+
+// ---------------------------------------------------------------- the tree
+type Wait = struct { at: u64, parent: u64 }
+fn read_paths(data: view<byte>, contents: u64, f: ref<Parts>) -> result<array<Path>, string> effects {alloc} {
+  let p: Part = try part(data, contents, "PATHS")
+  let count: u64 = try counted(data, p)
+  if count > 4000000 { return result.err(string.copy("The file has more things than this program takes.")) }
+  // The number stands twice in files: for the paths, and for the three lists. The second is told by neither being a size of data.
+  var at: u64 = p.at + 8
+  let again: u64 = try eight(data, at)
+  if again == count and fits(data, at + 8, 8) { if view.read_u64_le(data, at + 8) < p.long { at = at + 8 } }
+  var places: Wholes = try wholes(data, at, count, false)
+  var words: Wholes = try wholes(data, places.next, count, false)
+  var jumps: Wholes = try wholes(data, words.next, count, false)
+  var out: array<Path> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == count { break }
+    array.push(out, Path {whole: string.new(), parent: model.NONE, word: 0, property: false, order: model.NONE, inside: false})
+    i = i + 1
+  }
+  if count == 0 { return result.ok(out) }
+  var todo: array<Wait> = array.new()
+  array.push(todo, Wait {at: 0, parent: model.NONE})
+  var met: u64 = 0
+  var letters: u64 = 0
+  loop {
+    let now: Wait = match array.pop(todo) { some(found) => found, none => { return result.ok(out) }, }
+    var here: u64 = now.at
+    var parent: u64 = now.parent
+    loop {
+      if here >= count or met == count { return result.err(bad("its tree of things does not hold together")) }
+      let place: u64 = index(array.get(places.list, here))
+      if place >= count { return result.err(bad("its tree of things does not hold together")) }
+      if (array.borrow(out, place).order != model.NONE) { return result.err(bad("its tree of things does not hold together")) }
+      let raw: i64 = array.get(words.list, here)
+      let property: bool = raw < 0
+      let word: u64 = index(if property { sub.wrap(0, raw) } else { raw })
+      var whole: string = string.new()
+      var inside: bool = false
+      if (parent != model.NONE) {
+        let above: ref<Path> = array.borrow(out, parent)
+        whole = string.copy(str.view(above.whole))
+        inside = above.inside
+        let said: string = token(f, word)
+        // A variant is told as {set=choice} with no bar before it.
+        let choice: bool = str.starts_with(str.view(said), "{")
+        if choice { inside = true }
+        if property { string.append(whole, ".") } else if not choice and not str.eq(str.view(whole), "/") { string.append(whole, "/") }
+        string.append(whole, str.view(said))
+      } else { whole = string.copy("/") }
+      letters = letters + str.len(str.view(whole))
+      if letters > 1000000000 { return result.err(string.copy("The file has more things than this program takes.")) }
+      array.set(out, place, Path {whole: whole, parent: parent, word: word, property: property, order: met, inside: inside})
+      met = met + 1
+      let jump: i64 = array.get(jumps.list, here)
+      // -2: nothing follows; -1: what is inside follows; 0: its neighbour follows; else what is inside, and the neighbour so much later.
+      if jump == -2 { break }
+      if jump < -2 { return result.err(bad("its tree of things does not hold together")) }
+      if jump > 0 { array.push(todo, Wait {at: here + index(jump), parent: parent}) }
+      if jump != 0 { parent = place }
+      here = here + 1
+    }
+  }
+  result.ok(out)
+}
+
+// ---------------------------------------------------------------- values
+fn kind_of(rep: u64) -> u64 effects {} { (rep >> 48) & 255 }
+fn payload(rep: u64) -> u64 effects {} { rep & 281474976710655 }
+fn is_list(rep: u64) -> bool effects {} { rep >> 63 == 1 }
+fn is_here(rep: u64) -> bool effects {} { (rep >> 62) & 1 == 1 }
+fn is_pressed(rep: u64) -> bool effects {} { (rep >> 61) & 1 == 1 }
+// What a kind is made of: its number's kind (3 whole, 4 whole without sign, 5 and 6 the same of 64 bits, 7 half, 8 float, 9 double,
+// 1 a byte) and how many; 0 for words and all else.
+type Made = struct { base: u64, many: u64 }
+fn made_of(kind: u64) -> Made effects {} {
+  if kind >= 1 and kind <= 9 { return Made {base: if kind == 2 { 1 } else { kind }, many: 1} }
+  if kind == 13 { return Made {base: 9, many: 4} }
+  if kind == 14 { return Made {base: 9, many: 9} }
+  if kind == 15 { return Made {base: 9, many: 16} }
+  if kind >= 16 and kind <= 18 { return Made {base: 25 - kind, many: 4} }
+  if kind >= 19 and kind <= 30 {
+    let base: u64 = (kind - 19) % 4
+    return Made {base: if base == 0 { 9 } else if base == 1 { 8 } else if base == 2 { 7 } else { 3 }, many: (kind - 19) / 4 + 2}
+  }
+  if kind == 56 { return Made {base: 9, many: 1} }
+  Made {base: 0, many: 0}
+}
+fn width_of(base: u64) -> u64 effects {} { if base == 1 { 1 } else if base == 7 { 2 } else if base == 5 or base == 6 or base == 9 { 8 } else { 4 } }
+pub fn half(bits: u64) -> f64 effects {} {
+  let part_: f64 = cast.float(bits & 1023)
+  let power: u64 = (bits >> 10) & 31
+  let size: f64 = if power == 0 { part_ / 16777216.0 } else if power == 31 { 0.0 } else { (1.0 + part_ / 1024.0) * fl.pow(2.0, cast.float(power) - 15.0) }
+  if bits >> 15 & 1 == 1 { -size } else { size }
+}
+fn number(data: view<byte>, at: u64, base: u64) -> f64 effects {} {
+  if base == 1 { let v: u64 = one(data, at)
+    return cast.float(v) }
+  if base == 7 { let v: u64 = cast.wrap(view.read_u16_le(data, at))
+    return half(v) }
+  if base == 8 { let v: f32 = cast.bits(view.read_u32_le(data, at))
+    let wide: f64 = cast.float(v)
+    return if fl.is_finite(wide) { wide } else { 0.0 } }
+  if base == 9 { let v: f64 = cast.bits(view.read_u64_le(data, at))
+    return if fl.is_finite(v) { v } else { 0.0 } }
+  if base == 4 { let v: u64 = four(data, at)
+    return cast.float(v) }
+  if base == 6 { let v: u64 = view.read_u64_le(data, at)
+    return cast.float(v) }
+  let v: i64 = signed(data, at, width_of(base))
+  cast.float(v)
+}
+fn spend(f: ref<Parts>, many: u64) -> result<unit, string> effects {alloc} {
+  if (many > model.MOST_NUMBERS or f.spent + many > model.MOST_NUMBERS) { return result.err(string.copy("The model is too large for this program.")) }
+  f.spent = f.spent + many
+  result.ok(())
+}
+// Turns lie with their real part last and are told with it first.
+fn turned(list: ref<array<f64>>, from: u64, kind: u64) -> unit effects {} {
+  if kind < 16 or kind > 18 { return () }
+  var i: u64 = from
+  loop {
+    if i + 4 > array.len(list) { return () }
+    let x: f64 = array.get(list, i)
+    let y: f64 = array.get(list, i + 1)
+    let z: f64 = array.get(list, i + 2)
+    array.set(list, i, array.get(list, i + 3))
+    array.set(list, i + 1, x)
+    array.set(list, i + 2, y)
+    array.set(list, i + 3, z)
+    i = i + 4
+  }
+  ()
+}
+// A value that lies in the field itself.
+fn value_here(f: ref<Parts>, rep: u64, a: ref<usda.Attribute>) -> unit effects {alloc} {
+  let kind: u64 = kind_of(rep)
+  let low: u64 = payload(rep) & 4294967295
+  // 10 a text; 11 a token; 12 a file name, which here is a token too; 57 the same.
+  if kind == 10 { array.push(struct.borrow(a, field=words), string_at(f, low)) }
+  if kind == 11 or kind == 12 { array.push(struct.borrow(a, field=words), token(f, low)) }
+  let m: Made = made_of(kind)
+  if m.base == 0 { return () }
+  let list: ref<array<f64>> = struct.borrow(a, field=numbers)
+  let bits: u32 = cast.wrap(low)
+  if m.many == 1 {
+    let small: i32 = cast.bits(bits)
+    let point: f32 = cast.bits(bits)
+    let v: f64 = if m.base == 7 { half(low & 65535) } else if m.base == 8 or m.base == 9 { cast.float(point) } else if m.base == 1 { cast.float(low & 255) } else if m.base == 4 or m.base == 6 { cast.float(low) } else { cast.float(small) }
+    array.push(list, if fl.is_finite(v) { v } else { 0.0 })
+    return ()
+  }
+  // Two halves fit as they are; all others are small whole numbers of a byte each. Of a square of numbers only its diagonal.
+  let square: u64 = if kind == 13 { 2 } else if kind == 14 { 3 } else if kind == 15 { 4 } else { 0 }
+  var i: u64 = 0
+  loop {
+    if i == m.many { break }
+    let which: u64 = if square == 0 { i } else { i / square }
+    let small: i8 = cast.bits(byte_of(low, which))
+    let whole: f64 = cast.float(small)
+    let off: bool = square != 0 and i / square != i % square
+    array.push(list, if kind == 21 { half((low >> (i * 16)) & 65535) } else if off { 0.0 } else { whole })
+    i = i + 1
+  }
+  turned(list, array.len(list) - m.many, kind)
+}
+fn byte_of(v: u64, i: u64) -> u8 effects {} { cast.wrap((v >> (i * 8)) & 255) }
+fn value(data: view<byte>, f: ref<Parts>, rep: u64, a: ref<usda.Attribute>) -> result<unit, string> effects {alloc} {
+  let kind: u64 = kind_of(rep)
+  if is_here(rep) {
+    value_here(f, rep, a)
+    return result.ok(())
+  }
+  let at: u64 = payload(rep)
+  let m: Made = made_of(kind)
+  // Lists of paths and of tokens, plain or as changes to a list.
+  if kind == 34 or kind == 32 or kind == 33 { return changes(data, f, at, kind, a) }
+  if kind == 40 or kind == 41 or kind == 50 or kind == 48 {
+    let count: u64 = try eight(data, at)
+    let each: u64 = if kind == 48 { 8 } else { 4 }
+    if count > MOST_LIST or not fits(data, at + 8, count * each) { return result.err(bad("a list goes beyond its end")) }
+    let _ = try spend(f, count)
+    var i: u64 = 0
+    loop {
+      if i == count { return result.ok(()) }
+      if kind == 48 { array.push(struct.borrow(a, field=numbers), number(data, at + 8 + i * 8, 9)) } else { array.push(struct.borrow(a, field=words), named(f, four(data, at + 8 + i * 4), kind)) }
+      i = i + 1
+    }
+  }
+  if not is_list(rep) {
+    if m.base == 0 { return result.ok(()) }
+    let width: u64 = width_of(m.base)
+    if not fits(data, at, width * m.many) { return result.err(bad("a value goes beyond its end")) }
+    let _ = try spend(f, m.many)
+    let from: u64 = array.len(struct.borrow(a, field=numbers))
+    var i: u64 = 0
+    loop {
+      if i == m.many { break }
+      array.push(struct.borrow(a, field=numbers), number(data, at + i * width, m.base))
+      i = i + 1
+    }
+    turned(struct.borrow(a, field=numbers), from, kind)
+    return result.ok(())
+  }
+  // A list. Nothing at all is an empty one.
+  if at == 0 { return result.ok(()) }
+  let count: u64 = try eight(data, at)
+  let start: u64 = at + 8
+  if kind >= 10 and kind <= 12 {
+    if count > MOST_LIST or not fits(data, start, count * 4) { return result.err(bad("a list goes beyond its end")) }
+    let _ = try spend(f, count)
+    var i: u64 = 0
+    loop {
+      if i == count { return result.ok(()) }
+      array.push(struct.borrow(a, field=words), if kind == 11 { token(f, four(data, start + i * 4)) } else { string_at(f, four(data, start + i * 4)) })
+      i = i + 1
+    }
+  }
+  if m.base == 0 { return result.ok(()) }
+  if count > MOST_LIST { return result.err(string.copy("The model is too large for this program.")) }
+  let _ = try spend(f, count * m.many)
+  let list: ref<array<f64>> = struct.borrow(a, field=numbers)
+  let from: u64 = array.len(list)
+  let width: u64 = width_of(m.base)
+  if is_pressed(rep) and m.many == 1 { return pressed_list(data, start, count, m.base, list) }
+  if is_pressed(rep) { return result.err(string.copy("The file has a pressed list of a kind this program does not read.")) }
+  if not fits(data, start, count * m.many * width) { return result.err(bad("a list goes beyond its end")) }
+  array.reserve(list, from + count * m.many)
+  var i: u64 = 0
+  loop {
+    if i == count * m.many { break }
+    array.push(list, number(data, start + i * width, m.base))
+    i = i + 1
+  }
+  turned(list, from, kind)
+  result.ok(())
+}
+fn pressed_list(data: view<byte>, start: u64, count: u64, base: u64, list: ref<array<f64>>) -> result<unit, string> effects {alloc} {
+  var at: u64 = start
+  var table: array<f64> = array.new()
+  var looked: bool = false
+  if base >= 7 {
+    if not fits(data, at, 1) { return result.err(bad("a list goes beyond its end")) }
+    let how: u64 = one(data, at)
+    at = at + 1
+    // i: numbers that are all whole; t: a table of the values there are, and which of them each is.
+    if how == 116 {
+      looked = true
+      if not fits(data, at, 4) { return result.err(bad("a list goes beyond its end")) }
+      let many: u64 = four(data, at)
+      at = at + 4
+      let width: u64 = width_of(base)
+      if many > MOST_LIST or not fits(data, at, many * width) { return result.err(bad("a list goes beyond its end")) }
+      var i: u64 = 0
+      loop {
+        if i == many { break }
+        array.push(table, number(data, at + i * width, base))
+        i = i + 1
+      }
+      at = at + many * width
+    } else if how != 105 { return result.err(bad("a list is pressed in a way that is not known")) }
+  }
+  var found: Wholes = try wholes(data, at, count, base == 5 or base == 6)
+  var i: u64 = 0
+  loop {
+    if i == count { return result.ok(()) }
+    let v: i64 = array.get(found.list, i)
+    if looked {
+      let which: u64 = index(v)
+      if which >= array.len(table) { return result.err(bad("a list names values it does not have")) }
+      array.push(list, array.get(table, which))
+    } else if base == 4 {
+      let low: u32 = cast.wrap(v)
+      array.push(list, cast.float(low))
+    } else { array.push(list, cast.float(v)) }
+    i = i + 1
+  }
+  result.ok(())
+}
+// A path as its number, which is made a text when all paths are known (see `with_paths`).
+fn named(f: ref<Parts>, i: u64, kind: u64) -> string effects {alloc} { if kind == 41 or kind == 32 { token(f, i) } else if kind == 50 or kind == 33 { string_at(f, i) } else { string.from_int(i) } }
+// Changes to a list: what is in it after them, when nothing was before. Taken out and put in order is nothing then.
+fn changes(data: view<byte>, f: ref<Parts>, from: u64, kind: u64, a: ref<usda.Attribute>) -> result<unit, string> effects {alloc} {
+  if not fits(data, from, 1) { return result.err(bad("a value goes beyond its end")) }
+  let head: u64 = one(data, from)
+  var at: u64 = from + 1
+  // In their order: explicit, added, put before, put after, taken out, ordered.
+  var step: u64 = 0
+  loop {
+    if step == 6 { return result.ok(()) }
+    let bit: u64 = if step == 0 { 2 } else if step == 1 { 4 } else if step == 2 { 32 } else if step == 3 { 64 } else if step == 4 { 8 } else { 16 }
+    if head & bit != 0 {
+      let count: u64 = try eight(data, at)
+      if count > MOST_LIST or not fits(data, at + 8, count * 4) { return result.err(bad("a list goes beyond its end")) }
+      let _ = try spend(f, count)
+      var i: u64 = 0
+      loop {
+        if i == count or step > 3 { break }
+        array.push(struct.borrow(a, field=words), named(f, four(data, at + 8 + i * 4), kind))
+        i = i + 1
+      }
+      at = at + 8 + count * 4
+    }
+    step = step + 1
+  }
+  result.ok(())
+}
+// Values at moments: a place that says where the moments are told, and right after that where the values are.
+fn samples(data: view<byte>, f: ref<Parts>, rep: u64, a: ref<usda.Attribute>) -> result<unit, string> effects {alloc} {
+  let at: u64 = payload(rep)
+  let first: u64 = try jumped(data, at)
+  let when: u64 = try eight(data, first)
+  var clock: usda.Attribute = usda.attribute("", "")
+  let _ = try value(data, f, when, clock)
+  let second: u64 = try jumped(data, first + 8)
+  let count: u64 = try eight(data, second)
+  if count != array.len(struct.borrow(clock, field=numbers)) or not fits(data, second + 8, count * 8) { return result.err(bad("a movement has not as many values as moments")) }
+  var i: u64 = 0
+  loop {
+    if i == count { return result.ok(()) }
+    let time: f64 = array.get(struct.borrow(clock, field=numbers), i)
+    let one_rep: u64 = view.read_u64_le(data, second + 8 + i * 8)
+    let before: u64 = array.len(struct.borrow(a, field=numbers))
+    let many: u64 = array.len(struct.borrow(a, field=times))
+    if kind_of(one_rep) != 46 { let _ = try value(data, f, one_rep, a) }
+    let long: u64 = array.len(struct.borrow(a, field=numbers)) - before
+    if many == 0 { a.each = long }
+    var fine: bool = long == a.each and long > 0
+    if many > 0 { if array.get(struct.borrow(a, field=times), many - 1) >= time { fine = false } }
+    if fine { array.push(struct.borrow(a, field=times), time) } else {
+      loop {
+        if array.len(struct.borrow(a, field=numbers)) == before { break }
+        let _ = array.pop(struct.borrow(a, field=numbers))
+      }
+    }
+    i = i + 1
+  }
+  result.ok(())
+}
+fn jumped(data: view<byte>, at: u64) -> result<u64, string> effects {alloc} {
+  let raw: i64 = cast.bits(try eight(data, at))
+  let to: u64 = add.wrap(at, cast.bits(raw))
+  if to >= view.len(data) { return result.err(bad("it points beyond its end")) }
+  result.ok(to)
+}
+
+// ---------------------------------------------------------------- the whole
+type Spec = struct { path: u64, set: u64, form: u64 }
+fn before(list: ref<array<u64>>, a: u64, b: u64) -> bool effects {} { array.get(list, a) < array.get(list, b) }
+pub fn is_binary(data: view<byte>) -> bool effects {} { view.len(data) >= 88 and view.read_u64_le(data, 0) == 0x434453552D525850 }
+fn with_paths(paths: ref<array<Path>>, a: ref<usda.Attribute>) -> unit effects {alloc} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(a, field=words)) { break }
+    let which: u64 = match text.parse_u64(str.view(array.borrow(struct.borrow(a, field=words), i))) { some(v) => v, none => model.NONE, }
+    let whole: string = if which < array.len(paths) { string.copy(str.view(struct.borrow(array.borrow(paths, which), field=whole))) } else { string.new() }
+    array.set(struct.borrow(a, field=words), i, whole)
+    i = i + 1
+  }
+  if i > 0 { let _ = struct.replace(a, string.copy(str.view(array.borrow(struct.borrow(a, field=words), 0))), field=target) }
+}
+fn first_word(a: ref<usda.Attribute>) -> string effects {alloc} { if array.len(struct.borrow(a, field=words)) > 0 { string.copy(str.view(array.borrow(struct.borrow(a, field=words), 0))) } else { string.new() } }
+fn first_number(a: ref<usda.Attribute>, otherwise: f64) -> f64 effects {} { if array.len(struct.borrow(a, field=numbers)) > 0 { array.get(struct.borrow(a, field=numbers), 0) } else { otherwise } }
+pub fn parse(data: view<byte>) -> result<usda.Stage, string> effects {alloc} {
+  if not is_binary(data) { return result.err(string.copy("The file is cut short.")) }
+  let version: u64 = one(data, 8) * 10000 + one(data, 9)
+  if version < 7 or version > 12 { return result.err(string.copy("This USD file is of a version of the binary form that cannot be read (0.7 to 0.12 can).")) }
+  let contents: u64 = view.read_u64_le(data, 16)
+  var f: Parts = try read_parts(data, contents)
+  var paths: array<Path> = try read_paths(data, contents, f)
+  let p: Part = try part(data, contents, "SPECS")
+  let count: u64 = try counted(data, p)
+  var where: Wholes = try wholes(data, p.at + 8, count, false)
+  var sets: Wholes = try wholes(data, where.next, count, false)
+  var forms: Wholes = try wholes(data, sets.next, count, false)
+  // In the order of the tree, so that what is inside a thing follows it.
+  var spec_of: array<u64> = array.repeat(model.NONE, array.len(paths))
+  var i: u64 = 0
+  loop {
+    if i == count { break }
+    let at: u64 = index(array.get(where.list, i))
+    if at >= array.len(paths) { return result.err(bad("something is told of a thing that is not there")) }
+    if (array.borrow(paths, at).order == model.NONE) { return result.err(bad("its tree of things does not hold together")) }
+    array.set(spec_of, array.borrow(paths, at).order, i)
+    i = i + 1
+  }
+  var s: usda.Stage = usda.empty_stage()
+  var prim_of: array<u64> = array.repeat(model.NONE, array.len(paths))
+  i = 0
+  loop {
+    if i == array.len(spec_of) { return result.ok(s) }
+    let which: u64 = array.get(spec_of, i)
+    i = i + 1
+    if (which == model.NONE) { continue }
+    let at: u64 = index(array.get(where.list, which))
+    let form: i64 = array.get(forms.list, which)
+    let set: u64 = index(array.get(sets.list, which))
+    if array.borrow(paths, at).inside {
+      s.borrows = true
+      continue
+    }
+    if form == 7 { let _ = try fields_of(data, f, paths, set, s, model.NONE, 0) }
+    if form == 6 {
+      if array.len(struct.borrow(s, field=prims)) >= model.MOST_ENTRIES * 10 { return result.err(string.copy("The file has more things than this program takes.")) }
+      let above: u64 = array.borrow(paths, at).parent
+      let parent: u64 = if (above == model.NONE) { model.NONE } else { array.get(prim_of, above) }
+      var made: usda.Prim = usda.empty_prim("over", parent)
+      let _ = struct.replace(made, token(f, array.borrow(paths, at).word), field=name)
+      let _ = struct.replace(made, string.copy(str.view(struct.borrow(array.borrow(paths, at), field=whole))), field=path)
+      array.push(struct.borrow(s, field=prims), made)
+      let number_of: u64 = array.len(struct.borrow(s, field=prims)) - 1
+      array.set(prim_of, at, number_of)
+      let _ = try fields_of(data, f, paths, set, s, number_of, 6)
+    }
+    if form == 1 or form == 8 {
+      let above: u64 = array.borrow(paths, at).parent
+      if (above == model.NONE) { continue }
+      let holder: u64 = array.get(prim_of, above)
+      if (holder == model.NONE) { continue }
+      var a: usda.Attribute = usda.attribute(str.view(token(f, array.borrow(paths, at).word)), if form == 8 { "rel" } else { "" })
+      let _ = try told_of(data, f, paths, set, a)
+      array.push(struct.borrow(array.borrow(struct.borrow(s, field=prims), holder), field=attributes), a)
+    }
+  }
+  result.ok(s)
+}
+// What is told of one attribute or relationship.
+fn told_of(data: view<byte>, f: ref<Parts>, paths: ref<array<Path>>, set: u64, a: ref<usda.Attribute>) -> result<unit, string> effects {alloc} {
+  var at: u64 = set
+  loop {
+    if at >= array.len(struct.borrow(f, field=sets)) { return result.err(bad("a list of values has no end")) }
+    let field: u64 = array.get(struct.borrow(f, field=sets), at)
+    at = at + 1
+    if field == ENDED { return result.ok(()) }
+    if field >= array.len(struct.borrow(f, field=names)) { return result.err(bad("a list names a value that is not there")) }
+    let rep: u64 = array.get(struct.borrow(f, field=reps), field)
+    let said: string = token(f, array.get(struct.borrow(f, field=names), field))
+    let name: str = str.view(said)
+    var spare: usda.Attribute = usda.attribute("", "")
+    if str.eq(name, "typeName") {
+      let _ = try value(data, f, rep, spare)
+      let kind: string = text.replace(str.view(first_word(spare)), "[]", "")
+      let _ = struct.replace(a, kind, field=kind)
+    } else if str.eq(name, "default") {
+      // Movement counts more, as in the text form.
+      if array.len(struct.borrow(a, field=times)) == 0 { let _ = try value(data, f, rep, a) }
+    } else if str.eq(name, "timeSamples") and kind_of(rep) == 46 {
+      let _ = struct.replace(a, array.new(), field=numbers)
+      let _ = struct.replace(a, array.new(), field=words)
+      let _ = try samples(data, f, rep, a)
+    } else if str.eq(name, "interpolation") {
+      let _ = try value(data, f, rep, spare)
+      let _ = struct.replace(a, first_word(spare), field=spread)
+    } else if str.eq(name, "elementSize") {
+      let _ = try value(data, f, rep, spare)
+      let many: f64 = first_number(spare, 1.0)
+      if many >= 1.0 and many < 1000.0 { a.size = cast.sat(many) }
+    } else if str.eq(name, "connectionPaths") {
+      let _ = try value(data, f, rep, spare)
+      with_paths(paths, spare)
+      let _ = struct.replace(a, string.copy(str.view(struct.borrow(spare, field=target))), field=target)
+    } else if str.eq(name, "targetPaths") {
+      let _ = try value(data, f, rep, a)
+      with_paths(paths, a)
+    }
+  }
+  result.ok(())
+}
+// What is told of a thing, or with NONE of the whole stage.
+fn fields_of(data: view<byte>, f: ref<Parts>, paths: ref<array<Path>>, set: u64, s: ref<usda.Stage>, which: u64, _form: u64) -> result<unit, string> effects {alloc} {
+  var at: u64 = set
+  loop {
+    if at >= array.len(struct.borrow(f, field=sets)) { return result.err(bad("a list of values has no end")) }
+    let field: u64 = array.get(struct.borrow(f, field=sets), at)
+    at = at + 1
+    if field == ENDED { return result.ok(()) }
+    if field >= array.len(struct.borrow(f, field=names)) { return result.err(bad("a list names a value that is not there")) }
+    let rep: u64 = array.get(struct.borrow(f, field=reps), field)
+    let said: string = token(f, array.get(struct.borrow(f, field=names), field))
+    let name: str = str.view(said)
+    if str.eq(name, "references") or str.eq(name, "payload") or str.eq(name, "variantSetNames") or str.eq(name, "inheritPaths") or str.eq(name, "specializes") or str.eq(name, "subLayers") {
+      if (which == model.NONE) { s.borrows = true } else { struct.set(array.borrow(struct.borrow(s, field=prims), which), true, field=borrows) }
+      continue
+    }
+    // A specifier has a kind of its own: 0 def, 1 over, 2 class.
+    if kind_of(rep) == 42 and (which != model.NONE) {
+      let v: u64 = payload(rep) & 255
+      let _ = struct.replace(array.borrow(struct.borrow(s, field=prims), which), string.copy(if v == 0 { "def" } else if v == 2 { "class" } else { "over" }), field=spec)
+      continue
+    }
+    let wanted: bool = str.eq(name, "typeName") or str.eq(name, "active") or str.eq(name, "displayName") or str.eq(name, "upAxis") or str.eq(name, "metersPerUnit") or str.eq(name, "timeCodesPerSecond") or str.eq(name, "startTimeCode")
+    if not wanted { continue }
+    var v: usda.Attribute = usda.attribute("", "")
+    let _ = try value(data, f, rep, v)
+    if (which == model.NONE) {
+      if str.eq(name, "upAxis") { s.z_up = str.eq(str.view(first_word(v)), "Z") }
+      let n: f64 = first_number(v, 0.0)
+      if str.eq(name, "metersPerUnit") and n > 0.0 and n < 1.0e9 { s.metres = n }
+      if str.eq(name, "timeCodesPerSecond") and n > 0.0 and n < 1.0e6 { s.rate = n }
+      if str.eq(name, "startTimeCode") { s.begins = option.some(n) }
+    } else {
+      let p: ref<usda.Prim> = array.borrow(struct.borrow(s, field=prims), which)
+      if str.eq(name, "typeName") { let _ = struct.replace(p, first_word(v), field=kind) }
+      if str.eq(name, "displayName") { let _ = struct.replace(p, first_word(v), field=shown) }
+      if str.eq(name, "active") and first_number(v, 1.0) == 0.0 { p.off = true }
+    }
+  }
+  result.ok(())
+}

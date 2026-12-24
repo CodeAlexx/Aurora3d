@@ -1,0 +1,301 @@
+// A scene that is being edited: the scene, everything that can be undone, and the file it belongs to.
+// There is nothing about windows or drawing here; a command line and an editor window change a scene
+// through the same calls.
+//
+// Every change is a `begin`, some edits to `world`, and a `finish`. finish refuses a scene that no longer
+// makes sense and puts the old one back, so the scene is always whole.
+module toolkit.scene3d.editor.document
+import "../scene.ai" as scene
+import "../file.ai" as file
+import "../library/held.ai" as held
+import "../movers/aboard.ai" as aboard
+import "../motion.ai" as motion
+import "../place.ai" as place_rules
+import std.codec as codec
+import std.files as files
+import std.text as text
+
+// One thing that was done. `world` is the scene from before it (in `past`) or after it (in `future`).
+// weight: about how much memory it takes, in things and keyframes.
+pub type Step = struct { world: scene.Scene, what: string, mark: u64, weight: u64 }
+// So many steps can be undone; fewer when the scene is very large, but never less than LEAST.
+pub const MOST: u64 = 300
+pub const LEAST: u64 = 20
+const MOST_WEIGHT: u64 = 600000
+// mark names the scene as it is now, saved the one in the file. join: changes that give the same join text
+// one after the other are one step to undo, until `settle`.
+pub type Document = struct { world: scene.Scene, past: array<Step>, future: array<Step>, path: string, mark: u64, saved: u64,
+  next_mark: u64, join: string, on_disk: string, bare: u64 }
+// on_disk: the hash of the file as this program last read or wrote it; empty when it never did.
+
+// In a new scene people walk with weight; one from a file moves as it did when it was made.
+pub fn create(name: str) -> Document effects {alloc} {
+  var world: scene.Scene = scene.create(name)
+  motion.walk_naturally(world)
+  around(world, "")
+}
+pub fn around(world: scene.Scene own, path: str) -> Document effects {alloc} {
+  Document {world: world, past: array.new(), future: array.new(), path: string.copy(path), mark: 1, saved: 1, next_mark: 2, join: string.new(), on_disk: string.new(), bare: 0}
+}
+// Unsaved work brought back after a crash: it still has to be saved.
+pub fn recovered(world: scene.Scene own, path: str) -> Document effects {alloc} {
+  var doc: Document = around(world, path)
+  doc.saved = 0
+  doc
+}
+// An error as a sentence for a person.
+pub fn plain(source: codec.Error own) -> string effects {alloc} {
+  var problem: codec.Error = source
+  if str.starts_with(str.view(struct.borrow(problem, field=expected)), place_rules.SEAT) { return string.copy("There is nothing to sit on here: choose a chair, a bench or a car.") }
+  var out: string = string.new()
+  let place: str = str.view(struct.borrow(problem, field=path))
+  if str.len(place) > 0 {
+    string.append(out, place)
+    string.append(out, ": ")
+  }
+  string.append(out, "needs ")
+  string.append(out, struct.borrow(problem, field=expected))
+  string.append(out, ", but found ")
+  string.append(out, struct.borrow(problem, field=actual))
+  out
+}
+pub fn seen_on_disk(path: str) -> string effects {alloc, fs.read} {
+  match files.read_bytes(path) {
+    ok(data) => {
+      let sum: bytes = hash.sha256(bytes.view(data))
+      bytes.hex(bytes.view(sum)) },
+    err(_) => string.new(),
+  }
+}
+// Has another program changed the document's file since it was opened or saved here? Saving would undo that without a word.
+pub fn changed_outside(doc: ref<Document>, path: str) -> bool effects {alloc, fs.read} {
+  let known: string = string.copy(str.view(struct.borrow(doc, field=on_disk)))
+  if str.len(str.view(known)) == 0 or not str.eq(path, str.view(struct.borrow(doc, field=path))) { return false }
+  let now: string = seen_on_disk(path)
+  // A file that is gone is simply written again.
+  str.len(str.view(now)) > 0 and not str.eq(str.view(now), str.view(known))
+}
+// Keep the other version, the file as it is now, under another name beside it; the answer is that name.
+pub fn set_aside(path: str) -> result<string, string> effects {alloc, fs.meta, fs.read, fs.write} { copied_beside(path, path, "-other-") }
+// The same for the scene as it is here: it is written beside `path`, which stays as it is.
+pub fn set_mine_aside(doc: ref<Document>, path: str) -> result<string, string> effects {alloc, fs.meta, fs.read, fs.write} {
+  let passing: string = text.concat(path, ".mine")
+  try file.save(struct.borrow(doc, field=world), str.view(passing)) map_err plain
+  let outcome: result<string, string> = copied_beside(str.view(passing), path, "-mine-")
+  let _ = files.remove(str.view(passing))
+  outcome
+}
+fn copied_beside(source: str, path: str, tag: str) -> result<string, string> effects {alloc, fs.meta, fs.read, fs.write} {
+  let stem: string = if text.ends_with(text.lower_ascii(path), ".json") { string.copy(str.slice(path, 0, str.len(path) - 5)) } else { string.copy(path) }
+  var number: u64 = 1
+  loop {
+    if number > 9999 { break }
+    let place: string = text.concat(text.concat(text.concat(str.view(stem), tag), string.from_int(number)), ".json")
+    match files.copy_new(source, str.view(place)) {
+      ok(_) => { return result.ok(place) },
+      err(problem) => {
+        let taken: bool = match files.exists(str.view(place)) { ok(value) => value, err(_) => false, }
+        if not taken { return result.err(files.error_text(problem)) } },
+    }
+    number = number + 1
+  }
+  result.err("there are too many of them already")
+}
+fn weight_of(world: ref<scene.Scene>) -> u64 effects {} {
+  var out: u64 = 50 + scene.count(world, scene.OBJECTS) * 4 + scene.count(world, scene.ACTORS) * 4 + array.len(struct.borrow(world, field=notes))
+  var i: u64 = 0
+  loop {
+    if i == scene.count(world, scene.TRACKS) { break }
+    out = out + array.len(struct.borrow(array.borrow(struct.borrow(world, field=tracks), i), field=keys))
+    i = i + 1
+  }
+  out
+}
+// The oldest steps go when there are too many.
+fn trim(doc: ref<Document>) -> unit effects {alloc} {
+  loop {
+    let many: u64 = array.len(struct.borrow(doc, field=past))
+    var sum: u64 = 0
+    var i: u64 = 0
+    loop {
+      if i == many { break }
+      sum = sum + array.borrow(struct.borrow(doc, field=past), i).weight
+      i = i + 1
+    }
+    if many <= LEAST or (many <= MOST and sum <= MOST_WEIGHT) { break }
+    i = 0
+    loop {
+      if i + 1 == many { break }
+      array.swap(struct.borrow(doc, field=past), i, i + 1)
+      i = i + 1
+    }
+    let _ = array.pop(struct.borrow(doc, field=past))
+  }
+}
+pub fn load(path: str) -> result<Document, string> effects {alloc, fs.meta, fs.read} {
+  let world: scene.Scene = try file.load(path) map_err plain
+  var doc: Document = around(world, path)
+  doc.on_disk = seen_on_disk(path)
+  result.ok(doc)
+}
+pub fn save(doc: ref<Document>, path: str) -> result<unit, string> effects {alloc, fs.read, fs.write} {
+  try file.save(struct.borrow(doc, field=world), path) map_err plain
+  let _ = struct.replace(doc, string.copy(path), field=path)
+  doc.saved = doc.mark
+  doc.on_disk = seen_on_disk(path)
+  result.ok(())
+}
+// bare: a new scene in which nothing has been made yet, only the shape of the film chosen; there is nothing to lose in it.
+pub fn unsaved(doc: ref<Document>) -> bool effects {} { doc.mark != doc.saved and doc.mark != doc.bare }
+pub fn still_bare(doc: ref<Document>) -> unit effects {} { doc.bare = doc.mark }
+// The whole scene as text; the same scene gives the same text.
+pub fn words(doc: ref<Document>) -> result<string, string> effects {alloc} {
+  result.ok(try file.encode(struct.borrow(doc, field=world)) map_err plain)
+}
+
+// The scene as another program has written it to the file of this one: a step that can be undone, with nothing to save. on_disk: the hash of that file.
+pub fn take_in(doc: ref<Document>, world: scene.Scene own, on_disk: str, what: str) -> unit effects {alloc} {
+  settle(doc)
+  let before: scene.Scene = struct.replace(doc, world, field=world)
+  array.push(struct.borrow(doc, field=past), Step {weight: weight_of(before), world: before, what: string.copy(what), mark: doc.mark})
+  trim(doc)
+  let _ = struct.replace(doc, array.new(), field=future)
+  doc.mark = doc.next_mark
+  doc.next_mark = doc.next_mark + 1
+  doc.saved = doc.mark
+  let _ = struct.replace(doc, string.copy(on_disk), field=on_disk)
+  ()
+}
+
+pub fn begin(doc: ref<Document>) -> scene.Scene effects {alloc} { scene.copy(struct.borrow(doc, field=world)) }
+// Take back an edit that turned out not to be wanted.
+pub fn give_up(doc: ref<Document>, before: scene.Scene own) -> unit effects {} {
+  let _ = struct.replace(doc, before, field=world)
+  ()
+}
+// Things in hands and cameras that follow somebody are worked out again when that person's motion has changed, unless their own
+// keyframes were changed by hand, now or earlier.
+fn keep_hold(world: ref<scene.Scene>, before: ref<scene.Scene>) -> unit effects {alloc} {
+  var any: bool = false
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(before, field=notes)) { break }
+    let name: ref<string> = struct.borrow(array.borrow(struct.borrow(before, field=notes), i), field=name)
+    if str.eq(str.view(name), "held") or str.eq(str.view(name), "follows") { any = true }
+    i = i + 1
+  }
+  if not any { return }
+  var all: array<u64> = held.untouched(before)
+  var mine: array<u64> = array.new()
+  i = 0
+  loop {
+    if i == array.len(all) { break }
+    let id: u64 = array.get(all, i)
+    if held.same_motion(before, world, id) { array.push(mine, id) }
+    i = i + 1
+  }
+  held.refresh(world, mine)
+}
+fn same_keys(a: ref<scene.Scene>, b: ref<scene.Scene>) -> bool effects {} {
+  if scene.count(a, scene.TRACKS) != scene.count(b, scene.TRACKS) { return false }
+  var i: u64 = 0
+  loop {
+    if i == scene.count(a, scene.TRACKS) { return true }
+    let one: ref<scene.Track> = array.borrow(struct.borrow(a, field=tracks), i)
+    let two: ref<scene.Track> = array.borrow(struct.borrow(b, field=tracks), i)
+    if one.id != two.id or one.target != two.target or not str.eq(str.view(struct.borrow(one, field=channel)), str.view(struct.borrow(two, field=channel))) { return false }
+    if array.len(struct.borrow(one, field=keys)) != array.len(struct.borrow(two, field=keys)) { return false }
+    var k: u64 = 0
+    loop {
+      if k == array.len(struct.borrow(one, field=keys)) { break }
+      let p: ref<scene.Key> = array.borrow(struct.borrow(one, field=keys), k)
+      let q: ref<scene.Key> = array.borrow(struct.borrow(two, field=keys), k)
+      if p.time != q.time or array.len(struct.borrow(p, field=value)) != array.len(struct.borrow(q, field=value)) or not str.eq(str.view(struct.borrow(p, field=ease)), str.view(struct.borrow(q, field=ease))) { return false }
+      var n: u64 = 0
+      loop {
+        if n == array.len(struct.borrow(p, field=value)) { break }
+        if array.get(struct.borrow(p, field=value), n) != array.get(struct.borrow(q, field=value), n) { return false }
+        n = n + 1
+      }
+      k = k + 1
+    }
+    i = i + 1
+  }
+  true
+}
+// Do both say the same? Keyframes, of which there may be very many, are compared as numbers; the rest as the text of the file.
+fn unchanged(now: ref<scene.Scene>, before: ref<scene.Scene>) -> bool effects {alloc} {
+  if not same_keys(now, before) { return false }
+  let mine: array<scene.Track> = struct.replace(now, array.new(), field=tracks)
+  let old: array<scene.Track> = struct.replace(before, array.new(), field=tracks)
+  let same: bool = match file.encode(now) {
+    ok(words) => match file.encode(before) { ok(then) => str.eq(str.view(words), str.view(then)), err(_) => false, },
+    err(_) => false,
+  }
+  let _ = struct.replace(now, mine, field=tracks)
+  let _ = struct.replace(before, old, field=tracks)
+  same
+}
+pub fn finish(doc: ref<Document>, old: scene.Scene own, what: str, join: str) -> result<unit, string> effects {alloc} {
+  var before: scene.Scene = old
+  keep_hold(struct.borrow(doc, field=world), before)
+  aboard.went(struct.borrow(doc, field=world), before)
+  match scene.problem(struct.borrow(doc, field=world)) {
+    err(problem) => {
+      give_up(doc, before)
+      return result.err(plain(problem)) },
+    ok(_) => {},
+  }
+  let same: bool = unchanged(struct.borrow(doc, field=world), before)
+  if same { return result.ok(()) }
+  let joined: bool = str.len(join) > 0 and str.eq(str.view(struct.borrow(doc, field=join)), join) and array.len(struct.borrow(doc, field=past)) > 0
+  if not joined {
+    array.push(struct.borrow(doc, field=past), Step {weight: weight_of(before), world: before, what: string.copy(what), mark: doc.mark})
+    trim(doc)
+  }
+  let _ = struct.replace(doc, string.copy(join), field=join)
+  let _ = struct.replace(doc, array.new(), field=future)
+  doc.mark = doc.next_mark
+  doc.next_mark = doc.next_mark + 1
+  result.ok(())
+}
+// Several changes that are one thing for a person: all steps since `mark` (what `doc.mark` was before them) become one, with these words.
+pub fn together(doc: ref<Document>, mark: u64, what: str) -> unit effects {alloc} {
+  let past: ref<array<Step>> = struct.borrow(doc, field=past)
+  var many: u64 = 0
+  loop {
+    if many >= array.len(past) { return }
+    many = many + 1
+    if struct.get(array.borrow(past, array.len(past) - many), field=mark) == mark { break }
+  }
+  if many < 2 { return }
+  loop {
+    if many == 1 { break }
+    let _ = array.pop(past)
+    many = many - 1
+  }
+  let _ = struct.replace(array.borrow(past, array.len(past) - 1), string.copy(what), field=what)
+}
+// The end of a drag or of typing in one box: the next change is a new step.
+pub fn settle(doc: ref<Document>) -> unit effects {alloc} {
+  let _ = struct.replace(doc, string.new(), field=join)
+  ()
+}
+// What was undone, or none when there is nothing left to undo.
+pub fn undo(doc: ref<Document>) -> option<string> effects {alloc} { travel(doc, true) }
+pub fn redo(doc: ref<Document>) -> option<string> effects {alloc} { travel(doc, false) }
+fn travel(doc: ref<Document>, back: bool) -> option<string> effects {alloc} {
+  settle(doc)
+  let taken: option<Step> = if back { array.pop(struct.borrow(doc, field=past)) } else { array.pop(struct.borrow(doc, field=future)) }
+  var step: Step = match taken { some(value) => value, none => { return option.none() }, }
+  let mark: u64 = step.mark
+  let what: string = string.copy(str.view(struct.borrow(step, field=what)))
+  let there: scene.Scene = struct.replace(step, scene.create(""), field=world)
+  var here: scene.Scene = struct.replace(doc, there, field=world)
+  let kept: Step = Step {weight: weight_of(here), world: here, what: string.copy(what), mark: doc.mark}
+  if back { array.push(struct.borrow(doc, field=future), kept) } else { array.push(struct.borrow(doc, field=past), kept) }
+  doc.mark = mark
+  option.some(what)
+}
+pub fn can_undo(doc: ref<Document>) -> bool effects {} { array.len(struct.borrow(doc, field=past)) > 0 }
+pub fn can_redo(doc: ref<Document>) -> bool effects {} { array.len(struct.borrow(doc, field=future)) > 0 }

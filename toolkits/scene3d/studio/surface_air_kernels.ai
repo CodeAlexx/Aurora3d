@@ -1,0 +1,356 @@
+// How a surface sends light on. Everything happens in the surface's own frame: z is the shading normal on the
+// side the ray came from, `wo` points back along the ray, `wi` to where the light comes from.
+//
+// Rough shine is the GGX distribution with height-correlated Smith masking (Walter and others, EGSR 2007;
+// Heitz, JCGT 2014), sampled by its visible normals (Dupuy and Benyoub, "Sampling visible GGX normals with
+// spherical caps", 2023). Light that bounces between the microscopic facets is lost by that model; it is
+// given back by dividing by the measured reflectance (the approach of Turquin, "Practical multiple scattering
+// compensation for microfacet models", 2019), read from tables `tabulate` makes. Layers are stacked by the
+// same measured reflectances: what the coat does not reflect reaches the shine, what the shine does not reflect
+// reaches the colour. So a white surface returns exactly the light it gets, and no surface returns more.
+// The stacking uses the reflectance on the viewing side only, so swapping light and eye may change the diffuse
+// part slightly.
+module toolkit.scene3d.studio.surface_air_kernels
+import "vector_air_kernels.ai" as v
+import "trace_air_kernels.ai" as t
+
+pub device fn pi() -> f32 effects {gpu} { 3.14159265358979 }
+// Roughness is squared to the width of the facets' slopes; below this a surface is a mirror to any eye.
+device fn least() -> f32 effects {gpu} { 0.00025 }
+
+// ---- Tables ---------------------------------------------------------------------------------------------------------
+// Four tables of 32768 entries: 64 cosines (square-root spacing) x 32 roughnesses x 16 indices ((ior - 1) / (ior + 1) up to 0.6):
+// 0 a perfect mirror metal (one index only is used), 1 clear shine seen from outside, 2 clear reflection and
+// refraction together from outside, 3 the same from inside. Table 4 is table 0 for stretched shine: 32 cosines x 8 turns
+// from the wide axis to the narrow one x 16 roughnesses x 16 stretches, 65536 entries.
+
+device fn table_read(tables: cptr<f32>, which: u32, x: f32, y: f32, z: f32) -> f32 effects {gpu} {
+  let i: u32 = min(u32(x), 62)
+  let j: u32 = min(u32(y), 30)
+  let k: u32 = min(u32(z), 14)
+  let fx: f32 = x - f32(i)
+  let fy: f32 = y - f32(j)
+  let fz: f32 = z - f32(k)
+  var sum: f32 = 0.0
+  comptime for c in range(0, 8) {
+    let w: f32 = select((c & 1) != 0, fx, 1.0 - fx) * select((c & 2) != 0, fy, 1.0 - fy) * select((c & 4) != 0, fz, 1.0 - fz)
+    let at: u64 = u64(which) * 32768 + u64((k + ((c >> 2) & 1)) * 2048 + (j + ((c >> 1) & 1)) * 64 + i + (c & 1))
+    sum += w * tables[at]
+  }
+  sum
+}
+// The share of light coming back at this cosine, roughness (0 to 1) and index of refraction.
+pub device fn returned(tables: cptr<f32>, which: u32, cosine: f32, rough: f32, ior: f32) -> f32 effects {gpu} {
+  table_read(tables, which, sqrt(v.unit_range(cosine)) * 63.0, v.unit_range(rough) * 31.0,
+    v.unit_range((ior - 1.0) / (ior + 1.0) / 0.6) * 15.0)
+}
+
+// The same for a mirror metal with stretched shine.
+device fn returned_stretched(tables: cptr<f32>, wo: f32x4, rough: f32, stretch: f32) -> f32 effects {gpu} {
+  let flat: f32 = sqrt(wo.x * wo.x + wo.y * wo.y)
+  let a: f32 = sqrt(v.unit_range(wo.z)) * 31.0
+  let b: f32 = select(flat > 0.000001, acos(v.unit_range(fabs(wo.x) / fmax(flat, 0.000001))) * 0.63661977, 0.0) * 7.0
+  let c: f32 = v.unit_range(rough) * 15.0
+  let d: f32 = v.unit_range(stretch) * 15.0
+  let ia: u32 = min(u32(a), 30)
+  let ib: u32 = min(u32(b), 6)
+  let ic: u32 = min(u32(c), 14)
+  let id: u32 = min(u32(d), 14)
+  var sum: f32 = 0.0
+  var i: u32 = 0
+  loop {
+    if i == 16 { break }
+    let w: f32 = select((i & 1) != 0, a - f32(ia), 1.0 - (a - f32(ia))) * select((i & 2) != 0, b - f32(ib), 1.0 - (b - f32(ib))) *
+      select((i & 4) != 0, c - f32(ic), 1.0 - (c - f32(ic))) * select((i & 8) != 0, d - f32(id), 1.0 - (d - f32(id)))
+    sum += w * tables[131072 + u64(((id + (i >> 3)) * 16 + ic + ((i >> 2) & 1)) * 256 + (ib + ((i >> 1) & 1)) * 32 + ia + (i & 1))]
+    i += 1
+  }
+  sum
+}
+
+// ---- Sheen ------------------------------------------------------------------------------------------------------------
+// Fine fibres standing up from cloth: bright where it is seen or lit at a slant. The distribution of Estevez and Kulla
+// ("Production friendly microfacet sheen BRDF", 2017) with the simple masking of Neubelt and Pettineo (2013). Table 5, 64 cosines x
+// 32 roughnesses from entry 196608, holds what it returns; where that would be more than all, it is held to all.
+device fn sheen_shine(wo: f32x4, wi: f32x4, rough: f32) -> f32 effects {gpu} {
+  let h: f32x4 = v.vunit(v.vadd(wo, wi))
+  let a: f32 = 1.0 / fmax(rough * rough, 0.005)
+  let sine: f32 = sqrt(fmax(1.0 - h.z * h.z, 0.0))
+  (2.0 + a) * pow(sine, a) / (2.0 * pi()) / (4.0 * fmax(wo.z + wi.z - wo.z * wi.z, 0.0001))
+}
+pub device fn sheen_returned(tables: cptr<f32>, cosine: f32, rough: f32) -> f32 effects {gpu} {
+  let x: f32 = sqrt(v.unit_range(cosine)) * 63.0
+  let y: f32 = v.unit_range(rough) * 31.0
+  let i: u32 = min(u32(x), 62)
+  let j: u32 = min(u32(y), 30)
+  let fx: f32 = x - f32(i)
+  let fy: f32 = y - f32(j)
+  let t0: cptr<f32> = tables + 196608 + u64(j * 64 + i)
+  (t0[0] * (1.0 - fx) + t0[1] * fx) * (1.0 - fy) + (t0[64] * (1.0 - fx) + t0[65] * fx) * fy
+}
+
+// ---- Facets ---------------------------------------------------------------------------------------------------------
+
+pub device fn shadowed(w: f32x4, ax: f32, ay: f32) -> f32 effects {gpu} {
+  let x: f32 = ax * w.x
+  let y: f32 = ay * w.y
+  0.5 * (sqrt(1.0 + (x * x + y * y) / fmax(w.z * w.z, 0.0000000001)) - 1.0)
+}
+pub device fn facets(h: f32x4, ax: f32, ay: f32) -> f32 effects {gpu} {
+  let x: f32 = h.x / ax
+  let y: f32 = h.y / ay
+  let s: f32 = x * x + y * y + h.z * h.z
+  1.0 / (pi() * ax * ay * s * s)
+}
+pub device fn facet_seen(wo: f32x4, ax: f32, ay: f32, u: f32, w: f32) -> f32x4 effects {gpu} {
+  let e: f32x4 = v.vunit(v.v3(ax * wo.x, ay * wo.y, wo.z))
+  let turn: f32 = 2.0 * pi() * u
+  let z: f32 = (1.0 - w) * (1.0 + e.z) - e.z
+  let r: f32 = sqrt(v.unit_range(1.0 - z * z))
+  v.vunit(v.v3(ax * (r * cos(turn) + e.x), ay * (r * sin(turn) + e.y), fmax(z + e.z, 0.0000001)))
+}
+pub device fn mirror_about(wo: f32x4, h: f32x4) -> f32x4 effects {gpu} {
+  let d: f32 = 2.0 * v.vdot(wo, h)
+  v.v3(d * h.x - wo.x, d * h.y - wo.y, d * h.z - wo.z)
+}
+// Bent through h by Snell's law; eta = index beyond / index here. Only called when some light gets through.
+pub device fn bent(wo: f32x4, h: f32x4, eta: f32) -> f32x4 effects {gpu} {
+  let c: f32 = v.vdot(wo, h)
+  let k: f32 = sqrt(fmax(1.0 - (1.0 - c * c) / (eta * eta), 0.0))
+  let s: f32 = c / eta - k
+  v.vunit(v.v3(s * h.x - wo.x / eta, s * h.y - wo.y / eta, s * h.z - wo.z / eta))
+}
+
+// ---- The layered surface ----------------------------------------------------------------------------------------------
+// k, 32 f32: 0 1 facet width along and across, 2 the coat's, 3 eta (beyond / here), 4 the coat's index, 5 coat
+// weight, 6-8 metal colour, 9-11 metal colour's factor, 12 shine factor, 13-15 diffuse colour, 16 glass factor,
+// 17-21 chances to pick coat, metal, shine, diffuse (with sheen), glass, 22 what light carried through the glass is scaled by,
+// 23 the chance to go under the skin and 24 what is carried there, 25-27 sheen's factor, 28 its roughness, 29 what coat, shine and glass
+// give back of even white light (the chances 17, 19 and 21 are shares of what this surface gives back at all).
+
+// Stretched shine (Burley 2012): wider one way, narrower the other.
+device fn facet_width(rough: f32, stretch: f32, wide: bool) -> f32 effects {gpu} {
+  let ratio: f32 = sqrt(1.0 - 0.9 * stretch)
+  fmax(rough * rough * select(wide, 1.0 / ratio, ratio), least())
+}
+// base, metal, glass, coat: the material at this point. Fills k. `inside`: the ray is within the glass.
+pub device fn prepare(k: ptr<f32>, tables: cptr<f32>, wo: f32x4, base: f32x4, rough: f32, stretch: f32, metal: f32, glass: f32,
+    ior: f32, coat: f32, coat_rough: f32, coat_ior: f32, skin: f32, fuzz: f32x4, fuzz_rough: f32, inside: bool) effects {gpu} {
+  let cosine: f32 = wo.z
+  k[0] = facet_width(rough, stretch, true)
+  k[1] = facet_width(rough, stretch, false)
+  k[2] = fmax(coat_rough * coat_rough, least())
+  k[3] = select(inside, 1.0 / ior, ior)
+  k[4] = coat_ior
+  var seen_coat: f32 = select(inside or coat <= 0.0, 0.0, coat * returned(tables, 1, cosine, coat_rough, coat_ior))
+  // Sheen lies on top of everything.
+  let fuzz_most: f32 = select(inside, 0.0, v.most(fuzz))
+  let fuzz_all: f32 = select(fuzz_most > 0.0, sheen_returned(tables, cosine, fuzz_rough), 0.0)
+  let held: f32 = 1.0 / fmax(fuzz_all, 1.0)
+  let seen_fuzz: f32 = fuzz_most * fuzz_all * held
+  k[25] = select(inside, 0.0, fuzz.x * held)
+  k[26] = select(inside, 0.0, fuzz.y * held)
+  k[27] = select(inside, 0.0, fuzz.z * held)
+  k[28] = fuzz_rough
+  seen_coat *= 1.0 - seen_fuzz
+  k[5] = select(inside, 0.0, coat * (1.0 - seen_fuzz))
+  let under: f32 = 1.0 - seen_fuzz - seen_coat
+  let of_metal: f32 = select(inside, 0.0, metal)
+  let of_glass: f32 = select(inside, 1.0, (1.0 - metal) * glass)
+  let of_solid: f32 = select(inside, 0.0, (1.0 - metal) * (1.0 - glass))
+  let even: f32 = returned(tables, 0, cosine, rough, 1.0)
+  var em: f32 = even
+  if stretch > 0.0 { em = returned_stretched(tables, wo, rough, stretch) }
+  // Clear shine loses about the same share as a mirror does when it is stretched.
+  let less: f32 = em / even
+  k[6] = base.x
+  k[7] = base.y
+  k[8] = base.z
+  comptime for i in range(0, 3) { k[9 + i] = under * of_metal * (1.0 + k[6 + i] * (1.0 - em) / em) }
+  let es: f32 = select(ior > 1.0, returned(tables, 1, cosine, rough, ior) * less, 0.0)
+  k[12] = under * of_solid
+  let through: f32 = under * of_solid * (1.0 - es)
+  comptime for i in range(0, 3) { k[13 + i] = through * (1.0 - skin) * k[6 + i] }
+  k[16] = 0.0
+  if of_glass > 0.0 { k[16] = under * of_glass / (returned(tables, select(inside, u32(3), u32(2)), cosine, rough, ior) * less) }
+  k[22] = 1.0 / (k[3] * k[3])
+  let wc: f32 = seen_coat
+  let wm: f32 = under * of_metal * fmax(v.most(base), 0.05)
+  let ws: f32 = under * of_solid * es
+  let wd: f32 = through * (1.0 - skin) * v.most(base) + seen_fuzz
+  let wk: f32 = through * skin * v.most(base)
+  let wg: f32 = under * of_glass
+  let sum: f32 = wc + wm + ws + wd + wg + wk
+  let scale: f32 = select(sum > 0.0, 1.0 / sum, 0.0)
+  k[17] = wc * scale
+  k[18] = wm * scale
+  k[19] = ws * scale
+  k[20] = wd * scale
+  k[21] = wg * scale
+  k[23] = wk * scale
+  k[29] = wc + ws + wg
+  k[24] = select(k[23] > 0.0, through * skin / fmax(k[23], 0.000000000001), 0.0)
+}
+
+// Light from wi to wo times the cosine at wi, and in w the chance per solid angle that `pick` gives wi.
+pub device fn weigh(k: cptr<f32>, wo: f32x4, wi: f32x4) -> f32x4 effects {gpu} {
+  if wo.z <= 0.0 or wi.z == 0.0 { return f32x4(0.0, 0.0, 0.0, 0.0) }
+  let lo: f32 = shadowed(wo, k[0], k[1])
+  let li: f32 = shadowed(wi, k[0], k[1])
+  let one: f32 = 1.0 / (1.0 + lo)
+  let both: f32 = 1.0 / (1.0 + lo + li)
+  var r: f32 = 0.0
+  var g: f32 = 0.0
+  var b: f32 = 0.0
+  var chance: f32 = 0.0
+  if wi.z > 0.0 {
+    let h: f32x4 = v.vunit(v.vadd(wo, wi))
+    let c: f32 = v.unit_range(v.vdot(wo, h))
+    if k[18] + k[19] + k[21] > 0.0 {
+      let d: f32 = facets(h, k[0], k[1]) / (4.0 * wo.z)
+      let f: f32 = t.fresnel(c, k[3])
+      let e: f32 = 1.0 - c
+      let e5: f32 = e * e * e * e * e
+      let clear: f32 = (k[12] + k[16]) * f
+      r = d * both * (k[9] * (k[6] + (1.0 - k[6]) * e5) + clear)
+      g = d * both * (k[10] * (k[7] + (1.0 - k[7]) * e5) + clear)
+      b = d * both * (k[11] * (k[8] + (1.0 - k[8]) * e5) + clear)
+      chance = d * one * (k[18] + k[19] + k[21] * f)
+    }
+    let flat: f32 = wi.z / pi()
+    r += k[13] * flat
+    g += k[14] * flat
+    b += k[15] * flat
+    chance += k[20] * flat
+    if k[25] + k[26] + k[27] > 0.0 {
+      let soft: f32 = sheen_shine(wo, wi, k[28]) * wi.z
+      r += k[25] * soft
+      g += k[26] * soft
+      b += k[27] * soft
+    }
+    if k[5] > 0.0 {
+      let co: f32 = shadowed(wo, k[2], k[2])
+      let ci: f32 = shadowed(wi, k[2], k[2])
+      let d: f32 = facets(h, k[2], k[2]) / (4.0 * wo.z)
+      let shine: f32 = k[5] * t.fresnel(c, k[4]) * d / (1.0 + co + ci)
+      r += shine
+      g += shine
+      b += shine
+      chance += k[17] * d / (1.0 + co)
+    }
+  } else {
+    if k[21] <= 0.0 { return f32x4(0.0, 0.0, 0.0, 0.0) }
+    let eta: f32 = k[3]
+    var h: f32x4 = v.vunit(v.v3(-(wo.x + eta * wi.x), -(wo.y + eta * wi.y), -(wo.z + eta * wi.z)))
+    if h.z < 0.0 { h = v.vtimes(h, -1.0) }
+    let co: f32 = v.vdot(wo, h)
+    let ci: f32 = v.vdot(wi, h)
+    if co <= 0.0 or ci >= 0.0 { return f32x4(0.0, 0.0, 0.0, 0.0) }
+    let f: f32 = t.fresnel(co, eta)
+    let s: f32 = co + eta * ci
+    let change: f32 = eta * eta * -ci / (s * s)
+    let d: f32 = facets(h, k[0], k[1]) * co / wo.z * (1.0 - f) * change
+    r = k[16] * d * both * k[22]
+    g = r
+    b = r
+    chance = k[21] * d * one
+  }
+  f32x4(r, g, b, chance)
+}
+
+// A direction for the path to go on, from three numbers in [0, 1). z = 0 when there is none.
+pub device fn pick(k: cptr<f32>, wo: f32x4, which: f32, u: f32, w: f32) -> f32x4 effects {gpu} {
+  let none: f32x4 = f32x4(0.0, 0.0, 0.0, 0.0)
+  var x: f32 = which
+  if x < k[20] {
+    // Cosine-weighted, by the concentric map of Shirley and Chiu.
+    let p: f32x2 = disc(u, w)
+    return v.v3(p.x, p.y, sqrt(fmax(1.0 - p.x * p.x - p.y * p.y, 0.000000000001)))
+  }
+  x -= k[20]
+  let coat: bool = x < k[17]
+  let h: f32x4 = facet_seen(wo, select(coat, k[2], k[0]), select(coat, k[2], k[1]), u, w)
+  if not coat {
+    x -= k[17]
+    if x >= k[18] + k[19] and k[21] > 0.0 {
+      x = v.unit_range((x - k[18] - k[19]) / k[21])
+      let c: f32 = v.vdot(wo, h)
+      if x >= t.fresnel(c, k[3]) {
+        let through: f32x4 = bent(wo, h, k[3])
+        if through.z >= 0.0 { return none }
+        return through
+      }
+    }
+  }
+  let out: f32x4 = v.vunit(mirror_about(wo, h))
+  if out.z <= 0.0 { return none }
+  out
+}
+
+pub device fn disc(u: f32, w: f32) -> f32x2 effects {gpu} {
+  let a: f32 = 2.0 * u - 1.0
+  let b: f32 = 2.0 * w - 1.0
+  if a == 0.0 and b == 0.0 { return f32x2(0.0, 0.0) }
+  let wide: bool = fabs(a) > fabs(b)
+  let r: f32 = select(wide, a, b)
+  let turn: f32 = select(wide, pi() / 4.0 * (b / a), pi() / 2.0 - pi() / 4.0 * (a / b))
+  f32x2(r * cos(turn), r * sin(turn))
+}
+
+// Fills the tables: one thread per entry, `samples` points each.
+pub kernel fn tabulate(tables: ptr<f32>, first: u32, count: u32, samples: u32) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  if me >= count { return }
+  let entry: u32 = first + me
+  if entry >= 196608 {
+    // Sheen: evenly over the hemisphere, which suits its broad shape.
+    let c: f32 = f32((entry - 196608) % 64) / 63.0
+    let up: f32 = fmax(c * c, 0.0001)
+    let at: f32x4 = v.v3(sqrt(1.0 - up * up), 0.0, up)
+    var all: f32 = 0.0
+    var n: u32 = 0
+    loop {
+      if n >= samples { break }
+      let u: f32x2 = v.sobol2(n, 78)
+      let flat_there: f32 = sqrt(fmax(1.0 - u.x * u.x, 0.0))
+      let wi: f32x4 = v.v3(flat_there * cos(2.0 * pi() * u.y), flat_there * sin(2.0 * pi() * u.y), fmax(u.x, 0.000001))
+      all += sheen_shine(at, wi, f32((entry - 196608) / 64) / 31.0) * wi.z * 2.0 * pi()
+      n += 1
+    }
+    tables[entry] = all / f32(samples)
+    return
+  }
+  let which: u32 = min(entry / 32768, 4)
+  let stretched: bool = which == 4
+  let i: u32 = select(stretched, entry % 32, entry % 64)
+  let x: f32 = f32(i) / select(stretched, 31.0, 63.0)
+  let cosine: f32 = fmax(x * x, 0.0001)
+  let rough: f32 = select(stretched, f32(entry / 256 % 16) / 15.0, f32(entry / 64 % 32) / 31.0)
+  let stretch: f32 = select(stretched, f32(entry / 4096 % 16) / 15.0, 0.0)
+  let turn: f32 = select(stretched, f32(entry / 32 % 8) / 7.0 * 0.5 * pi(), 0.0)
+  let ax: f32 = facet_width(rough, stretch, true)
+  let ay: f32 = facet_width(rough, stretch, false)
+  // An index of exactly 1 bends nothing and has no facets to speak of.
+  let q: f32 = fmax(f32(entry / 2048 % 16) / 15.0 * 0.6, 0.002)
+  let ior: f32 = (1.0 + q) / (1.0 - q)
+  let eta: f32 = select(which == 3, 1.0 / ior, ior)
+  let flat: f32 = sqrt(1.0 - cosine * cosine)
+  let wo: f32x4 = v.v3(flat * cos(turn), flat * sin(turn), cosine)
+  let lo: f32 = shadowed(wo, ax, ay)
+  var sum: f32 = 0.0
+  var s: u32 = 0
+  loop {
+    if s >= samples { break }
+    let u: f32x2 = v.sobol2(s, 77)
+    let h: f32x4 = facet_seen(wo, ax, ay, u.x, u.y)
+    let f: f32 = select(which == 0 or stretched, 1.0, t.fresnel(v.vdot(wo, h), eta))
+    let out: f32x4 = mirror_about(wo, h)
+    if out.z > 0.0 { sum += f * (1.0 + lo) / (1.0 + lo + shadowed(out, ax, ay)) }
+    if f < 1.0 and (which == 2 or which == 3) {
+      let through: f32x4 = bent(wo, h, eta)
+      if through.z < 0.0 { sum += (1.0 - f) * (1.0 + lo) / (1.0 + lo + shadowed(through, ax, ay)) }
+    }
+    s += 1
+  }
+  tables[entry] = fmin(sum / f32(samples), 1.0)
+}

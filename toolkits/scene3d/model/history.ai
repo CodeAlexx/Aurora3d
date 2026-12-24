@@ -1,0 +1,200 @@
+// Undo for a body that is being edited. A step keeps only the parts of the lists that differ, in blocks of 1024
+// entries, so moving a few points of a large body costs a few blocks. Going back gives exactly the body there was, ids,
+// choices and all.
+//
+//     let before: body.Body = history.begin(b)
+//     ... any operations ...
+//     history.finish(steps, before, b, "Extrude")
+module toolkit.scene3d.model.history
+import "../space.ai" as space
+import "body.ai" as body
+
+const BLOCK: u64 = 1024
+// What turns one list into another: its size, and the blocks to put in.
+pub type Patch<T> = struct { size: u64, blocks: array<u32>, data: array<T> }
+type Change = struct { at: Patch<space.Vec>, verts: Patch<body.Vertex>, edges: Patch<body.Edge>, faces: Patch<body.Face>, corners: Patch<body.Corner>,
+  uvs: Patch<body.Uv>, inks: Patch<u32>, next_vert: u32, next_edge: u32, next_face: u32 }
+// Places and marks of single vertices, for strokes that touch a few of very many: nothing else of the body differs.
+type Spots = struct { slots: array<u32>, at: array<space.Vec>, marks: array<u32> }
+type Turn = enum { All(Change), Few(Spots) }
+pub type Step = struct { what: string, back: Turn, forth: Turn }
+// steps[0 .. done] can be undone, the rest done again. most: the oldest go when there are more.
+pub type History = struct { steps: array<Step>, done: u64, most: u64 }
+
+pub fn history(most: u64) -> History effects {alloc} { History {steps: array.new(), done: 0, most: most} }
+
+fn patch<T>(from_list: ref<array<T>>, to: ref<array<T>>, equal: fn(T, T) -> bool effects {}) -> Patch<T> effects {alloc} {
+  var blocks: array<u32> = array.new()
+  var data: array<T> = array.new()
+  let size: u64 = array.len(to)
+  let had: u64 = array.len(from_list)
+  var block: u64 = 0
+  loop {
+    let start: u64 = block * BLOCK
+    if start >= size { break }
+    let stop: u64 = if start + BLOCK < size { start + BLOCK } else { size }
+    var differs: bool = stop > had
+    var i: u64 = start
+    loop {
+      if differs or i == stop { break }
+      if not equal(array.get(from_list, i), array.get(to, i)) { differs = true }
+      i += 1
+    }
+    if differs {
+      array.push(blocks, body.slim(block))
+      i = start
+      loop {
+        if i == stop { break }
+        array.push(data, array.get(to, i))
+        i += 1
+      }
+    }
+    block += 1
+  }
+  Patch {size: size, blocks: blocks, data: data}
+}
+fn put<T>(list: ref<array<T>>, p: ref<Patch<T>>) -> unit effects {alloc} {
+  body.shorten(list, p.size)
+  var from_here: u64 = 0
+  var b: u64 = 0
+  loop {
+    if b == array.len(p.blocks) { break }
+    let start: u64 = body.at32(p.blocks, b) * BLOCK
+    let stop: u64 = if start + BLOCK < p.size { start + BLOCK } else { p.size }
+    var i: u64 = start
+    loop {
+      if i == stop { break }
+      let value: T = array.get(p.data, from_here)
+      if i < array.len(list) { array.set(list, i, value) } else { array.push(list, value) }
+      from_here += 1
+      i += 1
+    }
+    b += 1
+  }
+}
+fn change(a: ref<body.Body>, b: ref<body.Body>) -> Change effects {alloc} {
+  Change {at: patch(struct.borrow(a, field=at), struct.borrow(b, field=at), body.vec_eq),
+    verts: patch(struct.borrow(a, field=verts), struct.borrow(b, field=verts), body.vert_eq),
+    edges: patch(struct.borrow(a, field=edges), struct.borrow(b, field=edges), body.edge_eq),
+    faces: patch(struct.borrow(a, field=faces), struct.borrow(b, field=faces), body.face_eq),
+    corners: patch(struct.borrow(a, field=corners), struct.borrow(b, field=corners), body.corner_eq),
+    uvs: patch(struct.borrow(a, field=uvs), struct.borrow(b, field=uvs), body.uv_eq),
+    inks: patch(struct.borrow(a, field=inks), struct.borrow(b, field=inks), body.u32_eq),
+    next_vert: b.next_vert, next_edge: b.next_edge, next_face: b.next_face}
+}
+fn make(b: ref<body.Body>, c: ref<Change>) -> unit effects {alloc} {
+  put(struct.borrow(b, field=at), struct.borrow(c, field=at))
+  put(struct.borrow(b, field=verts), struct.borrow(c, field=verts))
+  put(struct.borrow(b, field=edges), struct.borrow(c, field=edges))
+  put(struct.borrow(b, field=faces), struct.borrow(c, field=faces))
+  put(struct.borrow(b, field=corners), struct.borrow(c, field=corners))
+  put(struct.borrow(b, field=uvs), struct.borrow(c, field=uvs))
+  put(struct.borrow(b, field=inks), struct.borrow(c, field=inks))
+  b.next_vert = c.next_vert
+  b.next_edge = c.next_edge
+  b.next_face = c.next_face
+}
+pub fn begin(b: ref<body.Body>) -> body.Body effects {alloc} { body.copy(b) }
+// Keep the step from `before` to `now`. False when nothing changed: then there is no step.
+pub fn finish(h: ref<History>, before: ref<body.Body>, now: ref<body.Body>, what: str) -> bool effects {alloc} {
+  if body.same(before, now) { return false }
+  keep(h, Step {what: string.copy(what), back: Turn.All(change(now, before)), forth: Turn.All(change(before, now))})
+  true
+}
+// Keep a step that changed only places and marks of these vertices; was_at and was_marks are what they had. False when they are as
+// they were.
+pub fn finish_few(h: ref<History>, now: ref<body.Body>, slots: ref<array<u32>>, was_at: ref<array<space.Vec>>, was_marks: ref<array<u32>>, what: str) -> bool effects {alloc} {
+  var back: Spots = Spots {slots: array.new(), at: array.new(), marks: array.new()}
+  var forth: Spots = Spots {slots: array.new(), at: array.new(), marks: array.new()}
+  var i: u64 = 0
+  loop {
+    if i == array.len(slots) { break }
+    let v: u64 = body.at32(slots, i)
+    let place: space.Vec = body.where(now, v)
+    let marks: u32 = array.get(now.verts, v).marks
+    if not body.vec_eq(place, array.get(was_at, i)) or marks != array.get(was_marks, i) {
+      array.push(back.slots, body.slim(v))
+      array.push(back.at, array.get(was_at, i))
+      array.push(back.marks, array.get(was_marks, i))
+      array.push(forth.slots, body.slim(v))
+      array.push(forth.at, place)
+      array.push(forth.marks, marks)
+    }
+    i += 1
+  }
+  if array.len(back.slots) == 0 { return false }
+  keep(h, Step {what: string.copy(what), back: Turn.Few(back), forth: Turn.Few(forth)})
+  true
+}
+fn keep(h: ref<History>, step: Step own) -> unit effects {alloc} {
+  let steps: ref<array<Step>> = struct.borrow(h, field=steps)
+  loop {
+    if array.len(steps) <= h.done { break }
+    let _ = array.pop(steps)
+  }
+  array.push(steps, step)
+  if array.len(steps) > h.most {
+    var i: u64 = 1
+    loop {
+      if i == array.len(steps) { break }
+      array.swap(steps, i, i - 1)
+      i += 1
+    }
+    let _ = array.pop(steps)
+  }
+  h.done = array.len(steps)
+}
+fn go(b: ref<body.Body>, t: ref<Turn>) -> unit effects {alloc} {
+  match t {
+    All(c) => { make(b, c) },
+    Few(s) => {
+      var i: u64 = 0
+      loop {
+        if i == array.len(s.slots) { break }
+        let v: u64 = body.at32(s.slots, i)
+        array.set(b.at, v, array.get(s.at, i))
+        let e: ref<body.Vertex> = array.borrow(b.verts, v)
+        e.marks = array.get(s.marks, i)
+        i += 1
+      } },
+  }
+  ()
+}
+// The vertices that the next undo (or redo) touches when it changes nothing but them; none when it changes more, or nothing is left.
+pub fn only_few(h: ref<History>, undoing: bool) -> option<array<u32>> effects {alloc} {
+  if h.done == (if undoing { 0 } else { array.len(h.steps) }) { return option.none() }
+  let step: ref<Step> = array.borrow(h.steps, if undoing { h.done - 1 } else { h.done })
+  match struct.borrow(step, field=back) { All(_) => option.none(), Few(s) => option.some(array.copy(array.view(s.slots))), }
+}
+// What was undone or done again; none when there is nothing left.
+pub fn undo(h: ref<History>, b: ref<body.Body>) -> option<string> effects {alloc} {
+  if h.done == 0 { return option.none() }
+  h.done -= 1
+  let step: ref<Step> = array.borrow(h.steps, h.done)
+  go(b, struct.borrow(step, field=back))
+  option.some(string.copy(step.what))
+}
+pub fn redo(h: ref<History>, b: ref<body.Body>) -> option<string> effects {alloc} {
+  if h.done == array.len(h.steps) { return option.none() }
+  let step: ref<Step> = array.borrow(h.steps, h.done)
+  go(b, struct.borrow(step, field=forth))
+  h.done += 1
+  option.some(string.copy(step.what))
+}
+// About how much memory the steps take, in bytes.
+pub fn weight(h: ref<History>) -> u64 effects {} {
+  var sum: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i == array.len(h.steps) { break }
+    let s: ref<Step> = array.borrow(h.steps, i)
+    sum += weigh(struct.borrow(s, field=back)) + weigh(struct.borrow(s, field=forth))
+    i += 1
+  }
+  sum
+}
+fn weigh(t: ref<Turn>) -> u64 effects {} { match t { All(c) => weigh_all(c), Few(s) => array.len(s.slots) * 32, } }
+fn weigh_all(c: ref<Change>) -> u64 effects {} {
+  array.len(c.at.data) * 24 + array.len(c.verts.data) * 8 + array.len(c.edges.data) * 20 + array.len(c.faces.data) * 16 +
+    array.len(c.corners.data) * 8 + array.len(c.uvs.data) * 8 + array.len(c.inks.data) * 4
+}

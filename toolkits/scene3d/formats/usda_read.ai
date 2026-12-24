@@ -1,0 +1,1640 @@
+// The text form of USD as a model: the tree of things, meshes with their normals, places on pictures and colours, the simple shapes,
+// materials of UsdPreviewSurface with pictures, cameras, and movement of whole things. After the public documentation of OpenUSD.
+// Lights, copies set by points, and bodies with
+// a skeleton and shapes. Left out, each with a note: variants and what lies in other USD files.
+//
+// Nothing here opens a file: `pictures_of` says which pictures are wanted and the caller (load.ai) brings those that lie beside it.
+module toolkit.scene3d.formats.usda_read
+import "../space.ai" as space
+import "../gltf/geometry.ai" as geometry
+import "../gltf/model.ai" as model
+import "moving.ai" as moves
+import "obj.ai" as obj
+import "soup.ai" as soup
+import "usda_parse.ai" as usda
+import std.collections as collections
+import std.float as fl
+import std.map as map
+import std.text as text
+
+const MOST_KEYS: u64 = 1000000
+// A node's placements at some moments; the amounts of the
+// shapes of a surface, `width` a moment; the joints of a skeleton as nodes, with how they stood when the body was bound to them.
+type Melting = struct { node: u64, times: array<f64>, values: array<f32>, width: u64 }
+type Rig = struct { skeleton: u64, joints: array<u64>, names: array<string>, binds: array<space.Place> }
+// surfaces: for each prim the mesh made of it, or NONE, once it was tried.
+// looks: for each prim the material made of it, or NONE. coords: for each material the name of its places on pictures; tones: that of the
+// colours of a mesh it takes, if any.
+type Work = struct { m: model.Model, at: map.Map, known: array<string>, looks: array<u64>, coords: array<string>, tones: array<string>, vertices: u64, triangles: u64, keys: u64, bad: bool, smooth: bool,
+  borrows: bool, tried: array<bool>, surfaces: array<u64>, moving: array<moves.Moving>, melting: array<Melting>, rigs: array<Rig> }
+
+fn prim(s: ref<usda.Stage>, i: u64) -> ref<usda.Prim> from s effects {} { array.borrow(struct.borrow(s, field=prims), i) }
+fn is_kind(p: ref<usda.Prim>, kind: str) -> bool effects {} { str.eq(str.view(struct.borrow(p, field=kind)), kind) }
+fn find_path(w: ref<Work>, path: str) -> u64 effects {alloc} {
+  match map.get(struct.borrow(w, field=at), path) { some(words) => match text.parse_u64(str.view(words)) { some(v) => v, none => model.NONE, }, none => model.NONE, }
+}
+// One number of an attribute, or what it is when nothing is said.
+fn one(p: ref<usda.Prim>, name: str, otherwise: f64) -> f64 effects {} {
+  match usda.find(p, name) { some(i) => {
+    let a: ref<usda.Attribute> = array.borrow(struct.borrow(p, field=attributes), i)
+    if array.len(struct.borrow(a, field=numbers)) > 0 { array.get(struct.borrow(a, field=numbers), 0) } else { otherwise } }, none => otherwise, }
+}
+fn said(p: ref<usda.Prim>, name: str) -> string effects {alloc} {
+  match usda.find(p, name) { some(i) => {
+    let a: ref<usda.Attribute> = array.borrow(struct.borrow(p, field=attributes), i)
+    if array.len(struct.borrow(a, field=words)) > 0 { string.copy(str.view(array.borrow(struct.borrow(a, field=words), 0))) } else { string.new() } }, none => string.new(), }
+}
+fn larger(a: f64, b: f64) -> f64 effects {} { if a > b { a } else { b } }
+fn sane(v: f64) -> f64 effects {} { if soup.good(v) { v } else { 0.0 } }
+
+// ---------------------------------------------------------------- pictures and materials
+pub fn pictures_of(s: ref<usda.Stage>) -> array<string> effects {alloc} {
+  var out: array<string> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(s, field=prims)) or array.len(out) >= 1000 { return out }
+    let p: ref<usda.Prim> = prim(s, i)
+    var k: u64 = 0
+    loop {
+      if k == array.len(struct.borrow(p, field=attributes)) { break }
+      let a: ref<usda.Attribute> = array.borrow(struct.borrow(p, field=attributes), k)
+      if str.eq(str.view(struct.borrow(a, field=kind)), "asset") and array.len(struct.borrow(a, field=words)) > 0 {
+        let name: string = string.copy(str.view(array.borrow(struct.borrow(a, field=words), 0)))
+        let low: string = text.lower_ascii(str.view(name))
+        if text.ends_with(str.view(low), ".png") or text.ends_with(str.view(low), ".jpg") or text.ends_with(str.view(low), ".jpeg") {
+          var known: bool = false
+          var j: u64 = 0
+          loop {
+            if j == array.len(out) { break }
+            if str.eq(str.view(array.borrow(out, j)), str.view(name)) { known = true }
+            j = j + 1
+          }
+          if not known { array.push(out, name) }
+        }
+      }
+      k = k + 1
+    }
+    i = i + 1
+  }
+  out
+}
+// Where a value comes from in the end: the prim and its attribute, or a shader and the name of what it gives out.
+type End = struct { prim: u64, attribute: u64, gives: string }
+fn source(w: ref<Work>, s: ref<usda.Stage>, from: u64, name: str) -> option<End> effects {alloc} {
+  var here: u64 = from
+  var wanted: string = string.copy(name)
+  var steps: u64 = 0
+  loop {
+    if steps == 16 { return option.none() }
+    steps = steps + 1
+    let i: u64 = match usda.find(prim(s, here), str.view(wanted)) { some(value) => value, none => { return option.none() }, }
+    let a: ref<usda.Attribute> = array.borrow(struct.borrow(prim(s, here), field=attributes), i)
+    let target: string = string.copy(str.view(struct.borrow(a, field=target)))
+    if str.len(str.view(target)) == 0 { return option.some(End {prim: here, attribute: i, gives: string.new()}) }
+    let dot: u64 = match last_dot(str.view(target)) { some(value) => value, none => { return option.none() }, }
+    let next: u64 = find_path(w, str.slice(str.view(target), 0, dot))
+    if (next == model.NONE) { return option.none() }
+    wanted = string.copy(str.slice(str.view(target), dot + 1, str.len(str.view(target))))
+    here = next
+    if is_kind(prim(s, here), "Shader") and str.starts_with(str.view(wanted), "outputs:") {
+      return option.some(End {prim: here, attribute: model.NONE, gives: string.copy(str.slice(str.view(wanted), 8, str.len(str.view(wanted))))})
+    }
+  }
+  option.none()
+}
+fn last_dot(path: str) -> option<u64> effects {} {
+  var i: u64 = str.len(path)
+  loop {
+    if i == 0 { return option.none() }
+    i = i - 1
+    let c: u8 = cast.bits(view.get(str.bytes(path), i))
+    if c == 46 { return option.some(i) }
+    if c == 47 { return option.none() }
+  }
+  option.none()
+}
+fn number_from(w: ref<Work>, s: ref<usda.Stage>, from: u64, name: str, which: u64, otherwise: f64) -> f64 effects {alloc} {
+  match source(w, s, from, name) { some(e) => {
+    if (e.attribute == model.NONE) { return otherwise }
+    let a: ref<usda.Attribute> = array.borrow(struct.borrow(prim(s, e.prim), field=attributes), e.attribute)
+    if which < array.len(struct.borrow(a, field=numbers)) { sane(array.get(struct.borrow(a, field=numbers), which)) } else { otherwise } }, none => otherwise, }
+}
+// The picture an input is connected to. channel: "rgb", "r", ...; tint: its scale.
+type Mapped = struct { picture: model.Picture, channel: string, tint: array<f64>, coords: string }
+fn wrap_of(words: str) -> u64 effects {} { if str.eq(words, "repeat") { 10497 } else if str.eq(words, "mirror") { 33648 } else { 33071 } }
+fn mapped(w: ref<Work>, s: ref<usda.Stage>, shader: u64, name: str, sides: ref<array<obj.Side>>) -> option<Mapped> effects {alloc} {
+  let e: End = match source(w, s, shader, name) { some(value) => value, none => { return option.none() }, }
+  if (e.attribute != model.NONE) { return option.none() }
+  let id: string = said(prim(s, e.prim), "info:id")
+  if not str.eq(str.view(id), "UsdUVTexture") {
+    model.note(struct.borrow(w, field=m), string.copy("A material is made of parts this program does not know; those were left out."))
+    return option.none()
+  }
+  let file: End = match source(w, s, e.prim, "inputs:file") { some(value) => value, none => { return option.none() }, }
+  if (file.attribute == model.NONE) { return option.none() }
+  let words: ref<array<string>> = struct.borrow(array.borrow(struct.borrow(prim(s, file.prim), field=attributes), file.attribute), field=words)
+  if array.len(words) == 0 { return option.none() }
+  let called: string = string.copy(str.view(array.borrow(words, 0)))
+  let texture: u64 = obj.texture(struct.borrow(w, field=m), struct.borrow(w, field=known), sides, str.view(called))
+  if (texture == model.NONE) { return option.none() }
+  let t: ref<model.Texture> = array.borrow(struct.borrow(struct.borrow(w, field=m), field=textures), texture)
+  t.wrap_x = wrap_of(str.view(said(prim(s, e.prim), "inputs:wrapS")))
+  t.wrap_y = wrap_of(str.view(said(prim(s, e.prim), "inputs:wrapT")))
+  var out: Mapped = Mapped {picture: model.no_picture(), channel: string.copy(str.view(e.gives)), tint: array.new(), coords: string.new()}
+  var p: model.Picture = model.no_picture()
+  p.texture = texture
+  var i: u64 = 0
+  loop {
+    if i == 4 { break }
+    array.push(struct.borrow(out, field=tint), number_from(w, s, e.prim, "inputs:scale", i, 1.0))
+    i = i + 1
+  }
+  // Its places: straight from the mesh, or turned, sized and moved first. V counts up there and down here.
+  match source(w, s, e.prim, "inputs:st") { some(first) => {
+    var from: u64 = first.prim
+    if (first.attribute == model.NONE) and str.eq(str.view(said(prim(s, from), "info:id")), "UsdTransform2d") {
+      let angle: f64 = space.radians(number_from(w, s, from, "inputs:rotation", 0, 0.0))
+      p.turn = angle
+      p.scale_x = number_from(w, s, from, "inputs:scale", 0, 1.0)
+      p.scale_y = number_from(w, s, from, "inputs:scale", 1, 1.0)
+      p.move_x = number_from(w, s, from, "inputs:translation", 0, 0.0) - fl.sin(angle) * p.scale_y
+      p.move_y = 1.0 - fl.cos(angle) * p.scale_y - number_from(w, s, from, "inputs:translation", 1, 0.0)
+      match source(w, s, from, "inputs:in") { some(second) => { from = second.prim }, none => {}, }
+    }
+    match source(w, s, from, "inputs:varname") { some(held) => { if (held.attribute != model.NONE) {
+      let list: ref<array<string>> = struct.borrow(array.borrow(struct.borrow(prim(s, held.prim), field=attributes), held.attribute), field=words)
+      if array.len(list) > 0 { let _ = struct.replace(out, string.copy(str.view(array.borrow(list, 0))), field=coords) }
+    } }, none => {}, } }, none => {}, }
+  out.picture = p
+  option.some(out)
+}
+// The colours of the mesh, when the colour of a material is connected to them.
+fn tones_of(w: ref<Work>, s: ref<usda.Stage>, shader: u64) -> string effects {alloc} {
+  let e: End = match source(w, s, shader, "inputs:diffuseColor") { some(value) => value, none => { return string.new() }, }
+  if (e.attribute != model.NONE) { return string.new() }
+  if not str.eq(str.view(said(prim(s, e.prim), "info:id")), "UsdPrimvarReader_float3") { return string.new() }
+  let held: End = match source(w, s, e.prim, "inputs:varname") { some(value) => value, none => { return string.new() }, }
+  if (held.attribute == model.NONE) { return string.new() }
+  let list: ref<array<string>> = struct.borrow(array.borrow(struct.borrow(prim(s, held.prim), field=attributes), held.attribute), field=words)
+  if array.len(list) > 0 { text.concat("primvars:", str.view(array.borrow(list, 0))) } else { string.new() }
+}
+// The material of a Material prim, made at its first use.
+fn look_of(w: ref<Work>, s: ref<usda.Stage>, at: u64, sides: ref<array<obj.Side>>) -> u64 effects {alloc} {
+  if (at == model.NONE) { return model.NONE }
+  if not is_kind(prim(s, at), "Material") { return model.NONE }
+  let made: u64 = array.get(struct.borrow(w, field=looks), at)
+  if (made != model.NONE) { return made }
+  let shown: string = string.copy(str.view(struct.borrow(prim(s, at), field=shown)))
+  let name: string = if str.len(str.view(shown)) > 0 { shown } else { string.copy(str.view(struct.borrow(prim(s, at), field=name))) }
+  var k: model.Material = model.material(str.view(name))
+  k.metal = 0.0
+  k.rough = 0.5
+  k.r = 0.18
+  k.g = 0.18
+  k.b = 0.18
+  k.both_sides = true
+  var places: string = string.new()
+  var tones: string = string.new()
+  let shader: u64 = match source(w, s, at, "outputs:surface") { some(e) => if (e.attribute == model.NONE) { e.prim } else { model.NONE }, none => model.NONE, }
+  let known: bool = if (shader == model.NONE) { false } else { str.eq(str.view(said(prim(s, shader), "info:id")), "UsdPreviewSurface") }
+  if not known { model.noted(struct.borrow(w, field=m), "A material has no surface of the kind this program reads (UsdPreviewSurface), so it is plain: ", str.view(text.truncate(str.view(name), 80)), "") } else {
+    k.r = number_from(w, s, shader, "inputs:diffuseColor", 0, 0.18)
+    k.g = number_from(w, s, shader, "inputs:diffuseColor", 1, 0.18)
+    k.b = number_from(w, s, shader, "inputs:diffuseColor", 2, 0.18)
+    k.glow_r = number_from(w, s, shader, "inputs:emissiveColor", 0, 0.0)
+    k.glow_g = number_from(w, s, shader, "inputs:emissiveColor", 1, 0.0)
+    k.glow_b = number_from(w, s, shader, "inputs:emissiveColor", 2, 0.0)
+    k.rough = space.clamp(number_from(w, s, shader, "inputs:roughness", 0, 0.5), 0.0, 1.0)
+    k.metal = space.clamp(number_from(w, s, shader, "inputs:metallic", 0, 0.0), 0.0, 1.0)
+    k.coat = space.clamp(number_from(w, s, shader, "inputs:clearcoat", 0, 0.0), 0.0, 1.0)
+    k.coat_rough = space.clamp(number_from(w, s, shader, "inputs:clearcoatRoughness", 0, 0.01), 0.0, 1.0)
+    let bend: f64 = number_from(w, s, shader, "inputs:ior", 0, 1.5)
+    if bend >= 1.0 and bend < 10.0 { k.index = bend }
+    k.a = space.clamp(number_from(w, s, shader, "inputs:opacity", 0, 1.0), 0.0, 1.0)
+    let cut: f64 = number_from(w, s, shader, "inputs:opacityThreshold", 0, 0.0)
+    if k.a < 1.0 { let _ = struct.replace(k, string.copy("BLEND"), field=see_through) }
+    tones = tones_of(w, s, shader)
+    if str.len(str.view(tones)) > 0 {
+      k.r = 1.0
+      k.g = 1.0
+      k.b = 1.0
+    } else { match mapped(w, s, shader, "inputs:diffuseColor", sides) { some(found) => {
+      k.colour_map = found.picture
+      k.r = array.get(found.tint, 0)
+      k.g = array.get(found.tint, 1)
+      k.b = array.get(found.tint, 2)
+      places = string.copy(str.view(found.coords)) }, none => {}, } }
+    match mapped(w, s, shader, "inputs:emissiveColor", sides) { some(found) => {
+      k.glow_map = found.picture
+      k.glow_r = array.get(found.tint, 0)
+      k.glow_g = array.get(found.tint, 1)
+      k.glow_b = array.get(found.tint, 2)
+      if str.len(str.view(places)) == 0 { places = string.copy(str.view(found.coords)) } }, none => {}, }
+    match mapped(w, s, shader, "inputs:normal", sides) { some(found) => {
+      k.normal_map = found.picture
+      if str.len(str.view(places)) == 0 { places = string.copy(str.view(found.coords)) } }, none => {}, }
+    match mapped(w, s, shader, "inputs:opacity", sides) { some(found) => {
+      let p: model.Picture = found.picture
+      if p.texture == k.colour_map.texture and str.eq(str.view(found.channel), "a") {
+        let _ = struct.replace(k, string.copy(if cut > 0.0 { "MASK" } else { "BLEND" }), field=see_through)
+        if cut > 0.0 { k.cutoff = space.clamp(cut, 0.0, 1.0) }
+      } else { model.note(struct.borrow(w, field=m), string.copy("See-through from a picture of its own was left out; only the one in the colour picture is taken.")) } }, none => {}, }
+    // Roughness and metal come from one picture here, in its green and blue.
+    let rough: option<Mapped> = mapped(w, s, shader, "inputs:roughness", sides)
+    let metal: option<Mapped> = mapped(w, s, shader, "inputs:metallic", sides)
+    var rough_at: u64 = model.NONE
+    var metal_at: u64 = model.NONE
+    var both: model.Picture = model.no_picture()
+    var apart: bool = false
+    var rough_by: f64 = 1.0
+    var metal_by: f64 = 1.0
+    match rough { some(found) => {
+      both = found.picture
+      rough_at = both.texture
+      rough_by = array.get(found.tint, 1)
+      if not str.eq(str.view(found.channel), "g") { apart = true } }, none => {}, }
+    match metal { some(found) => {
+      both = found.picture
+      metal_at = both.texture
+      metal_by = array.get(found.tint, 2)
+      if not str.eq(str.view(found.channel), "b") { apart = true } }, none => {}, }
+    if (rough_at != model.NONE) or (metal_at != model.NONE) {
+      let same: bool = rough_at == metal_at
+      if apart or not same { model.note(struct.borrow(w, field=m), string.copy("Roughness and metal in pictures of their own were left out; one picture with roughness in its green and metal in its blue is taken.")) } else {
+        k.surface_map = both
+        k.rough = space.clamp(rough_by, 0.0, 1.0)
+        k.metal = space.clamp(metal_by, 0.0, 1.0)
+      }
+    }
+  }
+  k.r = space.clamp(k.r, 0.0, 1.0)
+  k.g = space.clamp(k.g, 0.0, 1.0)
+  k.b = space.clamp(k.b, 0.0, 1.0)
+  // Light above 1 goes into the strength.
+  let most: f64 = larger(k.glow_r, larger(k.glow_g, k.glow_b))
+  if most > 1.0 {
+    k.glow_strength = most
+    k.glow_r = k.glow_r / most
+    k.glow_g = k.glow_g / most
+    k.glow_b = k.glow_b / most
+  }
+  k.glow_r = space.clamp(k.glow_r, 0.0, 1.0)
+  k.glow_g = space.clamp(k.glow_g, 0.0, 1.0)
+  k.glow_b = space.clamp(k.glow_b, 0.0, 1.0)
+  let number: u64 = array.len(struct.borrow(struct.borrow(w, field=m), field=materials))
+  array.push(struct.borrow(struct.borrow(w, field=m), field=materials), k)
+  array.push(struct.borrow(w, field=coords), places)
+  array.push(struct.borrow(w, field=tones), tones)
+  array.set(struct.borrow(w, field=looks), at, number)
+  number
+}
+// What a thing is bound to, or what one above it is.
+fn bound(w: ref<Work>, s: ref<usda.Stage>, from: u64, sides: ref<array<obj.Side>>) -> u64 effects {alloc} {
+  var at: u64 = from
+  loop {
+    if (at == model.NONE) { return model.NONE }
+    match usda.find(prim(s, at), "material:binding") { some(i) => {
+      let target: string = string.copy(str.view(struct.borrow(array.borrow(struct.borrow(prim(s, at), field=attributes), i), field=target)))
+      if str.len(str.view(target)) > 0 { return look_of(w, s, find_path(w, str.view(target)), sides) } }, none => {}, }
+    at = prim(s, at).parent
+  }
+  model.NONE
+}
+
+// ---------------------------------------------------------------- places and movement
+// The numbers of an attribute at a moment, between its samples when it has them.
+fn at_time(a: ref<usda.Attribute>, t: f64) -> array<f64> effects {alloc} {
+  let times: ref<array<f64>> = struct.borrow(a, field=times)
+  let all: ref<array<f64>> = struct.borrow(a, field=numbers)
+  let many: u64 = array.len(times)
+  if many == 0 { return array.copy(array.view(all)) }
+  let each: u64 = a.each
+  var low: u64 = 0
+  var high: u64 = many - 1
+  // The last sample at or before the moment.
+  loop {
+    if low >= high { break }
+    let middle: u64 = (low + high + 1) / 2
+    if array.get(times, middle) <= t { low = middle } else { high = middle - 1 }
+  }
+  let next: u64 = if low + 1 < many and array.get(times, low) < t { low + 1 } else { low }
+  let part: f64 = if next == low { 0.0 } else { (t - array.get(times, low)) / (array.get(times, next) - array.get(times, low)) }
+  // Turns go round evenly, the shorter way; a list of turns one by one.
+  let name: string = string.copy(str.view(struct.borrow(a, field=name)))
+  let turns: bool = str.eq(str.view(name), "rotations") or (text.contains(str.view(name), ":orient") and each == 4)
+  var before: f64 = 1.0 - part
+  var after: f64 = part
+  var out: array<f64> = array.new()
+  var k: u64 = 0
+  loop {
+    if k == each { return out }
+    if turns and k % 4 == 0 and k + 3 < each {
+      var sum: f64 = 0.0
+      var j: u64 = 0
+      loop {
+        if j == 4 { break }
+        sum = sum + array.get(all, low * each + k + j) * array.get(all, next * each + k + j)
+        j = j + 1
+      }
+      let side: f64 = if sum < 0.0 { -1.0 } else { 1.0 }
+      let near: f64 = fl.abs(sum)
+      before = 1.0 - part
+      after = part * side
+      if near < 0.9999 and next != low {
+        let angle: f64 = fl.acos(near)
+        before = fl.sin(angle * (1.0 - part)) / fl.sin(angle)
+        after = fl.sin(angle * part) / fl.sin(angle) * side
+      }
+    }
+    array.push(out, array.get(all, low * each + k) * before + array.get(all, next * each + k) * after)
+    k = k + 1
+  }
+  out
+}
+fn number_or(v: ref<array<f64>>, i: u64, otherwise: f64) -> f64 effects {} { if i < array.len(v) { sane(array.get(v, i)) } else { otherwise } }
+fn axis_turn(letter: u8, angle: f64) -> space.Place effects {} {
+  let axis: space.Vec = if letter == 88 { space.vec(1.0, 0.0, 0.0) } else if letter == 89 { space.vec(0.0, 1.0, 0.0) } else { space.vec(0.0, 0.0, 1.0) }
+  space.place(space.about(axis, space.radians(angle)), space.zero())
+}
+// One step of a placement; kind: "rotateXYZ".
+fn step(kind: str, v: ref<array<f64>>, metres: f64) -> option<space.Place> effects {} {
+  if str.starts_with(kind, "translate") {
+    let last: str = str.slice(kind, 9, str.len(kind))
+    let a: f64 = number_or(v, 0, 0.0) * metres
+    let at: space.Vec = if str.eq(last, "X") { space.vec(a, 0.0, 0.0) } else if str.eq(last, "Y") { space.vec(0.0, a, 0.0) } else if str.eq(last, "Z") { space.vec(0.0, 0.0, a) } else { space.vec(a, number_or(v, 1, 0.0) * metres, number_or(v, 2, 0.0) * metres) }
+    return option.some(space.place(space.still(), at))
+  }
+  if str.starts_with(kind, "scale") {
+    let last: str = str.slice(kind, 5, str.len(kind))
+    let a: f64 = number_or(v, 0, 1.0)
+    let by: space.Vec = if str.eq(last, "X") { space.vec(a, 1.0, 1.0) } else if str.eq(last, "Y") { space.vec(1.0, a, 1.0) } else if str.eq(last, "Z") { space.vec(1.0, 1.0, a) } else { space.vec(a, number_or(v, 1, 1.0), number_or(v, 2, 1.0)) }
+    return option.some(space.scaled(space.here(), by))
+  }
+  if str.eq(kind, "orient") { return option.some(space.place(space.quat_unit(space.quat(number_or(v, 1, 0.0), number_or(v, 2, 0.0), number_or(v, 3, 0.0), number_or(v, 0, 1.0))), space.zero())) }
+  if str.starts_with(kind, "rotate") {
+    let long: u64 = str.len(kind)
+    var out: space.Place = space.here()
+    var i: u64 = 6
+    // rotateXYZ turns about X first, then Y, then Z.
+    loop {
+      if i == long { return option.some(out) }
+      let c: u8 = cast.bits(view.get(str.bytes(kind), i))
+      if c < 88 or c > 90 { return option.none() }
+      let which: u64 = if long == 7 { 0 } else if c == 88 { 0 } else if c == 89 { 1 } else { 2 }
+      out = space.inside(axis_turn(c, number_or(v, which, 0.0)), out)
+      i = i + 1
+    }
+  }
+  if str.eq(kind, "transform") {
+    if array.len(v) != 16 { return option.none() }
+    return option.some(space.Place {x: space.vec(sane(array.get(v, 0)), sane(array.get(v, 1)), sane(array.get(v, 2))), y: space.vec(sane(array.get(v, 4)), sane(array.get(v, 5)), sane(array.get(v, 6))), z: space.vec(sane(array.get(v, 8)), sane(array.get(v, 9)), sane(array.get(v, 10))), at: space.vec(sane(array.get(v, 12)) * metres, sane(array.get(v, 13)) * metres, sane(array.get(v, 14)) * metres)})
+  }
+  option.none()
+}
+fn undone(name: str) -> bool effects {} { str.starts_with(name, "!invert!") }
+fn local(w: ref<Work>, p: ref<usda.Prim>, order: ref<array<string>>, t: f64, metres: f64) -> space.Place effects {alloc} {
+  var out: space.Place = space.here()
+  var i: u64 = 0
+  loop {
+    if i == array.len(order) { return out }
+    let whole: string = string.copy(str.view(array.borrow(order, i)))
+    i = i + 1
+    if str.eq(str.view(whole), "!resetXformStack!") {
+      out = space.here()
+      continue
+    }
+    let back: bool = undone(str.view(whole))
+    let name: string = if back { string.copy(str.slice(str.view(whole), 8, str.len(str.view(whole)))) } else { whole }
+    let which: u64 = match usda.find(p, str.view(name)) { some(value) => value, none => { continue }, }
+    var parts: array<string> = text.split(str.view(name), ":")
+    if array.len(parts) < 2 { continue }
+    var v: array<f64> = at_time(array.borrow(struct.borrow(p, field=attributes), which), t)
+    match step(str.view(array.borrow(parts, 1)), v, metres) { some(given) => {
+      var one_step: space.Place = given
+      if back { match space.inverse(one_step) { some(turned) => { one_step = turned }, none => { one_step = space.here() }, } }
+      out = space.inside(out, one_step) }, none => { model.note(struct.borrow(w, field=m), string.copy("A placement this program does not know was left out.")) }, }
+  }
+  out
+}
+// Every moment at which a placement has a key. Where a turn in degrees goes far between two, some between them: a full turn has the
+// same start and end.
+fn moments(p: ref<usda.Prim>, order: ref<array<string>>) -> array<f64> effects {alloc} {
+  var all: array<f64> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(order) { break }
+    let whole: string = string.copy(str.view(array.borrow(order, i)))
+    i = i + 1
+    let name: string = if undone(str.view(whole)) { string.copy(str.slice(str.view(whole), 8, str.len(str.view(whole)))) } else { whole }
+    match usda.find(p, str.view(name)) { some(which) => {
+      let a: ref<usda.Attribute> = array.borrow(struct.borrow(p, field=attributes), which)
+      let turns: bool = str.starts_with(str.view(name), "xformOp:rotate")
+      var k: u64 = 0
+      loop {
+        if k == array.len(struct.borrow(a, field=times)) { break }
+        let t: f64 = array.get(struct.borrow(a, field=times), k)
+        if turns and k > 0 {
+          var most: f64 = 0.0
+          var j: u64 = 0
+          loop {
+            if j == a.each { break }
+            most = larger(most, fl.abs(array.get(struct.borrow(a, field=numbers), k * a.each + j) - array.get(struct.borrow(a, field=numbers), (k - 1) * a.each + j)))
+            j = j + 1
+          }
+          let before: f64 = array.get(struct.borrow(a, field=times), k - 1)
+          let cuts: u64 = if most > 45.0 { if most < 45000.0 { cast.sat(fl.ceil(most / 45.0)) } else { 1000 } } else { 1 }
+          j = 1
+          loop {
+            if j >= cuts { break }
+            let part: f64 = cast.float(j) / cast.float(cuts)
+            moves.add_time(all, before + (t - before) * part)
+            j = j + 1
+          }
+        }
+        moves.add_time(all, t)
+        k = k + 1
+      }
+      }, none => {}, }
+  }
+  moves.in_order(all)
+}
+
+// ---------------------------------------------------------------- surfaces
+// Which entry of a list belongs to a corner.
+type Spread = struct { how: u64, many: u64, picks: option<u64> }
+const CONSTANT: u64 = 0
+const UNIFORM: u64 = 1
+const VERTEX: u64 = 2
+const CORNERS: u64 = 3
+fn spread_of(p: ref<usda.Prim>, i: u64, width: u64, otherwise: u64) -> Spread effects {alloc} {
+  let a: ref<usda.Attribute> = array.borrow(struct.borrow(p, field=attributes), i)
+  let words: string = string.copy(str.view(struct.borrow(a, field=spread)))
+  let k: str = str.view(words)
+  let how: u64 = if str.eq(k, "constant") { CONSTANT } else if str.eq(k, "uniform") { UNIFORM } else if str.eq(k, "vertex") or str.eq(k, "varying") { VERTEX } else if str.eq(k, "faceVarying") { CORNERS } else { otherwise }
+  let long: u64 = if a.each > 0 { a.each } else { array.len(struct.borrow(a, field=numbers)) }
+  let list: string = text.concat(str.view(struct.borrow(a, field=name)), ":indices")
+  Spread {how: how, many: long / width, picks: usda.find(p, str.view(list))}
+}
+fn entry(p: ref<usda.Prim>, s: Spread, face: u64, vertex: u64, corner: u64) -> u64 effects {} {
+  let first: u64 = if (s.how == CONSTANT) { 0 } else if (s.how == UNIFORM) { face } else if (s.how == VERTEX) { vertex } else { corner }
+  let at: u64 = match s.picks { some(which) => {
+    let list: ref<array<f64>> = struct.borrow(array.borrow(struct.borrow(p, field=attributes), which), field=numbers)
+    if first < array.len(list) { whole_number(array.get(list, first)) } else { model.NONE } }, none => first, }
+  if at < s.many { at } else { model.NONE }
+}
+fn whole_number(v: f64) -> u64 effects {} { if v >= 0.0 and v < 4000000000.0 { cast.sat(v) } else { model.NONE } }
+fn numbers_of(p: ref<usda.Prim>, i: u64, at: u64, width: u64, k: u64) -> f64 effects {} { sane(array.get(struct.borrow(array.borrow(struct.borrow(p, field=attributes), i), field=numbers), at * width + k)) }
+fn color_list(p: ref<usda.Prim>, name: str) -> option<u64> effects {} {
+  match usda.find(p, name) { some(i) => if array.len(struct.borrow(array.borrow(struct.borrow(p, field=attributes), i), field=numbers)) >= 3 { option.some(i) } else { option.none() }, none => option.none(), }
+}
+// A material for a surface that has none: its one colour, or grey.
+fn plain_look(w: ref<Work>, p: ref<usda.Prim>) -> u64 effects {alloc} {
+  var k: model.Material = soup.material("", 0.72, 0.72, 0.72)
+  match color_list(p, "primvars:displayColor") { some(i) => {
+    let c: Spread = spread_of(p, i, 3, CONSTANT)
+    if (c.how == CONSTANT) or c.many == 1 {
+      k.r = space.clamp(numbers_of(p, i, 0, 3, 0), 0.0, 1.0)
+      k.g = space.clamp(numbers_of(p, i, 0, 3, 1), 0.0, 1.0)
+      k.b = space.clamp(numbers_of(p, i, 0, 3, 2), 0.0, 1.0)
+    } else {
+      k.r = 1.0
+      k.g = 1.0
+      k.b = 1.0
+    } }, none => {}, }
+  let list: ref<array<model.Material>> = struct.borrow(struct.borrow(w, field=m), field=materials)
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { break }
+    let o: ref<model.Material> = array.borrow(list, i)
+    if str.len(str.view(struct.borrow(o, field=name))) == 0 and o.r == k.r and o.g == k.g and o.b == k.b { return i }
+    i = i + 1
+  }
+  array.push(list, k)
+  array.push(struct.borrow(w, field=coords), string.new())
+  array.push(struct.borrow(w, field=tones), string.new())
+  i
+}
+// Which material each face has: that of the whole, or that of the group of faces it is in.
+fn face_looks(w: ref<Work>, s: ref<usda.Stage>, at: u64, sides: ref<array<obj.Side>>, usual: u64) -> array<u64> effects {alloc} {
+  var look: u64 = usual
+  if (look == model.NONE) { look = plain_look(w, prim(s, at)) }
+  let faces: u64 = match usda.find(prim(s, at), "faceVertexCounts") { some(which) => array.len(struct.borrow(array.borrow(struct.borrow(prim(s, at), field=attributes), which), field=numbers)), none => 0, }
+  var looks: array<u64> = array.repeat(look, faces)
+  let above: string = text.concat(str.view(struct.borrow(prim(s, at), field=path)), "/")
+  var i: u64 = at + 1
+  loop {
+    if i >= array.len(struct.borrow(s, field=prims)) { return looks }
+    // What is below it follows it; the first that is not ends the search.
+    if not str.starts_with(str.view(struct.borrow(prim(s, i), field=path)), str.view(above)) { return looks }
+    if prim(s, i).parent == at and is_kind(prim(s, i), "GeomSubset") {
+      let own_look: u64 = match usda.find(prim(s, i), "material:binding") { some(_) => bound(w, s, i, sides), none => model.NONE, }
+      if (own_look != model.NONE) { match usda.find(prim(s, i), "indices") { some(which) => {
+        let list: ref<array<f64>> = struct.borrow(array.borrow(struct.borrow(prim(s, i), field=attributes), which), field=numbers)
+        var k: u64 = 0
+        loop {
+          if k == array.len(list) { break }
+          let face: u64 = whole_number(array.get(list, k))
+          if face < faces { array.set(looks, face, own_look) }
+          k = k + 1
+        } }, none => {}, } }
+    }
+    i = i + 1
+  }
+  looks
+}
+fn mesh(w: ref<Work>, s: ref<usda.Stage>, at: u64, sides: ref<array<obj.Side>>) -> result<option<u64>, string> effects {alloc} {
+  let usual: u64 = bound(w, s, at, sides)
+  var looks: array<u64> = face_looks(w, s, at, sides, usual)
+  let metres: f64 = s.metres
+  let held: bool = str.len(str.view(inherited(s, at, "skel:skeleton"))) > 0
+  let called_it: string = string.copy(str.view(struct.borrow(prim(s, at), field=name)))
+  let p: ref<usda.Prim> = prim(s, at)
+  let points: u64 = match usda.find(p, "points") { some(i) => i, none => { return result.ok(option.none()) }, }
+  let counts: u64 = match usda.find(p, "faceVertexCounts") { some(i) => i, none => { return result.ok(option.none()) }, }
+  let corners: u64 = match usda.find(p, "faceVertexIndices") { some(i) => i, none => { return result.ok(option.none()) }, }
+  let pa: ref<usda.Attribute> = array.borrow(struct.borrow(p, field=attributes), points)
+  // Three numbers a point; a list of single numbers under that name is none.
+  if not text.contains(str.view(struct.borrow(pa, field=kind)), "3") {
+    model.note(struct.borrow(w, field=m), string.copy("A surface whose points are no points was left out."))
+    return result.ok(option.none())
+  }
+  if array.len(struct.borrow(pa, field=times)) > 1 { model.note(struct.borrow(w, field=m), string.copy("A surface that changes its shape is taken as it stands at its first moment.")) }
+  let vertices: u64 = (if pa.each > 0 { pa.each } else { array.len(struct.borrow(pa, field=numbers)) }) / 3
+  if (w.vertices + vertices > model.MOST_VERTICES) { return result.err(string.copy("The model has more than 10 million vertices.")) }
+  let faces: u64 = array.len(struct.borrow(array.borrow(struct.borrow(p, field=attributes), counts), field=numbers))
+  let whole: u64 = array.len(struct.borrow(array.borrow(struct.borrow(p, field=attributes), corners), field=numbers))
+  // Places on pictures: under the name the material asks for, else the first list of that kind.
+  var uv: option<u64> = option.none()
+  if faces > 0 {
+    let asked: string = string.copy(str.view(array.borrow(struct.borrow(w, field=coords), array.get(looks, 0))))
+    if str.len(str.view(asked)) > 0 { uv = usda.find(p, str.view(text.concat("primvars:", str.view(asked)))) }
+  }
+  if not option.is_some(uv) { uv = usda.find(p, "primvars:st") }
+  if not option.is_some(uv) {
+    var i: u64 = 0
+    loop {
+      if i == array.len(struct.borrow(p, field=attributes)) { break }
+      if str.starts_with(str.view(struct.borrow(array.borrow(struct.borrow(p, field=attributes), i), field=kind)), "texCoord2") {
+        uv = option.some(i)
+        break
+      }
+      i = i + 1
+    }
+  }
+  let nothing: Spread = Spread {how: CONSTANT, many: 0, picks: option.none()}
+  let uv_at: u64 = match uv { some(which) => which, none => model.NONE, }
+  let uv_spread: Spread = if (uv_at == model.NONE) { nothing } else { spread_of(p, uv_at, 2, VERTEX) }
+  let given: option<u64> = match usda.find(p, "primvars:normals") { some(which) => option.some(which), none => usda.find(p, "normals"), }
+  let normal_at: u64 = match given { some(which) => which, none => model.NONE, }
+  let normal_spread: Spread = if (normal_at == model.NONE) { nothing } else { spread_of(p, normal_at, 3, VERTEX) }
+  let asked_tones: string = if faces > 0 { string.copy(str.view(array.borrow(struct.borrow(w, field=tones), array.get(looks, 0)))) } else { string.new() }
+  let toned: bool = str.len(str.view(asked_tones)) > 0
+  let called: string = if toned { asked_tones } else { string.copy("primvars:displayColor") }
+  var tone_at: u64 = match color_list(p, str.view(called)) { some(which) => which, none => model.NONE, }
+  var tone_spread: Spread = if (tone_at == model.NONE) { nothing } else { spread_of(p, tone_at, 3, CONSTANT) }
+  if not toned and ((tone_spread.how == CONSTANT) or tone_spread.many <= 1 or (usual != model.NONE)) { tone_at = model.NONE }
+  let scheme: string = said(p, "subdivisionScheme")
+  let smooth: bool = not str.eq(str.view(scheme), "none")
+  if smooth and (normal_at == model.NONE) { w.smooth = true }
+  let left: bool = str.eq(str.view(said(p, "orientation")), "leftHanded")
+  // By which joints each point is held, and how strongly: so many a point, or the same for all of them.
+  let joints_at: u64 = if held { match usda.find(p, "primvars:skel:jointIndices") { some(which) => which, none => model.NONE, } } else { model.NONE }
+  let weights_at: u64 = if held { match usda.find(p, "primvars:skel:jointWeights") { some(which) => which, none => model.NONE, } } else { model.NONE }
+  var carried: u64 = 0
+  var same_for_all: bool = false
+  if (joints_at != model.NONE and weights_at != model.NONE) {
+    let a: ref<usda.Attribute> = array.borrow(struct.borrow(p, field=attributes), joints_at)
+    let b: ref<usda.Attribute> = array.borrow(struct.borrow(p, field=attributes), weights_at)
+    same_for_all = str.eq(str.view(struct.borrow(a, field=spread)), "constant")
+    carried = if same_for_all { array.len(struct.borrow(a, field=numbers)) } else { a.size }
+    let enough: bool = if same_for_all { true } else { array.len(struct.borrow(a, field=numbers)) >= carried * vertices }
+    if carried == 0 or carried > 64 or not enough or array.len(struct.borrow(a, field=numbers)) != array.len(struct.borrow(b, field=numbers)) {
+      model.note(struct.borrow(w, field=m), string.copy("The joints of a body are not given for every point; it stands at rest."))
+      carried = 0
+    }
+  }
+  var parts: array<soup.Weld> = array.new()
+  var i: u64 = 0
+  var corner: u64 = 0
+  var ring: array<u64> = array.new()
+  var places: array<space.Vec> = array.new()
+  var face: u64 = 0
+  loop {
+    if face == faces { break }
+    let long: u64 = whole_number(array.get(struct.borrow(array.borrow(struct.borrow(p, field=attributes), counts), field=numbers), face))
+    if long > whole or corner + long > whole {
+      w.bad = true
+      break
+    }
+    loop { match array.pop(ring) { some(_) => {}, none => { break }, } }
+    loop { match array.pop(places) { some(_) => {}, none => { break }, } }
+    var fine: bool = long >= 3
+    i = 0
+    loop {
+      if i == long { break }
+      let v: u64 = whole_number(array.get(struct.borrow(array.borrow(struct.borrow(p, field=attributes), corners), field=numbers), corner + i))
+      if v >= vertices {
+        fine = false
+        break
+      }
+      array.push(ring, v)
+      array.push(places, space.times(space.vec(numbers_of(p, points, v, 3, 0), numbers_of(p, points, v, 3, 1), numbers_of(p, points, v, 3, 2)), metres))
+      i = i + 1
+    }
+    if not fine {
+      w.bad = true
+      corner = corner + long
+      face = face + 1
+      continue
+    }
+    let which_look: u64 = array.get(looks, face)
+    var here: u64 = 0
+    loop {
+      if here == array.len(parts) { break }
+      if struct.borrow(array.borrow(parts, here), field=part).material == which_look { break }
+      here = here + 1
+    }
+    if here == array.len(parts) { array.push(parts, soup.weld(which_look)) }
+    var cut: array<u64> = soup.triangles(places)
+    w.triangles = w.triangles + array.len(cut) / 3
+    if (w.triangles > model.MOST_TRIANGLES) { return result.err(string.copy("The model has more than 10 million triangles.")) }
+    let weld: ref<soup.Weld> = array.borrow(parts, here)
+    i = 0
+    loop {
+      if i == array.len(cut) { break }
+      // From the left: the other way round.
+      let turned: u64 = if left { i - i % 3 + (2 - i % 3) } else { i }
+      let c: u64 = array.get(cut, turned)
+      let v: u64 = array.get(ring, c)
+      let t: u64 = if (uv_at == model.NONE) { model.NONE } else { entry(p, uv_spread, face, v, corner + c) }
+      let n: u64 = if (normal_at == model.NONE) { model.NONE } else { entry(p, normal_spread, face, v, corner + c) }
+      let tone: u64 = if (tone_at == model.NONE) { 0 } else { match some_or(entry(p, tone_spread, face, v, corner + c)) { some(value) => value, none => 0, } }
+      let group: u64 = if (n != model.NONE) { n * 2 } else if smooth { 1 } else { face * 2 + 1 }
+      let both: u64 = (if (t == model.NONE) { 0 } else { t + 1 }) * (tone_spread.many + 1) + tone
+      let f: soup.Found = soup.corner(weld, v, both, group)
+      let out: ref<model.Part> = struct.borrow(weld, field=part)
+      if f.fresh {
+        w.vertices = w.vertices + 1
+        geometry.push_vec(struct.borrow(out, field=positions), array.get(places, c))
+        geometry.push_vec(struct.borrow(out, field=normals), if (n != model.NONE) { space.unit_or(space.vec(numbers_of(p, normal_at, n, 3, 0), numbers_of(p, normal_at, n, 3, 1), numbers_of(p, normal_at, n, 3, 2)), space.zero()) } else { space.zero() })
+        if (uv_at != model.NONE) {
+          if array.len(struct.borrow(out, field=coords)) == 0 { array.push(struct.borrow(out, field=coords), model.Coords {values: array.new()}) }
+          let values: ref<array<f32>> = struct.borrow(array.borrow(struct.borrow(out, field=coords), 0), field=values)
+          array.push(values, cast.float(if (t != model.NONE) { numbers_of(p, uv_at, t, 2, 0) } else { 0.0 }))
+          array.push(values, cast.float(if (t != model.NONE) { 1.0 - numbers_of(p, uv_at, t, 2, 1) } else { 0.0 }))
+        }
+        if carried > 0 {
+          let holds: u64 = (carried + 3) / 4 * 4
+          out.holds = holds
+          let from: u64 = if same_for_all { 0 } else { v * carried }
+          var sum: f64 = 0.0
+          var k: u64 = 0
+          loop {
+            if k == carried { break }
+            sum = sum + larger(numbers_of(p, weights_at, from + k, 1, 0), 0.0)
+            k = k + 1
+          }
+          k = 0
+          loop {
+            if k == holds { break }
+            let weight: f64 = if k < carried and sum > 0.0 { larger(numbers_of(p, weights_at, from + k, 1, 0), 0.0) / sum } else if k == 0 { if sum > 0.0 { 0.0 } else { 1.0 } } else { 0.0 }
+            let joint: u64 = if k < carried and weight > 0.0 { whole_number(numbers_of(p, joints_at, from + k, 1, 0)) } else { 0 }
+            // One that is no number is kept too large, so that the body is not hung on a wrong joint.
+            array.push(struct.borrow(out, field=joints), if joint < 60000 { cast.wrap(joint) } else { 60000 })
+            array.push(struct.borrow(out, field=weights), cast.float(weight))
+            k = k + 1
+          }
+        }
+        if (tone_at != model.NONE) {
+          var k: u64 = 0
+          loop {
+            if k == 3 { break }
+            array.push(struct.borrow(out, field=colours), cast.float(space.clamp(numbers_of(p, tone_at, tone, 3, k), 0.0, 1.0)))
+            k = k + 1
+          }
+          array.push(struct.borrow(out, field=colours), 1.0)
+        }
+      }
+      array.push(struct.borrow(out, field=indices), cast.wrap(f.at))
+      i = i + 1
+    }
+    corner = corner + long
+    face = face + 1
+  }
+  let shapes: array<string> = try moulds(w, s, at, parts, normal_at != model.NONE)
+  finished(w, parts, str.view(called_it), shapes)
+}
+// The shapes a surface can take, as how far each of its corners goes.
+fn moulds(w: ref<Work>, s: ref<usda.Stage>, at: u64, parts: ref<array<soup.Weld>>, bright: bool) -> result<array<string>, string> effects {alloc} {
+  let metres: f64 = s.metres
+  var names: array<string> = words_of(prim(s, at), "skel:blendShapes")
+  var targets: array<string> = words_of(prim(s, at), "skel:blendShapeTargets")
+  if array.len(names) == 0 { return result.ok(names) }
+  if array.len(names) != array.len(targets) {
+    model.note(struct.borrow(w, field=m), string.copy("A surface names shapes that are not in the file; they were left out."))
+    return result.ok(array.new())
+  }
+  var corners: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i == array.len(parts) { break }
+    corners = corners + model.vertices(struct.borrow(array.borrow(parts, i), field=part))
+    i = i + 1
+  }
+  if (corners * 6 * array.len(names) > model.MOST_NUMBERS) { return result.err(string.copy("The model is too large for this program.")) }
+  i = 0
+  loop {
+    if i == array.len(names) { return result.ok(names) }
+    let from: u64 = find_path(w, str.view(array.borrow(targets, i)))
+    var far: array<f64> = array.new()
+    var tilt: array<f64> = array.new()
+    var spots: array<f64> = array.new()
+    if (from != model.NONE) {
+      far = all_numbers(prim(s, from), "offsets")
+      tilt = all_numbers(prim(s, from), "normalOffsets")
+      spots = all_numbers(prim(s, from), "pointIndices")
+      if in_between(prim(s, from)) { model.note(struct.borrow(w, field=m), string.copy("Shapes have steps in between; only their ends are taken.")) }
+    }
+    if array.len(far) == 0 { model.note(struct.borrow(w, field=m), string.copy("A surface names shapes that are not in the file; they were left out.")) }
+    // Which entry each point of the mesh has.
+    var entries: map.Map = map.new()
+    var sparse: array<u64> = array.new()
+    var k: u64 = 0
+    loop {
+      if k == array.len(spots) { break }
+      let point: u64 = whole_number(array.get(spots, k))
+      if (point < model.MOST_VERTICES) {
+        loop {
+          if array.len(sparse) > point { break }
+          array.push(sparse, model.NONE)
+        }
+        array.set(sparse, point, k)
+      }
+      k = k + 1
+    }
+    let some: bool = array.len(spots) > 0
+    let tilts: bool = bright and array.len(tilt) == array.len(far)
+    k = 0
+    loop {
+      if k == array.len(parts) { break }
+      let weld: ref<soup.Weld> = array.borrow(parts, k)
+      var t: model.Target = model.Target {positions: array.new(), normals: array.new()}
+      let many: u64 = model.vertices(struct.borrow(weld, field=part))
+      var v: u64 = 0
+      loop {
+        if v == many { break }
+        let point: u64 = soup.place_of(weld, v)
+        let e: u64 = if not some { point } else if point < array.len(sparse) { array.get(sparse, point) } else { model.NONE }
+        let there: bool = if (e == model.NONE) { false } else { e * 3 + 2 < array.len(far) }
+        geometry.push_vec(struct.borrow(t, field=positions), if there { space.times(space.vec(sane(array.get(far, e * 3)), sane(array.get(far, e * 3 + 1)), sane(array.get(far, e * 3 + 2))), metres) } else { space.zero() })
+        if tilts { geometry.push_vec(struct.borrow(t, field=normals), if there { space.vec(sane(array.get(tilt, e * 3)), sane(array.get(tilt, e * 3 + 1)), sane(array.get(tilt, e * 3 + 2))) } else { space.zero() }) }
+        v = v + 1
+      }
+      let p: ref<model.Part> = struct.borrow(weld, field=part)
+      array.push(struct.borrow(p, field=targets), t)
+      k = k + 1
+    }
+    i = i + 1
+  }
+  result.ok(names)
+}
+fn in_between(p: ref<usda.Prim>) -> bool effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(p, field=attributes)) { return false }
+    if str.starts_with(str.view(struct.borrow(array.borrow(struct.borrow(p, field=attributes), i), field=name)), "inbetweens:") { return true }
+    i = i + 1
+  }
+  false
+}
+fn some_or(v: u64) -> option<u64> effects {} { if (v == model.NONE) { option.none() } else { option.some(v) } }
+fn finished(w: ref<Work>, parts: ref<array<soup.Weld>>, name: str, shapes: array<string> own) -> result<option<u64>, string> effects {alloc} {
+  if (w.vertices > model.MOST_VERTICES) { return result.err(string.copy("The model has more than 10 million vertices.")) }
+  var made: model.Mesh = model.mesh(name)
+  var i: u64 = 0
+  loop {
+    if i == array.len(parts) { break }
+    let weld: ref<soup.Weld> = array.borrow(parts, i)
+    i = i + 1
+    if model.triangles(struct.borrow(weld, field=part)) == 0 { continue }
+    obj.smooth(weld)
+    array.push(struct.borrow(made, field=parts), struct.replace(weld, model.part(0), field=part))
+  }
+  if array.len(struct.borrow(made, field=parts)) == 0 { return result.ok(option.none()) }
+  let list: ref<array<model.Mesh>> = struct.borrow(struct.borrow(w, field=m), field=meshes)
+  made.weights = array.repeat(0.0, array.len(shapes))
+  made.target_names = shapes
+  array.push(list, made)
+  result.ok(option.some(array.len(list) - 1))
+}
+
+// ---------------------------------------------------------------- the simple shapes
+type Ring = struct { r: f64, h: f64, group: u64 }
+// Turned about an axis from rings, the bottom first; rings of one group are smooth with each other.
+fn turned_shape(w: ref<soup.Weld>, rings: ref<array<Ring>>, axis: u64) -> unit effects {alloc} {
+  let round: u64 = 48
+  var i: u64 = 0
+  loop {
+    if i + 1 >= array.len(rings) { return () }
+    let a: Ring = array.get(rings, i)
+    let b: Ring = array.get(rings, i + 1)
+    var k: u64 = 0
+    loop {
+      if k == round or a.group != b.group { break }
+      let next: u64 = (k + 1) % round
+      if a.r > 0.0 {
+        put_point(w, a, i, k, axis)
+        put_point(w, a, i, next, axis)
+        put_point(w, b, i + 1, next, axis)
+      }
+      if b.r > 0.0 {
+        put_point(w, a, i, k, axis)
+        put_point(w, b, i + 1, next, axis)
+        put_point(w, b, i + 1, k, axis)
+      }
+      k = k + 1
+    }
+    i = i + 1
+  }
+  ()
+}
+fn along_axis(x: f64, y: f64, h: f64, axis: u64) -> space.Vec effects {} { if axis == 0 { space.vec(h, x, y) } else if axis == 1 { space.vec(y, h, x) } else { space.vec(x, y, h) } }
+fn put_point(w: ref<soup.Weld>, ring: Ring, number: u64, k: u64, axis: u64) -> unit effects {alloc} {
+  let turn: f64 = cast.float(k)
+  let angle: f64 = turn / 24.0 * space.pi()
+  put_place(w, number * 48 + (if ring.r > 0.0 { k } else { 0 }), ring.group, along_axis(ring.r * fl.cos(angle), ring.r * fl.sin(angle), ring.h, axis))
+}
+fn put_place(w: ref<soup.Weld>, place: u64, group: u64, at: space.Vec) -> unit effects {alloc} {
+  let f: soup.Found = soup.corner(w, place, 0, group * 2 + 1)
+  let p: ref<model.Part> = struct.borrow(w, field=part)
+  if f.fresh {
+    geometry.push_vec(struct.borrow(p, field=positions), at)
+    geometry.push_vec(struct.borrow(p, field=normals), space.zero())
+  }
+  array.push(struct.borrow(p, field=indices), cast.wrap(f.at))
+}
+fn face4(w: ref<soup.Weld>, group: u64, a: space.Vec, b: space.Vec, c: space.Vec, d: space.Vec) -> unit effects {alloc} {
+  let from: u64 = group * 4
+  put_place(w, from, group, a)
+  put_place(w, from + 1, group, b)
+  put_place(w, from + 2, group, c)
+  put_place(w, from, group, a)
+  put_place(w, from + 2, group, c)
+  put_place(w, from + 3, group, d)
+}
+fn is_shape(p: ref<usda.Prim>) -> bool effects {} { is_kind(p, "Cube") or is_kind(p, "Sphere") or is_kind(p, "Cylinder") or is_kind(p, "Cone") or is_kind(p, "Capsule") or is_kind(p, "Plane") }
+fn shape(w: ref<Work>, s: ref<usda.Stage>, at: u64, sides: ref<array<obj.Side>>) -> result<option<u64>, string> effects {alloc} {
+  var look: u64 = bound(w, s, at, sides)
+  let m: f64 = s.metres
+  let p: ref<usda.Prim> = prim(s, at)
+  if (look == model.NONE) { look = plain_look(w, p) }
+  let said_axis: string = said(p, "axis")
+  let axis: u64 = if str.eq(str.view(said_axis), "X") { 0 } else if str.eq(str.view(said_axis), "Y") { 1 } else { 2 }
+  var weld: soup.Weld = soup.weld(look)
+  var rings: array<Ring> = array.new()
+  if is_kind(p, "Cube") {
+    let h: f64 = sane(one(p, "size", 2.0)) * m * 0.5
+    var side: u64 = 0
+    loop {
+      if side == 3 { break }
+      // Each pair of sides; along_axis turns the axes round without a mirror.
+      face4(weld, side * 2, along_axis(-h, -h, h, side), along_axis(h, -h, h, side), along_axis(h, h, h, side), along_axis(-h, h, h, side))
+      face4(weld, side * 2 + 1, along_axis(-h, -h, -h, side), along_axis(-h, h, -h, side), along_axis(h, h, -h, side), along_axis(h, -h, -h, side))
+      side = side + 1
+    }
+  } else if is_kind(p, "Plane") {
+    let x: f64 = sane(one(p, "width", 2.0)) * m * 0.5
+    let y: f64 = sane(one(p, "length", 2.0)) * m * 0.5
+    // The documented plane lies across its axis: width along X (along Z when the axis is X), length along Y (along Z when it is Y).
+    if axis == 0 { face4(weld, 0, space.vec(0.0, -y, x), space.vec(0.0, -y, -x), space.vec(0.0, y, -x), space.vec(0.0, y, x)) } else if axis == 1 { face4(weld, 0, space.vec(-x, 0.0, y), space.vec(x, 0.0, y), space.vec(x, 0.0, -y), space.vec(-x, 0.0, -y)) } else { face4(weld, 0, space.vec(-x, -y, 0.0), space.vec(x, -y, 0.0), space.vec(x, y, 0.0), space.vec(-x, y, 0.0)) }
+  } else {
+    let ball: bool = is_kind(p, "Sphere")
+    let pill: bool = is_kind(p, "Capsule")
+    let r: f64 = fl.abs(sane(one(p, "radius", if pill { 0.5 } else { 1.0 }))) * m
+    let h: f64 = if ball { 0.0 } else { fl.abs(sane(one(p, "height", if pill { 1.0 } else { 2.0 }))) * m * 0.5 }
+    if ball or pill {
+      var i: u64 = 0
+      loop {
+        if i == 26 { break }
+        // Two half balls of twelve steps, the middle ring twice for a pill.
+        let step_number: u64 = if i > 12 { i - 1 } else { i }
+        let part: f64 = cast.float(step_number)
+        let angle: f64 = (part / 24.0 - 0.5) * space.pi()
+        let pole: bool = i == 0 or i == 25
+        if not (ball and i == 13) { array.push(rings, Ring {r: if pole { 0.0 } else { r * fl.cos(angle) }, h: r * fl.sin(angle) + (if i > 12 { h } else { -h }), group: 0}) }
+        i = i + 1
+      }
+    } else {
+      array.push(rings, Ring {r: 0.0, h: -h, group: 0})
+      array.push(rings, Ring {r: r, h: -h, group: 0})
+      array.push(rings, Ring {r: r, h: -h, group: 1})
+      if is_kind(p, "Cone") { array.push(rings, Ring {r: 0.0, h: h, group: 1}) } else {
+        array.push(rings, Ring {r: r, h: h, group: 1})
+        array.push(rings, Ring {r: r, h: h, group: 2})
+        array.push(rings, Ring {r: 0.0, h: h, group: 2})
+      }
+    }
+    turned_shape(weld, rings, axis)
+  }
+  w.vertices = w.vertices + model.vertices(struct.borrow(weld, field=part))
+  w.triangles = w.triangles + model.triangles(struct.borrow(weld, field=part))
+  if (w.triangles > model.MOST_TRIANGLES) { return result.err(string.copy("The model has more than 10 million triangles.")) }
+  var parts: array<soup.Weld> = array.new()
+  array.push(parts, weld)
+  finished(w, parts, str.view(struct.borrow(p, field=name)), array.new())
+}
+fn camera(w: ref<Work>, metres: f64, p: ref<usda.Prim>) -> u64 effects {alloc} {
+  let wide: f64 = larger(sane(one(p, "horizontalAperture", 20.955)), 0.000001)
+  let high: f64 = larger(sane(one(p, "verticalAperture", 15.2908)), 0.000001)
+  let lens: f64 = larger(sane(one(p, "focalLength", 50.0)), 0.000001)
+  var near: f64 = 1.0
+  var far: f64 = 1000000.0
+  match usda.find(p, "clippingRange") { some(i) => {
+    let a: ref<array<f64>> = struct.borrow(array.borrow(struct.borrow(p, field=attributes), i), field=numbers)
+    if array.len(a) >= 2 {
+      near = sane(array.get(a, 0))
+      far = sane(array.get(a, 1))
+    } }, none => {}, }
+  near = larger(near * metres, 0.0001)
+  far = far * metres
+  if far <= near { far = near * 1000.0 }
+  var c: model.Camera = model.camera(str.view(struct.borrow(p, field=name)), space.clamp(2.0 * fl.atan(high * 0.5 / lens), 0.001, 3.1), space.clamp(wide / high, 0.001, 1000.0), near, far)
+  if str.eq(str.view(said(p, "projection")), "orthographic") {
+    c.flat = true
+    // Tenths of a unit, and half of it on each side.
+    c.wide = wide * 0.05 * metres
+    c.high = high * 0.05 * metres
+  }
+  let list: ref<array<model.Camera>> = struct.borrow(struct.borrow(w, field=m), field=cameras)
+  array.push(list, c)
+  array.len(list) - 1
+}
+
+// ---------------------------------------------------------------- lights
+fn is_light(p: ref<usda.Prim>) -> bool effects {} { text.ends_with(str.view(struct.borrow(p, field=kind)), "Light") or str.starts_with(str.view(struct.borrow(p, field=kind)), "DomeLight") }
+// Older files leave out the "inputs:".
+fn light_one(p: ref<usda.Prim>, name: str, otherwise: f64) -> f64 effects {alloc} { sane(one(p, str.view(text.concat("inputs:", name)), one(p, name, otherwise))) }
+// The colour of light of a temperature, with a brightness of 1: the curve of glowing bodies in its usual approximation by cubics.
+fn warmth(kelvin: f64) -> space.Vec effects {} {
+  let t: f64 = space.clamp(kelvin, 1667.0, 25000.0)
+  let k: f64 = 1000.0 / t
+  let x: f64 = if t < 4000.0 { -0.2661239 * k * k * k - 0.2343589 * k * k + 0.8776956 * k + 0.17991 } else { -3.0258469 * k * k * k + 2.1070379 * k * k + 0.2226347 * k + 0.24039 }
+  let y: f64 = if t < 2222.0 { -1.1063814 * x * x * x - 1.3481102 * x * x + 2.18555832 * x - 0.20219683 } else if t < 4000.0 { -0.9549476 * x * x * x - 1.37418593 * x * x + 2.09137015 * x - 0.16748867 } else { 3.081758 * x * x * x - 5.8733867 * x * x + 3.75112997 * x - 0.37001483 }
+  let a: f64 = x / y
+  let c: f64 = (1.0 - x - y) / y
+  space.vec(larger(3.2406 * a - 1.5372 - 0.4986 * c, 0.0), larger(-0.9689 * a + 1.8758 + 0.0415 * c, 0.0), larger(0.0557 * a - 0.204 + 1.057 * c, 0.0))
+}
+// A light as a lamp: lux for one from afar, candela for the others. Its brightness is that of its surface, so its size counts, unless
+// the file says that it is normalized. NONE for a light of a whole sky or one of a kind that is not known.
+fn lamp(w: ref<Work>, p: ref<usda.Prim>, metres: f64) -> u64 effects {alloc} {
+  let distant: bool = is_kind(p, "DistantLight")
+  let ball: bool = is_kind(p, "SphereLight")
+  let sheet: bool = is_kind(p, "RectLight")
+  let plate: bool = is_kind(p, "DiskLight")
+  let tube: bool = is_kind(p, "CylinderLight")
+  if not (distant or ball or sheet or plate or tube) {
+    model.note(struct.borrow(w, field=m), string.copy("The light of a whole sky, or one of a kind that is not known, was left out."))
+    return model.NONE
+  }
+  let evened: bool = light_one(p, "normalize", 0.0) != 0.0
+  let stops: f64 = space.clamp(light_one(p, "exposure", 0.0), -100.0, 100.0)
+  let bright: f64 = larger(light_one(p, "intensity", if distant { 50000.0 } else { 1.0 }), 0.0) * fl.pow(2.0, stops)
+  let r: f64 = fl.abs(light_one(p, "radius", 0.5))
+  // Its surface in the file's units, and how much of it is seen from its front, in square metres.
+  var surface: f64 = 1.0
+  var front: f64 = 1.0
+  if distant {
+    let half: f64 = space.clamp(space.radians(light_one(p, "angle", 0.53)) * 0.5, 0.0, space.pi())
+    let s: f64 = fl.sin(half) * fl.sin(half)
+    if half > 0.0 { surface = (if half <= space.pi() * 0.5 { s } else { 2.0 - s }) * space.pi() }
+    front = surface
+  } else if sheet {
+    surface = fl.abs(light_one(p, "width", 1.0) * light_one(p, "height", 1.0))
+    front = surface * metres * metres
+  } else if tube {
+    let long: f64 = fl.abs(light_one(p, "length", 1.0))
+    surface = 2.0 * space.pi() * r * (long + r)
+    front = 2.0 * r * long * metres * metres
+  } else {
+    surface = space.pi() * r * r
+    front = surface * metres * metres
+    if ball { surface = surface * 4.0 }
+  }
+  var strength: f64 = bright * front
+  if evened { strength = if surface > 0.0 { bright * front / surface } else { bright * (if ball { 0.25 } else { 1.0 }) * metres * metres } }
+  if not soup.good(strength) { strength = 0.0 }
+  var r_g_b: space.Vec = space.vec(1.0, 1.0, 1.0)
+  let named: option<u64> = match usda.find(p, "inputs:color") { some(i) => option.some(i), none => usda.find(p, "color"), }
+  match named { some(i) => { if array.len(struct.borrow(array.borrow(struct.borrow(p, field=attributes), i), field=numbers)) >= 3 { r_g_b = space.vec(larger(numbers_of(p, i, 0, 3, 0), 0.0), larger(numbers_of(p, i, 0, 3, 1), 0.0), larger(numbers_of(p, i, 0, 3, 2), 0.0)) } }, none => {}, }
+  if light_one(p, "enableColorTemperature", 0.0) != 0.0 {
+    let warm: space.Vec = warmth(light_one(p, "colorTemperature", 6500.0))
+    r_g_b = space.vec(r_g_b.x * warm.x, r_g_b.y * warm.y, r_g_b.z * warm.z)
+  }
+  let most: f64 = larger(r_g_b.x, larger(r_g_b.y, r_g_b.z))
+  if most > 1.0 {
+    r_g_b = space.times(r_g_b, 1.0 / most)
+    strength = strength * most
+  }
+  var cone: f64 = light_one(p, "shaping:cone:angle", 90.0)
+  let soft: f64 = space.clamp(light_one(p, "shaping:cone:softness", 0.0), 0.0, 1.0)
+  // A sheet and a plate shine to their front only, weaker to the side.
+  let flat: bool = sheet or plate
+  if sheet or plate or tube { model.note(struct.borrow(w, field=m), string.copy("A light with a surface is taken as a lamp at its middle, of the same strength.")) }
+  let spot: bool = not distant and (flat or cone < 90.0)
+  cone = space.clamp(cone, 0.01, 90.0)
+  let outer: f64 = space.radians(cone)
+  // The two of a lamp may not be the same.
+  let inner: f64 = if flat and cone >= 90.0 { 0.0 } else { larger(if soft > 0.001 { outer * (1.0 - soft) } else { outer * 0.999 }, 0.0) }
+  let kind: string = string.copy(if distant { "directional" } else if spot { "spot" } else { "point" })
+  let list: ref<array<model.Lamp>> = struct.borrow(struct.borrow(w, field=m), field=lamps)
+  array.push(list, model.Lamp {name: string.copy(str.view(struct.borrow(p, field=name))), kind: kind, r: r_g_b.x, g: r_g_b.y, b: r_g_b.z, strength: strength, range: 0.0, inner: if spot { inner } else { 0.0 }, outer: if spot { outer } else { 0.0 }})
+  array.len(list) - 1
+}
+
+// ---------------------------------------------------------------- the whole
+fn still_hidden(p: ref<usda.Prim>) -> bool effects {alloc} {
+  match usda.find(p, "visibility") { some(i) => {
+    let a: ref<usda.Attribute> = array.borrow(struct.borrow(p, field=attributes), i)
+    array.len(struct.borrow(a, field=times)) == 0 and array.len(struct.borrow(a, field=words)) > 0 and str.eq(str.view(array.borrow(struct.borrow(a, field=words), 0)), "invisible") }, none => false, }
+}
+fn is_set(p: ref<usda.Prim>, name: str) -> bool effects {} { option.is_some(usda.find(p, name)) }
+// Where the content of a prim ends: what is below it follows it.
+fn end_of(s: ref<usda.Stage>, at: u64) -> u64 effects {alloc} {
+  let above: string = text.concat(str.view(struct.borrow(prim(s, at), field=path)), "/")
+  var i: u64 = at + 1
+  loop {
+    if i >= array.len(struct.borrow(s, field=prims)) { return i }
+    if not str.starts_with(str.view(struct.borrow(prim(s, i), field=path)), str.view(above)) { return i }
+    i = i + 1
+  }
+  i
+}
+// The prims from `from` up to `end` as nodes under `above`, and for each its node. deep: how many copies stand in copies; 0 is the
+// file itself, and only there bodies get their bones.
+fn walk(w: ref<Work>, s: ref<usda.Stage>, from: u64, end: u64, above: u64, deep: u64, sides: ref<array<obj.Side>>) -> result<array<u64>, string> effects {alloc} {
+  let many: u64 = end - from
+  var out: array<bool> = array.repeat(false, many)
+  var nodes: array<u64> = array.repeat(above, many)
+  let metres: f64 = s.metres
+  var i: u64 = from
+  loop {
+    if i == end { return result.ok(nodes) }
+    let here: u64 = i
+    let slot: u64 = i - from
+    i = i + 1
+    let p: ref<usda.Prim> = prim(s, here)
+    let parent: u64 = p.parent
+    if p.borrows { w.borrows = true }
+    let top: bool = parent == model.NONE or here == from
+    let above_out: bool = if top { false } else { array.get(out, parent - from) }
+    let under_it: u64 = if top { above } else { array.get(nodes, parent - from) }
+    array.set(nodes, slot, under_it)
+    let purpose: string = said(p, "purpose")
+    let helper: bool = str.eq(str.view(purpose), "proxy") or str.eq(str.view(purpose), "guide")
+    // What is copied may itself be hidden or only a pattern.
+    let pattern: bool = deep > 0 and here == from
+    let real: bool = pattern or (str.eq(str.view(struct.borrow(p, field=spec)), "def") and not still_hidden(p))
+    if above_out or p.off or helper or not real or is_kind(p, "Material") or is_kind(p, "Shader") or is_kind(p, "NodeGraph") or is_kind(p, "GeomSubset") or is_kind(p, "SkelAnimation") or is_kind(p, "BlendShape") {
+      array.set(out, slot, true)
+      continue
+    }
+    if is_kind(p, "BasisCurves") or is_kind(p, "NurbsCurves") or is_kind(p, "NurbsPatch") or is_kind(p, "Points") or is_kind(p, "TetMesh") or is_kind(p, "HermiteCurves") or is_kind(p, "Volume") { model.note(struct.borrow(w, field=m), string.copy("Curves, points, volumes and free surfaces were left out.")) }
+    let shown: string = string.copy(str.view(struct.borrow(p, field=shown)))
+    var n: model.Node = model.node(str.view(if str.len(str.view(shown)) > 0 { shown } else { string.copy(str.view(struct.borrow(p, field=name))) }))
+    let is_mesh: bool = is_kind(p, "Mesh")
+    let is_plain: bool = is_shape(p)
+    let copies: bool = is_kind(p, "PointInstancer")
+    if is_light(p) { n.lamp = lamp(w, p, metres) }
+    if is_kind(p, "Camera") { n.camera = camera(w, metres, p) }
+    var order: array<string> = words_of(p, "xformOpOrder")
+    var times: array<f64> = moments(p, order)
+    let first: f64 = if array.len(times) > 0 { array.get(times, 0) } else { 0.0 }
+    let rest: space.Place = local(w, p, order, first, metres)
+    let t: soup.Taken = soup.taken(rest)
+    if t.whole or array.len(times) > 1 {
+      n.at = t.at
+      n.turn = t.turn
+      n.scale = t.scale
+    } else {
+      n.fixed = true
+      n.matrix = rest
+    }
+    var under: u64 = under_it
+    var k: u64 = 0
+    loop {
+      if k == array.len(order) { break }
+      if str.eq(str.view(array.borrow(order, k)), "!resetXformStack!") { under = above }
+      k = k + 1
+    }
+    var all: array<soup.Taken> = array.new()
+    if array.len(times) > 1 {
+      w.keys = w.keys + array.len(times)
+      if (w.keys > MOST_KEYS) { return result.err(string.copy("The file has more keys than this program takes.")) }
+      var slanted: bool = false
+      k = 0
+      loop {
+        if k == array.len(times) { break }
+        let v: soup.Taken = soup.taken(local(w, p, order, array.get(times, k), metres))
+        if not v.whole { slanted = true }
+        array.push(all, v)
+        k = k + 1
+      }
+      if slanted { model.note(struct.borrow(w, field=m), string.copy("A movement that slants a thing was taken without the slant.")) }
+    }
+    // From here on the prim is asked for again each time: the surfaces need the whole stage.
+    if is_mesh or is_plain {
+      if not array.get(struct.borrow(w, field=tried), here) {
+        array.set(struct.borrow(w, field=tried), here, true)
+        let made: option<u64> = if is_mesh { try mesh(w, s, here, sides) } else { try shape(w, s, here, sides) }
+        match made { some(number) => { array.set(struct.borrow(w, field=surfaces), here, number) }, none => {}, }
+      }
+      n.mesh = array.get(struct.borrow(w, field=surfaces), here)
+      if deep > 0 and is_mesh and str.len(str.view(inherited(s, here, "skel:skeleton"))) > 0 { model.note(struct.borrow(w, field=m), string.copy("Bodies that bend stand at rest where they are copies set by points.")) }
+    }
+    if (array.len(struct.borrow(struct.borrow(w, field=m), field=nodes)) >= model.MOST_ENTRIES) { return result.err(string.copy("The file has more things than this program takes, its copies counted.")) }
+    let node: u64 = model.add(struct.borrow(w, field=m), under, n)
+    array.set(nodes, slot, node)
+    if array.len(times) > 1 { array.push(struct.borrow(w, field=moving), moves.Moving {node: node, times: times, taken: all}) }
+    if copies {
+      // Its patterns stand only where they are copied to.
+      array.set(out, slot, true)
+      if deep == 6 { return result.err(string.copy("The file has copies in copies in copies, deeper than this program follows.")) }
+      let _ = try scatter(w, s, here, node, deep, sides)
+    }
+  }
+  result.ok(nodes)
+}
+// Copies set by points: a node for each with its place, turn and size, and the pattern under it.
+fn scatter(w: ref<Work>, s: ref<usda.Stage>, at: u64, node: u64, deep: u64, sides: ref<array<obj.Side>>) -> result<unit, string> effects {alloc} {
+  let metres: f64 = s.metres
+  var paths: array<string> = words_of(prim(s, at), "prototypes")
+  var which: array<f64> = numbers_at_start(w, prim(s, at), "protoIndices")
+  var places: array<f64> = numbers_at_start(w, prim(s, at), "positions")
+  var turns: array<f64> = numbers_at_start(w, prim(s, at), "orientationsf")
+  if array.len(turns) == 0 { turns = numbers_at_start(w, prim(s, at), "orientations") }
+  var sizes: array<f64> = numbers_at_start(w, prim(s, at), "scales")
+  var ids: array<f64> = numbers_at_start(w, prim(s, at), "ids")
+  var unseen: array<f64> = numbers_at_start(w, prim(s, at), "invisibleIds")
+  if array.len(paths) == 0 or array.len(places) < array.len(which) * 3 {
+    model.note(struct.borrow(w, field=m), string.copy("Copies set by points without their places or patterns were left out."))
+    return result.ok(())
+  }
+  var from: array<u64> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(paths) { break }
+    array.push(from, find_path(w, str.view(array.borrow(paths, i))))
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == array.len(which) { return result.ok(()) }
+    let here: u64 = i
+    i = i + 1
+    let name: f64 = if array.len(ids) == array.len(which) { array.get(ids, here) } else { cast.float(here) }
+    var hidden: bool = false
+    var k: u64 = 0
+    loop {
+      if k == array.len(unseen) { break }
+      if array.get(unseen, k) == name { hidden = true }
+      k = k + 1
+    }
+    let number: u64 = whole_number(array.get(which, here))
+    let pattern: u64 = if number < array.len(from) { array.get(from, number) } else { model.NONE }
+    if (pattern == model.NONE) { model.note(struct.borrow(w, field=m), string.copy("Copies of a pattern that is not in the file were left out.")) }
+    if (hidden or pattern == model.NONE) { continue }
+    var n: model.Node = model.node(str.view(text.concat("copy ", string.from_int(here + 1))))
+    n.at = space.times(space.vec(sane(array.get(places, here * 3)), sane(array.get(places, here * 3 + 1)), sane(array.get(places, here * 3 + 2))), metres)
+    if here * 4 + 3 < array.len(turns) { n.turn = space.quat_unit(space.quat(sane(array.get(turns, here * 4 + 1)), sane(array.get(turns, here * 4 + 2)), sane(array.get(turns, here * 4 + 3)), sane(array.get(turns, here * 4)))) }
+    if here * 3 + 2 < array.len(sizes) { n.scale = space.vec(sane(array.get(sizes, here * 3)), sane(array.get(sizes, here * 3 + 1)), sane(array.get(sizes, here * 3 + 2))) }
+    if (array.len(struct.borrow(struct.borrow(w, field=m), field=nodes)) >= model.MOST_ENTRIES) { return result.err(string.copy("The file has more things than this program takes, its copies counted.")) }
+    let made: u64 = model.add(struct.borrow(w, field=m), node, n)
+    let _ = try walk(w, s, pattern, end_of(s, pattern), made, deep + 1, sides)
+  }
+  result.ok(())
+}
+// The numbers of an attribute as they are at its first moment.
+fn numbers_at_start(w: ref<Work>, p: ref<usda.Prim>, name: str) -> array<f64> effects {alloc} {
+  match usda.find(p, name) { some(i) => {
+    let a: ref<usda.Attribute> = array.borrow(struct.borrow(p, field=attributes), i)
+    if array.len(struct.borrow(a, field=times)) > 1 { model.note(struct.borrow(w, field=m), string.copy("Copies set by points that move stand as at their first moment.")) }
+    at_time(a, -1.0e30) }, none => array.new(), }
+}
+// What a `rel` of a prim, or of the nearest above it that has one, points at.
+fn inherited(s: ref<usda.Stage>, from: u64, name: str) -> string effects {alloc} {
+  var at: u64 = from
+  loop {
+    if (at == model.NONE) { return string.new() }
+    match usda.find(prim(s, at), name) { some(i) => {
+      let target: string = string.copy(str.view(struct.borrow(array.borrow(struct.borrow(prim(s, at), field=attributes), i), field=target)))
+      if str.len(str.view(target)) > 0 { return target } }, none => {}, }
+    at = prim(s, at).parent
+  }
+  string.new()
+}
+
+pub fn read(s: ref<usda.Stage>, name: str, sides: ref<array<obj.Side>>, z_up: bool) -> result<model.Model, string> effects {alloc} {
+  let many: u64 = array.len(struct.borrow(s, field=prims))
+  var w: Work = Work {m: model.create(name), at: map.new(), known: array.new(), looks: array.repeat(model.NONE, many), coords: array.new(), tones: array.new(), vertices: 0, triangles: 0, keys: 0, bad: false, smooth: false,
+    borrows: s.borrows, tried: array.repeat(false, many), surfaces: array.repeat(model.NONE, many), moving: array.new(), melting: array.new(), rigs: array.new()}
+  var i: u64 = 0
+  loop {
+    if i == many { break }
+    let path: string = string.copy(str.view(struct.borrow(prim(s, i), field=path)))
+    let _ = map.put(struct.borrow(w, field=at), str.view(path), string.from_int(i))
+    i = i + 1
+  }
+  var root: u64 = model.NONE
+  if z_up {
+    var n: model.Node = model.node(name)
+    n.turn = space.about(space.vec(1.0, 0.0, 0.0), -0.5 * space.pi())
+    root = model.add(struct.borrow(w, field=m), model.NONE, n)
+  }
+  var nodes: array<u64> = try walk(w, s, 0, many, root, 0, sides)
+  let borrows: bool = w.borrows
+  if array.len(struct.borrow(struct.borrow(w, field=m), field=meshes)) == 0 and array.len(struct.borrow(struct.borrow(w, field=m), field=cameras)) == 0 {
+    return result.err(string.copy(if borrows { "The file only points at other files or variants, which cannot be read yet. Let the other program write everything into one file (flattened)." } else { "The file holds nothing with a surface." }))
+  }
+  i = 0
+  loop {
+    if i == many { break }
+    let node: u64 = array.get(nodes, i)
+    let own_mesh: u64 = array.get(struct.borrow(w, field=surfaces), i)
+    // A mesh that is only a pattern for copies has the node of what is above it, not its own.
+    if (own_mesh != model.NONE and node != model.NONE) and is_kind(prim(s, i), "Mesh") {
+      if array.borrow(struct.borrow(struct.borrow(w, field=m), field=nodes), node).mesh == own_mesh { let _ = try hold(w, s, i, node, own_mesh, nodes) }
+    }
+    i = i + 1
+  }
+  if borrows { model.note(struct.borrow(w, field=m), string.copy("What the file takes from other files, or keeps as variants, was left out.")) }
+  if w.bad { model.note(struct.borrow(w, field=m), string.copy("Faces with corners that are not there were left out.")) }
+  if w.smooth { model.note(struct.borrow(w, field=m), string.copy("Surfaces meant to be rounded by subdivision keep their corners; only their shading is smooth.")) }
+  movement(w, s)
+  result.ok(struct.replace(w, model.create(""), field=m))
+}
+
+// ---------------------------------------------------------------- bodies that bend
+fn place_in(v: ref<array<f64>>, i: u64, metres: f64) -> option<space.Place> effects {alloc} {
+  if (i + 1) * 16 > array.len(v) { return option.none() }
+  var one_place: array<f64> = array.new()
+  var k: u64 = 0
+  loop {
+    if k == 16 { break }
+    array.push(one_place, array.get(v, i * 16 + k))
+    k = k + 1
+  }
+  step("transform", one_place, metres)
+}
+fn all_numbers(p: ref<usda.Prim>, name: str) -> array<f64> effects {alloc} {
+  match usda.find(p, name) { some(i) => at_time(array.borrow(struct.borrow(p, field=attributes), i), -1.0e30), none => array.new(), }
+}
+fn spot_of(names: ref<map.Map>, name: str) -> u64 effects {alloc} { match map.get(names, name) { some(words) => match text.parse_u64(str.view(words)) { some(v) => v, none => model.NONE, }, none => model.NONE, } }
+fn book(names: ref<array<string>>) -> map.Map effects {alloc} {
+  var out: map.Map = map.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(names) { return out }
+    let _ = map.put(out, str.view(array.borrow(names, i)), string.from_int(i))
+    i = i + 1
+  }
+  out
+}
+fn times_of(p: ref<usda.Prim>, names: str) -> array<f64> effects {alloc} {
+  var all: array<f64> = array.new()
+  var list: array<string> = text.split(names, " ")
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { break }
+    match usda.find(p, str.view(array.borrow(list, i))) { some(which) => {
+      let times: ref<array<f64>> = struct.borrow(array.borrow(struct.borrow(p, field=attributes), which), field=times)
+      var k: u64 = 0
+      loop {
+        if k == array.len(times) { break }
+        moves.add_time(all, array.get(times, k))
+        k = k + 1
+      } }, none => {}, }
+    i = i + 1
+  }
+  moves.in_order(all)
+}
+fn numbers_when(p: ref<usda.Prim>, name: str, t: f64) -> array<f64> effects {alloc} {
+  match usda.find(p, name) { some(i) => at_time(array.borrow(struct.borrow(p, field=attributes), i), t), none => array.new(), }
+}
+// The movement a skeleton takes, or NONE.
+fn source_of(w: ref<Work>, s: ref<usda.Stage>, skeleton: u64) -> u64 effects {alloc} {
+  let target: string = inherited(s, skeleton, "skel:animationSource")
+  if str.len(str.view(target)) == 0 { return model.NONE }
+  let at: u64 = find_path(w, str.view(target))
+  if (at == model.NONE) { return model.NONE }
+  if is_kind(prim(s, at), "SkelAnimation") { at } else { model.NONE }
+}
+// The joints of a skeleton as nodes under its own, made when the first surface asks for them. Gives the place in the list of rigs.
+fn rig(w: ref<Work>, s: ref<usda.Stage>, skeleton: u64, node: u64) -> result<u64, string> effects {alloc} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(w, field=rigs)) { break }
+    if array.borrow(struct.borrow(w, field=rigs), i).skeleton == skeleton { return result.ok(i) }
+    i = i + 1
+  }
+  let metres: f64 = s.metres
+  var names: array<string> = words_of(prim(s, skeleton), "joints")
+  let many: u64 = array.len(names)
+  if many == 0 or many > 10000 { return result.err(string.copy("A skeleton in the file has no joints, or more than this program takes.")) }
+  var spots: map.Map = book(names)
+  var bind_numbers: array<f64> = all_numbers(prim(s, skeleton), "bindTransforms")
+  var rest_numbers: array<f64> = all_numbers(prim(s, skeleton), "restTransforms")
+  // Each joint's parent: the nearest above it in its path that is a joint too.
+  var parents: array<u64> = array.new()
+  var binds: array<space.Place> = array.new()
+  var rests: array<soup.Taken> = array.new()
+  i = 0
+  loop {
+    if i == many { break }
+    var parent: u64 = model.NONE
+    var path: string = string.copy(str.view(array.borrow(names, i)))
+    loop {
+      let cut: u64 = match last_bar(str.view(path)) { some(value) => value, none => { break }, }
+      path = string.copy(str.slice(str.view(path), 0, cut))
+      let found: u64 = spot_of(spots, str.view(path))
+      if (found != model.NONE) {
+        if found < i { parent = found }
+        break
+      }
+    }
+    array.push(parents, parent)
+    let bind: space.Place = match place_in(bind_numbers, i, metres) { some(value) => value, none => space.here(), }
+    array.push(binds, bind)
+    let rest: space.Place = match place_in(rest_numbers, i, metres) { some(value) => value, none => if (parent == model.NONE) { bind } else { match space.inverse(array.get(binds, parent)) { some(undo) => space.inside(undo, bind), none => bind, } }, }
+    array.push(rests, soup.taken(rest))
+    i = i + 1
+  }
+  if array.len(bind_numbers) < many * 16 { model.note(struct.borrow(w, field=m), string.copy("A skeleton does not say how its joints stood when it was bound; its body may stand wrong.")) }
+  // The movement: for each joint which entry of it.
+  let anim: u64 = source_of(w, s, skeleton)
+  var times: array<f64> = array.new()
+  var driven: array<u64> = array.repeat(model.NONE, many)
+  if (anim != model.NONE) {
+    times = times_of(prim(s, anim), "translations rotations scales")
+    var its: array<string> = words_of(prim(s, anim), "joints")
+    var held: map.Map = book(its)
+    i = 0
+    loop {
+      if i == many { break }
+      array.set(driven, i, if array.len(its) == 0 { i } else { spot_of(held, str.view(array.borrow(names, i))) })
+      i = i + 1
+    }
+    if array.len(times) == 0 { array.push(times, 0.0) }
+  }
+  let steps: u64 = array.len(times)
+  w.keys = w.keys + steps * many
+  if (w.keys > MOST_KEYS) { return result.err(string.copy("The file has more keys than this program takes.")) }
+  var moves: array<moves.Moving> = array.new()
+  i = 0
+  loop {
+    if i == many { break }
+    array.push(moves, moves.Moving {node: model.NONE, times: array.copy(array.view(times)), taken: array.new()})
+    i = i + 1
+  }
+  var t: u64 = 0
+  loop {
+    if t == steps { break }
+    let when: f64 = array.get(times, t)
+    var at: array<f64> = numbers_when(prim(s, anim), "translations", when)
+    var turn: array<f64> = numbers_when(prim(s, anim), "rotations", when)
+    var size: array<f64> = numbers_when(prim(s, anim), "scales", when)
+    // It counts only with all three; plain sizes are often left out, so those are taken for 1.
+    let bare: bool = array.len(size) == 0
+    i = 0
+    loop {
+      if i == many { break }
+      let k: u64 = array.get(driven, i)
+      var v: soup.Taken = array.get(rests, i)
+      let there: bool = if (k == model.NONE) { false } else { k * 3 + 2 < array.len(at) and k * 4 + 3 < array.len(turn) and (bare or k * 3 + 2 < array.len(size)) }
+      if there {
+        v = soup.Taken {at: space.times(space.vec(sane(array.get(at, k * 3)), sane(array.get(at, k * 3 + 1)), sane(array.get(at, k * 3 + 2))), metres),
+          turn: space.quat_unit(space.quat(sane(array.get(turn, k * 4 + 1)), sane(array.get(turn, k * 4 + 2)), sane(array.get(turn, k * 4 + 3)), sane(array.get(turn, k * 4)))),
+          scale: if bare { space.vec(1.0, 1.0, 1.0) } else { space.vec(sane(array.get(size, k * 3)), sane(array.get(size, k * 3 + 1)), sane(array.get(size, k * 3 + 2))) }, whole: true}
+      }
+      array.push(struct.borrow(array.borrow(moves, i), field=taken), v)
+      i = i + 1
+    }
+    t = t + 1
+  }
+  var out: Rig = Rig {skeleton: skeleton, joints: array.new(), names: names, binds: binds}
+  if (array.len(struct.borrow(struct.borrow(w, field=m), field=nodes)) + many >= model.MOST_ENTRIES) { return result.err(string.copy("The file has more things than this program takes.")) }
+  i = 0
+  loop {
+    if i == many { break }
+    let whole: string = string.copy(str.view(array.borrow(struct.borrow(out, field=names), i)))
+    let from: u64 = match last_bar(str.view(whole)) { some(cut) => cut + 1, none => 0, }
+    var n: model.Node = model.node(str.slice(str.view(whole), from, str.len(str.view(whole))))
+    let v: soup.Taken = if steps > 0 { array.get(struct.borrow(array.borrow(moves, i), field=taken), 0) } else { array.get(rests, i) }
+    n.at = v.at
+    n.turn = v.turn
+    n.scale = v.scale
+    let parent: u64 = array.get(parents, i)
+    let above: u64 = if (parent == model.NONE) { node } else { array.get(out.joints, parent) }
+    let made: u64 = model.add(struct.borrow(w, field=m), above, n)
+    array.push(out.joints, made)
+    struct.set(array.borrow(moves, i), made, field=node)
+    i = i + 1
+  }
+  if steps > 1 {
+    i = 0
+    loop {
+      if i == many { break }
+      array.push(struct.borrow(w, field=moving), struct_out(array.borrow(moves, i)))
+      i = i + 1
+    }
+  }
+  array.push(struct.borrow(w, field=rigs), out)
+  result.ok(array.len(struct.borrow(w, field=rigs)) - 1)
+}
+fn struct_out(e: ref<moves.Moving>) -> moves.Moving effects {alloc} { moves.Moving {node: e.node, times: struct.replace(e, array.new(), field=times), taken: struct.replace(e, array.new(), field=taken)} }
+fn last_bar(path: str) -> option<u64> effects {} {
+  var i: u64 = str.len(path)
+  loop {
+    if i == 0 { return option.none() }
+    i = i - 1
+    let c: u8 = cast.bits(view.get(str.bytes(path), i))
+    if c == 47 { return option.some(i) }
+  }
+  option.none()
+}
+// Gives a surface its skin and the course of its shapes.
+fn hold(w: ref<Work>, s: ref<usda.Stage>, at: u64, node: u64, own_mesh: u64, nodes: ref<array<u64>>) -> result<unit, string> effects {alloc} {
+  let target: string = inherited(s, at, "skel:skeleton")
+  if str.len(str.view(target)) == 0 { return result.ok(()) }
+  let skeleton: u64 = find_path(w, str.view(target))
+  var fine: bool = false
+  if (skeleton != model.NONE) { fine = is_kind(prim(s, skeleton), "Skeleton") }
+  if not fine {
+    model.note(struct.borrow(w, field=m), string.copy("A body's skeleton is not in the file; it stands at rest."))
+    free(w, own_mesh)
+    return result.ok(())
+  }
+  let _ = melt(w, s, at, node, source_of(w, s, skeleton))
+  let most: u64 = largest_joint(w, own_mesh)
+  if (most == model.NONE) { return result.ok(()) }
+  let which: u64 = try rig(w, s, skeleton, array.get(nodes, skeleton))
+  let metres: f64 = s.metres
+  let geometry_bind: space.Place = match place_in(all_numbers(prim(s, at), "primvars:skel:geomBindTransform"), 0, metres) { some(value) => value, none => space.here(), }
+  var wanted: array<string> = words_of(prim(s, at), "skel:joints")
+  if array.len(wanted) == 0 { wanted = words_of(prim(s, skeleton), "joints") }
+  var spots: map.Map = book(struct.borrow(array.borrow(struct.borrow(w, field=rigs), which), field=names))
+  var skin: model.Skin = model.Skin {name: string.copy(str.view(struct.borrow(prim(s, skeleton), field=name))), joints: array.new(), inverse: array.new(), skeleton: model.NONE}
+  var i: u64 = 0
+  loop {
+    if i == array.len(wanted) { break }
+    let k: u64 = spot_of(spots, str.view(array.borrow(wanted, i)))
+    if (k == model.NONE) { break }
+    let r: ref<Rig> = array.borrow(struct.borrow(w, field=rigs), which)
+    let undo: space.Place = match space.inverse(array.get(struct.borrow(r, field=binds), k)) { some(value) => value, none => { break }, }
+    array.push(struct.borrow(skin, field=joints), array.get(struct.borrow(r, field=joints), k))
+    array.push(struct.borrow(skin, field=inverse), space.inside(undo, geometry_bind))
+    i = i + 1
+  }
+  if i < array.len(wanted) or most >= i {
+    model.note(struct.borrow(w, field=m), string.copy("A body is held by joints that are not in its skeleton; it stands at rest."))
+    free(w, own_mesh)
+    return result.ok(())
+  }
+  let to: ref<model.Model> = struct.borrow(w, field=m)
+  array.push(struct.borrow(to, field=skins), skin)
+  let number: u64 = array.len(struct.borrow(to, field=skins)) - 1
+  let n: ref<model.Node> = array.borrow(struct.borrow(to, field=nodes), node)
+  n.skin = number
+  result.ok(())
+}
+fn largest_joint(w: ref<Work>, own_mesh: u64) -> u64 effects {} {
+  let parts: ref<array<model.Part>> = struct.borrow(array.borrow(struct.borrow(struct.borrow(w, field=m), field=meshes), own_mesh), field=parts)
+  var out: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i == array.len(parts) { return out }
+    let p: ref<model.Part> = array.borrow(parts, i)
+    if p.holds == 0 { return model.NONE }
+    var k: u64 = 0
+    loop {
+      if k == array.len(struct.borrow(p, field=joints)) { break }
+      let j: u64 = cast.wrap(array.get(struct.borrow(p, field=joints), k))
+      if j > out { out = j }
+      k = k + 1
+    }
+    i = i + 1
+  }
+  out
+}
+// Takes the joints off a surface.
+fn free(w: ref<Work>, own_mesh: u64) -> unit effects {alloc} {
+  let parts: ref<array<model.Part>> = struct.borrow(array.borrow(struct.borrow(struct.borrow(w, field=m), field=meshes), own_mesh), field=parts)
+  var i: u64 = 0
+  loop {
+    if i == array.len(parts) { return () }
+    let p: ref<model.Part> = array.borrow(parts, i)
+    p.holds = 0
+    let _ = struct.replace(p, array.new(), field=joints)
+    let _ = struct.replace(p, array.new(), field=weights)
+    i = i + 1
+  }
+  ()
+}
+// How much of each of its shapes a surface has, and when.
+fn melt(w: ref<Work>, s: ref<usda.Stage>, at: u64, node: u64, anim: u64) -> unit effects {alloc} {
+  var names: array<string> = words_of(prim(s, at), "skel:blendShapes")
+  if array.len(names) == 0 or (anim == model.NONE) { return () }
+  if array.len(words_of(prim(s, at), "skel:blendShapeTargets")) != array.len(names) { return () }
+  var held: map.Map = book(words_of(prim(s, anim), "blendShapes"))
+  var times: array<f64> = times_of(prim(s, anim), "blendShapeWeights")
+  if array.len(times) == 0 { array.push(times, 0.0) }
+  var values: array<f32> = array.new()
+  var t: u64 = 0
+  loop {
+    if t == array.len(times) { break }
+    var now: array<f64> = numbers_when(prim(s, anim), "blendShapeWeights", array.get(times, t))
+    var i: u64 = 0
+    loop {
+      if i == array.len(names) { break }
+      let k: u64 = spot_of(held, str.view(array.borrow(names, i)))
+      array.push(values, if k < array.len(now) { cast.float(sane(array.get(now, k))) } else { 0.0 })
+      i = i + 1
+    }
+    t = t + 1
+  }
+  var first: array<f32> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(names) { break }
+    array.push(first, array.get(values, i))
+    i = i + 1
+  }
+  let n: ref<model.Node> = array.borrow(struct.borrow(struct.borrow(w, field=m), field=nodes), node)
+  let _ = struct.replace(n, first, field=weights)
+  if array.len(times) > 1 { array.push(struct.borrow(w, field=melting), Melting {node: node, times: times, values: values, width: array.len(names)}) }
+}
+fn words_of(p: ref<usda.Prim>, name: str) -> array<string> effects {alloc} {
+  var out: array<string> = array.new()
+  match usda.find(p, name) { some(which) => {
+    let list: ref<array<string>> = struct.borrow(array.borrow(struct.borrow(p, field=attributes), which), field=words)
+    var i: u64 = 0
+    loop {
+      if i == array.len(list) { break }
+      array.push(out, string.copy(str.view(array.borrow(list, i))))
+      i = i + 1
+    } }, none => {}, }
+  out
+}
+
+// ---------------------------------------------------------------- when
+// Seconds from the beginning of the stage; when it says none, from the first key.
+fn movement(w: ref<Work>, s: ref<usda.Stage>) -> unit effects {alloc} {
+  var moving: array<moves.Moving> = struct.replace(w, array.new(), field=moving)
+  var melting: array<Melting> = struct.replace(w, array.new(), field=melting)
+  if array.len(moving) + array.len(melting) == 0 { return () }
+  var first: f64 = 1.0e30
+  var i: u64 = 0
+  loop {
+    if i == array.len(moving) { break }
+    let t: f64 = array.get(struct.borrow(array.borrow(moving, i), field=times), 0)
+    if t < first { first = t }
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == array.len(melting) { break }
+    let t: f64 = array.get(struct.borrow(array.borrow(melting, i), field=times), 0)
+    if t < first { first = t }
+    i = i + 1
+  }
+  match s.begins { some(t) => { if t < first { first = t } }, none => {}, }
+  var clip: model.Clip = model.Clip {name: string.copy("Movement"), seconds: 0.0, channels: array.new()}
+  moves.put(clip, moving, first, s.rate, false)
+  i = 0
+  loop {
+    if i == array.len(melting) { break }
+    let e: ref<Melting> = array.borrow(melting, i)
+    var c: model.Channel = moves.channel(e.node, model.WEIGHTS, e.width)
+    var last: f32 = -1.0
+    var k: u64 = 0
+    loop {
+      if k == array.len(struct.borrow(e, field=times)) { break }
+      let time: f64 = (array.get(struct.borrow(e, field=times), k) - first) / s.rate
+      let short: f32 = cast.float(time)
+      if short > last {
+        last = short
+        if time > clip.seconds { clip.seconds = time }
+        array.push(struct.borrow(c, field=times), short)
+        var j: u64 = 0
+        loop {
+          if j == e.width { break }
+          array.push(struct.borrow(c, field=values), array.get(struct.borrow(e, field=values), k * e.width + j))
+          j = j + 1
+        }
+      }
+      k = k + 1
+    }
+    if moves.changes(c) { array.push(struct.borrow(clip, field=channels), c) }
+    i = i + 1
+  }
+  if array.len(struct.borrow(clip, field=channels)) > 0 { array.push(struct.borrow(struct.borrow(w, field=m), field=clips), clip) }
+}

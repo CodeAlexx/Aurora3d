@@ -1,0 +1,236 @@
+// Where the sounds of a scene live: beside the scene file, in
+//
+//     scene3d-assets/NAME.wav       the sound, 32-bit numbers, at the rate and with the channels it came with (two at most)
+//     scene3d-assets/NAME.sound     where it is from: a title, the file, and for a sound out of a model's clip the model, its prompt and
+//                                   seed, and which piece of the clip it is; for people, never needed to play it
+//
+// NAME is the beginning of the SHA-256 of the .wav, so the same sound is kept once and a file that was changed is noticed and refused. A
+// scene holds names only, never paths.
+module toolkit.scene3d.sound.store
+import "../scene.ai" as scene
+import "data.ai" as data
+import std.audio as audio
+import std.codec as codec
+import std.files as files
+import std.float as fl
+import std.media.ffmpeg as ffmpeg
+import std.path as path
+import std.process as proc
+import std.system as system
+import std.text as text
+
+pub const FOLDER: str = "scene3d-assets"
+pub const MOST_BYTES: u64 = 1073741824
+// first, last: which piece of the source it is, in seconds. joined: how many seconds of its end were blended into its beginning, 0 for a
+// sound that does not go round.
+pub type Origin = struct { schema: string = "air.scene3d.sound.v1", title: string = "", source: string = "", model: string = "", prompt: string = "", seed: string = "",
+  first: f64 = 0.0, last: f64 = 0.0, joined: f64 = 0.0 } derive codec(lenient)
+// Samples one after the other, a pair for each moment when there are two channels.
+pub type Wave = struct { rate: u32, channels: u64, samples: array<f32> }
+
+pub fn frames(w: ref<Wave>) -> u64 effects {} { array.len(w.samples) / w.channels }
+pub fn seconds(w: ref<Wave>) -> f64 effects {} { cast.float(frames(w)) / cast.float(w.rate) }
+pub fn origin() -> Origin effects {alloc} { Origin {title: string.new()} }
+pub fn folder_of(scene_file: str) -> string effects {alloc} { path.join(path.dirname(text.replace(scene_file, "\\", "/")), FOLDER) }
+pub fn file_of(scene_file: str, name: str) -> string effects {alloc} { path.join(str.view(folder_of(scene_file)), str.view(text.concat(name, ".wav"))) }
+fn about_of(scene_file: str, name: str) -> string effects {alloc} { path.join(str.view(folder_of(scene_file)), str.view(text.concat(name, ".sound"))) }
+fn disk(words: str, failure: fs.error) -> string effects {alloc} { text.concat(words, str.view(files.error_text(failure))) }
+fn there(file: str) -> bool effects {fs.meta} { match files.is_file(file) { ok(value) => value, err(_) => false, } }
+
+// ---------------------------------------------------------------- reading any sound
+fn limits() -> audio.WavReadLimits effects {} { audio.WavReadLimits {max_file_bytes: MOST_BYTES, max_frames: 400000000, max_channels: 64, max_decoded_bytes: MOST_BYTES} }
+// Two channels at most, and no sample that is not a number. More than two are folded into both sides alike. The answer's `odd` counts the
+// samples that were no numbers and are silent now.
+pub type Heard = struct { wave: Wave, odd: u64 }
+pub fn tidy(rate: u32, channels: u64, samples: array<f32> own) -> result<Heard, string> effects {alloc} {
+  var all: array<f32> = samples
+  if rate < 4000 or rate > 384000 { return result.err(string.copy("a sound has from 4000 to 384000 samples a second")) }
+  if channels == 0 or array.len(all) % channels != 0 { return result.err(string.copy("the sound's channels do not have the same length")) }
+  var odd: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i == array.len(all) { break }
+    let v: f32 = array.get(all, i)
+    if not (fl.is_finite(v) and v < 1000.0 and v > -1000.0) {
+      array.set(all, i, 0.0)
+      odd += 1
+    }
+    i += 1
+  }
+  if channels <= 2 { return result.ok(Heard {wave: Wave {rate: rate, channels: channels, samples: all}, odd: odd}) }
+  var out: array<f32> = array.new()
+  let share: f32 = 1.0 / cast.float(channels)
+  i = 0
+  loop {
+    if i == array.len(all) { break }
+    var sum: f32 = 0.0
+    var k: u64 = 0
+    loop {
+      if k == channels { break }
+      sum = sum + array.get(all, i + k)
+      k += 1
+    }
+    array.push(out, sum * share)
+    i += channels
+  }
+  result.ok(Heard {wave: Wave {rate: rate, channels: 1, samples: out}, odd: odd})
+}
+fn decoded(raw: view<byte>) -> result<Heard, string> effects {alloc} {
+  match audio.decode_wav_f32(raw, limits()) {
+    ok(read) => {
+      var one: audio.WavRead = read
+      let sound: ref<audio.AudioBuffer> = struct.borrow(one, field=buffer)
+      let rate: u32 = sound.rate
+      let channels: u64 = cast.wrap(sound.channels)
+      tidy(rate, channels, struct.replace(sound, array.new(), field=samples)) },
+    err(_) => result.err(string.copy("this is no WAV file that can be read here")),
+  }
+}
+// A name for a temporary file that nobody else uses.
+pub fn spare_name(tail: str) -> string effects {alloc, env, time} {
+  var name: string = string.copy("air-sound-")
+  string.append(name, str.view(string.from_int(sys.process_id())))
+  string.append(name, "-")
+  string.append(name, str.view(string.from_int(time.monotonic_ns())))
+  string.append(name, tail)
+  path.join(str.view(system.temp_directory()), str.view(name))
+}
+// The sound of any file: a WAV as it is, everything else, clips too, through FFmpeg at the rate it has.
+pub fn read_any(file: str) -> result<Heard, string> effects {alloc, env, fs.meta, fs.read, fs.write, process, time} {
+  if not there(file) { return result.err(text.concat("there is no such file: ", file)) }
+  if text.ends_with(str.view(text.lower_ascii(file)), ".wav") {
+    match files.read_limited(file, MOST_BYTES) { ok(raw) => { match decoded(bytes.view(raw)) { ok(found) => { return result.ok(found) }, err(_) => {}, } }, err(_) => {}, }
+  }
+  let tool: string = match ffmpeg.find_ffmpeg() { ok(found) => found, err(_) => { return result.err(string.copy("this is no plain WAV file, and FFmpeg, which reads the others, was not found (AIR_FFMPEG)")) }, }
+  let spare: string = spare_name(".wav")
+  // A file name that begins with "-" would be an option.
+  let input: string = if str.starts_with(file, "-") { text.concat("./", file) } else { string.copy(file) }
+  var words: array<string> = [string.copy(str.view(tool)), string.copy("-v"), string.copy("error"), string.copy("-nostdin"), string.copy("-y"), string.copy("-i"), input,
+    string.copy("-map"), string.copy("0:a:0"), string.copy("-c:a"), string.copy("pcm_f32le"), string.copy("-f"), string.copy("wav"), string.copy(str.view(spare))]
+  let done: result<proc.Captured, fs.error> = proc.output(words, 20000, 600000)
+  let good: bool = match done { ok(end) => { var held: proc.Captured = end
+    proc.success(held.status) }, err(_) => false, }
+  let outcome: result<Heard, string> = if good {
+    match files.read_limited(str.view(spare), MOST_BYTES) { ok(raw) => decoded(bytes.view(raw)), err(_) => result.err(string.copy("the sound is longer than a gigabyte")), }
+  } else { result.err(text.concat("no sound can be read from this file: ", file)) }
+  let _ = files.remove(str.view(spare))
+  outcome
+}
+
+// ---------------------------------------------------------------- keeping
+pub fn name_of(raw: view<byte>) -> string effects {alloc} {
+  let digest: bytes = hash.sha256(raw)
+  bytes.hex(view.slice(bytes.view(digest), 0, 16))
+}
+pub fn packed(w: ref<Wave>) -> result<bytes, string> effects {alloc} {
+  let channels: u16 = cast.wrap(w.channels)
+  var held: audio.AudioBuffer = audio.AudioBuffer {samples: array.copy(array.view(w.samples)), rate: w.rate, channels: channels}
+  match audio.encode_wav(held, 32) { ok(raw) => result.ok(raw), err(why) => result.err(audio.message(why)), }
+}
+fn put(file: str, raw: view<byte>) -> result<unit, string> effects {alloc, fs.meta, fs.read, fs.write} {
+  var spare: string = string.copy(file)
+  string.append(spare, ".new")
+  string.append(spare, str.view(string.from_int(sys.process_id())))
+  match files.write_atomic_bytes(file, str.view(spare), raw) { ok(_) => result.ok(()), err(why) => result.err(disk("The file cannot be written: ", why)), }
+}
+fn good_copy(file: str, name: str) -> bool effects {alloc, fs.meta, fs.read} {
+  if not there(file) { return false }
+  match files.read_limited(file, MOST_BYTES) { ok(raw) => str.eq(str.view(name_of(bytes.view(raw))), name), err(_) => false, }
+}
+// Keep a sound beside a scene file; the answer is its name. Keeping it again does nothing, except that a damaged copy is made good.
+pub fn keep(scene_file: str, w: ref<Wave>, o: ref<Origin>) -> result<string, string> effects {alloc, fs.meta, fs.read, fs.write} {
+  if array.len(w.samples) == 0 { return result.err(string.copy("the sound is empty")) }
+  let raw: bytes = try packed(w)
+  let name: string = name_of(bytes.view(raw))
+  match files.mkdirs(str.view(folder_of(scene_file))) { ok(_) => {}, err(why) => { return result.err(disk("The scene's folder for sounds cannot be made: ", why)) }, }
+  let file: string = file_of(scene_file, str.view(name))
+  if not good_copy(str.view(file), str.view(name)) { let _ = try put(str.view(file), bytes.view(raw)) }
+  let about: string = about_of(scene_file, str.view(name))
+  if not there(str.view(about)) {
+    match Origin_encode(o) { ok(words) => { let _ = try put(str.view(about), str.bytes(str.view(words))) }, err(why) => { return result.err(codec.describe(why)) }, }
+  }
+  result.ok(name)
+}
+pub fn open(scene_file: str, name: str) -> result<Heard, string> effects {alloc, fs.read} {
+  if not data.is_file(name) { return result.err(string.copy("This is not the name of a sound.")) }
+  match files.read_limited(str.view(file_of(scene_file, name)), MOST_BYTES) {
+    ok(raw) => {
+      if not str.eq(str.view(name_of(bytes.view(raw))), name) { return result.err(string.copy("The sound's file has been changed or damaged since it was brought in. Bring it in again.")) }
+      decoded(bytes.view(raw)) },
+    err(why) => match why { TooLarge => result.err(string.copy("The sound's file is larger than a gigabyte.")), Io(problem) => result.err(disk("The sound's file cannot be read: ", problem)), },
+  }
+}
+// Where a sound is from; empty words when nobody wrote it down.
+pub fn origin_of(scene_file: str, name: str) -> Origin effects {alloc, fs.read} {
+  match files.read_limited(str.view(about_of(scene_file, name)), 1048576) {
+    ok(raw) => match str.from_bytes(bytes.view(raw)) { some(words) => match Origin_decode(words) { ok(found) => found, err(_) => origin(), }, none => origin(), },
+    err(_) => origin(),
+  }
+}
+// A sentence for every sound of a scene that cannot be heard: its file is gone or damaged, or its note cannot be read. Sounds that are switched off are
+// left out.
+pub fn problems(world: ref<scene.Scene>, scene_file: str) -> array<string> effects {alloc, fs.meta, fs.read} {
+  var list: data.Listing = data.all(world)
+  var out: array<string> = struct.replace(list, array.new(), field=unread)
+  var known: array<string> = array.new()
+  var good: array<bool> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(list.found) { return out }
+    let h: ref<data.Held> = array.borrow(list.found, i)
+    let s: ref<data.Sound> = struct.borrow(h, field=sound)
+    let file: string = string.copy(str.view(struct.borrow(s, field=file)))
+    let title: string = string.copy(str.view(struct.borrow(s, field=title)))
+    let owner: u64 = h.owner
+    let off: bool = s.off
+    i += 1
+    if off { continue }
+    var k: u64 = 0
+    loop {
+      if k == array.len(known) { break }
+      if str.eq(str.view(array.borrow(known, k)), str.view(file)) { break }
+      k += 1
+    }
+    let there_now: bool = there(str.view(file_of(scene_file, str.view(file))))
+    if k == array.len(known) {
+      array.push(good, there_now and good_copy(str.view(file_of(scene_file, str.view(file))), str.view(file)))
+      array.push(known, string.copy(str.view(file)))
+    }
+    if array.get(good, k) { continue }
+    var line: string = string.copy("The sound ")
+    if str.len(str.view(title)) > 0 {
+      string.append(line, str.view(title))
+      string.append(line, " ")
+    }
+    match scene.find(world, owner) { some(at) => {
+      string.append(line, "of ")
+      string.append(line, str.view(scene.name_at(world, at.list, at.slot)))
+      string.append(line, " ") }, none => {}, }
+    string.append(line, if there_now { "has been changed or damaged: " } else { "cannot be read: " })
+    string.append(line, FOLDER)
+    string.append(line, "/")
+    string.append(line, str.view(file))
+    string.append(line, if there_now { ".wav is not what was brought in. Add it again." } else { ".wav is not beside the scene. Move that folder along with the scene, or add the sound again." })
+    array.push(out, line)
+  }
+  out
+}
+// Take the sounds of a scene along when it is saved in another folder.
+pub fn carry(world: ref<scene.Scene>, from_scene: str, to_scene: str) -> result<unit, string> effects {alloc, fs.meta, fs.read, fs.write} {
+  if str.eq(str.view(folder_of(from_scene)), str.view(folder_of(to_scene))) { return result.ok(()) }
+  var list: data.Listing = data.all(world)
+  var i: u64 = 0
+  loop {
+    if i == array.len(list.found) { return result.ok(()) }
+    let name: string = string.copy(str.view(struct.borrow(struct.borrow(array.borrow(list.found, i), field=sound), field=file)))
+    i += 1
+    let to: string = file_of(to_scene, str.view(name))
+    if good_copy(str.view(to), str.view(name)) { continue }
+    let raw: bytes = match files.read_limited(str.view(file_of(from_scene, str.view(name))), MOST_BYTES) { ok(found) => found, err(_) => { return result.err(text.concat("A sound of the scene cannot be read: ", str.view(name))) }, }
+    if not str.eq(str.view(name_of(bytes.view(raw))), str.view(name)) { return result.err(text.concat("A sound of the scene has been changed or damaged: ", str.view(name))) }
+    match files.mkdirs(str.view(folder_of(to_scene))) { ok(_) => {}, err(why) => { return result.err(disk("The scene's folder for sounds cannot be made: ", why)) }, }
+    try put(str.view(to), bytes.view(raw))
+    match files.read_limited(str.view(about_of(from_scene, str.view(name))), 1048576) { ok(about) => { let _ = try put(str.view(about_of(to_scene, str.view(name))), bytes.view(about)) }, err(_) => {}, }
+  }
+  result.ok(())
+}

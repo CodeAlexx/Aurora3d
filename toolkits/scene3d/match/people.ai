@@ -1,0 +1,425 @@
+// Somebody in a photo or film, from a few clicks: the top of the head, the feet, and for one who sits the place where they meet the seat. No
+// pose is guessed from the picture; the figure's own proportions (actor.ai) are laid through the clicks by least squares.
+//
+// Standing: the feet say where, the head how tall. Sitting: the look through the seat meets the height of the seat, which says where the hips are; from there
+// the head says how tall, and the feet which way the lap points. People tuck their feet in, stretch them out and lean, so feet and the sideways
+// place of the head count loosely. What the clicks leave open is filled by what is usual: a seat 0.45 m high, an adult.
+module toolkit.scene3d.match.people
+import "../space.ai" as space
+import "../actor.ai" as actor
+import "../scene.ai" as scene
+import "../motion.ai" as motion
+import "../place.ai" as rules
+import "../editor/document.ai" as document
+import "../library/catalog.ai" as catalog
+import "../library/places.ai" as places
+import "../library/use.ai" as ready_use
+import "numbers.ai" as numbers
+import "lens.ai" as lens
+import "photo.ai" as photo
+import "build.ai" as build
+import std.codec as codec
+import std.float as fl
+import std.text as text
+
+pub const USUAL_SEAT: f64 = 0.45
+const USUAL_HEIGHT: f64 = 1.68
+// feet: the middle between them on the floor. knees: the middle between those of one who sits; they say best which way the lap points. seat: where they meet what they sit on; none for standing. facing: degrees, which way they look. level: the floor's height.
+// seat_height: of the seat above the floor, 0 when not known. tall: their height when it is known, else 0.
+pub type Clicks = struct { head: option<lens.Spot>, seat: option<lens.Spot>, feet: option<lens.Spot>, facing: option<f64>, level: f64 = 0.0, seat_height: f64 = 0.0, tall: f64 = 0.0, knees: option<lens.Spot> }
+// at: where the figure stands (sitting: where its feet are); hips: the place on the seat. facing_off: how sure the direction is, in degrees.
+pub type Body = struct { sits: bool, height: f64, at: space.Vec, yaw: f64, seat: f64, hips: space.Vec, height_off: f64, facing_off: f64 }
+
+fn front_of(yaw: f64) -> space.Vec effects {} { space.turned(space.yaw(yaw), space.vec(0.0, 0.0, 1.0)) }
+fn seat_pose(height: f64, seat: f64) -> space.Vec effects {alloc} { actor.named("sit", height, seat).shift }
+// The top of the head of a sitting figure whose feet are at `at`.
+fn top_of_head(at: space.Vec, yaw: f64, height: f64, seat: f64) -> space.Vec effects {alloc} {
+  var pose: actor.Pose = actor.named("sit", height, seat)
+  var places: array<space.Place> = actor.stand(space.place(space.yaw(yaw), at), height, pose)
+  space.point(array.get(places, actor.HEAD), space.vec(0.0, 0.12 * height, 0.0))
+}
+type State = struct { hip_x: f64, hip_z: f64, yaw: f64, height: f64, seat: f64 }
+fn feet_of(s: State, level: f64) -> space.Vec effects {alloc} {
+  space.plus(space.vec(s.hip_x, level, s.hip_z), space.times(front_of(s.yaw), -seat_pose(s.height, s.seat).z))
+}
+fn moved(s: State, k: u64, by: f64) -> State effects {} {
+  var out: State = s
+  if k == 0 { out.hip_x = s.hip_x + by }
+  if k == 1 { out.hip_z = s.hip_z + by }
+  if k == 2 { out.yaw = s.yaw + 57.3 * by }
+  if k == 3 { out.height = space.clamp(s.height + by, 0.5, 2.6) }
+  if k == 4 { out.seat = space.clamp(s.seat + by, 0.05, 1.4) }
+  out
+}
+// Differences, each over how large it may well be. Pixels are counted for a picture 1600 wide.
+fn differences(v: build.View, c: ref<Clicks>, s: State) -> array<f64> effects {alloc} {
+  var out: array<f64> = array.new()
+  let undo: space.Place = space.view_of(v.eye)
+  let px: f64 = lens.long_side(v.lens) / 1600.0
+  let hips: space.Vec = space.vec(s.hip_x, c.level + s.seat, s.hip_z)
+  let per: f64 = v.lens.focal / numbers.most(space.distance(v.eye.at, hips), 0.1)
+  match c.seat { some(at) => { match lens.seen(v.lens, space.point(undo, hips)) {
+    some(q) => { let off: f64 = fl.hypot(4.0 * px, 0.05 * per)
+      array.push(out, (q.x - at.x) / off)
+      array.push(out, (q.y - at.y) / off) },
+    none => { array.push(out, 1000.0)
+      array.push(out, 1000.0) }, } }, none => {}, }
+  let feet: space.Vec = feet_of(s, c.level)
+  match c.head { some(at) => { match lens.seen(v.lens, space.point(undo, top_of_head(feet, s.yaw, s.height, s.seat))) {
+    some(q) => { array.push(out, (q.x - at.x) / fl.hypot(3.0 * px, 0.1 * per))
+      array.push(out, (q.y - at.y) / fl.hypot(3.0 * px, 0.015 * per)) },
+    none => { array.push(out, 1000.0)
+      array.push(out, 1000.0) }, } }, none => {}, }
+  match c.feet { some(at) => { match photo.floor_at(v.lens, v.eye, at, c.level) { some(p) => {
+    let d: space.Vec = space.minus(p, feet)
+    let front: space.Vec = front_of(s.yaw)
+    array.push(out, space.dot(d, front) / 0.2)
+    array.push(out, (d.x * front.z - d.z * front.x) / 0.12) }, none => {}, } }, none => {}, }
+  match c.knees { some(at) => {
+    // Over the feet of the figure, as high as its shins are long.
+    match lens.seen(v.lens, space.point(undo, space.plus(feet, space.vec(0.0, 0.3 * s.height, 0.0)))) {
+      some(q) => { let off: f64 = fl.hypot(4.0 * px, 0.05 * per)
+        array.push(out, (q.x - at.x) / off)
+        array.push(out, (q.y - at.y) / off) },
+      none => { array.push(out, 1000.0)
+        array.push(out, 1000.0) }, } }, none => {}, }
+  match c.facing { some(yaw) => { array.push(out, space.wrap_degrees(s.yaw - yaw) / 1.0) }, none => { array.push(out, 0.0) }, }
+  array.push(out, (s.height - (if c.tall > 0.0 { c.tall } else { USUAL_HEIGHT })) / (if c.tall > 0.0 { 0.005 } else { 0.25 }))
+  array.push(out, (s.seat - (if c.seat_height > 0.0 { c.seat_height } else { USUAL_SEAT })) / (if c.seat_height > 0.0 { 0.003 } else { 0.03 }))
+  out
+}
+fn squares(a: ref<array<f64>>) -> f64 effects {} {
+  var sum: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == array.len(a) { break }
+    sum = sum + array.get(a, i) * array.get(a, i)
+    i += 1
+  }
+  sum
+}
+type Fit = struct { state: State, cost: f64, spread: array<f64> }
+fn refine(v: build.View, c: ref<Clicks>, start: State) -> Fit effects {alloc} {
+  var s: State = start
+  var now: array<f64> = differences(v, c, s)
+  var cost: f64 = squares(now)
+  var damp: f64 = 0.001
+  var normal: array<f64> = numbers.zeros(25)
+  var round: u64 = 0
+  loop {
+    var slopes: array<array<f64>> = array.new()
+    var k: u64 = 0
+    loop {
+      if k == 5 { break }
+      var a: array<f64> = differences(v, c, moved(s, k, 0.0005))
+      var b: array<f64> = differences(v, c, moved(s, k, -0.0005))
+      var column: array<f64> = array.new()
+      var i: u64 = 0
+      loop {
+        if i == array.len(a) { break }
+        array.push(column, (array.get(a, i) - array.get(b, i)) / 0.001)
+        i += 1
+      }
+      array.push(slopes, column)
+      k += 1
+    }
+    var g: array<f64> = numbers.zeros(5)
+    k = 0
+    loop {
+      if k == 25 { break }
+      let one: ref<array<f64>> = array.borrow(slopes, k / 5)
+      let two: ref<array<f64>> = array.borrow(slopes, k % 5)
+      var sum: f64 = 0.0
+      var i: u64 = 0
+      loop {
+        if i == array.len(now) { break }
+        sum = sum + array.get(one, i) * array.get(two, i)
+        if k % 5 == 0 { array.set(g, k / 5, array.get(g, k / 5) - array.get(one, i) * array.get(now, i)) }
+        i += 1
+      }
+      array.set(normal, k, sum)
+      k += 1
+    }
+    if round == 40 { break }
+    round += 1
+    var better: bool = false
+    var tries: u64 = 0
+    loop {
+      if tries == 7 { break }
+      tries += 1
+      var m: array<f64> = array.copy(array.view(normal))
+      var x: array<f64> = array.copy(array.view(g))
+      k = 0
+      loop {
+        if k == 5 { break }
+        array.set(m, k * 6, array.get(m, k * 6) * (1.0 + damp) + 1.0e-6)
+        k += 1
+      }
+      if numbers.solve_even(m, x, 5) {
+        var next: State = s
+        k = 0
+        loop {
+          if k == 5 { break }
+          next = moved(next, k, space.clamp(array.get(x, k), -0.5, 0.5))
+          k += 1
+        }
+        var there: array<f64> = differences(v, c, next)
+        let sum: f64 = squares(there)
+        if sum < cost {
+          if cost - sum < 1.0e-9 * cost { round = 40 }
+          cost = sum
+          s = next
+          let _ = ref.swap(now, there)
+          damp = damp * 0.2
+          better = true
+          break
+        }
+      }
+      damp = damp * 8.0
+    }
+    if not better { round = 40 }
+  }
+  var spread: array<f64> = array.repeat(9.0, 5)
+  k_of(normal)
+  match numbers.undo_even(normal, 5) { some(value) => { var held: array<f64> = value
+    var k: u64 = 0
+    loop {
+      if k == 5 { break }
+      array.set(spread, k, fl.sqrt(numbers.most(array.get(held, k * 6), 0.0)))
+      k += 1
+    } }, none => {}, }
+  Fit {state: s, cost: cost, spread: spread}
+}
+fn k_of(normal: ref<array<f64>>) -> unit effects {} {
+  var k: u64 = 0
+  loop {
+    if k == 5 { break }
+    array.set(normal, k * 6, array.get(normal, k * 6) + 1.0e-6)
+    k += 1
+  }
+}
+
+pub fn measure(v: build.View, c: ref<Clicks>) -> result<Body, string> effects {alloc} {
+  let head: lens.Spot = match c.head { some(at) => at, none => {
+    if c.tall <= 0.0 { return result.err("the top of the head is needed, or how tall they are") }
+    lens.spot(0.0, 0.0) }, }
+  let toward: f64 = photo.heads(space.rotation(v.eye))
+  let seat: lens.Spot = match c.seat { some(at) => at, none => {
+    // Standing.
+    let feet: lens.Spot = match c.feet { some(at) => at, none => { return result.err("where are the feet? For somebody who sits, where do they meet the seat?") }, }
+    let at: space.Vec = match photo.floor_at(v.lens, v.eye, feet, c.level) { some(value) => value, none => { return result.err("the feet are not on the floor: that place shows something above the horizon") }, }
+    var high: f64 = c.tall
+    if high <= 0.0 {
+      let way: space.Vec = space.along(v.eye, lens.toward(v.lens, head))
+      let flat: f64 = numbers.most(way.x * way.x + way.z * way.z, 1.0e-12)
+      let t: f64 = (way.x * (at.x - v.eye.at.x) + way.z * (at.z - v.eye.at.z)) / flat
+      high = v.eye.at.y + t * way.y - c.level
+      if not (t > 0.0) { return result.err("the head and the feet are not of one person who stands") }
+    }
+    if not (high >= 0.4 and high <= 2.4) { return result.err(wrong_height(high)) }
+    let yaw: f64 = match c.facing { some(value) => value, none => toward, }
+    let off: f64 = if c.tall > 0.0 { 0.0 } else { 4.0 * lens.long_side(v.lens) / 1600.0 * space.distance(at, v.eye.at) / v.lens.focal }
+    return result.ok(Body {sits: false, height: high, at: at, yaw: yaw, seat: USUAL_SEAT, hips: at, height_off: off, facing_off: if option.is_some(c.facing) { 0.0 } else { 90.0 }}) }, }
+  // The feet must at least be on the floor, else they mislead.
+  match c.feet { some(at) => { if not option.is_some(photo.floor_at(v.lens, v.eye, at, c.level)) { return result.err("the feet are not on the floor: that place shows something above the horizon") } }, none => {}, }
+  let high: f64 = if c.seat_height > 0.0 { c.seat_height } else { USUAL_SEAT }
+  let hips: space.Vec = match photo.floor_at(v.lens, v.eye, seat, c.level + high) { some(value) => value, none => { return result.err("that place is no seat: it is higher than the camera sees a seat") }, }
+  if space.distance(hips, v.eye.at) > 200.0 { return result.err("that seat would be more than 200 metres away") }
+  var best: Fit = Fit {state: State {hip_x: 0.0, hip_z: 0.0, yaw: 0.0, height: 0.0, seat: 0.0}, cost: 1.0e300, spread: array.new()}
+  var i: u64 = 0
+  loop {
+    if i == 8 { break }
+    let start: f64 = match c.facing { some(value) => value, none => toward + 45.0 * numbers.whole(i), }
+    let one: Fit = refine(v, c, State {hip_x: hips.x, hip_z: hips.z, yaw: start, height: if c.tall > 0.0 { c.tall } else { USUAL_HEIGHT }, seat: high})
+    if one.cost < best.cost { best = one }
+    if option.is_some(c.facing) { break }
+    i += 1
+  }
+  let s: State = best.state
+  if not (s.height >= 0.6 and s.height <= 2.4) { return result.err(wrong_height(s.height)) }
+  if best.cost > 60.0 { return result.err("no figure fits these places: check that they are the top of the head, the seat and the feet of one person") }
+  let blind: bool = not option.is_some(c.feet) and not option.is_some(c.knees) and not option.is_some(c.facing)
+  result.ok(Body {sits: true, height: s.height, at: feet_of(s, c.level), yaw: space.wrap_degrees(s.yaw), seat: s.seat, hips: space.vec(s.hip_x, c.level + s.seat, s.hip_z), height_off: array.get(best.spread, 3),
+    facing_off: if blind { 90.0 } else { 57.3 * array.get(best.spread, 2) }})
+}
+fn wrong_height(high: f64) -> string effects {alloc} {
+  var out: string = string.copy("that would be somebody ")
+  string.append(out, photo.digits(high, 2))
+  string.append(out, " m tall; check the places and the size of the scene")
+  out
+}
+
+// The way from a place to the middle of a thing or person.
+pub fn yaw_to(world: ref<scene.Scene>, from: space.Vec, target: u64) -> result<f64, string> effects {alloc} {
+  var there: space.Vec = space.zero()
+  match scene.slot_of(world, scene.ACTORS, target) { some(slot) => { there = motion.ground_place(world, slot, 0.0) }, none => { let spot: rules.Spot = try plain(rules.anchor(world, target, "center", 0.0))
+    there = spot.at }, }
+  let way: space.Vec = space.flat(space.minus(there, from))
+  if space.length(way) < 0.01 { return result.err("they cannot face what is right where they are") }
+  result.ok(space.degrees(fl.atan2(way.x, way.z)))
+}
+
+// ---------------------------------------------------------------- onto a seat
+// A seat of the scene: the thing, and its anchor's name ("seat", "seat 2").
+pub type Seat = struct { thing: u64, name: string, at: space.Vec, yaw: f64, far: f64 }
+// The seat nearest to a place, at most `most` metres to the side of it; heights may differ by twice as much. Only things that have seats of their own count.
+pub fn nearest_seat(world: ref<scene.Scene>, at: space.Vec, most: f64) -> option<Seat> effects {alloc} {
+  var best: option<Seat> = option.none()
+  var least: f64 = most
+  var i: u64 = 0
+  loop {
+    if i == array.len(world.objects) { break }
+    let id: u64 = array.borrow(world.objects, i).id
+    i += 1
+    var names: array<string> = ready_use.spots(world, id)
+    // The plain chairs of furniture.ai have a block called NAME-seat instead of an anchor.
+    if array.len(names) == 0 and has_seat_block(world, id) { array.push(names, string.copy("seat")) }
+    var k: u64 = 0
+    loop {
+      if k == array.len(names) { break }
+      let name: string = string.copy(array.borrow(names, k))
+      k += 1
+      if not str.starts_with(name, "seat") { continue }
+      match rules.anchor(world, id, name, 0.0) { ok(spot) => {
+        let far: f64 = numbers.most(space.length(space.flat(space.minus(spot.at, at))), 0.5 * fl.abs(spot.at.y - at.y))
+        if far < least {
+          least = far
+          best = option.some(Seat {thing: id, name: name, at: spot.at, yaw: space.degrees(fl.atan2(spot.out.x, spot.out.z)), far: far})
+        } }, err(_) => {}, }
+    }
+  }
+  best
+}
+fn has_seat_block(world: ref<scene.Scene>, id: u64) -> bool effects {alloc} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(world.objects) { return false }
+    let e: ref<scene.Object> = array.borrow(world.objects, i)
+    if e.parent == id and text.ends_with(e.name, "-seat") { return true }
+    i += 1
+  }
+  false
+}
+// on: a thing to sit on, or 0 to look for a seat near the clicks; seat: which of its seats ("" the nearest). chair: a ready-made thing to put under them when there is no seat, or "".
+// move_seat: bring the chair to where the clicks say they sit instead of the other way round.
+pub type Wish = struct { on: u64 = 0, seat: string, chair: string, move_seat: bool = false }
+// thing: what they sit on, 0 for nothing. moved: how far the seat was from where the clicks said. miss: how far, in pixels, the figure's head is from the click.
+pub type Placed = struct { body: Body, thing: u64, moved: f64, turned: f64, miss: f64 }
+// Puts somebody of the scene where the clicks say, as tall as they say, standing or on a seat.
+pub fn put(world: ref<scene.Scene>, who: u64, v: build.View, clicks: ref<Clicks>, wish: ref<Wish>) -> result<Placed, string> effects {alloc} {
+  var before: scene.Scene = scene.copy(world)
+  let made: Placed = match put_in(world, who, v, clicks, wish) { ok(value) => value, err(why) => { let _ = ref.swap(world, before)
+    return result.err(why) }, }
+  match scene.problem(world) { ok(_) => {}, err(why) => { let _ = ref.swap(world, before)
+    return result.err(document.plain(why)) }, }
+  result.ok(made)
+}
+fn plain<T>(outcome: result<T, codec.Error> own) -> result<T, string> effects {alloc} { match outcome { ok(value) => result.ok(value), err(why) => result.err(document.plain(why)), } }
+fn put_in(world: ref<scene.Scene>, who: u64, v: build.View, clicks: ref<Clicks>, wish: ref<Wish>) -> result<Placed, string> effects {alloc} {
+  let slot: u64 = match scene.slot_of(world, scene.ACTORS, who) { some(value) => value, none => { return result.err("that is not a person of the scene") }, }
+  var body: Body = try measure(v, clicks)
+  var out: Placed = Placed {body: body, thing: 0, moved: 0.0, turned: 0.0, miss: 0.0}
+  if body.sits {
+    let found: option<Seat> = if wish.on != 0 { seat_on(world, wish.on, wish.seat, body.hips) } else if str.len(wish.chair) == 0 { nearest_seat(world, body.hips, 0.6) } else { option.none() }
+    match found { some(seat) => {
+      out.thing = seat.thing
+      // The seat's real height says better than a usual one how far away they are.
+      let known: Clicks = Clicks {head: clicks.head, seat: clicks.seat, feet: clicks.feet, facing: if wish.move_seat { clicks.facing } else { option.some(seat.yaw) }, level: clicks.level, seat_height: seat.at.y - clicks.level, tall: clicks.tall, knees: clicks.knees}
+      var again: Clicks = known
+      body = try measure(v, again)
+      out.moved = space.length(space.flat(space.minus(seat.at, body.hips)))
+      out.turned = 0.0
+      if wish.move_seat {
+        out.turned = space.wrap_degrees(body.yaw - seat.yaw)
+        let _ = try carry_seat(world, seat, body)
+      }
+      // How tall somebody on that very seat is, for the head to fall where it was clicked.
+      let sitting: space.Vec = if wish.move_seat { body.hips } else { seat.at }
+      if clicks.tall <= 0.0 { match clicks.head { some(at) => { body.height = height_on(v, sitting, body.yaw, seat.at.y - clicks.level, clicks.level, at, body.height) }, none => {}, } }
+      if not (body.height >= 0.6 and body.height <= 2.4) { return result.err(wrong_height(body.height)) }
+      let e: ref<scene.Actor> = array.borrow(world.actors, slot)
+      e.height = body.height
+      e.at.y = clicks.level
+      let _ = try plain(rules.sit_at(world, who, seat.thing, seat.name)) }, none => {
+      if wish.on != 0 { return result.err("that thing has no such seat") }
+      if str.len(wish.chair) > 0 {
+        var items: array<catalog.Item> = catalog.items()
+        let which: u64 = match catalog.find(items, wish.chair) { some(value) => value, none => { return result.err(text.concat(wish.chair, " is not a ready-made thing; `scene3d library` lists those")) }, }
+        let id: u64 = try plain(catalog.add(world, array.borrow(items, which), places.free_name(world, "Chair"), 0, space.zero(), space.vec(body.hips.x, clicks.level, body.hips.z), body.yaw))
+        var next: Wish = Wish {on: id, seat: string.new(), chair: string.new(), move_seat: true}
+        return put_in(world, who, v, clicks, next)
+      } }, }
+  }
+  let e: ref<scene.Actor> = array.borrow(world.actors, slot)
+  if out.thing == 0 {
+    e.at = body.at
+    e.yaw = body.yaw
+    e.height = body.height
+    e.pose = string.copy(if body.sits { "sit" } else { "stand" })
+    e.seat = body.seat
+  } else {
+    body.at = e.at
+    body.yaw = e.yaw
+    body.seat = e.seat
+  }
+  out.body = body
+  out.miss = head_miss(world, slot, v, clicks)
+  result.ok(out)
+}
+fn head_miss(world: ref<scene.Scene>, slot: u64, v: build.View, clicks: ref<Clicks>) -> f64 effects {alloc} {
+  let at: lens.Spot = match clicks.head { some(value) => value, none => { return 0.0 }, }
+  var f: motion.Figure = motion.figure_at(world, slot, 0.0)
+  match lens.seen(v.lens, space.point(space.view_of(v.eye), space.point(array.get(f.places, actor.HEAD), space.vec(0.0, 0.12 * f.height, 0.0)))) { some(q) => fl.abs(q.y - at.y), none => 0.0, }
+}
+fn seat_on(world: ref<scene.Scene>, thing: u64, name: str, near: space.Vec) -> option<Seat> effects {alloc} {
+  if str.len(name) > 0 { return one_seat(world, thing, name, near) }
+  var names: array<string> = ready_use.spots(world, thing)
+  var best: option<Seat> = option.none()
+  var least: f64 = 1.0e9
+  var i: u64 = 0
+  loop {
+    if i == array.len(names) { break }
+    if str.starts_with(array.borrow(names, i), "seat") { match one_seat(world, thing, array.borrow(names, i), near) { some(s) => { if s.far < least {
+      least = s.far
+      best = option.some(s) } }, none => {}, } }
+    i += 1
+  }
+  if least > 1.0e8 { return one_seat(world, thing, "seat", near) }
+  best
+}
+fn one_seat(world: ref<scene.Scene>, thing: u64, name: str, near: space.Vec) -> option<Seat> effects {alloc} {
+  match rules.anchor(world, thing, name, 0.0) {
+    ok(spot) => option.some(Seat {thing: thing, name: string.copy(name), at: spot.at, yaw: space.degrees(fl.atan2(spot.out.x, spot.out.z)), far: space.length(space.flat(space.minus(spot.at, near)))}),
+    err(_) => option.none(), }
+}
+// Turns the thing about its seat and brings the seat under the hips. A thing in a turned room keeps to the room's axes by the holder's undo.
+fn carry_seat(world: ref<scene.Scene>, seat: ref<Seat>, body: Body) -> result<unit, string> effects {alloc} {
+  let slot: u64 = match scene.slot_of(world, scene.OBJECTS, seat.thing) { some(value) => value, none => { return result.err("that seat is gone") }, }
+  if motion.is_animated(world, seat.thing, "position") or motion.is_animated(world, seat.thing, "rotation") { return result.err("that seat moves by itself, so it stays where it is; leave out --move-seat") }
+  let turn: space.Quat = space.yaw(space.wrap_degrees(body.yaw - seat.yaw))
+  let place: space.Place = motion.object_place(world, slot, 0.0)
+  let at: space.Vec = space.plus(space.vec(body.hips.x, seat.at.y, body.hips.z), space.turned(turn, space.minus(place.at, seat.at)))
+  let above_id: u64 = array.borrow(world.objects, slot).parent
+  var holder: space.Place = space.here()
+  match scene.slot_of(world, scene.OBJECTS, above_id) { some(above) => { holder = motion.object_place(world, above, 0.0) }, none => {}, }
+  let undo: space.Place = match space.inverse(holder) { some(value) => value, none => { return result.err("that seat stands in something flat") }, }
+  let e: ref<scene.Object> = array.borrow(world.objects, slot)
+  e.at = space.point(undo, at)
+  e.turn = space.quat_unit(space.then_by(space.back(space.rotation(holder)), space.then_by(turn, space.rotation(place))))
+  result.ok(())
+}
+// The height whose head top falls on the click's row, for hips that stay where they are.
+fn height_on(v: build.View, hips: space.Vec, yaw: f64, seat: f64, level: f64, head: lens.Spot, otherwise: f64) -> f64 effects {alloc} {
+  var low: f64 = 0.4
+  var high: f64 = 2.6
+  let undo: space.Place = space.view_of(v.eye)
+  var i: u64 = 0
+  loop {
+    if i == 40 { break }
+    let h: f64 = 0.5 * (low + high)
+    let feet: space.Vec = feet_of(State {hip_x: hips.x, hip_z: hips.z, yaw: yaw, height: h, seat: seat}, level)
+    match lens.seen(v.lens, space.point(undo, top_of_head(feet, yaw, h, seat))) { some(q) => { if q.y > head.y { low = h } else { high = h } }, none => { return otherwise }, }
+    i += 1
+  }
+  0.5 * (low + high)
+}

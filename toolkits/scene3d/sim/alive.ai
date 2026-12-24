@@ -1,0 +1,418 @@
+// What somebody does who loses balance and is awake: for a moment the muscles go on with what they did; then the arms go out and the feet step to where the
+// body is going; when that does not help, the hands reach for the ground, the head keeps away from it, hips and knees fold; on the ground the muscles let go
+// one after the other, something moves once more, and then there is breath.
+//
+// All of it is only targets for the muscles of chain.ai, new ones at every step and for each joint its own. No force acts on the body that a body does
+// not have: it stays up only if its feet get where they have to be.
+//
+// Where to step: J. Pratt et al., "Capture Point: A Step toward Humanoid Push Recovery" (2006): over a foot a body tips like a rod, and a foot set down at
+// the place of its weight, moved on by speed divided by sqrt(g / height), stops it. How far and when arms, head, hips and knees go is measured from
+// recordings of the CMU collection (90_17 a slip, 90_16 a fall on the face, 104_13 stumbling): arms out within 0.2 s and by 75 degrees, elbows closing
+// to 80 and opening to 40 on the way to the ground, hips 45 and knees 55 to 60 at landing, a knee and an arm that still move by some 20 degrees in the second
+// after it. The data used in this project was obtained from mocap.cs.cmu.edu. The database was created with funding from NSF EIA-0196217.
+module toolkit.scene3d.sim.alive
+import "../actor.ai" as actor
+import "../space.ai" as space
+import "chain.ai" as chain
+import "rigid.ai" as rigid
+import std.float as fl
+
+pub const CARRY: u64 = 0
+pub const BALANCE: u64 = 1
+pub const FALL: u64 = 2
+pub const DOWN: u64 = 3
+// Seconds until anything is noticed.
+pub const FEELS: f64 = 0.17
+// state, and since when (seconds after the beginning). swing: the first joint of the leg that steps, 0 none; lifted: when it left the ground, from where.
+// steps: how many so far. calm: how long it has been quiet. last: the leg that stepped before, and when it landed.
+pub type Mind = struct { state: u64, since: f64, swing: u64, lifted: f64, from: space.Vec, steps: u64, calm: f64, last: u64, landed: f64 }
+pub fn fresh() -> Mind effects {} { Mind {state: CARRY, since: 0.0, swing: 0, lifted: 0.0, from: space.zero(), steps: 0, calm: 0.0, last: 0, landed: -1.0} }
+pub fn put(m: Mind, out: ref<array<f64>>) -> unit effects {alloc} {
+  array.push(out, cast.float(m.state))
+  array.push(out, m.since)
+  array.push(out, cast.float(m.swing))
+  array.push(out, m.lifted)
+  array.push(out, m.from.x)
+  array.push(out, m.from.y)
+  array.push(out, m.from.z)
+  array.push(out, cast.float(m.steps))
+  array.push(out, m.calm)
+  array.push(out, cast.float(m.last))
+  array.push(out, m.landed)
+  ()
+}
+pub fn take(values: view<f64>, r: ref<rigid.Reader>) -> Mind effects {} {
+  let state: u64 = rigid.next_count(values, r, DOWN)
+  let since: f64 = rigid.next_number(values, r)
+  let swing: u64 = rigid.next_count(values, r, actor.RIGHT_LEG)
+  let lifted: f64 = rigid.next_number(values, r)
+  let from: space.Vec = rigid.next_vec(values, r)
+  let steps: u64 = rigid.next_count(values, r, 1000)
+  let calm: f64 = rigid.next_number(values, r)
+  let last: u64 = rigid.next_count(values, r, actor.RIGHT_LEG)
+  Mind {state: state, since: since, swing: swing, lifted: lifted, from: from, steps: steps, calm: calm, last: last, landed: rigid.next_number(values, r)}
+}
+
+// How somebody stays up, in numbers. They were found by search (tests/alive_lab.ai): each set had to stand up to the same pushes.
+//   0, 1: how far the body may tip beyond the feet before a step, ahead and aside, in heights. 2, 3: seconds a step takes, and the quickest. 4: how much farther
+//   than needed. 5: how far to its own side a foot goes. 6: how high. 7: how much ahead of its way the muscles are told. 8: how high the hips are held. 9, 10, 11:
+//   how hard the feet press against tipping, inside, outside, at most. 12 to 15: how firm hips, knees, feet and the stepping leg are. 16: seconds on both feet.
+//   17: how far the trunk leans against tipping. 18: how much of the speed counts. 19: how firm the waist. 20: how firm the legs before anything is felt.
+pub const HABITS: u64 = 21
+pub fn habits() -> array<f64> effects {alloc} { [0.0405, 0.0258, 0.1712, 0.2036, -0.5, 0.0686, 0.025, 0.0494, 0.4957, 11.4611, 7.4648, 0.4051, 10.0698, 9.1885, 8.5851, 2.0266, 0.0482, -1.1636, 0.6496, 0.5, 4.2257] }
+// ---------------------------------------------------------------- what the body feels of itself
+// places: its joints. heart, speed: of all its mass. low: the height of the ground under it. reach: where it will be when it has tipped (the capture point),
+// on the ground. off: how far that is outside of what its feet carry; toward: which way. astray: from the middle between them to there. left_down, right_down: whether the foot stands.
+type Sense = struct { heart: space.Vec, speed: space.Vec, low: f64, reach: space.Vec, off: f64, toward: space.Vec, astray: space.Vec, left_down: bool, right_down: bool, quick: f64, front: space.Vec, left: space.Vec }
+fn up() -> space.Vec effects {} { space.vec(0.0, 1.0, 0.0) }
+fn ground(w: ref<rigid.World>, under: space.Vec, otherwise: f64) -> f64 effects {alloc} { match rigid.below(w, under, 4.0) { some(y) => y, none => otherwise, } }
+fn sole(places: ref<array<space.Place>>, leg: u64, height: f64) -> space.Vec effects {} {
+  let foot: space.Place = array.get(places, leg + 2)
+  space.point(foot, space.vec(0.0, -0.045 * height, 0.04 * height))
+}
+pub fn lowest_of(places: ref<array<space.Place>>, leg: u64, height: f64) -> f64 effects {} {
+  let foot: space.Place = array.get(places, leg + 2)
+  let heel: f64 = space.point(foot, space.vec(0.0, -0.045 * height, -0.035 * height)).y
+  let toes: f64 = space.point(foot, space.vec(0.0, -0.045 * height, 0.115 * height)).y
+  if heel < toes { heel } else { toes }
+}
+fn sense(w: ref<rigid.World>, first: u64, places: ref<array<space.Place>>, height: f64, counts: f64) -> Sense effects {alloc} {
+  var sum: space.Vec = space.zero()
+  var go: space.Vec = space.zero()
+  var mass: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if (i == actor.JOINTS) { break }
+    let kilos: f64 = rigid.mass_of(w, first + i)
+    sum = space.plus(sum, space.times(rigid.middle_of(w, first + i), kilos))
+    go = space.plus(go, space.times(rigid.motion(w, first + i).v, kilos))
+    mass = mass + kilos
+    i = i + 1
+  }
+  let heart: space.Vec = space.times(sum, 1.0 / mass)
+  let speed: space.Vec = space.times(go, 1.0 / mass)
+  let hips: space.Place = array.get(places, actor.HIPS)
+  let front: space.Vec = space.unit_or(space.flat(hips.z), space.vec(0.0, 0.0, 1.0))
+  let one: space.Vec = sole(places, actor.LEFT_LEG, height)
+  let two: space.Vec = sole(places, actor.RIGHT_LEG, height)
+  let lift: space.Vec = space.vec(0.0, 0.12 * height, 0.0)
+  let under_one: f64 = ground(w, space.plus(one, lift), one.y)
+  let under_two: f64 = ground(w, space.plus(two, lift), two.y)
+  // A foot stands as long as its heel or its toes touch.
+  let left_down: bool = lowest_of(places, actor.LEFT_LEG, height) - under_one < 0.015 * height
+  let right_down: bool = lowest_of(places, actor.RIGHT_LEG, height) - under_two < 0.015 * height
+  let low: f64 = if left_down and not right_down { under_one } else if right_down and not left_down { under_two } else if under_one > under_two { under_one } else { under_two }
+  let tall: f64 = if heart.y - low > 0.3 * height { heart.y - low } else { 0.3 * height }
+  let quick: f64 = fl.sqrt(9.81 / tall)
+  let reach: space.Vec = space.flat(space.plus(heart, space.times(speed, counts / quick)))
+  // The nearest place on the line between the feet that stand.
+  let a: space.Vec = space.flat(if right_down and not left_down { two } else { one })
+  let b: space.Vec = space.flat(if left_down and not right_down { one } else { two })
+  let along: space.Vec = space.minus(b, a)
+  let long: f64 = space.dot(along, along)
+  let part: f64 = if long > 0.000001 { space.clamp(space.dot(space.minus(reach, a), along) / long, 0.0, 1.0) } else { 0.0 }
+  let away: space.Vec = space.minus(reach, space.between(a, b, part))
+  Sense {heart: heart, speed: speed, low: low, reach: reach, off: space.length(away), toward: space.unit_or(away, front), astray: space.minus(reach, space.between(a, b, 0.5)), left_down: left_down, right_down: right_down, quick: quick, front: front,
+    left: space.cross(up(), front)}
+}
+
+// ---------------------------------------------------------------- targets
+fn turn(bend: f64, side: f64, twist: f64) -> space.Quat effects {} { space.from_turn(space.turn(bend, side, twist)) }
+fn want(out: ref<array<chain.Want>>, joint: u64, q: space.Quat, much: f64) -> unit effects {} {
+  array.set(out, joint, chain.Want {turn: q, much: much})
+  ()
+}
+// The turn a joint has just now.
+fn now_of(places: ref<array<space.Place>>, joint: u64) -> space.Quat effects {} { chain.turn_at(places, joint) }
+// The world's turn of a joint.
+fn stands(places: ref<array<space.Place>>, joint: u64) -> space.Quat effects {} { space.rotation(array.get(places, joint)) }
+fn against(above: space.Quat, q: space.Quat) -> space.Quat effects {} { space.quat_unit(space.then_by(space.back(above), q)) }
+// A leg that carries: the knee as straight as the hips are to be high, the hip joint turning the trunk upright, the foot flat, its toes or its side pressed down
+// on the side the body leaves to.
+fn carry(out: ref<array<chain.Want>>, places: ref<array<space.Place>>, leg: u64, height: f64, s: Sense, trunk: space.Quat, h: ref<array<f64>>) -> unit effects {} {
+  let hip: space.Vec = array.get(places, leg).at
+  let ankle: space.Vec = array.get(places, leg + 2).at
+  let wanted: space.Vec = space.vec(hip.x, s.low + array.get(h, 8) * height, hip.z)
+  let limb: actor.Limb = actor.reach_with(wanted, ankle, space.plus(s.front, space.vec(0.0, 0.2, 0.0)), 0.245 * height, 0.235 * height, 1.0)
+  want(out, leg, against(trunk, stands(places, leg)), array.get(h, 12))
+  want(out, leg + 1, actor.limited(leg + 1, against(limb.upper, limb.lower)), array.get(h, 13))
+  let toes: space.Vec = space.unit_or(space.flat(array.get(places, leg + 2).z), s.front)
+  let level: space.Quat = space.yaw(space.degrees(fl.atan2(toes.x, toes.z)))
+  // Pressed down where the weight goes to, harder the farther it is astray: that brings it back to the middle.
+  let astray: f64 = space.length(s.astray)
+  let press: f64 = space.clamp(array.get(h, 9) * astray / height + array.get(h, 10) * s.off / height, 0.0, array.get(h, 11))
+  let tilt: space.Quat = space.about(space.cross(up(), space.unit_or(s.astray, s.front)), press)
+  want(out, leg + 2, actor.limited(leg + 2, against(stands(places, leg + 1), space.then_by(tilt, level))), array.get(h, 14))
+}
+fn follow(out: ref<array<chain.Want>>, joint: u64) -> unit effects {} {
+  let one: chain.Want = array.get(out, joint)
+  array.set(out, joint, chain.Want {turn: one.turn, much: one.much, follows: true})
+  ()
+}
+fn lay(out: ref<array<chain.Want>>, places: ref<array<space.Place>>, first: u64, limb: actor.Limb, end: space.Quat, much: f64) -> unit effects {} {
+  let above: space.Quat = stands(places, actor.parent(first))
+  want(out, first, actor.limited(first, against(above, limb.upper)), much)
+  want(out, first + 1, actor.limited(first + 1, against(limb.upper, limb.lower)), much)
+  want(out, first + 2, actor.limited(first + 2, against(limb.lower, end)), much)
+  follow(out, first)
+  follow(out, first + 1)
+}
+// The head stays upright while the trunk tips, as far as it can.
+fn level_head(out: ref<array<chain.Want>>, places: ref<array<space.Place>>, s: Sense, much: f64) -> unit effects {} {
+  let straight: space.Quat = space.yaw(space.degrees(fl.atan2(s.front.x, s.front.z)))
+  let off: space.Quat = against(stands(places, actor.TORSO), straight)
+  want(out, actor.NECK, actor.limited(actor.NECK, space.slerp(space.still(), off, 0.4)), much)
+  want(out, actor.HEAD, actor.limited(actor.HEAD, space.slerp(space.still(), off, 0.4)), much)
+}
+fn least(a: f64, b: f64) -> f64 effects {} { if a < b { a } else { b } }
+fn sign_of(leg_or_arm: u64) -> f64 effects {} { if (leg_or_arm == actor.LEFT_ARM or leg_or_arm == actor.LEFT_LEG) { 1.0 } else { -1.0 } }
+const FARTHEST: f64 = 0.46
+
+fn staying_up(w: ref<rigid.World>, m: ref<Mind>, out: ref<array<chain.Want>>, places: ref<array<space.Place>>, s: Sense, height: f64, since: f64, dt: f64, h: ref<array<f64>>) -> unit effects {alloc} {
+  // A foot is longer than wide, and so is what it can hold.
+  let edge: f64 = height * (array.get(h, 0) * fl.abs(space.dot(s.toward, s.front)) + array.get(h, 1) * fl.abs(space.dot(s.toward, s.left)))
+  let hips: space.Place = array.get(places, actor.HIPS)
+  let trunk_up: f64 = array.get(places, actor.TORSO).y.y
+  let step: f64 = space.mix(array.get(h, 2), array.get(h, 3), space.clamp(s.off / (0.3 * height), 0.0, 1.0))
+  if m.swing != 0 {
+    let ankle: f64 = array.get(places, m.swing + 2).at.y
+    let stands_now: bool = if (m.swing == actor.LEFT_LEG) { s.left_down } else { s.right_down }
+    let part: f64 = (since - m.lifted) / step
+    if part > 1.8 or (part > 0.8 and stands_now) {
+      m.last = m.swing
+      m.landed = since
+      m.swing = 0
+    }
+  }
+  if m.swing == 0 and s.off > edge and since - m.landed > array.get(h, 16) {
+    // The foot that is in the air anyway; else, to a side, the one on that side; else the one left behind.
+    let aside: f64 = space.dot(s.toward, s.left)
+    let ahead: f64 = space.dot(s.toward, s.front)
+    let behind: f64 = space.dot(space.minus(sole(places, actor.LEFT_LEG, height), sole(places, actor.RIGHT_LEG, height)), s.toward)
+    // With both in the air it is the one that is ahead.
+    m.swing = if not s.left_down and not s.right_down { if behind > 0.0 { actor.LEFT_LEG } else { actor.RIGHT_LEG } } else if (m.last == actor.LEFT_LEG) { actor.RIGHT_LEG } else if (m.last == actor.RIGHT_LEG) { actor.LEFT_LEG } else if s.left_down and not s.right_down { actor.RIGHT_LEG } else if s.right_down and not s.left_down { actor.LEFT_LEG }
+      else if fl.abs(aside) > fl.abs(ahead) { if aside > 0.0 { actor.LEFT_LEG } else { actor.RIGHT_LEG } } else if behind > 0.0 { actor.RIGHT_LEG } else { actor.LEFT_LEG }
+    m.lifted = since
+    m.from = array.get(places, m.swing + 2).at
+    m.steps = m.steps + 1
+  }
+  if hips.at.y - s.low < 0.34 * height or trunk_up < 0.5 or m.steps > 12 or s.off > 0.85 * height {
+    m.state = FALL
+    m.since = since
+    m.swing = 0
+    return ()
+  }
+  if s.off < edge and space.length(s.speed) < 0.25 { m.calm = m.calm + dt } else { m.calm = 0.0 }
+  // How alarming it is.
+  let alarm: f64 = space.clamp((s.off - 0.02 * height) / (0.2 * height) + 0.25 * space.length(s.speed) - 0.1, 0.0, 1.0)
+  let straight: space.Quat = space.yaw(space.degrees(fl.atan2(s.front.x, s.front.z)))
+  let lean: space.Quat = space.about(space.cross(up(), space.unit_or(s.astray, s.front)), -space.clamp(array.get(h, 17) * space.length(s.astray) / height, 0.0, 0.5))
+  let trunk: space.Quat = space.then_by(lean, straight)
+  let first: u64 = actor.LEFT_LEG
+  var leg: u64 = first
+  loop {
+    let is_down: bool = if (leg == actor.LEFT_LEG) { s.left_down } else { s.right_down }
+    if leg != m.swing and not is_down and m.swing != 0 {
+      // One leg after the other: this one hangs until its turn comes. Both swung at once would throw the trunk round.
+      want(out, leg, now_of(places, leg), 1.0)
+      want(out, leg + 1, turn(30.0, 0.0, 0.0), 1.0)
+      want(out, leg + 2, turn(8.0, 0.0, 0.0), 1.0)
+    } else if leg != m.swing and is_down { carry(out, places, leg, height, s, trunk, h) } else {
+      let other: u64 = if (leg == actor.LEFT_LEG) { actor.RIGHT_LEG } else { actor.LEFT_LEG }
+      let foot: space.Vec = space.flat(sole(places, other, height))
+      // A foot that hangs in the air is set down where it is needed too.
+      let part: f64 = if leg == m.swing { space.clamp((since - m.lifted) / step, 0.0, 1.0) } else { 1.0 }
+      let left_over: f64 = step * (1.0 - part)
+      // Where the body will have tipped to when the foot arrives, and a little on.
+      var way: space.Vec = space.times(space.minus(s.reach, foot), fl.exp(s.quick * left_over))
+      // Each foot to its own side of the weight.
+      let on: f64 = space.clamp(array.get(h, 4) * s.off, 0.0, 0.04 * height)
+      way = space.plus(way, space.plus(space.times(space.unit_or(way, s.toward), on), space.times(s.left, sign_of(leg) * array.get(h, 5) * height)))
+      if space.length(way) > FARTHEST * height { way = space.times(space.unit_or(way, s.toward), FARTHEST * height) }
+      let mine: f64 = sign_of(leg)
+      let apart: f64 = space.dot(way, s.left) * mine
+      if apart < 0.08 * height { way = space.plus(way, space.times(s.left, mine * (0.08 * height - apart))) }
+      let spot: space.Vec = space.plus(foot, way)
+      let floor: f64 = ground(w, space.vec(spot.x, s.low + 0.25 * height, spot.z), s.low)
+      let ankle_to: space.Vec = space.plus(space.vec(spot.x, floor + 0.045 * height, spot.z), space.times(s.front, -0.04 * height))
+      let arc: f64 = array.get(h, 6) * height * fl.sin(space.pi() * part)
+      // The muscles are a little behind what they are told, so they are told a little ahead; and the foot goes on down until it stands.
+      let late: f64 = if leg == m.swing { (since - m.lifted) / step } else { 1.0 }
+      let deeper: f64 = if late > 0.9 { 0.03 * height } else { 0.0 }
+      let at: space.Vec = space.plus(space.between(m.from, ankle_to, space.smooth(late + array.get(h, 7))), space.vec(0.0, arc - deeper, 0.0))
+      let limb: actor.Limb = actor.reach_with(array.get(places, leg).at, at, space.plus(s.front, space.vec(0.0, 0.2, 0.0)), 0.245 * height, 0.235 * height, 1.0)
+      lay(out, places, leg, limb, straight, if s.left_down or s.right_down { array.get(h, 15) } else { least(array.get(h, 15), 1.5) })
+    }
+    if (leg == actor.RIGHT_LEG) { break }
+    leg = actor.RIGHT_LEG
+  }
+  let aside: f64 = space.dot(s.toward, s.left)
+  let ahead: f64 = space.dot(s.toward, s.front)
+  want(out, actor.TORSO, turn(2.0 - 14.0 * ahead * alarm, 12.0 * aside * alarm, 0.0), array.get(h, 19))
+  level_head(out, places, s, 1.5)
+  var arm: u64 = actor.LEFT_ARM
+  loop {
+    let mine: f64 = sign_of(arm)
+    // The arm away from the side one falls to goes up more; with every step the other one.
+    let beat: f64 = if (m.steps % 2 == 0) == (mine > 0.0) { 14.0 } else { -14.0 }
+    let more: f64 = 58.0 - 18.0 * aside * mine + beat
+    want(out, arm, turn(4.0 + alarm * (-18.0 + 30.0 * ahead), mine * (9.0 + alarm * more), 0.0), 0.35 + 0.8 * alarm)
+    want(out, arm + 1, turn(-16.0 - alarm * (52.0 + beat), 0.0, 0.0), 0.35 + 0.8 * alarm)
+    want(out, arm + 2, turn(-8.0 * alarm, 0.0, 0.0), 0.5)
+    if (arm == actor.RIGHT_ARM) { break }
+    arm = actor.RIGHT_ARM
+  }
+  ()
+}
+
+fn falling(w: ref<rigid.World>, m: ref<Mind>, out: ref<array<chain.Want>>, places: ref<array<space.Place>>, s: Sense, height: f64, since: f64, seed: u64) -> unit effects {alloc} {
+  let trunk: space.Place = array.get(places, actor.TORSO)
+  let chest: space.Vec = space.point(trunk, space.vec(0.0, 0.18 * height, 0.0))
+  let floor: f64 = ground(w, chest, s.low)
+  let gone: f64 = since - m.since
+  if gone > 0.35 and space.length(s.speed) < 0.4 and (trunk.y.y < 0.6 or gone > 1.2) {
+    m.state = DOWN
+    m.since = since
+    m.calm = 0.0
+  }
+  // Which side goes down: the front, the left.
+  let front: f64 = space.clamp(-trunk.z.y + 0.22 * space.dot(s.speed, trunk.z), -1.0, 1.0)
+  let left: f64 = space.clamp(-trunk.x.y + 0.22 * space.dot(s.speed, trunk.x), -1.0, 1.0)
+  let odd: f64 = if seed % 2 == 0 { 1.0 } else { -1.0 }
+  let forward: f64 = if front > 0.0 { front } else { 0.0 }
+  let back: f64 = if front < 0.0 { -front } else { 0.0 }
+  // The hands come at once, and 0.2 s later they are there.
+  let early: f64 = space.smooth(gone / 0.2)
+  let way: space.Vec = space.unit_or(space.plus(space.flat(s.speed), space.times(space.flat(trunk.y), 1.5)), s.front)
+  var arm: u64 = actor.LEFT_ARM
+  loop {
+    let mine: f64 = sign_of(arm)
+    let shoulder: space.Vec = array.get(places, arm).at
+    // To a side only that arm reaches; to the front and back both.
+    let reaching: f64 = space.clamp(1.6 * forward + 1.2 * back + 2.2 * left * mine, 0.0, 1.0)
+    let outward: space.Vec = space.times(space.flat(trunk.x), mine)
+    let spot: space.Vec = space.plus(shoulder, space.plus(space.times(way, (0.13 - 0.08 * back) * height), space.times(outward, (0.08 + 0.15 * back) * height)))
+    var target: space.Vec = space.vec(spot.x, ground(w, shoulder, floor) + 0.02 * height, spot.z)
+    let far: f64 = space.distance(target, shoulder)
+    // Never quite straight: 50 degrees are left in the elbow to give.
+    let most: f64 = 0.28 * height
+    if far > most { target = space.plus(shoulder, space.times(space.minus(target, shoulder), most / far)) }
+    let hint: space.Vec = space.plus(outward, space.plus(space.times(trunk.z, if back > 0.0 { -0.6 } else { 0.2 }), space.times(trunk.y, -0.3)))
+    let limb: actor.Limb = actor.reach_with(shoulder, target, hint, 0.165 * height, 0.145 * height, -1.0)
+    let above: space.Quat = stands(places, actor.TORSO)
+    let free_upper: space.Quat = turn(if back > 0.3 { 25.0 } else { -20.0 }, mine * 75.0, 0.0)
+    let free_lower: space.Quat = turn(-80.0 + 40.0 * space.smooth((gone - 0.1) / 0.25), 0.0, 0.0)
+    let upper: space.Quat = actor.limited(arm, against(above, limb.upper))
+    let lower: space.Quat = actor.limited(arm + 1, against(limb.upper, limb.lower))
+    want(out, arm, space.slerp(free_upper, upper, reaching), 0.4 + early)
+    want(out, arm + 1, space.slerp(free_lower, lower, reaching), 0.4 + early)
+    // The palm first: the hand bent back.
+    want(out, arm + 2, turn(if forward > 0.2 { 55.0 } else { -45.0 * back }, 0.0, 0.0), 1.0)
+    if (arm == actor.RIGHT_ARM) { break }
+    arm = actor.RIGHT_ARM
+  }
+  // The head away from the ground, held hard.
+  want(out, actor.NECK, turn(-22.0 * forward + 38.0 * back, 20.0 * left, 0.0), 2.0 + 2.0 * back)
+  want(out, actor.HEAD, turn(-22.0 * forward + 33.0 * back, 15.0 * left, 12.0 * odd * forward), 2.0 + 2.0 * back)
+  want(out, actor.TORSO, turn(-6.0 * forward + 55.0 * back, -10.0 * left, 5.0 * odd), 1.0 + 3.0 * back)
+  // Hips and knees fold and give; whoever goes over backward sits down into it, seat first, the back round behind it.
+  var leg: u64 = actor.LEFT_LEG
+  loop {
+    let mine: f64 = sign_of(leg)
+    let more: f64 = 9.0 * odd * mine
+    want(out, leg, turn(-20.0 - 60.0 * back - more, mine * 10.0, 0.0), 0.35 + 1.4 * back)
+    want(out, leg + 1, turn(58.0 + 12.0 * forward + 25.0 * back + more, 0.0, 0.0), 0.3 + 1.2 * back)
+    want(out, leg + 2, turn(10.0, 0.0, 0.0), 0.3)
+    if (leg == actor.RIGHT_LEG) { break }
+    leg = actor.RIGHT_LEG
+  }
+  ()
+}
+// How much of its strength a part still has `gone` seconds after landing, when it lets go from `from` on.
+fn left_of(gone: f64, from: f64, much: f64) -> f64 effects {} { space.mix(much, 0.07, space.smooth((gone - from) / 0.6)) }
+fn lying(m: ref<Mind>, out: ref<array<chain.Want>>, places: ref<array<space.Place>>, since: f64, seed: u64) -> unit effects {} {
+  let gone: f64 = since - m.since
+  let odd: bool = seed % 2 == 0
+  var i: u64 = 1
+  loop {
+    if (i == actor.JOINTS) { break }
+    // Legs, then arms, the trunk, the neck last.
+    let from: f64 = if (i >= actor.LEFT_LEG) { if (i >= actor.RIGHT_LEG) == odd { 0.05 } else { 0.25 } } else if (i >= actor.LEFT_ARM) { if (i >= actor.RIGHT_ARM) == odd { 0.35 } else { 0.6 } } else if (i == actor.TORSO) { 0.7 } else { 0.95 }
+    let had: f64 = if (i >= actor.LEFT_LEG) { 0.3 } else if (i >= actor.LEFT_ARM) { 0.7 } else { 1.0 }
+    // It gives way from where it is to where it is at ease.
+    let ease: space.Quat = space.slerp(now_of(places, i), chain.relaxed(i, seed, false), 0.6)
+    want(out, i, ease, left_of(gone, from, had))
+    i = i + 1
+  }
+  // One knee draws up a little, one arm moves, the head turns once: from 1.3 s on, in 1.2 s.
+  let stir: f64 = space.smooth((gone - 1.3) / 1.2)
+  let push: f64 = if gone > 1.3 { 0.35 * (1.0 - space.smooth((gone - 2.4) / 0.8)) + 0.07 } else { 0.0 }
+  if push > 0.0 {
+    let leg: u64 = if odd { actor.LEFT_LEG } else { actor.RIGHT_LEG }
+    let arm: u64 = if odd { actor.RIGHT_ARM } else { actor.LEFT_ARM }
+    // On the front the leg slides out to the side, on the back or the side the knee draws up.
+    let prone: bool = array.get(places, actor.TORSO).z.y < -0.4
+    let elbow: space.Turn = space.to_turn(now_of(places, arm + 1))
+    want(out, leg + 1, turn(if prone { 26.0 } else { 62.0 }, 0.0, 0.0), 1.6 * push)
+    want(out, leg, if prone { turn(-14.0, sign_of(leg) * 27.0, sign_of(leg) * 20.0) } else { turn(-38.0, sign_of(leg) * 10.0, 0.0) }, 1.6 * push)
+    want(out, arm + 1, turn(-72.0, 0.0, elbow.twist), push)
+    want(out, actor.HEAD, turn(6.0, 0.0, if odd { 24.0 * stir } else { -24.0 * stir }), push)
+  }
+  // Breath: fast at first, then slower.
+  let long: f64 = 2.2 + 1.4 * space.smooth(gone / 8.0)
+  let breath: f64 = fl.sin(2.0 * space.pi() * gone / long) * space.smooth((gone - 0.4) / 0.8)
+  let trunk: space.Turn = space.to_turn(now_of(places, actor.TORSO))
+  let much: f64 = array.get(out, actor.TORSO).much
+  want(out, actor.TORSO, turn(space.clamp(trunk.bend - 5.0 * breath, -30.0, 80.0), trunk.side, trunk.twist), if much > 0.3 { much } else { 0.3 })
+  ()
+}
+
+// The targets of all joints for the step that ends `since` seconds after the beginning, and what has become of the mind. base: how the movement would turn
+// each joint just now. awake: 0 limp to 1; limp: what a limp body wants, which has the rest of the say.
+pub fn wants(w: ref<rigid.World>, first: u64, m: ref<Mind>, base: ref<array<space.Quat>>, limp: ref<array<chain.Want>>, seed: u64, since: f64, dt: f64, awake: f64, height: f64, h: ref<array<f64>>) -> array<chain.Want> effects {alloc} {
+  var places: array<space.Place> = chain.places_of(w, first)
+  var out: array<chain.Want> = array.new()
+  var i: u64 = 0
+  loop {
+    if (i == actor.JOINTS) { break }
+    // The movement goes on by itself until something is felt.
+    array.push(out, chain.Want {turn: array.get(base, i), much: if (i >= actor.LEFT_LEG) { array.get(h, 20) } else if (i >= actor.LEFT_ARM) { 0.5 } else { 1.5 }})
+    i = i + 1
+  }
+  let s: Sense = sense(w, first, places, height, array.get(h, 18))
+  if m.state == CARRY and since > FEELS {
+    m.state = BALANCE
+    m.since = since
+  }
+  if m.state == CARRY {
+    // Who walks holds the trunk upright all the time, over the leg that stands; that needs no noticing.
+    let level: space.Quat = space.yaw(space.degrees(fl.atan2(s.front.x, s.front.z)))
+    // The foot that swings passes the ground by a finger's breadth, which muscles do not hit so well: its toes come up a little more.
+    var leg: u64 = actor.LEFT_LEG
+    loop {
+      let knee: space.Turn = space.to_turn(array.get(base, leg + 1))
+      let foot: space.Turn = space.to_turn(array.get(base, leg + 2))
+      let up_: f64 = space.smooth((knee.bend - 25.0) / 20.0)
+      if up_ > 0.0 {
+        want(out, leg + 1, turn(space.clamp(knee.bend + 9.0 * up_, 0.0, 150.0), 0.0, 0.0), array.get(h, 20))
+        want(out, leg + 2, actor.limited(leg + 2, turn(foot.bend - 16.0 * up_, foot.side, foot.twist)), array.get(h, 20))
+      }
+      if (leg == actor.RIGHT_LEG) { break }
+      leg = actor.RIGHT_LEG
+    }
+    if s.left_down { want(out, actor.LEFT_LEG, against(level, stands(places, actor.LEFT_LEG)), array.get(h, 20)) }
+    if s.right_down { want(out, actor.RIGHT_LEG, against(level, stands(places, actor.RIGHT_LEG)), array.get(h, 20)) }
+  }
+  if m.state == BALANCE { staying_up(w, m, out, places, s, height, since, dt, h) }
+  if m.state == FALL { falling(w, m, out, places, s, height, since, seed) }
+  if m.state == DOWN { lying(m, out, places, since, seed) }
+  i = 1
+  loop {
+    if (i == actor.JOINTS) { break }
+    let live: chain.Want = array.get(out, i)
+    let dead: chain.Want = array.get(limp, i)
+    array.set(out, i, chain.Want {turn: space.slerp(dead.turn, live.turn, space.smooth(2.0 * awake)), much: space.mix(dead.much, live.much, awake), follows: live.follows})
+    i = i + 1
+  }
+  out
+}

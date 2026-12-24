@@ -1,0 +1,382 @@
+// Fewer triangles for nearly the same shape: edges are drawn together into points one after the other, always the one that
+// changes the surface least (Garland and Heckbert, "Surface simplification using quadric error metrics", 1997). An edge is left
+// alone when drawing it together would close a tunnel, pinch the surface or turn a triangle over, so closed bodies stay closed.
+module toolkit.scene3d.model.thin
+import "../space.ai" as space
+import "body.ai" as body
+import "choose.ai" as choose
+import "join.ai" as join
+import "move.ai" as move
+import std.float as fl
+
+// The sum of squared distances to planes, each by its weight: x'Ax + 2b'x + c, with x counted from the middle of the body. w: all the
+// weights together.
+type Error = struct { xx: f64, xy: f64, xz: f64, yy: f64, yz: f64, zz: f64, x: f64, y: f64, z: f64, c: f64, w: f64 }
+fn nothing() -> Error effects {} { Error {xx: 0.0, xy: 0.0, xz: 0.0, yy: 0.0, yz: 0.0, zz: 0.0, x: 0.0, y: 0.0, z: 0.0, c: 0.0, w: 0.0} }
+fn plane(n: space.Vec, p: space.Vec, w: f64) -> Error effects {} {
+  let d: f64 = -space.dot(n, p)
+  Error {xx: w * n.x * n.x, xy: w * n.x * n.y, xz: w * n.x * n.z, yy: w * n.y * n.y, yz: w * n.y * n.z, zz: w * n.z * n.z,
+    x: w * n.x * d, y: w * n.y * d, z: w * n.z * d, c: w * d * d, w: w}
+}
+fn both(a: Error, b: Error) -> Error effects {} {
+  Error {xx: a.xx + b.xx, xy: a.xy + b.xy, xz: a.xz + b.xz, yy: a.yy + b.yy, yz: a.yz + b.yz, zz: a.zz + b.zz, x: a.x + b.x, y: a.y + b.y, z: a.z + b.z, c: a.c + b.c, w: a.w + b.w}
+}
+fn at(e: Error, p: space.Vec) -> f64 effects {} {
+  p.x * (e.xx * p.x + 2.0 * (e.xy * p.y + e.xz * p.z + e.x)) + p.y * (e.yy * p.y + 2.0 * (e.yz * p.z + e.y)) + p.z * (e.zz * p.z + 2.0 * e.z) + e.c
+}
+fn best(e: Error) -> option<space.Vec> effects {} {
+  let a: space.Vec = space.vec(e.xx, e.xy, e.xz)
+  let b: space.Vec = space.vec(e.xy, e.yy, e.yz)
+  let c: space.Vec = space.vec(e.xz, e.yz, e.zz)
+  let det: f64 = space.dot(a, space.cross(b, c))
+  let size: f64 = e.xx + e.yy + e.zz
+  if not (fl.abs(det) > size * size * size * 0.0001) { return option.none() }
+  let r: space.Vec = space.vec(-e.x, -e.y, -e.z)
+  option.some(space.times(space.vec(space.dot(r, space.cross(b, c)), space.dot(a, space.cross(r, c)), space.dot(a, space.cross(b, r))), 1.0 / det))
+}
+// v: three vertices for each triangle, all NONE for one that is gone. next: the next corner at the same vertex, in a ring.
+type Net = struct { at: array<space.Vec>, v: array<u32>, next: array<u32>, head: array<u32>, error: array<Error>, stamp: array<u32>, rim: array<bool>, left: u64, within: f64 }
+type Wish = struct { a: u32, b: u32, sa: u32, sb: u32, to: space.Vec }
+
+fn point(n: ref<Net>, v: u64) -> space.Vec effects {} { array.get(n.at, v) }
+fn along(n: ref<Net>, c: u64) -> u64 effects {} { body.at32(n.v, if c % 3 == 2 { c - 2 } else { c + 1 }) }
+fn back(n: ref<Net>, c: u64) -> u64 effects {} { body.at32(n.v, if c % 3 == 0 { c + 2 } else { c - 1 }) }
+// The vertices one edge away from v, each once; how many triangles go with each is in `times`.
+fn round(n: ref<Net>, v: u64, out: ref<array<u32>>, times: ref<array<u32>>) -> unit effects {alloc} {
+  body.shorten(out, 0)
+  body.shorten(times, 0)
+  let first: u32 = array.get(n.head, v)
+  if (first == body.NONE) { return () }
+  var c: u64 = body.wide(first)
+  loop {
+    count_one(out, times, body.slim(along(n, c)))
+    count_one(out, times, body.slim(back(n, c)))
+    c = body.at32(n.next, c)
+    if c == body.wide(first) { break }
+  }
+}
+fn count_one(out: ref<array<u32>>, times: ref<array<u32>>, v: u32) -> unit effects {alloc} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(out) { break }
+    if array.get(out, i) == v {
+      array.set(times, i, array.get(times, i) + 1)
+      return ()
+    }
+    i += 1
+  }
+  array.push(out, v)
+  array.push(times, 1)
+}
+// Would moving v to a place turn one of its triangles over, or flatten it? Triangles that also hold `other` go anyway.
+fn turns(n: ref<Net>, v: u64, other: u64, to: space.Vec) -> bool effects {} {
+  let first: u64 = body.at32(n.head, v)
+  var c: u64 = first
+  loop {
+    let p: u64 = along(n, c)
+    let q: u64 = back(n, c)
+    if p != other and q != other {
+      let a: space.Vec = point(n, p)
+      let b: space.Vec = point(n, q)
+      let was: space.Vec = space.cross(space.minus(a, point(n, v)), space.minus(b, point(n, v)))
+      let is: space.Vec = space.cross(space.minus(a, to), space.minus(b, to))
+      let far: f64 = space.distance(a, b) + space.distance(a, to) + space.distance(b, to)
+      if space.dot(was, is) <= 0.1 * space.length(was) * space.length(is) and space.length(was) > 0.0 { return true }
+      if space.length(is) < far * far * 0.0001 and space.length(is) < space.length(was) { return true }
+    }
+    c = body.at32(n.next, c)
+    if c == first { break }
+  }
+  false
+}
+fn wish(n: ref<Net>, heap: ref<move.Heap>, wishes: ref<array<Wish>>, a: u64, b: u64) -> unit effects {alloc} {
+  let e: Error = both(array.get(n.error, a), array.get(n.error, b))
+  let p: space.Vec = point(n, a)
+  let q: space.Vec = point(n, b)
+  let middle: space.Vec = space.between(p, q, 0.5)
+  var to: space.Vec = middle
+  var cost: f64 = at(e, middle)
+  if at(e, p) < cost {
+    to = p
+    cost = at(e, p)
+  }
+  if at(e, q) < cost {
+    to = q
+    cost = at(e, q)
+  }
+  match best(e) {
+    some(found) => {
+      // Not far beside the edge, however well it fits.
+      if space.distance(found, middle) < space.distance(p, q) * 2.0 and at(e, found) < cost {
+        to = found
+        cost = at(e, found)
+      } },
+    none => {},
+  }
+  if n.within > 0.0 and cost > n.within * n.within * e.w { return () }
+  // Among equals the short edge first, so that flat parts thin out evenly.
+  let size: f64 = space.distance(p, q)
+  move.push(heap, body.greater(cost, 0.0) + size * size * size * size * 1.0e-9, array.len(wishes))
+  array.push(wishes, Wish {a: body.slim(a), b: body.slim(b), sa: array.get(n.stamp, a), sb: array.get(n.stamp, b), to: to})
+}
+// Down to `share` of the triangles, 0 to 1. within: stop sooner, before the surface moves farther than this many metres, as a mean over
+// the faces round a point; 0 sets no such limit. So 0 and a tenth of a millimetre take out just what is not needed.
+// The body comes back in triangles. The lines of borders, sharp and creased
+// edges and changes of colour are kept as well as they can be.
+pub fn reduce(b: ref<body.Body>, share: f64, within: f64) -> result<unit, string> effects {alloc} {
+  if not (share >= 0.0 and share <= 1.0) { return result.err("the share of faces to keep goes from 0 to 1") }
+  if not (within >= 0.0) { return result.err("the distance the surface may move is 0 or more") }
+  body.choose_nothing(b)
+  join.triangulate(b)
+  let faces: u64 = body.face_count(b)
+  if faces == 0 { return result.ok(()) }
+  let wanted: u64 = cast.sat(fl.round(body.count_f(faces) * share))
+  let is: body.State = body.state(b)
+  let middle: space.Vec = space.between(is.low, is.high, 0.5)
+  let verts: u64 = body.vert_count(b)
+  var n: Net = Net {at: array.new(), v: array.new(), next: array.new(), head: array.repeat(body.NONE, verts), error: array.repeat(nothing(), verts),
+    stamp: array.repeat(0, verts), rim: array.repeat(false, verts), left: faces, within: within}
+  var i: u64 = 0
+  loop {
+    if i == verts { break }
+    array.push(n.at, space.minus(body.where(b, i), middle))
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == faces * 3 { break }
+    let v: u64 = body.vert_of(b, i)
+    array.push(n.v, body.slim(v))
+    let head: u32 = array.get(n.head, v)
+    if (head == body.NONE) {
+      array.set(n.head, v, body.slim(i))
+      array.push(n.next, body.slim(i))
+    } else {
+      array.push(n.next, array.get(n.next, body.wide(head)))
+      array.set(n.next, body.wide(head), body.slim(i))
+    }
+    i += 1
+  }
+  var l: body.Links = body.links(b)
+  i = 0
+  loop {
+    if i == faces { break }
+    let turned: space.Vec = body.face_area(b, i)
+    let e: Error = plane(body.direction(turned, space.zero()), point(n, body.vert_of(b, i * 3)), space.length(turned) * 0.5)
+    var j: u64 = 0
+    loop {
+      if j == 3 { break }
+      let v: u64 = body.vert_of(b, i * 3 + j)
+      array.set(n.error, v, both(array.get(n.error, v), e))
+      j += 1
+    }
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == body.edge_count(b) { break }
+    let e: body.Edge = array.get(b.edges, i)
+    let uses: u64 = body.uses(l, i)
+    var line: bool = e.marks & body.SHARP != 0 or e.crease > 0.0 or uses != 2
+    if uses == 2 {
+      if array.get(b.inks, body.use_at(l, i, 0)) != array.get(b.inks, body.use_at(l, i, 1)) { line = true }
+    }
+    if uses != 2 {
+      array.set(n.rim, body.wide(e.a), true)
+      array.set(n.rim, body.wide(e.b), true)
+    }
+    if line and uses > 0 {
+      // A plane through the line, square to each face there, with much weight.
+      let p: space.Vec = point(n, body.wide(e.a))
+      let way: space.Vec = space.minus(point(n, body.wide(e.b)), p)
+      var j: u64 = 0
+      loop {
+        if j == uses { break }
+        let normal: space.Vec = body.direction(space.cross(way, body.face_normal(b, body.face_at(l, body.use_at(l, i, j)))), space.zero())
+        let w: Error = plane(normal, p, space.dot(way, way) * 10.0)
+        array.set(n.error, body.wide(e.a), both(array.get(n.error, body.wide(e.a)), w))
+        array.set(n.error, body.wide(e.b), both(array.get(n.error, body.wide(e.b)), w))
+        j += 1
+      }
+    }
+    i += 1
+  }
+  var heap: move.Heap = move.heap()
+  var wishes: array<Wish> = array.new()
+  i = 0
+  loop {
+    if i == body.edge_count(b) { break }
+    let e: body.Edge = array.get(b.edges, i)
+    if e.marks & body.WIRE == 0 { wish(n, heap, wishes, body.wide(e.a), body.wide(e.b)) }
+    i += 1
+  }
+  var near_a: array<u32> = array.new()
+  var near_b: array<u32> = array.new()
+  var times_a: array<u32> = array.new()
+  var times_b: array<u32> = array.new()
+  loop {
+    if n.left <= wanted or array.len(heap.keys) == 0 { break }
+    let w: Wish = array.get(wishes, move.pop(heap))
+    let a: u64 = body.wide(w.a)
+    let c: u64 = body.wide(w.b)
+    if array.get(n.stamp, a) != w.sa or array.get(n.stamp, c) != w.sb { continue }
+    // The two may share just the vertices across from the edge in its own triangles: two, or one at a border.
+    round(n, a, near_a, times_a)
+    round(n, c, near_b, times_b)
+    var shared: u32 = 0
+    var on_edge: u32 = 0
+    var bad: bool = false
+    i = 0
+    loop {
+      if i == array.len(near_a) { break }
+      if array.get(near_a, i) == w.b { on_edge = array.get(times_a, i) } else {
+        var j: u64 = 0
+        loop {
+          if j == array.len(near_b) { break }
+          if array.get(near_b, j) == array.get(near_a, i) { shared += 1 }
+          j += 1
+        }
+      }
+      if array.get(times_a, i) > 2 { bad = true }
+      i += 1
+    }
+    i = 0
+    loop {
+      if i == array.len(times_b) { break }
+      if array.get(times_b, i) > 2 { bad = true }
+      i += 1
+    }
+    if bad or shared != on_edge or on_edge == 0 or on_edge > 2 { continue }
+    if on_edge == 2 and array.get(n.rim, a) and array.get(n.rim, c) { continue }
+    // A pyramid of four triangles has nothing left to give.
+    if array.len(near_a) <= 3 and array.len(near_b) <= 3 and on_edge == 2 { continue }
+    if turns(n, a, c, w.to) or turns(n, c, a, w.to) { continue }
+    draw_together(n, a, c, w.to)
+    round(n, a, near_a, times_a)
+    i = 0
+    loop {
+      if i == array.len(near_a) { break }
+      wish(n, heap, wishes, a, body.at32(near_a, i))
+      i += 1
+    }
+  }
+  // Back into the body: every triangle that is left, on the vertices that are left.
+  i = 0
+  loop {
+    if i == verts { break }
+    if (array.get(n.head, i) != body.NONE) { array.set(b.at, i, space.plus(point(n, i), middle)) }
+    i += 1
+  }
+  var hints: array<body.Hint> = array.new()
+  // Where marked edges went: each vertex is followed to the one it was drawn into.
+  i = 0
+  loop {
+    if i == body.edge_count(b) { break }
+    let e: body.Edge = array.get(b.edges, i)
+    if e.marks & body.SHARP != 0 or e.crease > 0.0 {
+      let p: u64 = went(n, body.wide(e.a))
+      let q: u64 = went(n, body.wide(e.b))
+      if p != q { array.push(hints, body.hint(p, q, e.marks & body.SHARP, e.crease)) }
+    }
+    i += 1
+  }
+  var r: body.Ring = body.ring()
+  i = 0
+  loop {
+    if i == faces { break }
+    let face: body.Face = array.get(b.faces, i)
+    if (array.get(n.v, i * 3) == body.NONE) { body.kill_face(b, i) } else {
+      var changed: bool = false
+      var j: u64 = 0
+      loop {
+        if j == 3 { break }
+        if array.get(n.v, i * 3 + j) != array.get(b.corners, i * 3 + j).v { changed = true }
+        j += 1
+      }
+      if changed {
+        body.clear(r)
+        j = 0
+        loop {
+          if j == 3 { break }
+          body.put_like(r, b, body.at32(n.v, i * 3 + j), i * 3 + j)
+          j += 1
+        }
+        let _ = body.add_face(b, r, face.id, face.marks)
+        body.kill_face(b, i)
+      }
+    }
+    i += 1
+  }
+  body.knit(b, hints)
+  result.ok(())
+}
+fn went(n: ref<Net>, v: u64) -> u64 effects {} {
+  // The stamp of a vertex that is gone says where it went; see draw_together.
+  var at_v: u64 = v
+  loop {
+    if (array.get(n.head, at_v) != body.NONE or array.get(n.stamp, at_v) < GONE) { break }
+    at_v = body.wide(array.get(n.stamp, at_v) - GONE)
+  }
+  at_v
+}
+// Stamps from here on say where a vertex went.
+const GONE: u32 = 2147483648
+fn draw_together(n: ref<Net>, a: u64, c: u64, to: space.Vec) -> unit effects {alloc} {
+  // Every corner at c becomes one at a; triangles that hold both go.
+  let first: u64 = body.at32(n.head, c)
+  var at_c: u64 = first
+  loop {
+    let next: u64 = body.at32(n.next, at_c)
+    array.set(n.v, at_c, body.slim(a))
+    at_c = next
+    if at_c == first { break }
+  }
+  // Join the two rings of corners.
+  let ha: u64 = body.at32(n.head, a)
+  let na: u32 = array.get(n.next, ha)
+  array.set(n.next, ha, array.get(n.next, first))
+  array.set(n.next, first, na)
+  // Drop the triangles that come by a twice, from all their rings.
+  var gone: array<u32> = array.new()
+  var x: u64 = ha
+  loop {
+    if along(n, x) == a { array.push(gone, body.slim(x / 3)) }
+    x = body.at32(n.next, x)
+    if x == ha { break }
+  }
+  var i: u64 = 0
+  loop {
+    if i == array.len(gone) { break }
+    let t: u64 = body.at32(gone, i) * 3
+    var j: u64 = 0
+    loop {
+      if j == 3 { break }
+      unhook(n, t + j)
+      j += 1
+    }
+    array.set(n.v, t, body.NONE)
+    array.set(n.v, t + 1, body.NONE)
+    array.set(n.v, t + 2, body.NONE)
+    n.left -= 1
+    i += 1
+  }
+  array.set(n.at, a, to)
+  array.set(n.error, a, both(array.get(n.error, a), array.get(n.error, c)))
+  array.set(n.rim, a, array.get(n.rim, a) or array.get(n.rim, c))
+  array.set(n.stamp, a, array.get(n.stamp, a) + 1)
+  array.set(n.head, c, body.NONE)
+  array.set(n.stamp, c, GONE + body.slim(a))
+}
+fn unhook(n: ref<Net>, c: u64) -> unit effects {} {
+  let v: u64 = body.at32(n.v, c)
+  var before: u64 = c
+  loop {
+    let next: u64 = body.at32(n.next, before)
+    if next == c { break }
+    before = next
+  }
+  if before == c { array.set(n.head, v, body.NONE) } else {
+    array.set(n.next, before, array.get(n.next, c))
+    if body.at32(n.head, v) == c { array.set(n.head, v, body.slim(before)) }
+  }
+}

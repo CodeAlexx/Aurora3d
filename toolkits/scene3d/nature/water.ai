@@ -1,0 +1,377 @@
+// Ponds, rivers and the sea: a surface that moves, the same at the same time however it is asked.
+//
+// Water is kept as a "plane" in the scene with a note "nature.water"; the plane says where it is, how high it stands and how far it
+// reaches. Over a ground (ground.ai) it is drawn where the ground is below it, so the shore is where the two meet; without one a
+// pond is round.
+//
+// Settings:
+//   kind      pond, river or sea
+//   waves     metres from trough to crest; long: metres from crest to crest; toward: degrees they run to (0: +Z, 90: +X)
+//   flow      metres a second along the river of the ground
+//   seed      another number, other waves
+//   ripples   X,Z,TIME;... rings that spread from a place from that moment on: a stone thrown, a foot set
+//   focus     X,Z: where the drawn surface is finest
+//
+// Waves are sums of round-topped ones with the speed deep water gives each length (Gerstner 1802; speed squared = g long / 2 pi);
+// toward the shore they get lower with the depth.
+module toolkit.scene3d.nature.water
+import "../frame.ai" as frame
+import "../scene.ai" as scene
+import "../space.ai" as space
+import "build.ai" as build
+import "chance.ai" as chance
+import "grid.ai" as grid
+import "ground.ai" as ground
+import "kinds.ai" as kinds
+import "words.ai" as words
+import std.float as fl
+
+pub const NOTE: str = "nature.water"
+const GRAVITY: f64 = 9.81
+fn names() -> str effects {} { "kind|waves|long|toward|flow|seed|ripples|focus" }
+
+type Wave = struct { x: f64, z: f64, long: f64, high: f64, speed: f64, phase: f64 }
+pub type Water = struct { kind: string, wide: f64, deep: f64, flow: f64, high: f64, waves: array<Wave>, ripples: array<f64>, focus_x: f64, focus_z: f64, focused: bool }
+
+fn f(i: u64) -> f64 effects {} { cast.float(i) }
+pub fn read(line: str, wide: f64, deep: f64) -> result<Water, string> effects {alloc} {
+  var w: words.Words = try words.read(line)
+  try words.only(w, names())
+  let kind: string = try words.one_of(w, "kind", "pond|river|sea", "pond")
+  let sea: bool = str.eq(str.view(kind), "sea")
+  let river: bool = str.eq(str.view(kind), "river")
+  let high: f64 = try words.number(w, "waves", if sea { 0.5 } else if river { 0.05 } else { 0.025 }, 0.0, 15.0)
+  let long: f64 = try words.number(w, "long", if sea { 14.0 } else if river { 1.6 } else { 1.8 }, 0.1, 400.0)
+  if high > long / 7.0 { return result.err(string.copy("waves: a wave breaks when it is higher than a seventh of its length; make long longer")) }
+  let toward: f64 = try words.number(w, "toward", 0.0, -360.0, 360.0)
+  let seed: u64 = try words.whole(w, "seed", 1)
+  var focus: array<f64> = try words.numbers(w, "focus", 2)
+  var made: Water = Water {kind: kind, wide: wide, deep: deep, flow: try words.number(w, "flow", if river { 0.7 } else { 0.0 }, 0.0, 10.0), high: high, waves: array.new(), ripples: try words.numbers(w, "ripples", 3),
+    focus_x: if array.len(focus) > 1 { array.get(focus, 0) } else { 0.0 }, focus_z: if array.len(focus) > 1 { array.get(focus, 1) } else { 0.0 }, focused: array.len(focus) > 1}
+  if array.len(made.ripples) > 192 { return result.err(string.copy("ripples: expected at most 64 rings")) }
+  // The main waves and shorter ones across them; their heights add up to about the height asked for.
+  let shares: array<f64> = [0.34, 0.22, 0.16, 0.12, 0.09, 0.07]
+  let lengths: array<f64> = [1.0, 0.71, 0.47, 0.29, 0.17, 0.1]
+  var i: u64 = 0
+  loop {
+    if i == 6 { break }
+    let turn: f64 = space.radians(toward) + (chance.of(seed, i) - 0.5) * (if sea { 0.5 + 0.35 * f(i) } else { 2.6 })
+    let l: f64 = long * array.get(lengths, i) * chance.between(seed, 10 + i, 0.92, 1.08)
+    array.push(made.waves, Wave {x: fl.sin(turn), z: fl.cos(turn), long: l, high: high * 0.5 * array.get(shares, i) * 1.35, speed: fl.sqrt(GRAVITY * l / (2.0 * space.pi())), phase: 6.283185307179586 * chance.of(seed, 20 + i)})
+    i += 1
+  }
+  result.ok(made)
+}
+pub fn is_water(world: ref<scene.Scene>, slot: u64) -> bool effects {alloc} {
+  let e: ref<scene.Object> = array.borrow(world.objects, slot)
+  if e.hidden or not str.eq(str.view(e.kind), "plane") { return false }
+  let id: u64 = e.id
+  str.len(str.view(scene.note(world, id, NOTE))) > 0
+}
+
+// The surface over a place: how far it is up, and its slope. step: metres between the points it is asked at; waves too short for that
+// are left out, so that a coarse surface does not flicker. calm: 0 to 1, how much of the waves is left there.
+pub type Top = struct { up: f64, dx: f64, dz: f64 }
+pub fn top(w: ref<Water>, x: f64, z: f64, time: f64, step: f64, calm: f64, plain: bool) -> Top effects {} {
+  var up: f64 = 0.0
+  var dx: f64 = 0.0
+  var dz: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == array.len(w.waves) or (plain and i == 2) { break }
+    let one: Wave = array.get(w.waves, i)
+    let much: f64 = one.high * calm * space.smooth(one.long / (step * 2.0) - 1.0)
+    if much > 0.0 {
+      let k: f64 = 6.283185307179586 / one.long
+      let a: f64 = k * (one.x * x + one.z * z - one.speed * time) + one.phase
+      // Crests a little sharper than troughs: a second wave of half the length rides on each.
+      let sharp: f64 = 0.5 * k * much
+      up += much * (fl.sin(a) - sharp * fl.cos(2.0 * a))
+      let d: f64 = much * k * (fl.cos(a) + 2.0 * sharp * fl.sin(2.0 * a))
+      dx += d * one.x
+      dz += d * one.z
+    }
+    i += 1
+  }
+  i = 0
+  loop {
+    if i + 2 >= array.len(w.ripples) { break }
+    let since: f64 = time - array.get(w.ripples, i + 2)
+    if since > 0.0 and since < 12.0 {
+      let rx: f64 = x - array.get(w.ripples, i)
+      let rz: f64 = z - array.get(w.ripples, i + 1)
+      let r: f64 = fl.hypot(rx, rz) + 0.0001
+      // A few rings half a metre a second fast, lower the farther they are and the older.
+      let front: f64 = 0.5 * since
+      let off: f64 = r - front
+      let width: f64 = 0.12 + 0.12 * since
+      let much: f64 = 0.03 * fl.exp(-off * off / (2.0 * width * width)) / (1.0 + 1.6 * r) * fl.exp(-0.25 * since) * space.smooth(0.22 / (step * 2.0) + 0.4) * space.smooth(since / 0.15)
+      let k: f64 = 6.283185307179586 / 0.24
+      up += much * fl.cos(k * off)
+      let d: f64 = -much * k * fl.sin(k * off) - much * off / (width * width) * fl.cos(k * off)
+      dx += d * rx / r
+      dz += d * rz / r
+    }
+    i += 3
+  }
+  Top {up: up, dx: dx, dz: dz}
+}
+fn calm_at(depth: f64, high: f64) -> f64 effects {} { space.smooth(depth / (0.35 + high * 1.6)) }
+
+// ---------------------------------------------------------------- the surface
+// What does not change with time: the points, which are wet, and how deep the water is there (1000 where nobody knows).
+pub type Sheet = struct { xs: array<f64>, zs: array<f64>, steps: array<f64>, depths: array<f64>, along: array<f64>, side: array<f64>, first: array<u64>, second: array<u64>, indices: array<u32> }
+pub fn sheet(w: ref<Water>, land: option<ground.Standing> own, place: space.Place, block: bool) -> Sheet effects {alloc} {
+  var held: array<ground.Standing> = array.new()
+  match land { some(one) => { array.push(held, one) }, none => {}, }
+  let known: bool = array.len(held) > 0
+  let sea: bool = str.eq(str.view(w.kind), "sea")
+  var focus_x: f64 = w.focus_x
+  var focus_z: f64 = w.focus_z
+  let fine: f64 = if block { 1.0 } else if sea { 0.5 } else { 0.25 }
+  var net: grid.Grid = grid.rings(w.wide, w.deep, focus_x, focus_z, fine, if block { 16 } else { 48 })
+  var out: Sheet = Sheet {xs: array.new(), zs: array.new(), steps: array.new(), depths: array.new(), along: array.new(), side: array.new(), first: array.new(), second: array.new(), indices: array.new()}
+  var i: u64 = 0
+  loop {
+    if i == array.len(net.xs) { break }
+    let x: f64 = array.get(net.xs, i)
+    let z: f64 = array.get(net.zs, i)
+    var depth: f64 = 1000.0
+    var along: f64 = 0.0
+    var side: f64 = 0.0
+    if known {
+      let one: ref<ground.Standing> = array.borrow(held, 0)
+      let there: space.Vec = space.point(place, space.vec(x, 0.0, z))
+      let p: space.Vec = space.point(one.back, there)
+      let g: ref<ground.Ground> = struct.borrow(one, field=made)
+      if fl.abs(p.x) <= g.wide * 0.5 and fl.abs(p.z) <= g.deep * 0.5 {
+        depth = there.y - one.place.at.y - ground.height(g, p.x, p.z)
+        if str.eq(str.view(w.kind), "river") and array.len(g.river) > 0 {
+          // Only along the river: hollows elsewhere stay dry.
+          let l: ref<ground.Line> = array.borrow(g.river, 0)
+          match ground.nearest(l, p.x, p.z, l.half * 1.3 + 3.0) {
+            some(n) => {
+              along = n.along
+              side = n.off },
+            none => { depth = -1000.0 },
+          }
+        }
+      } else if not sea { depth = -1000.0 }
+    } else if not sea {
+      let e: f64 = fl.hypot(x / (w.wide * 0.5), z / (w.deep * 0.5))
+      depth = if e <= 1.0 { 0.2 + 3.0 * (1.0 - e) } else { -1000.0 }
+    }
+    array.push(out.xs, x)
+    array.push(out.zs, z)
+    array.push(out.steps, array.get(net.steps, i))
+    array.push(out.first, array.get(net.first, i))
+    array.push(out.second, array.get(net.second, i))
+    array.push(out.depths, depth)
+    array.push(out.along, along)
+    array.push(out.side, side)
+    i += 1
+  }
+  // A round pond without a ground: its outermost points are drawn in to the rim.
+  if not known and not sea { rim(out, w) }
+  let low: f64 = -(w.high * 1.2 + 0.05)
+  i = 0
+  loop {
+    if i * 4 >= array.len(net.cells) { break }
+    var some_wet: bool = false
+    var none_far: bool = true
+    var k: u64 = 0
+    loop {
+      if k == 4 { break }
+      let depth: f64 = array.get(out.depths, array.get(net.cells, i * 4 + k))
+      if depth > low { some_wet = true }
+      if depth <= -900.0 { none_far = false }
+      k += 1
+    }
+    if some_wet and none_far {
+      put(out, array.get(net.cells, i * 4), array.get(net.cells, i * 4 + 1), array.get(net.cells, i * 4 + 2))
+      put(out, array.get(net.cells, i * 4), array.get(net.cells, i * 4 + 2), array.get(net.cells, i * 4 + 3))
+    }
+    i += 1
+  }
+  tight(out)
+  out
+}
+fn rim(s: ref<Sheet>, w: ref<Water>) -> unit effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(s.xs) { return () }
+    let x: f64 = array.get(s.xs, i)
+    let z: f64 = array.get(s.zs, i)
+    let hx: f64 = w.wide * 0.5
+    let hz: f64 = w.deep * 0.5
+    let e: f64 = fl.hypot(x / hx, z / hz)
+    let near: f64 = array.get(s.steps, i) * 1.5 / (if hx < hz { hx } else { hz })
+    if e > 1.0 and e < 1.0 + near {
+      array.set(s.xs, i, x / e)
+      array.set(s.zs, i, z / e)
+      array.set(s.depths, i, 0.01)
+    }
+    i += 1
+  }
+  ()
+}
+fn put(s: ref<Sheet>, a: u64, b: u64, c: u64) -> unit effects {alloc} {
+  array.push(s.indices, cast.wrap(a))
+  array.push(s.indices, cast.wrap(b))
+  array.push(s.indices, cast.wrap(c))
+  ()
+}
+// Without the points nothing is drawn with.
+fn tight(s: ref<Sheet>) -> unit effects {alloc} {
+  let nothing: u64 = 0xFFFFFFFF
+  var names_: array<u64> = array.repeat(nothing, array.len(s.xs))
+  var out: Sheet = Sheet {xs: array.new(), zs: array.new(), steps: array.new(), depths: array.new(), along: array.new(), side: array.new(), first: array.new(), second: array.new(), indices: array.new()}
+  var i: u64 = 0
+  loop {
+    if i == array.len(s.indices) { break }
+    let at: u64 = cast.wrap(array.get(s.indices, i))
+    if array.get(names_, at) == nothing {
+      array.set(names_, at, array.len(out.xs))
+      array.push(out.xs, array.get(s.xs, at))
+      array.push(out.zs, array.get(s.zs, at))
+      array.push(out.steps, array.get(s.steps, at))
+      array.push(out.depths, array.get(s.depths, at))
+      array.push(out.along, array.get(s.along, at))
+      array.push(out.side, array.get(s.side, at))
+      array.push(out.first, array.get(s.first, at))
+      array.push(out.second, array.get(s.second, at))
+    }
+    array.push(out.indices, cast.wrap(array.get(names_, at)))
+    i += 1
+  }
+  // The ends of the edges some points hang on, by their new names; without both ends a point is free.
+  i = 0
+  loop {
+    if i == array.len(out.first) { break }
+    if (array.get(out.first, i) != grid.NONE) {
+      let a: u64 = array.get(names_, array.get(out.first, i))
+      let b: u64 = array.get(names_, array.get(out.second, i))
+      let both: bool = a != nothing and b != nothing
+      array.set(out.first, i, if both { a } else { grid.NONE })
+      array.set(out.second, i, if both { b } else { grid.NONE })
+    }
+    i += 1
+  }
+  let _ = ref.swap(s, out)
+  ()
+}
+fn ink(c: scene.Tone) -> u32 effects {} {
+  let r: u32 = cast.wrap(c.r)
+  let g: u32 = cast.wrap(c.g)
+  let b: u32 = cast.wrap(c.b)
+  0xFF000000 | (r << 16) | (g << 8) | b
+}
+// The surface at a time. Always the same points in the same order. rain: 0 to 1, small rings all over.
+// mirrors: the renderer mirrors the sky in it by itself; then its own colours are nearly black, as those of real water.
+pub fn surface(w: ref<Water>, s: ref<Sheet>, time: f64, block: bool, rain: f64, mirrors: bool) -> frame.Mesh effects {alloc} {
+  let n: u64 = array.len(s.xs)
+  let river: bool = str.eq(str.view(w.kind), "river")
+  let sea: bool = str.eq(str.view(w.kind), "sea")
+  var shape: build.Shape = build.shape()
+  var inks: array<u32> = array.new()
+  array.reserve(shape.positions, n * 3)
+  array.reserve(shape.normals, n * 3)
+  let deep_tone: scene.Tone = if mirrors { if sea { kinds.tone(0x0b2430) } else { kinds.tone(0x0c1c1d) } } else if sea { kinds.tone(0x1f4d63) } else if river { kinds.tone(0x3c5a55) } else { kinds.tone(0x2f4f4c) }
+  let thin_tone: scene.Tone = if mirrors { if sea { kinds.tone(0x3a6a6e) } else { kinds.tone(0x33392c) } } else if sea { kinds.tone(0x5fa3a5) } else { kinds.tone(0x7c8a6c) }
+  let foam: scene.Tone = kinds.tone(0xf0f4f4)
+  var i: u64 = 0
+  loop {
+    if i == n { break }
+    let x: f64 = array.get(s.xs, i)
+    let z: f64 = array.get(s.zs, i)
+    let depth: f64 = array.get(s.depths, i)
+    let step: f64 = array.get(s.steps, i)
+    let calm: f64 = calm_at(depth, w.high)
+    var t: Top = top(w, x, z, time, step, calm, block)
+    if river and not block and step < 0.9 {
+      // Uneven water that goes along with the river, faster in the middle.
+      let u: f64 = array.get(s.along, i) - w.flow * time * 1.0
+      let e: f64 = 0.06
+      let a: f64 = drift(u, x + z, w.high)
+      t = Top {up: t.up + a, dx: t.dx + (drift(u + e, x + z + e, w.high) - a) / e, dz: t.dz + (drift(u, x + z + e, w.high) - a) / e}
+    }
+    if rain > 0.0 and not block and step < 0.6 {
+      let e: f64 = 0.03
+      let a: f64 = drops(x, z, time)
+      t = Top {up: t.up, dx: t.dx + rain * (drops(x + e, z, time) - a) / e, dz: t.dz + rain * (drops(x, z + e, time) - a) / e}
+    }
+    let _ = build.vertex(shape, space.vec(x, t.up, z), space.unit_or(space.vec(-t.dx, 1.0, -t.dz), space.vec(0.0, 1.0, 0.0)))
+    if not block {
+      var c: scene.Tone = kinds.blend(thin_tone, deep_tone, space.smooth(depth / (if sea { 3.5 } else { 1.4 })))
+      // Lighter on the crests, and foam where the water is thin or a wave stands high on little depth.
+      if w.high > 0.0 { c = kinds.blend(c, thin_tone, space.clamp(t.up / w.high * 0.35, 0.0, 0.35)) }
+      if sea and depth < 900.0 {
+        let wash: f64 = 0.5 + 0.5 * fl.sin(time * 1.1 + depth * 5.0 + 1.7 * chance.noise(3, x * 0.16, z * 0.16))
+        let edge: f64 = (1.0 - space.smooth((depth - 0.05) / (0.12 + 0.3 * wash))) + 0.75 * space.smooth((t.up / (w.high + 0.001) - 0.22) / 0.2) * (1.0 - space.smooth((depth - 0.6) / 1.4))
+        c = kinds.blend(c, foam, space.clamp(edge * (0.75 + 0.5 * chance.noise(4, x * 1.3, z * 1.3 + time * 0.2)), 0.0, 0.95))
+      }
+      array.push(inks, ink(c))
+    }
+    i += 1
+  }
+  // Where a fine ring meets a coarse one, every second point lies on the coarse edge.
+  i = 0
+  loop {
+    if i == n { break }
+    let a: u64 = array.get(s.first, i)
+    if (a != grid.NONE) {
+      let ya: f64 = cast.float(array.get(shape.positions, a * 3 + 1))
+      let yb: f64 = cast.float(array.get(shape.positions, array.get(s.second, i) * 3 + 1))
+      array.set(shape.positions, i * 3 + 1, cast.float((ya + yb) * 0.5))
+    }
+    i += 1
+  }
+  shape.indices = array.copy(array.view(s.indices))
+  var out: frame.Mesh = build.mesh(shape)
+  out.inks = inks
+  out
+}
+fn drift(u: f64, v: f64, high: f64) -> f64 effects {} { high * 0.5 * (chance.noise(8, u * 0.9, v * 0.5) + 0.5 * chance.noise(9, u * 2.3, v * 1.6)) }
+// Rings of rain: every square of 0.4 metres has a drop of its own, again and again.
+fn drops(x: f64, z: f64, time: f64) -> f64 effects {} {
+  let c: f64 = 0.4
+  let i: i64 = cast.sat(fl.floor(x / c))
+  let j: i64 = cast.sat(fl.floor(z / c))
+  let id: u64 = chance.cell(12, i, j)
+  let turn: f64 = time / 0.7 + chance.of(id, 0)
+  let round: f64 = fl.floor(turn)
+  let again: u64 = chance.mix(id, cast.sat(round + 1000.0))
+  let gx: f64 = cast.float(i)
+  let gz: f64 = cast.float(j)
+  let r: f64 = fl.hypot(x - (gx + 0.3 + 0.4 * chance.of(again, 1)) * c, z - (gz + 0.3 + 0.4 * chance.of(again, 2)) * c)
+  let t: f64 = turn - round
+  let off: f64 = r - t * 0.12
+  0.006 * (1.0 - t) * fl.exp(-off * off * 2500.0)
+}
+// In the block form: one tone, darker than the ground.
+pub fn block_tone() -> scene.Tone effects {} {
+  let dark: u8 = 122
+  scene.Tone {r: dark, g: dark, b: dark}
+}
+
+// ---------------------------------------------------------------- asking
+// How high the water of an object stands at a place of the scene and a time, for a boat or a duck; none outside it.
+pub fn level_at(world: ref<scene.Scene>, slot: u64, x: f64, z: f64, time: f64) -> option<f64> effects {alloc} {
+  if not is_water(world, slot) { return option.none() }
+  let e: ref<scene.Object> = array.borrow(world.objects, slot)
+  let wide: f64 = e.size.x
+  let deep: f64 = e.size.z
+  let id: u64 = e.id
+  let place: space.Place = ground.resting(world, slot)
+  let back: space.Place = match space.inverse(place) { some(value) => value, none => { return option.none() }, }
+  let p: space.Vec = space.point(back, space.vec(x, place.at.y, z))
+  if fl.abs(p.x) > wide * 0.5 or fl.abs(p.z) > deep * 0.5 { return option.none() }
+  match read(str.view(scene.note(world, id, NOTE)), wide, deep) {
+    ok(w) => {
+      var lands: array<ground.Standing> = ground.grounds(world)
+      var calm: f64 = 1.0
+      match ground.height_in(lands, x, z) { some(y) => { calm = calm_at(place.at.y - y, w.high) }, none => {}, }
+      option.some(place.at.y + top(w, p.x, p.z, time, 0.0001, calm, false).up) },
+    err(_) => option.none(),
+  }
+}

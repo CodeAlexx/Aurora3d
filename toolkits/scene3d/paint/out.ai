@@ -1,0 +1,374 @@
+// A painting as pictures: for renderers (hand.ai), as PNG files and as a .glb model.
+//
+// colour.png and glow.png hold colours of a screen; roughness.png, metal.png and height.png plain numbers in grey; normal.png the
+// slope of the height in the frame of the picture: red along u, green along v (up), blue outward, 0.5 is 0. Height is 0 to 1 for 0 to
+// `bump` metres, 0.5 the body itself. Row 0 is the top, v = 1. A channel nobody painted has no file.
+//
+// Files are written row of tiles by row of tiles, so a picture 8192 wide needs some 2 MB beside the painting itself.
+module toolkit.scene3d.paint.out
+import "../frame.ai" as frame
+import "../gltf/model.ai" as model
+import "../gltf/write.ai" as write
+import "../space.ai" as space
+import "../model/body.ai" as body
+import "../model/show.ai" as show
+import "easel.ai" as easel
+import "fit.ai" as fit
+import "layers.ai" as layers
+import "sheet.ai" as sheet
+import "spread.ai" as spread
+import "surface.ai" as surface
+import std.draw as draw
+import std.files as files
+import std.float as fl
+import std.gzip as gzip
+import std.text as text
+
+pub const NORMAL: u64 = 6
+// Roughness in green and metal in blue, as model files want it.
+pub const BOTH: u64 = 7
+pub fn file_name(c: u64) -> str effects {} {
+  if (c == layers.COLOUR) { "color.png" } else if (c == layers.ROUGH) { "roughness.png" } else if (c == layers.METAL) { "metal.png" } else if (c == layers.HEIGHT) { "height.png" } else if (c == layers.GLOW) { "glow.png" } else if (c == NORMAL) { "normal.png" } else { "surface.png" }
+}
+// Whether anything shown says something in a channel. Colour is always there: the body's own.
+pub fn painted(e: ref<easel.Easel>, c: u64) -> bool effects {} {
+  if (c == layers.COLOUR) { return true }
+  if (c == NORMAL) { return painted(e, layers.HEIGHT) }
+  if (c == BOTH) { return painted(e, layers.ROUGH) or painted(e, layers.METAL) }
+  var i: u64 = 0
+  loop {
+    if i == array.len(e.doc.layers) { return false }
+    let l: ref<layers.Layer> = easel.layer_at(e, i)
+    if l.shown and l.opacity > 0.0 and array.borrow(struct.borrow(l, field=uses), c).on { if not str.eq(str.view(l.kind), "paint") { return true } }
+    let id: u64 = l.id
+    let on: bool = l.shown and l.opacity > 0.0 and array.borrow(struct.borrow(l, field=uses), c).on
+    if on { if sheet.held(easel.sheet_of(e, id, c)) > 0 { return true } }
+    i += 1
+  }
+  false
+}
+
+// ---------------------------------------------------------------- the slope of the height
+fn high_at(e: ref<easel.Easel>, x: u64, y: u64) -> f64 effects {} { sheet.value_of(easel.shown(e, layers.HEIGHT, x, y)) }
+// otherwise: for a place that is not worked out.
+fn high_between(e: ref<easel.Easel>, x: f64, y: f64, otherwise: f64) -> f64 effects {} {
+  let d: sheet.Dab = sheet.between(array.borrow(struct.borrow(e, field=out), layers.HEIGHT), struct.borrow(e, field=floor), struct.borrow(e, field=curve), false, x, y)
+  if d.opacity > 0.0 { d.tone.r } else { otherwise }
+}
+// The height one texel to a side of a texel, along the picture; on the rim of an island that is a place on the next one.
+fn high_beside(e: ref<easel.Easel>, x: u64, y: u64, dx: i64, dy: i64) -> f64 effects {} {
+  let f: ref<surface.Surface> = struct.borrow(e, field=floor)
+  let nx: u64 = add.wrap(x, cast.wrap(dx))
+  let ny: u64 = add.wrap(y, cast.wrap(dy))
+  let there: surface.Point = surface.point(f, nx, ny)
+  if there.there {
+    if there.share.far < 0.25 { return high_at(e, nx, ny) }
+    match spread.beyond(f, there) {
+      some(s) => {
+        // From the rim as far inward on the other side as the texel was outside on this one.
+        let o: u64 = body.wide(array.get(f.beside, side_of(there))) / 3
+        let mid_x: f64 = (array.get(f.px, o * 3) + array.get(f.px, o * 3 + 1) + array.get(f.px, o * 3 + 2)) / 3.0 - s.x
+        let mid_y: f64 = (array.get(f.py, o * 3) + array.get(f.py, o * 3 + 1) + array.get(f.py, o * 3 + 2)) / 3.0 - s.y
+        let long: f64 = fl.hypot(mid_x, mid_y)
+        let more: f64 = body.greater(fl.sqrt(there.share.far) - 0.5, 0.0)
+        let k: f64 = if long > 0.0 { body.lesser(more / long, 1.0) } else { 0.0 }
+        return high_between(e, s.x + mid_x * k, s.y + mid_y * k, high_at(e, x, y)) },
+      none => { return high_at(e, nx, ny) },
+    }
+  }
+  high_at(e, x, y)
+}
+fn side_of(p: surface.Point) -> u64 effects {} { p.tri * 3 + (if p.share.c <= 0.0 { 0 } else if p.share.a <= 0.0 { 1 } else { 2 }) }
+// Outward from the surface as the height bends it, x along growing u and y along growing v. Length 1.
+pub fn slope_at(e: ref<easel.Easel>, x: u64, y: u64) -> space.Vec effects {} {
+  let t: u32 = surface.owner_of(struct.borrow(e, field=floor), x, y)
+  if (t == surface.NONE) { return space.vec(0.0, 0.0, 1.0) }
+  let s: surface.Slope = surface.slope(struct.borrow(e, field=floor), body.wide(t))
+  // Metres of height for a step of one texel, times texels to a metre.
+  let k: f64 = e.doc.bump * 0.5
+  let gx: f64 = (high_beside(e, x, y, 1, 0) - high_beside(e, x, y, -1, 0)) * k * space.length(s.x)
+  let gy: f64 = (high_beside(e, x, y, 0, -1) - high_beside(e, x, y, 0, 1)) * k * space.length(s.y)
+  body.direction(space.vec(-gx, -gy, 1.0), space.vec(0.0, 0.0, 1.0))
+}
+// A normal in that frame as a colour of three plain numbers.
+pub fn normal_ink(n: space.Vec) -> u32 effects {} { 4278190080 | (part_byte(n.x) << 16) | (part_byte(n.y) << 8) | part_byte(n.z) }
+fn part_byte(v: f64) -> u32 effects {} {
+  let b: u8 = cast.sat((v * 0.5 + 0.5) * 255.0 + 0.5)
+  cast.wrap(b)
+}
+fn byte_of(v: u32) -> u32 effects {} { (v & 65535) / 257 + (if (v & 65535) % 257 > 128 { 1 } else { 0 }) }
+// A texel of a picture as 0xRRGGBB. What belongs to no surface is as the ground under the layers.
+pub fn texel(e: ref<easel.Easel>, c: u64, x: u64, y: u64) -> u32 effects {} {
+  let there: bool = surface.owner_of(struct.borrow(e, field=floor), x, y) != surface.NONE
+  if layers.is_colour(c) { return if there { easel.shown(e, c, x, y) & 16777215 } else if (c == layers.COLOUR) { cast.wrap(e.doc.base.ink) } else { 0 } }
+  if (c == NORMAL) { return (if there { normal_ink(slope_at(e, x, y)) } else { 0x8080FF }) & 16777215 }
+  if (c == BOTH) {
+    let r: u32 = if there { byte_of(easel.shown(e, layers.ROUGH, x, y)) } else { 128 }
+    let m: u32 = if there { byte_of(easel.shown(e, layers.METAL, x, y)) } else { 0 }
+    return 0xFF0000 | (r << 8) | m
+  }
+  let v: u32 = if there { byte_of(easel.shown(e, c, x, y)) } else if (c == layers.HEIGHT) { 128 } else if (c == layers.ROUGH) { cast.sat(e.doc.base.rough * 255.0 + 0.5) } else { cast.sat(e.doc.base.metal * 255.0 + 0.5) }
+  (v << 16) | (v << 8) | v
+}
+pub fn is_grey(c: u64) -> bool effects {} { (c == layers.ROUGH) or (c == layers.METAL) or (c == layers.HEIGHT) }
+// A whole picture in memory. Ask after `freshen`.
+pub fn picture(e: ref<easel.Easel>, c: u64) -> draw.Surface effects {alloc} {
+  let size: u64 = e.doc.size
+  var pixels: array<byte> = array.new()
+  array.reserve(pixels, size * size * 4)
+  var i: u64 = 0
+  loop {
+    if i == size * size { break }
+    push_ink(pixels, texel(e, c, i % size, i / size), false)
+    array.push(pixels, one_byte(255))
+    i += 1
+  }
+  draw.Surface {width: cast.wrap(size), height: cast.wrap(size), pixels: pixels}
+}
+fn one_byte(v: u32) -> byte effects {} {
+  let b: u8 = cast.wrap(v)
+  cast.bits(b)
+}
+fn push_ink(out: ref<array<byte>>, ink: u32, grey: bool) -> unit effects {alloc} {
+  if not grey {
+    array.push(out, one_byte(ink >> 16))
+    array.push(out, one_byte(ink >> 8))
+  }
+  array.push(out, one_byte(ink))
+}
+
+// ---------------------------------------------------------------- PNG
+type Crc = struct { table: array<u32> }
+fn crc() -> Crc effects {alloc} {
+  var out: Crc = Crc {table: array.new()}
+  var i: u32 = 0
+  loop {
+    if i == 256 { break }
+    var v: u32 = i
+    var bit: u64 = 0
+    loop {
+      if bit == 8 { break }
+      v = if v & 1 == 1 { (v >> 1) ^ 0xEDB88320 } else { v >> 1 }
+      bit += 1
+    }
+    array.push(out.table, v)
+    i += 1
+  }
+  out
+}
+fn put32(out: ref<array<byte>>, v: u32) -> unit effects {alloc} {
+  array.push(out, one_byte(v >> 24))
+  array.push(out, one_byte(v >> 16))
+  array.push(out, one_byte(v >> 8))
+  array.push(out, one_byte(v))
+}
+fn chunk(c: ref<Crc>, name: view<byte>, data: view<byte>) -> array<byte> effects {alloc} {
+  var out: array<byte> = array.new()
+  array.reserve(out, view.len(data) + 12)
+  put32(out, cast.wrap(view.len(data)))
+  var sum: u32 = 4294967295
+  var i: u64 = 0
+  loop {
+    if i == 4 + view.len(data) { break }
+    let b: byte = if i < 4 { view.get(name, i) } else { view.get(data, i - 4) }
+    let v: u8 = cast.bits(b)
+    let wide: u32 = cast.wrap(v)
+    sum = (sum >> 8) ^ array.get(c.table, body.wide((sum ^ wide) & 255))
+    array.push(out, b)
+    i += 1
+  }
+  put32(out, sum ^ 4294967295)
+  out
+}
+type Pipe = struct { sink: option<files.Sink>, held: bytes }
+fn told(why: gzip.Error) -> string effects {alloc} { gzip.message(why) }
+fn send(p: ref<Pipe>, data: view<byte>) -> result<unit, string> effects {alloc, fs.write} {
+  match struct.borrow(p, field=sink) {
+    some(s) => match files.sink_write(s, data) { ok(_) => result.ok(()), err(why) => result.err(files.error_text(why)), },
+    none => {
+      bytes.append(struct.borrow(p, field=held), data)
+      result.ok(()) },
+  }
+}
+fn stream(e: ref<easel.Easel>, c: u64, p: ref<Pipe>) -> result<unit, string> effects {alloc, fs.write} {
+  let size: u64 = e.doc.size
+  let grey: bool = is_grey(c)
+  let each: u64 = if grey { 1 } else { 3 }
+  var w: Writer = try writer(size, grey, layers.is_colour(c), p)
+  var y: u64 = 0
+  loop {
+    if y == size { break }
+    var rows: array<byte> = array.new()
+    array.reserve(rows, size * each * surface.TILE)
+    let stop: u64 = y + surface.TILE
+    loop {
+      if y == stop { break }
+      var x: u64 = 0
+      loop {
+        if x == size { break }
+        push_ink(rows, texel(e, c, x, y), grey)
+        x += 1
+      }
+      y += 1
+    }
+    let _ = try more(w, array.view(rows), y == size, p)
+  }
+  close(w, p)
+}
+// The same from bytes in memory, one for each dot of a grey picture, three of a coloured one, the highest row first. For a program that packs beside
+// its window.
+pub fn packed(raw: view<byte>, size: u64, grey: bool, screen: bool) -> result<bytes, string> effects {alloc, fs.write} {
+  let row: u64 = size * (if grey { 1 } else { 3 })
+  if size == 0 or view.len(raw) != row * size { return result.err("the picture is not whole") }
+  var p: Pipe = Pipe {sink: option.none(), held: bytes.copy(b"")}
+  var w: Writer = try writer(size, grey, screen, p)
+  var y: u64 = 0
+  loop {
+    if y == size { break }
+    let stop: u64 = if y + surface.TILE > size { size } else { y + surface.TILE }
+    let _ = try more(w, view.slice(raw, y * row, stop * row), stop == size, p)
+    y = stop
+  }
+  try close(w, p)
+  result.ok(struct.replace(p, bytes.copy(b""), field=held))
+}
+
+// ---------------------------------------------------------------- a PNG, a few rows at a time
+type Writer = struct { sums: Crc, packer: gzip.Deflater, last: array<byte>, row: u64 }
+// screen: the numbers are colours of a screen (sRGB).
+fn writer(size: u64, grey: bool, screen: bool, p: ref<Pipe>) -> result<Writer, string> effects {alloc, fs.write} {
+  var sums: Crc = crc()
+  var sign: array<byte> = [one_byte(137), one_byte(80), one_byte(78), one_byte(71), one_byte(13), one_byte(10), one_byte(26), one_byte(10)]
+  try send(p, array.view(sign))
+  var head: array<byte> = array.new()
+  put32(head, cast.wrap(size))
+  put32(head, cast.wrap(size))
+  array.push(head, one_byte(8))
+  array.push(head, one_byte(if grey { 0 } else { 2 }))
+  array.push(head, one_byte(0))
+  array.push(head, one_byte(0))
+  array.push(head, one_byte(0))
+  try send(p, array.view(chunk(sums, b"IHDR", array.view(head))))
+  if screen {
+    var how: array<byte> = [one_byte(0)]
+    let _ = try send(p, array.view(chunk(sums, b"sRGB", array.view(how))))
+  }
+  var packer: gzip.Deflater = try gzip.deflater(gzip.Framing.Zlib, 5, gzip.default_limits()) map_err told
+  let row: u64 = size * (if grey { 1 } else { 3 })
+  result.ok(Writer {sums: sums, packer: packer, last: array.repeat(one_byte(0), row), row: row})
+}
+fn more(w: ref<Writer>, raw: view<byte>, end: bool, p: ref<Pipe>) -> result<unit, string> effects {alloc, fs.write} {
+  var rows: array<byte> = array.new()
+  array.reserve(rows, view.len(raw) + view.len(raw) / w.row)
+  var at: u64 = 0
+  loop {
+    if at == view.len(raw) { break }
+    // Every row as the difference from the one above, which packs far better for what is painted.
+    array.push(rows, one_byte(2))
+    var i: u64 = 0
+    loop {
+      if i == w.row { break }
+      let now: byte = view.get(raw, at + i)
+      let a: u8 = cast.bits(now)
+      let b: u8 = cast.bits(array.get(w.last, i))
+      array.push(rows, cast.bits(sub.wrap(a, b)))
+      array.set(w.last, i, now)
+      i += 1
+    }
+    at += w.row
+  }
+  var made: bytes = bytes.copy(b"")
+  let _ = try gzip.deflate_push(struct.borrow(w, field=packer), array.view(rows), made) map_err told
+  if end { let _ = try gzip.deflate_end(struct.borrow(w, field=packer), made) map_err told }
+  if view.len(bytes.view(made)) > 0 { let _ = try send(p, array.view(chunk(struct.borrow(w, field=sums), b"IDAT", bytes.view(made)))) }
+  result.ok(())
+}
+fn close(w: Writer own, p: ref<Pipe>) -> result<unit, string> effects {alloc, fs.write} {
+  var held: Writer = w
+  send(p, array.view(chunk(struct.borrow(held, field=sums), b"IEND", b"")))
+}
+// The bytes of a PNG file of one picture.
+pub fn png(e: ref<easel.Easel>, c: u64) -> result<bytes, string> effects {alloc, fs.write} {
+  var p: Pipe = Pipe {sink: option.none(), held: bytes.copy(b"")}
+  try stream(e, c, p)
+  result.ok(struct.replace(p, bytes.copy(b""), field=held))
+}
+// Straight to a file, which gets its name when all of it is there.
+pub fn png_file(e: ref<easel.Easel>, c: u64, path: str) -> result<unit, string> effects {alloc, fs.read, fs.write} {
+  let sink: files.Sink = match files.sink_create(path, text.concat(path, ".new")) { ok(value) => value, err(why) => { return result.err(text.concat("cannot write ", text.concat(path, text.concat(": ", files.error_text(why))))) }, }
+  var p: Pipe = Pipe {sink: option.some(sink), held: bytes.copy(b"")}
+  let done: result<unit, string> = stream(e, c, p)
+  let back: files.Sink = match struct.replace(p, option.none(), field=sink) { some(value) => value, none => { return result.err("the file went away") }, }
+  match done {
+    ok(_) => match files.sink_publish(back, true) { ok(_) => result.ok(()), err(why) => result.err(text.concat("cannot write ", text.concat(path, text.concat(": ", files.error_text(why))))), },
+    err(words) => {
+      let _ = files.sink_discard(back)
+      result.err(words) },
+  }
+}
+
+// ---------------------------------------------------------------- a model file
+fn tie(m: ref<model.Model>, name: str, data: bytes own) -> model.Picture effects {alloc} {
+  let image: u64 = array.len(m.images)
+  array.push(m.images, model.Image {name: string.copy(name), kind: string.copy("image/png"), data: data})
+  array.push(m.textures, model.Texture {name: string.copy(name), image: image, wrap_x: 33071, wrap_y: 33071, large: 9729, small: 9987})
+  var out: model.Picture = model.no_picture()
+  out.texture = array.len(m.textures) - 1
+  out
+}
+// The paint as a material of a model, whose pictures go into the model: colour, roughness and metal, normals and glow, wherever they are
+// painted. Ask after `freshen`.
+pub fn material(e: ref<easel.Easel>, m: ref<model.Model>, name: str) -> result<model.Material, string> effects {alloc, fs.write} {
+  var look: model.Material = model.material(name)
+  look.colour_map = tie(m, "color", try png(e, layers.COLOUR))
+  if painted(e, BOTH) { look.surface_map = tie(m, "surface", try png(e, BOTH)) } else {
+    look.metal = e.doc.base.metal
+    look.rough = e.doc.base.rough
+  }
+  if painted(e, layers.HEIGHT) { look.normal_map = tie(m, "normal", try png(e, NORMAL)) }
+  if painted(e, layers.GLOW) {
+    look.glow_map = tie(m, "glow", try png(e, layers.GLOW))
+    look.glow_r = 1.0
+    look.glow_g = 1.0
+    look.glow_b = 1.0
+  }
+  result.ok(look)
+}
+// Where the vertices lie on the pictures, as a model file counts: down from the upper edge.
+pub fn places(mesh: ref<frame.Mesh>) -> array<f32> effects {alloc} {
+  var out: array<f32> = array.new()
+  var k: u64 = 0
+  loop {
+    if k == array.len(mesh.paint_uvs) { return out }
+    let v: f32 = array.get(mesh.paint_uvs, k)
+    array.push(out, if k % 2 == 0 { v } else { 1.0 - v })
+    k += 1
+  }
+  out
+}
+// The body with its paint as one .glb.
+pub fn glb(e: ref<easel.Easel>, name: str) -> result<bytes, string> effects {alloc, fs.write, thread} {
+  let _ = easel.freshen(e)
+  var m: model.Model = model.create(name)
+  array.push(m.materials, try material(e, m, name))
+  var drawn: show.Shown = show.meshes(struct.borrow(e, field=shape))
+  var meshes: array<frame.Mesh> = fit.with_places(struct.borrow(e, field=shape), drawn, struct.borrow(struct.borrow(e, field=map), field=uvs))
+  var made: model.Mesh = model.mesh(name)
+  var i: u64 = 0
+  loop {
+    if i == array.len(meshes) { break }
+    let from_mesh: ref<frame.Mesh> = array.borrow(meshes, i)
+    var part: model.Part = model.part(0)
+    part.positions = array.copy(array.view(from_mesh.positions))
+    part.normals = array.copy(array.view(from_mesh.normals))
+    part.indices = array.copy(array.view(from_mesh.indices))
+    array.push(part.coords, model.Coords {values: places(from_mesh)})
+    array.push(made.parts, part)
+    i += 1
+  }
+  array.push(m.meshes, made)
+  var node: model.Node = model.node(name)
+  node.mesh = 0
+  let _ = model.add(m, model.NONE, node)
+  write.to_bytes(m)
+}

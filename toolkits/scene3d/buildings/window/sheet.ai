@@ -1,0 +1,564 @@
+// The floor map of the Buildings page: which wall, door or room is under the pointer, and the picture itself. Nothing here changes a plan.
+module toolkit.scene3d.buildings.window.sheet
+import "../../motion.ai" as motion
+import "../../scene.ai" as scene
+import "../../space.ai" as space
+import "../area.ai" as area
+import "../bent.ai" as bent
+import "../bent_map.ai" as bent_map
+import "../map.ai" as map
+import "../parts.ai" as parts
+import "../plan.ai" as plan
+import "../reshape.ai" as reshape
+import "../street.ai" as street
+import "../walls.ai" as walls
+import "state.ai" as state
+import std.draw as draw
+import std.float as fl
+import std.font as ttf
+import std.geometry as geometry
+import std.text as text
+
+// ---------------------------------------------------------------- places
+// Metres of the plan under a pixel of the map, and back.
+pub fn at_x(s: ref<state.State>, px: f64) -> f64 effects {} { s.x + (px - cast.float(s.wide) * 0.5) / s.per }
+pub fn at_z(s: ref<state.State>, py: f64) -> f64 effects {} { s.z + (py - cast.float(s.high) * 0.5) / s.per }
+fn paper(s: ref<state.State>) -> map.Sheet effects {} { map.Sheet {left: cast.float(s.wide) * 0.5, top: cast.float(s.high) * 0.5, per: s.per, x: s.x, z: s.z} }
+pub fn mm(v: f64) -> i64 effects {} { cast.sat(fl.round(v * 1000.0)) }
+// The nearest line of the grid, `grain` millimetres apart.
+pub fn snapped(v: i64, grain: i64) -> i64 effects {} {
+  let half: i64 = if v < 0 { -grain / 2 } else { grain / 2 }
+  (v + half) / grain * grain
+}
+// So large that the whole plan is seen.
+pub type View = struct { x: f64, z: f64, per: f64 }
+pub fn fitting(d: ref<state.Drawn>, wide: u32, high: u32) -> option<View> effects {alloc} {
+  if wide < 30 or high < 30 { return option.none() }
+  let r: area.Rect = parts.plan_middle(struct.borrow(d, field=p), struct.borrow(d, field=shell))
+  if not area.is_some(r) { return option.none() }
+  let a: f64 = (cast.float(wide) - 24.0) / (plan.metres(area.wide(r)) + 0.6)
+  let b: f64 = (cast.float(high) - 16.0) / (plan.metres(area.deep(r)) + 0.6)
+  option.some(View {x: plan.metres(r.x0 + r.x1) * 0.5, z: plan.metres(r.z0 + r.z1) * 0.5, per: kept(if a < b { a } else { b }, 2.0, 400.0)})
+}
+pub fn kept(v: f64, low: f64, high: f64) -> f64 effects {} { if v < low { low } else if v > high { high } else { v } }
+
+// ---------------------------------------------------------------- what is there
+// kind: as in state.ai. slot: of the room, wall or opening.
+pub type Found = struct { kind: u64, slot: u64 }
+pub fn wall_box(w: ref<walls.Wall>) -> area.Rect effects {} { walls.rect_of(w.upright, w.from, w.to, w.face0, w.face1) }
+// The wall whose middle line is nearest, within `reach` of its faces.
+pub fn wall_near(d: ref<state.Drawn>, storey: u64, x: i64, z: i64, reach: i64) -> option<u64> effects {} {
+  let shell: ref<walls.Shell> = struct.borrow(d, field=shell)
+  var best: option<u64> = option.none()
+  var least: i64 = 1000000000
+  var i: u64 = 0
+  loop {
+    if i == array.len(shell.walls) { return best }
+    let w: ref<walls.Wall> = array.borrow(shell.walls, i)
+    if w.slants {
+      let near: f64 = bent.nearest(array.borrow(shell.bent.lines, array.get(shell.bent.of, i)), cast.float(x), cast.float(z)).away
+      let away: i64 = cast.sat(fl.round(near))
+      if w.storey == storey and away <= w.face_thick / 2 + reach and away < least {
+        least = away
+        best = option.some(i)
+      }
+      i += 1
+      continue
+    }
+    let along: i64 = if w.upright { z } else { x }
+    let across: i64 = if w.upright { x } else { z }
+    let far: i64 = if across < w.line { w.line - across } else { across - w.line }
+    if w.storey == storey and along >= w.from and along <= w.to and across >= w.face0 - reach and across <= w.face1 + reach and far < least {
+      least = far
+      best = option.some(i)
+    }
+    i += 1
+  }
+  best
+}
+// How far along a wall a place lies, in the measure of its openings.
+pub fn along(d: ref<state.Drawn>, wall: u64, x: f64, z: f64) -> i64 effects {} {
+  let shell: ref<walls.Shell> = struct.borrow(d, field=shell)
+  let w: ref<walls.Wall> = array.borrow(shell.walls, wall)
+  if not w.slants { return mm(if w.upright { z } else { x }) }
+  let s: f64 = bent.nearest(array.borrow(shell.bent.lines, array.get(shell.bent.of, wall)), x * 1000.0, z * 1000.0).along
+  let whole: i64 = cast.sat(fl.round(s))
+  w.from + whole
+}
+// How far a drag moves a wall sideways, more than 0 toward the room on its east or south.
+pub fn sideways(d: ref<state.Drawn>, wall: u64, dx: f64, dz: f64) -> i64 effects {} {
+  let shell: ref<walls.Shell> = struct.borrow(d, field=shell)
+  let w: ref<walls.Wall> = array.borrow(shell.walls, wall)
+  if not w.slants { return mm(if w.upright { dx } else { dz }) }
+  let way: bent.Point = bent.way(array.borrow(shell.bent.lines, array.get(shell.bent.of, wall)))
+  // It goes south or east, so the east or south lies to its left or right.
+  if w.upright { mm(dx * way.z - dz * way.x) } else { mm(dz * way.x - dx * way.z) }
+}
+// Corners of the room that is picked, or whose corner is.
+pub fn corners(s: ref<state.State>, d: ref<state.Drawn>) -> array<area.Corner> effects {alloc} {
+  let room: string = room_of(s)
+  if str.len(str.view(room)) == 0 { return array.new() }
+  let p: ref<plan.Plan> = struct.borrow(d, field=p)
+  match plan.room_slot(p, str.view(room)) { some(slot) => { if array.borrow(p.rooms, slot).storey != s.storey { return array.new() } }, none => { return array.new() }, }
+  reshape.corners_of(p, str.view(room))
+}
+pub fn room_of(s: ref<state.State>) -> string effects {alloc} {
+  if (s.picked == state.A_ROOM) { return string.copy(str.view(s.key)) }
+  if (s.picked == state.A_CORNER) { return corner_room(str.view(s.key)) }
+  string.new()
+}
+pub fn corner_room(key: str) -> string effects {alloc} { match str.find(key, "#") { some(at) => string.copy(str.slice(key, 0, at)), none => string.new(), } }
+// Its number from 0.
+pub fn corner_number(key: str) -> u64 effects {alloc} { match str.find(key, "#") { some(at) => match text.parse_u64(str.slice(key, at + 1, str.len(key))) { some(n) => if n > 0 { n - 1 } else { 0 }, none => 0, }, none => 0, } }
+pub fn corner_under(s: ref<state.State>, d: ref<state.Drawn>, x: i64, z: i64, reach: i64) -> option<string> effects {alloc} {
+  var list: array<area.Corner> = corners(s, d)
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { return option.none() }
+    let c: area.Corner = array.get(list, i)
+    i += 1
+    if c.x - x <= reach and x - c.x <= reach and c.z - z <= reach and z - c.z <= reach { return option.some(plan.three(str.view(room_of(s)), "#", string.from_int(i))) }
+  }
+  option.none()
+}
+fn hole_holds(d: ref<state.Drawn>, h: walls.Hole, x: i64, z: i64, reach: i64) -> bool effects {} {
+  if not array.borrow(struct.borrow(struct.borrow(d, field=shell), field=walls), h.wall).slants { return area.holds(area.grown(hole_box(d, h), reach), x, z) }
+  let dx: f64 = cast.float(x)
+  let dz: f64 = cast.float(z)
+  let more: f64 = cast.float(reach)
+  let half: f64 = cast.float((h.to - h.from) / 2)
+  fl.abs((dx - h.x) * h.nz - (dz - h.z) * h.nx) <= half + more and fl.abs((dx - h.x) * h.nx + (dz - h.z) * h.nz) <= h.deep * 0.5 + more
+}
+pub fn hole_box(d: ref<state.Drawn>, h: walls.Hole) -> area.Rect effects {} {
+  let w: ref<walls.Wall> = array.borrow(struct.borrow(struct.borrow(d, field=shell), field=walls), h.wall)
+  walls.rect_of(w.upright, h.from, h.to, w.face0, w.face1)
+}
+pub fn under(d: ref<state.Drawn>, storey: u64, x: i64, z: i64, reach: i64) -> Found effects {alloc} {
+  let shell: ref<walls.Shell> = struct.borrow(d, field=shell)
+  let p: ref<plan.Plan> = struct.borrow(d, field=p)
+  var i: u64 = 0
+  loop {
+    if i == array.len(shell.holes) { break }
+    let h: walls.Hole = array.get(shell.holes, i)
+    if array.borrow(shell.walls, h.wall).storey == storey and hole_holds(d, h, x, z, reach) and not array.borrow(shell.walls, h.wall).gone {
+      return Found {kind: state.AN_OPENING, slot: h.opening}
+    }
+    i += 1
+  }
+  match wall_near(d, storey, x, z, reach) { some(w) => { return Found {kind: state.A_WALL, slot: w} }, none => {}, }
+  if bent.is_free(p) { return room_under(p, shell, storey, x, z) }
+  i = 0
+  loop {
+    if i == array.len(p.rooms) { return Found {kind: state.NOTHING, slot: 0} }
+    let r: ref<plan.Room> = array.borrow(p.rooms, i)
+    var k: u64 = 0
+    loop {
+      if k == array.len(r.rects) or r.storey != storey { break }
+      if area.holds(array.get(r.rects, k), x, z) { return Found {kind: state.A_ROOM, slot: i} }
+      k += 1
+    }
+    i += 1
+  }
+  Found {kind: state.NOTHING, slot: 0}
+}
+fn room_under(p: ref<plan.Plan>, shell: ref<walls.Shell>, storey: u64, x: i64, z: i64) -> Found effects {alloc} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(p.rooms) { return Found {kind: state.NOTHING, slot: 0} }
+    if array.borrow(p.rooms, i).storey == storey {
+      var list: array<area.Rect> = walls.clear_floor(p, shell, i)
+      if area.covers(list, x, z) { return Found {kind: state.A_ROOM, slot: i} }
+    }
+    i += 1
+  }
+  Found {kind: state.NOTHING, slot: 0}
+}
+pub fn key_of(d: ref<state.Drawn>, f: Found) -> string effects {alloc} {
+  let p: ref<plan.Plan> = struct.borrow(d, field=p)
+  if (f.kind == state.A_ROOM) { return string.copy(str.view(struct.borrow(array.borrow(p.rooms, f.slot), field=key))) }
+  if (f.kind == state.A_WALL) { return string.copy(str.view(struct.borrow(array.borrow(struct.borrow(struct.borrow(d, field=shell), field=walls), f.slot), field=key))) }
+  if (f.kind == state.AN_OPENING) { return string.copy(str.view(struct.borrow(array.borrow(p.openings, f.slot), field=key))) }
+  string.new()
+}
+// Where in its list a picked thing is now; none when it is gone.
+pub fn slot_in(d: ref<state.Drawn>, kind: u64, key: str) -> option<u64> effects {alloc} {
+  if (kind == state.A_CORNER) {
+    // The room it belongs to, as long as it has that many corners.
+    let room: string = corner_room(key)
+    if corner_number(key) >= array.len(reshape.corners_of(struct.borrow(d, field=p), str.view(room))) { return option.none() }
+    return plan.room_slot(struct.borrow(d, field=p), str.view(room))
+  }
+  let p: ref<plan.Plan> = struct.borrow(d, field=p)
+  let shell: ref<walls.Shell> = struct.borrow(d, field=shell)
+  let many: u64 = if (kind == state.A_ROOM) { array.len(p.rooms) } else if (kind == state.A_WALL) { array.len(shell.walls) } else if (kind == state.AN_OPENING) { array.len(p.openings) } else { 0 }
+  var i: u64 = 0
+  loop {
+    if i == many { return option.none() }
+    let same: bool = if (kind == state.A_ROOM) { str.eq(str.view(struct.borrow(array.borrow(p.rooms, i), field=key)), key) }
+      else if (kind == state.A_WALL) { str.eq(str.view(struct.borrow(array.borrow(shell.walls, i), field=key)), key) }
+      else { str.eq(str.view(struct.borrow(array.borrow(p.openings, i), field=key)), key) }
+    if same { return option.some(i) }
+    i += 1
+  }
+  option.none()
+}
+// The hole of an opening, once the wall is known.
+pub fn hole_of(d: ref<state.Drawn>, opening: u64) -> option<walls.Hole> effects {} {
+  let shell: ref<walls.Shell> = struct.borrow(d, field=shell)
+  var i: u64 = 0
+  loop {
+    if i == array.len(shell.holes) { return option.none() }
+    if array.get(shell.holes, i).opening == opening { return option.some(array.get(shell.holes, i)) }
+    i += 1
+  }
+  option.none()
+}
+// The rectangle that is being drawn, on the grid and on walls that are near.
+pub fn drawn_rect(s: ref<state.State>, fine: bool) -> area.Rect effects {alloc} {
+  let grain: i64 = if fine { 10 } else { 100 }
+  let reach: i64 = if fine { 0 } else { mm(9.0 / s.per) }
+  let x0: i64 = held(s, true, mm(s.from_x), grain, reach)
+  let x1: i64 = held(s, true, mm(s.to_x), grain, reach)
+  let z0: i64 = held(s, false, mm(s.from_z), grain, reach)
+  let z1: i64 = held(s, false, mm(s.to_z), grain, reach)
+  area.rect(area.low(x0, x1), area.low(z0, z1), area.high(x0, x1), area.high(z0, z1))
+}
+fn held(s: ref<state.State>, upright: bool, v: i64, grain: i64, reach: i64) -> i64 effects {} {
+  var best: i64 = snapped(v, grain)
+  var least: i64 = reach
+  match struct.borrow(s, field=now) { some(d) => {
+    let shell: ref<walls.Shell> = struct.borrow(d, field=shell)
+    var i: u64 = 0
+    loop {
+      if i == array.len(shell.walls) { break }
+      let w: ref<walls.Wall> = array.borrow(shell.walls, i)
+      let far: i64 = if v < w.line { w.line - v } else { v - w.line }
+      if w.upright == upright and not w.slants and far < least {
+        least = far
+        best = w.line
+      }
+      i += 1
+    }
+  }, none => {}, }
+  best
+}
+
+// ---------------------------------------------------------------- the picture
+fn words_at(c: ref<draw.Canvas>, face: ref<ttf.Font>, x: f64, y: f64, words: str, ink: draw.Color) -> unit effects {alloc} {
+  let wide: f64 = ttf.measure(face, words)
+  let _ = ttf.draw_text(c, face, geometry.vec2(fl.round(x - wide * 0.5), fl.round(y)), words, ink)
+}
+type Edges = struct { x0: f64, y0: f64, x1: f64, y1: f64 }
+fn on_paper(s: ref<state.State>, r: area.Rect) -> Edges effects {} {
+  let h: map.Sheet = paper(s)
+  Edges {x0: h.left + (plan.metres(r.x0) - h.x) * h.per, y0: h.top + (plan.metres(r.z0) - h.z) * h.per, x1: h.left + (plan.metres(r.x1) - h.x) * h.per, y1: h.top + (plan.metres(r.z1) - h.z) * h.per}
+}
+fn fill(c: ref<draw.Canvas>, e: Edges, ink: draw.Color) -> unit effects {alloc} {
+  match geometry.rect(e.x0, e.y0, e.x1, e.y1) { some(r) => {
+    draw.fill_rect(c, r, ink)
+    return () }, none => { return () }, }
+}
+fn frame(c: ref<draw.Canvas>, e: Edges, ink: draw.Color, thick: f64) -> unit effects {alloc} {
+  match geometry.rect(e.x0, e.y0, e.x1, e.y1) { some(r) => {
+    draw.stroke_rect(c, r, ink, thick)
+    return () }, none => { return () }, }
+}
+fn sizes(wide: i64, deep: i64) -> string effects {alloc} { plan.four(plan.said(wide), " x ", plan.said(deep), " m") }
+fn grid(c: ref<draw.Canvas>, s: ref<state.State>) -> unit effects {alloc} {
+  if s.per <= 6.0 { return () }
+  let h: map.Sheet = paper(s)
+  let w_all: f64 = cast.float(s.wide)
+  let h_all: f64 = cast.float(s.high)
+  var pass: u64 = 0
+  loop {
+    if pass == 2 { return () }
+    let span: f64 = if pass == 0 { w_all } else { h_all }
+    let zero: f64 = if pass == 0 { h.left - h.x * h.per } else { h.top - h.z * h.per }
+    var n: f64 = fl.ceil(-zero / h.per)
+    loop {
+      let at: f64 = fl.round(zero + n * h.per)
+      if at > span { break }
+      let ink: draw.Color = if fl.abs(n / 5.0 - fl.round(n / 5.0)) < 0.01 { draw.rgb(206, 212, 220) } else { draw.rgb(232, 235, 239) }
+      fill(c, if pass == 0 { Edges {x0: at, y0: 0.0, x1: at + 1.0, y1: h_all} } else { Edges {x0: 0.0, y0: at, x1: w_all, y1: at + 1.0} }, ink)
+      n += 1.0
+    }
+    pass += 1
+  }
+}
+// Names and clear sizes of the rooms, where there is room for them.
+fn names(c: ref<draw.Canvas>, s: ref<state.State>, d: ref<state.Drawn>, face: ref<ttf.Font>) -> unit effects {alloc} {
+  let p: ref<plan.Plan> = struct.borrow(d, field=p)
+  let high: f64 = ttf.line_height(face)
+  var i: u64 = 0
+  loop {
+    if i == array.len(p.rooms) { return () }
+    let r: ref<plan.Room> = array.borrow(p.rooms, i)
+    i += 1
+    if r.storey != s.storey { continue }
+    var floor: array<area.Rect> = walls.clear_floor(p, struct.borrow(d, field=shell), i - 1)
+    // In its largest piece.
+    var best: area.Rect = area.rect(0, 0, 0, 0)
+    var k: u64 = 0
+    loop {
+      if k == array.len(floor) { break }
+      let one: area.Rect = array.get(floor, k)
+      if area.metres(one) > area.metres(best) { best = one }
+      k += 1
+    }
+    if bent.is_free(p) { best = bent.largest(floor) }
+    if not area.is_some(best) { continue }
+    let whole: area.Rect = area.bounds(floor)
+    let e: Edges = on_paper(s, best)
+    let x: f64 = (e.x0 + e.x1) * 0.5
+    let y: f64 = (e.y0 + e.y1) * 0.5
+    let size: string = sizes(area.wide(whole), area.deep(whole))
+    let room_x: f64 = e.x1 - e.x0 - 4.0
+    // The name, each word on a line of its own when it is too long for one.
+    let name: string = string.copy(str.view(r.name))
+    var lines: array<string> = if ttf.measure(face, str.view(name)) <= room_x { [string.copy(str.view(name))] } else { text.split(str.view(name), " ") }
+    let rows: f64 = cast.float(array.len(lines))
+    var fits: bool = rows * high <= e.y1 - e.y0
+    k = 0
+    loop {
+      if k == array.len(lines) { break }
+      if ttf.measure(face, str.view(array.borrow(lines, k))) > room_x { fits = false }
+      k += 1
+    }
+    if not fits { continue }
+    let named: u64 = array.len(lines)
+    if ttf.measure(face, str.view(size)) <= room_x and (rows + 1.0) * high <= e.y1 - e.y0 { array.push(lines, size) }
+    // Light behind the words, so that they can be read over furniture.
+    var widest: f64 = 0.0
+    k = 0
+    loop {
+      if k == array.len(lines) { break }
+      let long: f64 = ttf.measure(face, str.view(array.borrow(lines, k)))
+      if long > widest { widest = long }
+      k += 1
+    }
+    let half: f64 = cast.float(array.len(lines)) * high * 0.5
+    fill(c, Edges {x0: x - widest * 0.5 - 3.0, y0: y - half, x1: x + widest * 0.5 + 3.0, y1: y + half}, draw.color(255, 255, 255, 170))
+    let top: f64 = y - cast.float(array.len(lines)) * high * 0.5 + high * 0.75
+    k = 0
+    loop {
+      if k == array.len(lines) { break }
+      words_at(c, face, x, top + cast.float(k) * high, str.view(array.borrow(lines, k)), if k < named { draw.rgb(28, 32, 40) } else { draw.rgb(80, 88, 100) })
+      k += 1
+    }
+  }
+}
+// What is picked, in the strong colour.
+fn mark(c: ref<draw.Canvas>, s: ref<state.State>, d: ref<state.Drawn>, ink: draw.Color) -> unit effects {alloc} {
+  let at: u64 = match slot_in(d, s.picked, str.view(struct.borrow(s, field=key))) { some(v) => v, none => { return () }, }
+  if (s.picked == state.A_CORNER) { return () }
+  if (s.picked == state.A_ROOM) and bent.is_free(struct.borrow(d, field=p)) { return () }
+  if (s.picked == state.A_ROOM) {
+    let r: ref<plan.Room> = array.borrow(struct.borrow(struct.borrow(d, field=p), field=rooms), at)
+    var k: u64 = 0
+    loop {
+      if k == array.len(r.rects) or r.storey != s.storey { return () }
+      let e: Edges = on_paper(s, array.get(r.rects, k))
+      fill(c, e, draw.color(ink.r, ink.g, ink.b, 34))
+      frame(c, e, ink, 2.0)
+      k += 1
+    }
+  }
+  if (s.picked == state.A_WALL) {
+    let w: ref<walls.Wall> = array.borrow(struct.borrow(struct.borrow(d, field=shell), field=walls), at)
+    if w.storey == s.storey {
+      if w.slants { outline(c, s, bent_map.wall_ring(struct.borrow(d, field=shell), at), ink, true) } else { fill(c, wider(on_paper(s, wall_box(w))), ink) }
+    }
+    return ()
+  }
+  match hole_of(d, at) { some(h) => {
+    if array.borrow(struct.borrow(struct.borrow(d, field=shell), field=walls), h.wall).storey == s.storey {
+      if array.borrow(struct.borrow(struct.borrow(d, field=shell), field=walls), h.wall).slants {
+        outline(c, s, bent_map.hole_ring(struct.borrow(d, field=p), h, 0.0), ink, false)
+        return ()
+      }
+      let e: Edges = wider(on_paper(s, hole_box(d, h)))
+      fill(c, e, draw.color(ink.r, ink.g, ink.b, 90))
+      frame(c, e, ink, 2.0)
+    }
+  }, none => {}, }
+}
+fn dot_at(s: ref<state.State>, v: bent.Point) -> geometry.Vec2 effects {} {
+  let h: map.Sheet = paper(s)
+  geometry.vec2(h.left + (v.x * 0.001 - h.x) * h.per, h.top + (v.z * 0.001 - h.z) * h.per)
+}
+fn outline(c: ref<draw.Canvas>, s: ref<state.State>, ring: array<bent.Point> own, ink: draw.Color, full: bool) -> unit effects {alloc} {
+  var points: array<geometry.Vec2> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(ring) { break }
+    array.push(points, dot_at(s, array.get(ring, i)))
+    i += 1
+  }
+  if array.len(points) < 3 { return () }
+  draw.fill_polygon(c, points, if full { ink } else { draw.color(ink.r, ink.g, ink.b, 90) })
+  array.push(points, array.get(points, 0))
+  draw.polyline(c, points, ink, if full { 4.0 } else { 2.0 })
+}
+// A handle at each corner of the room that is picked, with its number: wall 3 goes from corner 3 to the next.
+fn handles(c: ref<draw.Canvas>, s: ref<state.State>, d: ref<state.Drawn>, face: ref<ttf.Font>, ink: draw.Color) -> unit effects {alloc} {
+  var list: array<area.Corner> = corners(s, d)
+  let n: u64 = array.len(list)
+  if n < 3 { return () }
+  let chosen: u64 = if (s.picked == state.A_CORNER) { corner_number(str.view(s.key)) } else { n }
+  var ring: array<geometry.Vec2> = array.new()
+  var ways: array<bent.Way> = bent.ways_round(list, 0)
+  var i: u64 = 0
+  loop {
+    if i == n { break }
+    var path: array<bent.Point> = bent.way_path(array.get(ways, i))
+    var k: u64 = 0
+    loop {
+      if k + 1 >= array.len(path) { break }
+      array.push(ring, dot_at(s, array.get(path, k)))
+      k += 1
+    }
+    i += 1
+  }
+  if array.len(ring) < 3 { return () }
+  if (s.picked == state.A_CORNER) or bent.is_free(struct.borrow(d, field=p)) {
+    draw.fill_polygon(c, ring, draw.color(ink.r, ink.g, ink.b, 34))
+    array.push(ring, array.get(ring, 0))
+    draw.polyline(c, ring, ink, 2.0)
+  }
+  let high: f64 = ttf.line_height(face)
+  i = 0
+  loop {
+    if i == n { return () }
+    let v: area.Corner = array.get(list, i)
+    let o: geometry.Vec2 = dot_at(s, bent.Point {x: cast.float(v.x), z: cast.float(v.z)})
+    let half: f64 = if i == chosen { 6.0 } else { 4.0 }
+    let e: Edges = Edges {x0: o.x - half, y0: o.y - half, x1: o.x + half, y1: o.y + half}
+    fill(c, e, if i == chosen { ink } else { draw.rgb(255, 255, 255) })
+    frame(c, e, ink, 2.0)
+    let words: string = string.from_int(i + 1)
+    let wide: f64 = ttf.measure(face, str.view(words))
+    fill(c, Edges {x0: o.x + 8.0, y0: o.y - high, x1: o.x + 12.0 + wide, y1: o.y}, draw.color(255, 255, 255, 200))
+    words_at(c, face, o.x + 10.0 + wide * 0.5, o.y - high * 0.25, str.view(words), draw.rgb(28, 32, 40))
+    i += 1
+  }
+}
+fn wider(e: Edges) -> Edges effects {} { Edges {x0: e.x0 - 2.0, y0: e.y0 - 2.0, x1: e.x1 + 2.0, y1: e.y1 + 2.0} }
+fn shown(s: ref<state.State>, into: ref<draw.Surface>, world: ref<scene.Scene>, d: ref<state.Drawn>, things: bool) -> unit effects {alloc} {
+  map.one_storey(into, paper(s), struct.borrow(d, field=p), struct.borrow(d, field=shell), s.storey)
+  if things { map.furniture(into, paper(s), world, s.building, struct.borrow(d, field=p), struct.borrow(d, field=shell), s.storey) }
+}
+fn over(c: ref<draw.Canvas>, s: ref<state.State>, d: ref<state.Drawn>, face: ref<ttf.Font>, ink: draw.Color) -> unit effects {alloc} {
+  names(c, s, d, face)
+  mark(c, s, d, ink)
+  handles(c, s, d, face, ink)
+}
+// ---------------------------------------------------------------- a whole town
+// Everything of it that lies or stands on the ground, as rectangles seen from its middle, in metres. kind: 0 road, 1 pavement, 2 house.
+pub type Spread = struct { id: u64, kind: u64, x0: f64, z0: f64, x1: f64, z1: f64 }
+pub fn spread(world: ref<scene.Scene>, town: u64) -> array<Spread> effects {alloc} {
+  var out: array<Spread> = array.new()
+  let root: u64 = match scene.slot_of(world, scene.OBJECTS, town) { some(v) => v, none => { return out }, }
+  let undo: space.Place = match space.inverse(motion.object_place(world, root, 0.0)) { some(v) => v, none => { return out }, }
+  var pass: u64 = 0
+  loop {
+    if pass == 3 { return out }
+    var i: u64 = 0
+    loop {
+      if i == array.len(world.objects) { break }
+      let e: ref<scene.Object> = array.borrow(world.objects, i)
+      i += 1
+      let house: bool = pass == 2 and e.parent == town and str.len(str.view(scene.note(world, e.id, "plot"))) > 0
+      if not house {
+        if pass == 2 or not str.eq(str.view(e.kind), "box") { continue }
+        let name: str = str.view(e.name)
+        let is_road: bool = text.contains(name, "-road ") or text.contains(name, "-junction ")
+        if (pass == 0 and not is_road) or (pass == 1 and not text.contains(name, "-pavement ")) or not scene.is_within(world, i - 1, town) { continue }
+      }
+      let m: space.Place = space.inside(undo, motion.object_place(world, i - 1, 0.0))
+      let hx: f64 = (fl.abs(m.x.x) * e.size.x + fl.abs(m.z.x) * e.size.z) * 0.5
+      let hz: f64 = (fl.abs(m.x.z) * e.size.x + fl.abs(m.z.z) * e.size.z) * 0.5
+      array.push(out, Spread {id: e.id, kind: pass, x0: m.at.x - hx, z0: m.at.z - hz, x1: m.at.x + hx, z1: m.at.z + hz})
+    }
+    pass += 1
+  }
+  out
+}
+pub fn fitting_all(list: ref<array<Spread>>, wide: u32, high: u32) -> option<View> effects {} {
+  if array.len(list) == 0 or wide < 30 or high < 30 { return option.none() }
+  var x0: f64 = 1.0e9
+  var z0: f64 = 1.0e9
+  var x1: f64 = -1.0e9
+  var z1: f64 = -1.0e9
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { break }
+    let r: Spread = array.get(list, i)
+    if r.x0 < x0 { x0 = r.x0 }
+    if r.z0 < z0 { z0 = r.z0 }
+    if r.x1 > x1 { x1 = r.x1 }
+    if r.z1 > z1 { z1 = r.z1 }
+    i += 1
+  }
+  let a: f64 = (cast.float(wide) - 16.0) / (x1 - x0)
+  let b: f64 = (cast.float(high) - 12.0) / (z1 - z0)
+  option.some(View {x: (x0 + x1) * 0.5, z: (z0 + z1) * 0.5, per: kept(if a < b { a } else { b }, 0.2, 400.0)})
+}
+pub fn house_at(list: ref<array<Spread>>, x: f64, z: f64) -> option<u64> effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { return option.none() }
+    let r: Spread = array.get(list, i)
+    if r.kind == 2 and x >= r.x0 and x <= r.x1 and z >= r.z0 and z <= r.z1 { return option.some(r.id) }
+    i += 1
+  }
+  option.none()
+}
+pub fn paint_town(s: ref<state.State>, world: ref<scene.Scene>, list: ref<array<Spread>>, face: ref<ttf.Font>, ink: draw.Color) -> option<draw.Surface> effects {alloc} {
+  let sheet: draw.Surface = match draw.surface(s.wide, s.high) { some(v) => v, none => { return option.none() }, }
+  var c: draw.Canvas = draw.canvas(sheet)
+  draw.clear(c, draw.rgb(226, 232, 220))
+  let h: map.Sheet = paper(s)
+  let high: f64 = ttf.line_height(face)
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { return option.some(draw.finish(c)) }
+    let r: Spread = array.get(list, i)
+    i += 1
+    let e: Edges = Edges {x0: h.left + (r.x0 - h.x) * h.per, y0: h.top + (r.z0 - h.z) * h.per, x1: h.left + (r.x1 - h.x) * h.per, y1: h.top + (r.z1 - h.z) * h.per}
+    if r.kind == 0 { fill(c, e, draw.rgb(150, 152, 156)) } else if r.kind == 1 { fill(c, e, draw.rgb(206, 204, 198)) } else {
+      let mine: bool = r.id == s.building
+      var changed: bool = false
+      var words: string = string.new()
+      match street.plot_of(world, r.id) { some(on) => {
+        changed = on.changed
+        words = string.from_int(on.kept.number) }, none => {}, }
+      fill(c, e, if mine { ink } else if changed { draw.rgb(232, 200, 140) } else { draw.rgb(250, 246, 236) })
+      frame(c, e, draw.rgb(40, 40, 44), 1.0)
+      if ttf.measure(face, str.view(words)) < e.x1 - e.x0 and high < e.y1 - e.y0 { words_at(c, face, (e.x0 + e.x1) * 0.5, (e.y0 + e.y1) * 0.5 + high * 0.3, str.view(words), if mine { draw.rgb(255, 255, 255) } else { draw.rgb(28, 32, 40) }) }
+    }
+  }
+  option.none()
+}
+// world: for the furniture, which is left out while something is dragged. ink: the window's strong colour.
+pub fn paint(s: ref<state.State>, world: ref<scene.Scene>, face: ref<ttf.Font>, ink: draw.Color) -> option<draw.Surface> effects {alloc} {
+  let sheet: draw.Surface = match draw.surface(s.wide, s.high) { some(v) => v, none => { return option.none() }, }
+  var under_it: draw.Canvas = draw.canvas(sheet)
+  draw.clear(under_it, draw.rgb(252, 252, 250))
+  grid(under_it, s)
+  var made: draw.Surface = draw.finish(under_it)
+  let ghost: bool = match struct.borrow(s, field=ghost) { some(_) => true, none => false, }
+  if ghost { match struct.borrow(s, field=ghost) { some(d) => { shown(s, made, world, d, false) }, none => {}, } }
+  else { match struct.borrow(s, field=now) { some(d) => { shown(s, made, world, d, true) }, none => {}, } }
+  var c: draw.Canvas = draw.canvas(made)
+  if ghost { match struct.borrow(s, field=ghost) { some(d) => { over(c, s, d, face, ink) }, none => {}, } }
+  else { match struct.borrow(s, field=now) { some(d) => { over(c, s, d, face, ink) }, none => {}, } }
+  if s.building == 0 and not s.dragging { words_at(c, face, cast.float(s.wide) * 0.5, cast.float(s.high) * 0.5, "No building yet. Take Room and drag a rectangle here, or build one from words.", draw.rgb(80, 88, 100)) }
+  if s.dragging and (s.tool == state.ROOM) {
+    let r: area.Rect = drawn_rect(s, false)
+    let e: Edges = on_paper(s, r)
+    fill(c, e, draw.color(ink.r, ink.g, ink.b, 50))
+    frame(c, e, ink, 2.0)
+    words_at(c, face, (e.x0 + e.x1) * 0.5, (e.y0 + e.y1) * 0.5, str.view(sizes(area.wide(r), area.deep(r))), draw.rgb(28, 32, 40))
+  }
+  option.some(draw.finish(c))
+}

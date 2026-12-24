@@ -1,0 +1,934 @@
+// Runs a compiled material at one place of a surface. A material is a short list of steps in one flat buffer of numbers
+// (compile.ai makes it and refuses a bad one, so nothing is checked again here). Values live in 16 small registers, places in 4;
+// every value carries how much of its variation is finer than what the ray covers, so that thresholds soften, thin lines fade to
+// their share and lost bumps turn into roughness instead of glitter.
+//
+// Everything below the line "the same on both" also runs on the processor: twin.py turns it into run.ai. So that part keeps to
+// the helpers above the line for whatever the two write differently.
+module toolkit.scene3d.materials.ops_air_kernels
+
+device fn v2(x: f32, y: f32) -> f32x2 effects {gpu} { f32x2(x, y) }
+device fn v4(x: f32, y: f32, z: f32, w: f32) -> f32x4 effects {gpu} { f32x4(x, y, z, w) }
+device fn least(a: f32, b: f32) -> f32 effects {gpu} { fmin(a, b) }
+device fn most(a: f32, b: f32) -> f32 effects {gpu} { fmax(a, b) }
+device fn pick(yes: bool, a: f32, b: f32) -> f32 effects {gpu} { select(yes, a, b) }
+device fn pick_u(yes: bool, a: u32, b: u32) -> u32 effects {gpu} { select(yes, a, b) }
+device fn pick_i(yes: bool, a: i32, b: i32) -> i32 effects {gpu} { select(yes, a, b) }
+device fn of_u(a: u32) -> f32 effects {gpu} { f32(a) }
+device fn of_i(a: i32) -> f32 effects {gpu} { f32(a) }
+device fn to_u(a: f32) -> u32 effects {gpu} { u32(a) }
+device fn number_of(bits: u32) -> f32 effects {gpu} { f32_from_bits(bits) }
+// The whole number below x, held to what fits.
+device fn whole(x: f32) -> i32 effects {gpu} { i32(floor(fmin(fmax(x, -500000000.0), 500000000.0))) }
+device fn cell_after(cell: i32, step: u32) -> i32 effects {gpu} { cell + i32(step) }
+device fn hashed(x: i32, y: i32, z: i32, seed: u32) -> u32 effects {gpu} {
+  var h: u32 = (u32(x) * 1597334677) ^ (u32(y) * 3812015801) ^ (u32(z) * 2798796415) ^ (seed * 2654435769)
+  h ^= h >> 16
+  h *= 2246822507
+  h ^= h >> 13
+  h *= 3266489909
+  h ^= h >> 16
+  h
+}
+device fn word(code: cptr<u32>, at: u32) -> u32 effects {gpu} { code[at] }
+device fn reg_get(r: ptr<f32x2>, i: u32) -> f32x2 effects {gpu} { r[i & 15] }
+device fn reg_set(r: ptr<f32x2>, i: u32, a: f32x2) effects {gpu} { r[i & 15] = a }
+device fn place_get(p: ptr<f32x4>, i: u32) -> f32x4 effects {gpu} { p[i & 3] }
+device fn place_set(p: ptr<f32x4>, i: u32, a: f32x4) effects {gpu} { p[i & 3] = a }
+device fn out_get(o: ptr<f32>, i: u32) -> f32 effects {gpu} { o[i] }
+device fn out_set(o: ptr<f32>, i: u32, a: f32) effects {gpu} { o[i] = a }
+
+// ==== the same on both ====
+
+device fn unit_of(x: f32) -> f32 effects {gpu} { least(most(x, 0.0), 1.0) }
+device fn blend(a: f32, b: f32, t: f32) -> f32 effects {gpu} { a + (b - a) * t }
+device fn between(low: f32, high: f32, x: f32) -> f32 effects {gpu} {
+  let t: f32 = unit_of((x - low) / most(high - low, 0.000000001))
+  t * t * (3.0 - 2.0 * t)
+}
+// A number in 0..1 from ten bits of a hash.
+device fn part_of(h: u32, shift: u32) -> f32 effects {gpu} { of_u((h >> shift) & 1023) / 1023.0 }
+// How much of something `size` big is still to be seen by a ray that covers `wide`: all at half its size, nothing at all of it.
+device fn shown_of(size: f32, wide: f32) -> f32 effects {gpu} { unit_of(size / most(wide, 0.0000001) - 1.0) }
+device fn hidden_by(shown: f32) -> f32 effects {gpu} { sqrt(most(1.0 - shown * shown, 0.0)) }
+
+// ---- Noise ---------------------------------------------------------------------------------------------------------------
+
+device fn slope(h: u32, x: f32, y: f32, z: f32) -> f32 effects {gpu} {
+  // Twelve directions to the edges of a cube, four of them twice (Perlin 2002).
+  let k: u32 = h & 15
+  let a: f32 = pick(k < 8, x, y)
+  let b: f32 = pick(k < 4, y, pick(k == 12 or k == 14, x, z))
+  pick((k & 1) == 0, a, -a) + pick((k & 2) == 0, b, -b)
+}
+device fn eased(t: f32) -> f32 effects {gpu} { t * t * t * (t * (t * 6.0 - 15.0) + 10.0) }
+// Gradient noise, -1 to 1, spread about 0.27, one feature per unit.
+device fn noise(x: f32, y: f32, z: f32, seed: u32) -> f32 effects {gpu} {
+  let ix: i32 = whole(x)
+  let iy: i32 = whole(y)
+  let iz: i32 = whole(z)
+  let fx: f32 = x - floor(x)
+  let fy: f32 = y - floor(y)
+  let fz: f32 = z - floor(z)
+  let u: f32 = eased(fx)
+  let v: f32 = eased(fy)
+  let w: f32 = eased(fz)
+  var sum: f32 = 0.0
+  var i: u32 = 0
+  loop {
+    if i == 8 { break }
+    let dx: u32 = i & 1
+    let dy: u32 = (i >> 1) & 1
+    let dz: u32 = i >> 2
+    let share: f32 = pick(dx == 1, u, 1.0 - u) * pick(dy == 1, v, 1.0 - v) * pick(dz == 1, w, 1.0 - w)
+    sum += share * slope(hashed(cell_after(ix, dx), cell_after(iy, dy), cell_after(iz, dz), seed), fx - of_u(dx), fy - of_u(dy), fz - of_u(dz))
+    i += 1
+  }
+  sum
+}
+// Octaves of noise, each twice as fine and `gain` as strong. kind 0: clouds around 0; 1: ridges, thin bright lines; 2: billows,
+// dark lines between round lumps. Whatever is too fine to be seen is left out and counted into the spread.
+device fn clouds(kind: u32, p: f32x4, size: f32, stretch: f32, octaves: u32, gain: f32, seed: u32) -> f32x2 effects {gpu} {
+  // Measured: `materials_test sources`, here and below.
+  let middle: f32 = pick(kind == 0, 0.0, pick(kind == 1, 0.046, -0.046))
+  let spread: f32 = pick(kind == 0, 0.44, 0.45)
+  var sum: f32 = 0.0
+  var all: f32 = 0.0
+  var hidden: f32 = 0.0
+  var steep: f32 = 0.0
+  var strong: f32 = 1.0
+  var s: f32 = size
+  var i: u32 = 0
+  loop {
+    if i >= octaves or i >= 8 { break }
+    let shown: f32 = shown_of(s * least(stretch, 1.0), p.w)
+    all += strong * strong
+    if shown > 0.0 {
+      let n: f32 = noise(p.x / (s * stretch), p.y / s, p.z / s, seed + i * 7919)
+      var a: f32 = n * 1.6
+      if kind == 1 { a = 0.7 - 2.9 * fabs(n) }
+      if kind == 2 { a = 2.9 * fabs(n) - 0.7 }
+      sum += strong * (middle + (a - middle) * shown)
+      steep += strong * strong * shown * shown / (s * s * least(stretch * stretch, 1.0))
+    } else { sum += strong * middle }
+    hidden += strong * strong * (1.0 - shown * shown)
+    strong *= gain
+    s *= 0.5
+    i += 1
+  }
+  let scale: f32 = 1.0 / sqrt(most(all, 0.000001))
+  v2(sum * scale, scale * (spread * sqrt(hidden) + 0.7 * p.w * sqrt(steep)))
+}
+
+// ---- Cells ---------------------------------------------------------------------------------------------------------------
+
+// Places scattered one to a cell: x how far the nearest is (in sizes), y how far the border to the next one is (in metres), z a
+// number of the nearest one's own, w that of the next. Flat ones look at 9 cells, solid ones at 27.
+device fn cells(p: f32x4, size: f32, stretch: f32, loose: f32, solid: bool, seed: u32) -> f32x4 effects {gpu} {
+  let x: f32 = p.x / (size * stretch)
+  let y: f32 = p.y / size
+  let z: f32 = pick(solid, p.z / size, 0.0)
+  let ix: i32 = whole(x)
+  let iy: i32 = whole(y)
+  let iz: i32 = whole(z)
+  let count: u32 = pick_u(solid, 27, 9)
+  var near_: f32 = 100.0
+  var next_: f32 = 100.0
+  var ax: f32 = 0.0
+  var ay: f32 = 0.0
+  var az: f32 = 0.0
+  var bx: f32 = 0.0
+  var by: f32 = 0.0
+  var bz: f32 = 0.0
+  var mine: u32 = 0
+  var theirs: u32 = 0
+  var i: u32 = 0
+  loop {
+    if i >= count or i >= 27 { break }
+    let cx: i32 = cell_after(ix, i % 3) - 1
+    let cy: i32 = cell_after(iy, (i / 3) % 3) - 1
+    let cz: i32 = cell_after(iz, pick_u(solid, i / 9, 1)) - 1
+    let h: u32 = hashed(cx, cy, cz, seed)
+    let qx: f32 = of_i(cx) + 0.5 + loose * (part_of(h, 0) - 0.5) - x
+    let qy: f32 = of_i(cy) + 0.5 + loose * (part_of(h, 10) - 0.5) - y
+    let qz: f32 = pick(solid, of_i(cz) + 0.5 + loose * (part_of(h, 20) - 0.5) - z, 0.0)
+    let d: f32 = qx * qx + qy * qy + qz * qz
+    if d < near_ {
+      next_ = near_
+      bx = ax
+      by = ay
+      bz = az
+      theirs = mine
+      near_ = d
+      ax = qx
+      ay = qy
+      az = qz
+      mine = h
+    } else {
+      if d < next_ {
+        next_ = d
+        bx = qx
+        by = qy
+        bz = qz
+        theirs = h
+      }
+    }
+    i += 1
+  }
+  let apart: f32 = sqrt((ax - bx) * (ax - bx) + (ay - by) * (ay - by) + (az - bz) * (az - bz))
+  v4(sqrt(near_), (next_ - near_) * 0.5 / most(apart, 0.001) * size, part_of(hashed(0, 0, 0, mine), 5), part_of(hashed(0, 0, 0, theirs), 5))
+}
+
+// ---- Laid things ----------------------------------------------------------------------------------------------------------
+
+// The share of a strip as wide as the ray, `off` from the middle of a line, that the line covers. Lines come every `apart`.
+device fn line_share(off: f32, half: f32, wide: f32, apart: f32) -> f32 effects {gpu} {
+  let w: f32 = most(wide, 0.00002)
+  if w >= apart { return least(2.0 * half / apart, 1.0) }
+  most(least(off + 0.5 * w, half) - most(off - 0.5 * w, -half), 0.0) / w
+}
+// Bricks, boards and tiles `long` by `tall` with joints `gap` wide. kind 0: rows, each `step` of a length further; 1: rows with
+// ends anywhere; 2: herringbone; 3: six-sided tiles `long` across. Out: x the share of joint, y the way to the nearest edge, z a number of
+// the brick's own; `in_it` is the place within the brick, moved so that no two bricks are cut from the same piece. again: 0, or after how many
+// bricks to the right (the lower 12 bits) and rows up (the higher ones) the same ones come once more, for pictures that repeat.
+device fn round_again(i: i32, after: i32) -> i32 effects {gpu} {
+  if after <= 0 { return i }
+  ((i % after) + after) % after
+}
+device fn bricks(kind: u32, p: f32x4, long: f32, tall: f32, gap: f32, step: f32, again: f32, seed: u32, places: ptr<f32x4>, into: u32) -> f32x4 effects {gpu} {
+  let half: f32 = 0.5 * gap
+  let many: u32 = to_u(again)
+  let right: i32 = whole(of_u(many & 4095))
+  let up: i32 = whole(of_u(many >> 12))
+  var h: u32 = 0
+  var ex: f32 = 0.0
+  var ey: f32 = 0.0
+  var lx: f32 = 0.0
+  var ly: f32 = 0.0
+  var joint: f32 = 0.0
+  if kind == 3 {
+    let x: f32 = p.x / long
+    let y: f32 = p.y / long
+    let r: f32 = 1.7320508
+    let x0: f32 = x - floor(x) - 0.5
+    let y0: f32 = (y / r - floor(y / r)) * r - 0.5 * r
+    let x1: f32 = x - 0.5 - floor(x - 0.5) - 0.5
+    let y1: f32 = ((y - 0.5 * r) / r - floor((y - 0.5 * r) / r)) * r - 0.5 * r
+    let first: bool = x0 * x0 + y0 * y0 < x1 * x1 + y1 * y1
+    let gx: f32 = pick(first, x0, x1)
+    let gy: f32 = pick(first, y0, y1)
+    ex = (0.5 - most(fabs(gx) * 0.5 + fabs(gy) * 0.8660254, fabs(gx))) * long
+    ey = ex
+    h = hashed(round_again(whole((x - gx) * 2.0 + 0.5), 2 * right), round_again(whole((y - gy) * 2.0 / r + 0.5), 2 * up), 3, seed)
+    lx = gx * long
+    ly = gy * long
+    joint = line_share(ex, half, p.w, long * 0.7)
+  } else {
+    if kind == 2 {
+      let n: i32 = whole(long / tall + 0.5)
+      let i: i32 = whole(p.x / tall)
+      let j: i32 = whole(p.y / tall)
+      let fx: f32 = p.x / tall - floor(p.x / tall)
+      let fy: f32 = p.y / tall - floor(p.y / tall)
+      let t: i32 = (((i - j) % (2 * n)) + 2 * n) % (2 * n)
+      let lying: bool = t < n
+      let u: i32 = 2 * n - 1 - t
+      if lying {
+        lx = (of_i(t) + fx) * tall
+        ly = fy * tall
+        h = hashed(round_again(i - t, right), round_again(j, up), 1, seed)
+      } else {
+        lx = (of_i(u) + fy) * tall
+        ly = fx * tall
+        h = hashed(round_again(i, right), round_again(j - u, up), 2, seed)
+      }
+      ex = least(lx, of_i(n) * tall - lx)
+      ey = least(ly, tall - ly)
+    } else {
+      let row: i32 = whole(p.y / tall)
+      let same: i32 = round_again(row, up)
+      let shift: f32 = pick(kind == 1, part_of(hashed(same, 0, 5, seed), 3), of_i(row) * step)
+      let x: f32 = p.x / long + shift
+      // Rows that begin further on have gone some whole bricks to the side when they come again.
+      let moved: i32 = pick_i(kind == 0, whole(of_i(row - same) * step + 0.5), 0)
+      h = hashed(round_again(whole(x) - moved, right), same, 7, seed)
+      lx = (x - floor(x)) * long
+      ly = (p.y / tall - floor(p.y / tall)) * tall
+      ex = least(lx, long - lx)
+      ey = least(ly, tall - ly)
+    }
+    let ax: f32 = line_share(ex, half, p.w, long)
+    let ay: f32 = line_share(ey, half, p.w, tall)
+    joint = 1.0 - (1.0 - ax) * (1.0 - ay)
+  }
+  if into < 4 { place_set(places, into, v4(lx + 11.0 * part_of(h, 0), ly + 0.23 * part_of(h, 10), 3.7 * part_of(h, 20), p.w)) }
+  v4(joint, most(least(ex, ey) - half, 0.0), part_of(hashed(0, 0, 1, h), 5), 0.0)
+}
+
+// Threads: warp threads stand up (along y) every `a`, weft threads lie every `b`. kind 0 plain, 1 twill, 2 satin, 3 knitted,
+// 4 basket. Out: x height 0..1, y 1 where the warp is on top, z a number of the thread's own.
+device fn weave(kind: u32, p: f32x4, a: f32, b: f32, seed: u32) -> f32x4 effects {gpu} {
+  let x: f32 = p.x / a
+  let y: f32 = p.y / b
+  let i: i32 = whole(x)
+  let j: i32 = whole(y)
+  let fx: f32 = x - floor(x)
+  let fy: f32 = y - floor(y)
+  if kind == 3 {
+    // Each stitch is a V of two slanted legs; the stitch above comes out of it.
+    let right: bool = fx > 0.5
+    let away: f32 = fabs(fx - 0.5)
+    let up: f32 = y - 1.3 * away
+    let along: f32 = up - floor(up)
+    let across: f32 = away * 2.0
+    let round: f32 = sqrt(most(4.0 * across * (1.0 - across), 0.0))
+    let h: u32 = hashed(i, whole(up), 61, seed + pick_u(right, 1, 0))
+    return v4(round * (0.45 + 0.55 * sin(3.14159265 * along)), pick(right, 1.0, 0.0), part_of(h, 4), 0.0)
+  }
+  var warp: bool = ((i + j) & 1) == 0
+  if kind == 1 { warp = (((i + j) % 3) + 3) % 3 != 0 }
+  if kind == 2 { warp = (((i * 2 + j) % 5) + 5) % 5 != 0 }
+  if kind == 4 { warp = (((i >> 1) + (j >> 1)) & 1) == 0 }
+  let across: f32 = pick(warp, fx, fy)
+  let along: f32 = pick(warp, fy, fx)
+  let round: f32 = sqrt(most(4.0 * across * (1.0 - across), 0.0))
+  let over: f32 = pick(kind == 0, 0.5 + 0.5 * sin(3.14159265 * along), 0.8 + 0.2 * sin(3.14159265 * along))
+  let mine: u32 = pick_u(warp, hashed(i, 0, 11, seed), hashed(0, j, 12, seed))
+  v4(round * over, pick(warp, 1.0, 0.0), part_of(mine, 4), 0.0)
+}
+
+// Lines that lie anywhere, one to a cell in four grids turned against each other. turn, about: their direction and how far they
+// stray from it.
+device fn scratches(p: f32x4, cell: f32, thick: f32, often: f32, turn: f32, about: f32, seed: u32) -> f32 effects {gpu} {
+  let shown: f32 = shown_of(cell, p.w)
+  let usual: f32 = 0.56 * often * thick / cell
+  if shown <= 0.0 { return usual }
+  var got: f32 = 0.0
+  var i: u32 = 0
+  loop {
+    if i == 4 { break }
+    let lean: f32 = 0.4 + 1.13 * of_u(i)
+    let c: f32 = cos(lean)
+    let s: f32 = sin(lean)
+    let x: f32 = (p.x * c - p.y * s) / cell + 0.37 * of_u(i)
+    let y: f32 = (p.x * s + p.y * c) / cell
+    let h: u32 = hashed(whole(x), whole(y), 21, seed + i)
+    if part_of(h, 0) < often {
+      let to: f32 = turn + (part_of(h, 10) - 0.5) * about + lean
+      let qx: f32 = x - floor(x) - 0.42 - 0.16 * part_of(h, 20)
+      let qy: f32 = y - floor(y) - 0.5
+      let dx: f32 = cos(to)
+      let dy: f32 = sin(to)
+      let along: f32 = qx * dx + qy * dy
+      // Slightly bent, thinner toward the ends.
+      let off: f32 = fabs(qy * dx - qx * dy + 0.25 * (part_of(h, 7) - 0.5) * along * along) * cell
+      let left: f32 = unit_of(1.0 - fabs(along) / (0.18 + 0.22 * part_of(h, 14)))
+      if left > 0.0 {
+        let t: f32 = thick * (0.4 + 0.6 * part_of(h, 17)) * sqrt(left)
+        got = most(got, unit_of((0.5 * t + 0.5 * p.w - off) / most(p.w, 0.3 * t)) * least(t / most(p.w, t), 1.0) * (0.4 + 0.6 * part_of(h, 4)))
+      }
+    }
+    i += 1
+  }
+  blend(usual, got, shown)
+}
+// Round spots, one to a cell for `often` of them, each wholly in its cell. Out: x 1 inside, falling to 0 at the rim over `soft` of the
+// radius; y the spot's own number.
+device fn spots(p: f32x4, cell: f32, radius: f32, often: f32, soft: f32, solid: bool, seed: u32) -> f32x2 effects {gpu} {
+  let shown: f32 = shown_of(cell, p.w)
+  let r1: f32 = radius / cell
+  let usual: f32 = often * pick(solid, 1.87 * r1 * r1 * r1, 1.47 * r1 * r1) * (1.0 - 0.5 * soft)
+  if shown <= 0.0 { return v2(usual, 0.5) }
+  let x: f32 = p.x / cell
+  let y: f32 = p.y / cell
+  let z: f32 = pick(solid, p.z / cell, 0.0)
+  let h: u32 = hashed(whole(x), whole(y), whole(z), seed)
+  if part_of(h, 0) >= often { return v2(usual * (1.0 - shown), 0.5) }
+  let g: u32 = hashed(1, 2, 3, h)
+  let r: f32 = r1 * (0.45 + 0.55 * part_of(h, 10))
+  let free: f32 = 1.0 - 2.0 * r
+  let dx: f32 = x - floor(x) - (r + free * part_of(g, 0))
+  let dy: f32 = y - floor(y) - (r + free * part_of(g, 10))
+  let dz: f32 = pick(solid, z - floor(z) - (r + free * part_of(g, 20)), 0.0)
+  let d: f32 = sqrt(dx * dx + dy * dy + dz * dz) * cell
+  let edge: f32 = 0.5 * p.w
+  let real: f32 = r * cell
+  let inside: f32 = 1.0 - between(real * (1.0 - soft) - edge, real + edge, d)
+  v2(blend(usual, inside * least(real / most(p.w * 0.5, real), 1.0), shown), part_of(h, 20))
+}
+
+// ---- The steps ------------------------------------------------------------------------------------------------------------
+
+// Which side of the object's box the surface faces most, and the place on it: to the right, upward.
+device fn laid(p: f32x4, n: f32x4) -> f32x4 effects {gpu} {
+  let x: f32 = fabs(n.x)
+  let y: f32 = fabs(n.y)
+  let z: f32 = fabs(n.z)
+  if x > y and x > z { return v4(pick(n.x > 0.0, -p.z, p.z), p.y, 0.0, p.w) }
+  if y > z { return v4(p.x, pick(n.y > 0.0, -p.z, p.z), 1.0, p.w) }
+  v4(pick(n.z > 0.0, p.x, -p.x), p.y, 2.0, p.w)
+}
+// Along the grain first, then the two ways across it.
+device fn grained(p: f32x4, grain: u32) -> f32x4 effects {gpu} {
+  if grain == 0 { return v4(p.x, p.y, p.z, p.w) }
+  if grain == 1 { return v4(p.y, p.z, p.x, p.w) }
+  v4(p.z, p.x, p.y, p.w)
+}
+device fn soft_step(a: f32x2, low: f32, high: f32) -> f32x2 effects {gpu} {
+  // The step of a bell curve this wide, near enough.
+  let wider: f32 = 1.9 * a.y
+  let t: f32 = between(low - wider, high + wider, a.x)
+  // What is still hidden: most of it where the answer lies between the two ends.
+  v2(t, least(a.y / most(high - low + 2.0 * wider, 0.000000001), 0.5) * 2.0 * sqrt(most(t * (1.0 - t), 0.0)))
+}
+// The same for how far it is to an edge: joints and cracks are lines, so what counts is how much of them the ray covers, and from far
+// away the share of a cell of this size that lies so near its edge.
+device fn edge_step(e: f32, low: f32, high: f32, wide: f32, size: f32) -> f32 effects {gpu} {
+  let middle: f32 = 0.5 * (low + high)
+  let inner: f32 = most(1.0 - 2.0 * middle / size, 0.0)
+  let beyond: f32 = pick(wide < high - low, between(low, high, e), 1.0 - line_share(e, middle, most(wide, high - low), size))
+  blend(inner * inner, beyond, shown_of(size, wide))
+}
+// How near the edges of the object's box p is, 1 on an edge and 0 from `wide_` metres away on.
+device fn at_edges(p: f32x4, low: f32x4, high: f32x4, reach: f32) -> f32 effects {gpu} {
+  let x: f32 = most(least(p.x - low.x, high.x - p.x), 0.0)
+  let y: f32 = most(least(p.y - low.y, high.y - p.y), 0.0)
+  let z: f32 = most(least(p.z - low.z, high.z - p.z), 0.0)
+  // The middle one of the three: 0 where two sides meet.
+  let second: f32 = most(least(x, y), least(most(x, y), z))
+  1.0 - between(0.0, reach, second)
+}
+
+// Steps `from` to `from + count` at place p. Fills o, or only o[19] (height) and o[23] (how steep the lost bumps are, squared)
+// when the list is the short one for heights.
+device fn follow(code: cptr<u32>, start: u32, count: u32, p: f32x4, n: f32x4, face: f32x4, low: f32x4, high: f32x4, world: f32x4, grain: u32, seed: u32, tint: f32x4,
+    r: ptr<f32x2>, places: ptr<f32x4>, o: ptr<f32>) effects {gpu} {
+  var height: f32 = 0.0
+  var lost: f32 = 0.0
+  var i: u32 = 0
+  loop {
+    // No fixed number here, although compile.ai allows 48 steps at most: NVIDIA's compiler writes a loop out as often as it can run at
+    // most, and this whole body 48 times over kept it busy for more than 49 minutes.
+    if i >= count { break }
+    let at: u32 = start + i * 8
+    let w0: u32 = word(code, at)
+    let w1: u32 = word(code, at + 1)
+    let op: u32 = w0 & 255
+    let to: u32 = (w0 >> 8) & 255
+    let from: u32 = (w0 >> 16) & 255
+    let kind: u32 = w0 >> 24
+    let k0: f32 = number_of(word(code, at + 2))
+    let k1: f32 = number_of(word(code, at + 3))
+    let k2: f32 = number_of(word(code, at + 4))
+    let k3: f32 = number_of(word(code, at + 5))
+    let k4: f32 = number_of(word(code, at + 6))
+    let own_seed: u32 = word(code, at + 7)
+    let ia: u32 = w1 & 255
+    let ib: u32 = (w1 >> 8) & 255
+    let ic: u32 = (w1 >> 16) & 255
+    // A source that is not named counts as 1; bit 24 turns the first one round, bit 25 the third.
+    var a: f32x2 = v2(1.0, 0.0)
+    if ia < 16 { a = reg_get(r, ia) }
+    if ((w1 >> 24) & 1) == 1 { a = v2(1.0 - a.x, a.y) }
+    if op < 20 {
+      if op < 10 {
+        let q: f32x4 = place_get(places, from)
+        if op == 1 {
+          // Where: 0 solid, 1 on the side it faces, 2 solid along the grain, 3 on the side, along the grain where it can be,
+          // 4 looking along the trunk: right and up on the side are the two ways across it.
+          var x: f32x4 = p
+          if kind == 1 or kind >= 3 {
+            x = laid(p, face)
+            if kind == 3 {
+              let upright: bool = (grain == 1 and x.z != 1.0) or (grain == 2 and x.z == 1.0)
+              if upright { x = v4(x.y, x.x, x.z, x.w) }
+            }
+            // The sides of a box are cut from different places.
+            x = v4(x.x, x.y, 1.7 * x.z, x.w)
+            if kind == 4 { x = v4(x.z, x.x, x.y, x.w) }
+          }
+          if kind == 2 { x = grained(p, grain) }
+          let c: f32 = cos(k3)
+          let s: f32 = sin(k3)
+          let h: u32 = hashed(0, 0, 31, seed)
+          place_set(places, to, v4(x.x * c + x.y * s + k0 + k4 * part_of(h, 0), x.y * c - x.x * s + k1 + k4 * part_of(h, 10), x.z + k2 + k4 * part_of(h, 20), x.w))
+        }
+        if op == 2 {
+          // Bent by noise: k0 how far, k1 how large the bends are, k2 octaves, k3 how much longer they are along x.
+          let bx: f32x2 = clouds(0, q, k1, k3, to_u(k2), 0.5, own_seed)
+          let by: f32x2 = clouds(0, q, k1, k3, to_u(k2), 0.5, own_seed + 101)
+          // On a flat place (kind 1) there is no third way to bend.
+          var z: f32 = q.z
+          if kind == 0 {
+            let bz: f32x2 = clouds(0, q, k1, k3, to_u(k2), 0.5, own_seed + 202)
+            z = q.z + k0 * bz.x
+          }
+          place_set(places, to, v4(q.x + k0 * bx.x, q.y + k0 * by.x, z, q.w))
+        }
+        if op == 3 { reg_set(r, to, clouds(kind, q, k0, k1, to_u(k2), k3, own_seed)) }
+        if op == 4 {
+          let shown: f32 = shown_of(k0 * least(k1, 1.0), q.w)
+          let hidden: f32 = hidden_by(shown)
+          var apart: f32 = 0.0
+          var c: f32x4 = v4(pick(kind == 1, 0.52, 0.383 + 0.049 * k2), pick(kind == 1, 0.143, 0.185) * k0, 0.5, 0.0)
+          if shown > 0.0 {
+            let found: f32x4 = cells(q, k0, k1, k2, kind == 1, own_seed)
+            // Near a border the ray sees some of the next cell.
+            let over: f32 = unit_of(0.5 - found.y / most(q.w, 0.0000001))
+            let both: f32 = blend(found.z, found.w, over)
+            apart = fabs(found.w - found.z) * sqrt(over * (1.0 - over)) * shown
+            c = v4(blend(c.x, found.x, shown), blend(c.y, found.y, shown), blend(c.z, both, shown), 0.0)
+          }
+          reg_set(r, to, v2(c.x, 0.18 * hidden + 0.35 * q.w / k0))
+          reg_set(r, to + 1, v2(c.y, 0.13 * k0 * hidden + 0.35 * q.w))
+          reg_set(r, to + 2, v2(c.z, 0.39 * hidden + apart))
+        }
+        if op == 5 {
+          let c: f32x4 = bricks(kind, q, k0, k1, k2, k3, k4, own_seed, places, ic)
+          let small: f32 = least(k0, k1)
+          let shown: f32 = shown_of(small, q.w)
+          reg_set(r, to, v2(c.x, 0.0))
+          reg_set(r, to + 1, v2(blend(0.25 * small, c.y, shown), 0.15 * small * hidden_by(shown) + 0.35 * q.w))
+          reg_set(r, to + 2, v2(blend(0.5, c.z, shown), 0.39 * hidden_by(shown)))
+        }
+        if op == 6 {
+          let small: f32 = least(k0, k1)
+          let shown: f32 = shown_of(small, q.w)
+          let hidden: f32 = hidden_by(shown)
+          let top: f32 = pick(kind == 1, 0.6667, pick(kind == 2, 0.8, 0.5))
+          var c: f32x4 = v4(pick(kind == 0 or kind == 3, 0.63, 0.73), top, 0.5, 0.0)
+          if shown > 0.0 {
+            let found: f32x4 = weave(kind, q, k0, k1, own_seed)
+            c = v4(blend(c.x, found.x, shown), blend(c.y, found.y, shown), blend(c.z, found.z, shown), 0.0)
+          }
+          reg_set(r, to, v2(c.x, 0.25 * hidden + 0.4 * unit_of(q.w / small)))
+          reg_set(r, to + 1, v2(c.y, 0.45 * hidden))
+          reg_set(r, to + 2, v2(c.z, 0.39 * hidden))
+        }
+        if op == 7 {
+          // Rings of a tree around (k1, k2): the hard late wood of each year, and a number of the year's own.
+          let y: f32 = q.y - k1
+          let z: f32 = q.z - k2
+          let round: f32 = sqrt(y * y + z * z) / k0
+          let ring: f32 = round - floor(round)
+          let shown: f32 = shown_of(k0, q.w)
+          let late: f32 = between(0.25, 0.86, ring) * (1.0 - between(0.88, 1.0, ring))
+          let h: u32 = hashed(whole(round), 0, 41, own_seed)
+          reg_set(r, to, v2(blend(0.385, late, shown), 0.36 * hidden_by(shown) + 0.5 * unit_of(q.w / k0)))
+          reg_set(r, to + 1, v2(blend(0.5, part_of(h, 3), shown), 0.39 * hidden_by(shown)))
+        }
+        if op == 8 {
+          // Veins: where a noise of size k0 passes through nothing, k1 metres wide, softer by k2; k3 how much they swell and thin out.
+          let line: f32x2 = clouds(0, q, k0, 1.0, 2, 0.4, own_seed)
+          let swell: f32 = 1.0 + k3 * noise(q.x / (k0 * 1.7) + 4.7, q.y / (k0 * 1.7), q.z / (k0 * 1.7), own_seed + 55) * 2.5
+          // The noise changes by about 1.6 over its size.
+          let thick: f32 = most(k1 * swell, 0.0) * 1.6 / k0
+          let soft: f32 = thick * k2 + least(0.8 * q.w / k0, 1.1) + 0.000001
+          let off: f32 = fabs(line.x)
+          reg_set(r, to, v2((1.0 - between(0.0, thick + soft, off)) * least((thick + thick * k2) / most(thick + soft, 0.000001), 1.0), 0.0))
+        }
+        if op == 9 {
+          if kind == 0 { reg_set(r, to, v2(scratches(q, k0, k1, k2, k3, k4, own_seed), 0.0)) } else {
+            let s: f32x2 = spots(q, k0, k1, k2, k3, kind == 2, own_seed)
+            reg_set(r, to, v2(s.x, 0.0))
+            reg_set(r, to + 1, v2(s.y, 0.0))
+          }
+        }
+      } else {
+        if op == 10 {
+          // Waves k0 long in the direction k1: 0 smooth -1..1, 1 stripes covering k2, 2 round ribs 0..1.
+          let q: f32x4 = place_get(places, from)
+          let x: f32 = (q.x * cos(k1) + q.y * sin(k1)) / k0
+          let f: f32 = x - floor(x)
+          let shown: f32 = shown_of(k0, q.w)
+          if kind == 0 { reg_set(r, to, v2(sin(6.2831853 * x) * shown, 0.7 * hidden_by(shown))) }
+          if kind == 1 { reg_set(r, to, v2(line_share((f - 0.5) * k0, 0.5 * k2 * k0, q.w, k0), 0.0)) }
+          if kind == 2 { reg_set(r, to, v2(blend(0.785, sqrt(most(4.0 * f * (1.0 - f), 0.0)), shown), 0.22 * hidden_by(shown) + 0.4 * unit_of(2.0 * q.w / k0))) }
+        }
+        if op == 11 {
+          // Where on the thing: 0 up its box, 1 height above the floor, 2 facing up, 3 hollows, 4 edges of its box, 5 along the grain.
+          var x: f32 = 0.0
+          if kind == 0 { x = (p.y - low.y) / most(high.y - low.y, 0.000001) }
+          if kind == 1 { x = world.x }
+          if kind == 2 { x = world.y }
+          if kind == 3 { x = most(n.w, pick(world.w > 0.0, 1.0 - between(0.0, k0, world.w), -1.0)) }
+          // By the box, or where the shape itself says so.
+          if kind == 4 {
+            x = pick(world.z > 0.0, 1.0 - between(0.0, k0, world.z), at_edges(p, low, high, k0))
+            x = most(x, unit_of(-n.w))
+          }
+          if kind == 5 {
+            let g: f32x4 = grained(v4(p.x - low.x, p.y - low.y, p.z - low.z, 0.0), grain)
+            let far: f32x4 = grained(v4(high.x - low.x, high.y - low.y, high.z - low.z, 0.0), grain)
+            x = g.x / most(far.x, 0.000001)
+          }
+          reg_set(r, to, v2(x, 0.0))
+        }
+        if op == 12 { reg_set(r, to, v2(part_of(hashed(0, 0, 51, seed + own_seed), 6), 0.0)) }
+        if op == 13 {
+          var b: f32x2 = v2(k2, 0.0)
+          if ib < 16 { b = reg_get(r, ib) }
+          var x: f32 = 0.0
+          var y: f32 = 0.0
+          if kind == 0 {
+            x = a.x + b.x
+            y = sqrt(a.y * a.y + b.y * b.y)
+          }
+          if kind == 1 {
+            x = a.x * b.x
+            y = sqrt(a.y * a.y * b.x * b.x + b.y * b.y * a.x * a.x)
+          }
+          if kind == 2 or kind == 3 {
+            // The larger of two things that vary out of sight is larger than both means (Clark, "The greatest of a finite set of
+            // random variables", 1961).
+            let theirs: f32 = sqrt(a.y * a.y + b.y * b.y)
+            let away: f32 = most(1.0 - fabs(a.x - b.x) / most(2.4 * theirs, 0.000001), 0.0)
+            let more: f32 = 0.399 * theirs * away * away * away
+            if kind == 2 {
+              x = least(a.x, b.x) - more
+              y = pick(a.x < b.x, a.y, b.y)
+            } else {
+              x = most(a.x, b.x) + more
+              y = pick(a.x > b.x, a.y, b.y)
+            }
+          }
+          if kind == 4 {
+            let from_: f32 = most(a.x, 0.0)
+            let steep: f32 = k2 * pow(most(from_, 0.05), k2 - 1.0)
+            x = pow(from_, k2) + 0.5 * (k2 - 1.0) * steep / most(from_, 0.05) * a.y * a.y
+            y = least(fabs(steep), 10.0) * a.y
+          }
+          reg_set(r, to, v2(x * k0 + k1, y * fabs(k0)))
+        }
+        if op == 14 {
+          var t: f32x2 = soft_step(a, k0, k1)
+          if kind == 1 { t = v2(edge_step(a.x, k0, k1, p.w, k4), t.y) }
+          reg_set(r, to, v2(k2 + (k3 - k2) * t.x, fabs(k3 - k2) * t.y))
+        }
+        if op == 15 {
+          var c: f32x2 = v2(k0, 0.0)
+          if ic < 16 { c = reg_get(r, ic) }
+          if ((w1 >> 25) & 1) == 1 { c = v2(1.0 - c.x, c.y) }
+          var b: f32x2 = v2(k1, 0.0)
+          if ib < 16 { b = reg_get(r, ib) }
+          let t: f32 = unit_of(c.x)
+          reg_set(r, to, v2(blend(a.x, b.x, t), (1.0 - t) * a.y + t * b.y))
+        }
+      }
+    } else {
+      let m: f32 = unit_of(a.x)
+      if op == 20 {
+        // 0 toward a colour, 1 times it, 2 toward the thing's own colour times it.
+        let t: f32 = m * k3
+        if kind == 1 {
+          out_set(o, 0, out_get(o, 0) * (1.0 + (k0 - 1.0) * t))
+          out_set(o, 1, out_get(o, 1) * (1.0 + (k1 - 1.0) * t))
+          out_set(o, 2, out_get(o, 2) * (1.0 + (k2 - 1.0) * t))
+        } else {
+          out_set(o, 0, blend(out_get(o, 0), pick(kind == 2, tint.x * k0, k0), t))
+          out_set(o, 1, blend(out_get(o, 1), pick(kind == 2, tint.y * k1, k1), t))
+          out_set(o, 2, blend(out_get(o, 2), pick(kind == 2, tint.z * k2, k2), t))
+        }
+      }
+      if op == 21 {
+        let s: f32 = most(1.0 + k0 * (a.x - k1), 0.0)
+        out_set(o, 0, out_get(o, 0) * s)
+        out_set(o, 1, out_get(o, 1) * s)
+        out_set(o, 2, out_get(o, 2) * s)
+      }
+      if op == 22 { out_set(o, to, blend(out_get(o, to), k0, m * k1)) }
+      if op == 23 { out_set(o, to, out_get(o, to) + k0 * (a.x - k1)) }
+      if op == 24 {
+        // k0 metres for each 1 of the value, whose features are k1 metres wide.
+        height += k0 * a.x
+        let steep: f32 = k0 * a.y / k1
+        lost += steep * steep
+      }
+      if op == 25 {
+        height = height * (1.0 - m * k0)
+        lost = lost * (1.0 - m * k0) * (1.0 - m * k0)
+      }
+      if op == 26 { reg_set(r, to, v2(unit_of(0.5 + 0.5 * height / k0), 0.0)) }
+      if op == 27 {
+        // Water. k0 how wet, k1 how much of it soaks in, k2 how high the surface's own ups and downs are.
+        let level: f32 = unit_of(0.5 + 0.5 * height / k2)
+        let lies: f32 = between(0.75, 0.96, world.y)
+        let pool: f32 = between(-0.06, 0.06, k0 * 1.12 - 0.12 - (0.5 * level + 0.5 * unit_of(a.x * 0.6 + 0.5))) * lies
+        let film: f32 = unit_of(k0 * 1.8 - 0.1)
+        let soaked: f32 = most(unit_of(k0 * 2.2) * k1, pool * k1)
+        height = blend(height, k2 * (2.0 * k0 - 1.0) * 0.6, pool)
+        if kind == 0 {
+          // Light that leaves the ground is partly thrown back by the water's own surface and meets the ground again
+          // (Lekner and Dorf, "Why some things are darker when wet", 1988): 0.47 of it, at an index of 1.33.
+          let c0: f32 = out_get(o, 0)
+          let c1: f32 = out_get(o, 1)
+          let c2: f32 = out_get(o, 2)
+          out_set(o, 0, blend(c0, c0 * 0.53 / (1.0 - 0.47 * c0), soaked))
+          out_set(o, 1, blend(c1, c1 * 0.53 / (1.0 - 0.47 * c1), soaked))
+          out_set(o, 2, blend(c2, c2 * 0.53 / (1.0 - 0.47 * c2), soaked))
+          let over: f32 = most(pool, film * blend(0.85, 0.45, k1))
+          out_set(o, 6, blend(out_get(o, 6), blend(0.22, 0.015, pool), over))
+          out_set(o, 7, blend(out_get(o, 7), 1.33, over))
+          out_set(o, 5, most(out_get(o, 5), over))
+          out_set(o, 8, out_get(o, 8) * (1.0 - film))
+          out_set(o, 9, out_get(o, 9) * (1.0 - film))
+          out_set(o, 10, out_get(o, 10) * (1.0 - film))
+        }
+        lost = lost * (1.0 - pool) * (1.0 - 0.6 * film)
+      }
+      if op == 28 {
+        out_set(o, 20, out_get(o, 20) + m * k0)
+        out_set(o, 21, out_get(o, 21) + m * k1)
+        out_set(o, 22, out_get(o, 22) + m * k2)
+      }
+    }
+    i += 1
+  }
+  out_set(o, 19, height)
+  out_set(o, 23, lost)
+}
+device fn held(x: f32) -> f32 effects {gpu} { least(most(x, -1000000.0), 1000000.0) }
+device fn unit3(a: f32x4) -> f32x4 effects {gpu} {
+  let s: f32 = 1.0 / sqrt(most(a.x * a.x + a.y * a.y + a.z * a.z, 0.000000000001))
+  v4(a.x * s, a.y * s, a.z * s, 0.0)
+}
+
+// How much of a side's own a place is whose normal has `part` along that side, when the most it has along any is `best`.
+device fn near_side(part: f32, best: f32, flat: bool) -> f32 effects {gpu} {
+  if not flat { return 0.0 }
+  between(0.0, 1.0, 1.0 - (best - part) / 0.22)
+}
+// The whole answer at one place, 24 numbers in o: 0-2 colour, 3 roughness, 4 metal, 5 coat, 6 its roughness, 7 its index, 8-10 sheen,
+// 11 its roughness, 12 stretch, 13 skin, 14 glass, 15 index, 16-18 the normal with its bumps, 19 height, 20-22 glow, 23 zero.
+// code: the buffer; start: where the material begins. p: the place in the thing's own space in metres, w how wide the ray is on the
+// surface. n: the flat normal there, unit, w how hollow the place is: 1 deep in a corner, -1 on a sharp edge that
+// stands out, 0 on what is flat or when nobody knows. low, high: the thing's box.
+// world: x metres above the floor, y the upward part of the normal in the world, z metres to the nearest sharp edge and w to the nearest
+// hollow corner (`edge_ways`), 0 when nobody knows: then edges are those of the box. grain: the axis the grain runs along. seed: the
+// copy's own. tint: the thing's own colour. flags: 1 leaves out what is finer than twice the ray, 2 leaves out the bumps.
+pub device fn surface_with(code: cptr<u32>, start: u32, p: f32x4, n: f32x4, low: f32x4, high: f32x4, world: f32x4, grain: u32, seed: u32, tint: f32x4, flags: u32,
+    r: ptr<f32x2>, places: ptr<f32x4>, sum: ptr<f32>, o: ptr<f32>) effects {gpu} {
+  let count: u32 = word(code, start + 1)
+  let short: u32 = word(code, start + 2)
+  let bumps: bool = short > 0 and (flags & 2) == 0
+  let wide: f32 = least(most(p.w, 0.000001) * pick((flags & 1) == 1, 2.0, 1.0), 1000.0)
+  var here_all: f32 = 0.0
+  var lost_all: f32 = 0.0
+  // Two ways along the surface (Duff and others, "Building an orthonormal basis, revisited", 2017).
+  let sign: f32 = pick(n.z < 0.0, -1.0, 1.0)
+  let e: f32 = -1.0 / (sign + n.z)
+  let t: f32x4 = v4(1.0 + sign * n.x * n.x * e, sign * (n.x * n.y * e), -sign * n.x, 0.0)
+  let b: f32x4 = v4(n.x * n.y * e, sign + n.y * n.y * e, -n.y, 0.0)
+  // What is laid flat lies on the side of the box that the surface faces most. Where it faces between two sides, on round things, both are
+  // worked out and go over into each other, so that no line shows. What is solid is the same from every side.
+  let ax: f32 = fabs(n.x)
+  let ay: f32 = fabs(n.y)
+  let az: f32 = fabs(n.z)
+  let facing: f32 = most(ax, most(ay, az))
+  let flat: bool = (word(code, start + 3) & 4) == 4
+  var wx: f32 = near_side(ax, facing, flat)
+  var wy: f32 = near_side(ay, facing, flat)
+  var wz: f32 = near_side(az, facing, flat)
+  // Alike to the last bit, as on a corner that is not smoothed: one of them decides.
+  if not flat {
+    wx = pick(ax > ay and ax > az, 1.0, 0.0)
+    wy = pick(wx == 0.0 and ay > az, 1.0, 0.0)
+    wz = pick(wx + wy == 0.0, 1.0, 0.0)
+  }
+  let all: f32 = wx + wy + wz
+  var side: u32 = 0
+  var done: f32 = 0.0
+  // Three, read from a number that is always 0 in the header: a compiler that knows it writes out everything below nine times over.
+  let three: u32 = 3 + word(code, start + 31)
+  loop {
+    if side >= three { break }
+    let share: f32 = pick(side == 0, wx, pick(side == 1, wy, wz)) / all
+    side += 1
+    if share <= 0.004 { continue }
+    let face: f32x4 = v4(pick(side == 1, n.x, 0.0), pick(side == 2, n.y, 0.0), pick(side == 3, n.z, 0.0), 0.0)
+      var j: u32 = 0
+      loop {
+        if j == 16 { break }
+        out_set(o, j, number_of(word(code, start + 12 + j)))
+        j += 1
+      }
+      out_set(o, 20, number_of(word(code, start + 28)))
+      out_set(o, 21, number_of(word(code, start + 29)))
+      out_set(o, 22, number_of(word(code, start + 30)))
+      if (word(code, start + 3) & 2) == 2 {
+        out_set(o, 0, tint.x)
+        out_set(o, 1, tint.y)
+        out_set(o, 2, tint.z)
+      }
+      let reach: f32 = most(wide, 0.00005)
+      var here: f32 = 0.0
+      var lost: f32 = 0.0
+      var along: f32 = 0.0
+      // First everything at p, then only the height a little to both sides; all from one piece of code.
+      var pass: u32 = 0
+      loop {
+        if pass >= three { break }
+        if pass > 0 and not bumps { break }
+        let mx: f32 = pick(pass == 1, reach, 0.0)
+        let my: f32 = pick(pass == 2, reach, 0.0)
+        let q: f32x4 = v4(held(p.x + t.x * mx + b.x * my), held(p.y + t.y * mx + b.y * my), held(p.z + t.z * mx + b.z * my), wide)
+        follow(code, start + 40 + pick_u(pass == 0, 0, count * 8), pick_u(pass == 0, count, short), q, n, face, low, high, world, grain, seed, tint, r, places, o)
+        let h: f32 = out_get(o, 19)
+        if pass == 0 {
+          here = h
+          lost = out_get(o, 23)
+        }
+        if pass == 1 { along = (h - here) / reach }
+        if pass == 2 {
+          // No slope steeper than about 60 degrees: a step finer than the ray is not a wall.
+          let aside: f32 = (h - here) / reach
+          let steep: f32 = sqrt(along * along + aside * aside)
+          if steep > 0.0 {
+            let s: f32 = 1.0 / most(steep / 1.7, 1.0)
+            let m: f32x4 = unit3(v4(n.x - s * (t.x * along + b.x * aside), n.y - s * (t.y * along + b.y * aside), n.z - s * (t.z * along + b.z * aside), 0.0))
+            out_set(o, 16, m.x)
+            out_set(o, 17, m.y)
+            out_set(o, 18, m.z)
+          } else {
+            out_set(o, 16, n.x)
+            out_set(o, 17, n.y)
+            out_set(o, 18, n.z)
+          }
+        }
+        pass += 1
+      }
+      if not bumps {
+        out_set(o, 16, n.x)
+        out_set(o, 17, n.y)
+        out_set(o, 18, n.z)
+      }
+    if share < 0.996 {
+      // Lost bumps and the height go along with the rest: 23 and 19.
+      out_set(o, 19, here)
+      out_set(o, 23, lost)
+      var c: u32 = 0
+      loop {
+        if c == 24 { break }
+        out_set(sum, c, pick(done == 0.0, 0.0, out_get(sum, c)) + share * out_get(o, c))
+        c += 1
+      }
+      done += share
+      here_all = pick(done == share, 0.0, here_all) + share * here
+      lost_all = pick(done == share, 0.0, lost_all) + share * lost
+    } else {
+      here_all = here
+      lost_all = lost
+    }
+  }
+  if done > 0.0 {
+    var c: u32 = 0
+    loop {
+      if c == 24 { break }
+      out_set(o, c, out_get(sum, c) / done)
+      c += 1
+    }
+    let m: f32x4 = unit3(v4(out_get(o, 16), out_get(o, 17), out_get(o, 18), 0.0))
+    out_set(o, 16, m.x)
+    out_set(o, 17, m.y)
+    out_set(o, 18, m.z)
+  }
+  let here: f32 = here_all / pick(done > 0.0, done, 1.0)
+  let lost: f32 = lost_all / pick(done > 0.0, done, 1.0)
+  // Bumps too fine to be seen make the shine as wide as they would have thrown it about (Olano and Baker, "LEAN mapping", 2010).
+  let rough: f32 = unit_of(out_get(o, 3))
+  let sharp: f32 = rough * rough
+  out_set(o, 3, unit_of(sqrt(sqrt(sharp * sharp + least(2.0 * lost, 0.5)))))
+  let coated: f32 = unit_of(out_get(o, 6))
+  out_set(o, 6, unit_of(sqrt(sqrt(coated * coated * coated * coated + least(lost, 0.25)))))
+  // What the filter gets wrong in the mean was measured beforehand for rays of 0.5 mm, 2 mm, 8 mm ... 8 m: put right here.
+  let level: f32 = least(most(0.5 * log2(wide * 2000.0), 0.0), 6.999)
+  let below: u32 = to_u(level)
+  let right: f32 = blend(number_of(word(code, start + 32 + below)), number_of(word(code, start + 33 + below)), level - floor(level))
+  out_set(o, 0, out_get(o, 0) * right)
+  out_set(o, 1, out_get(o, 1) * right)
+  out_set(o, 2, out_get(o, 2) * right)
+  let metal: f32 = unit_of(out_get(o, 4))
+  // Nothing gives back more than the brightest known things: fresh snow and silver.
+  let brightest: f32 = 0.9 + 0.08 * metal
+  out_set(o, 0, least(most(out_get(o, 0), 0.0), brightest))
+  out_set(o, 1, least(most(out_get(o, 1), 0.0), brightest))
+  out_set(o, 2, least(most(out_get(o, 2), 0.0), brightest))
+  out_set(o, 4, metal)
+  out_set(o, 5, unit_of(out_get(o, 5)))
+  out_set(o, 7, least(most(out_get(o, 7), 1.01), 3.0))
+  out_set(o, 8, unit_of(out_get(o, 8)))
+  out_set(o, 9, unit_of(out_get(o, 9)))
+  out_set(o, 10, unit_of(out_get(o, 10)))
+  out_set(o, 11, unit_of(out_get(o, 11)))
+  out_set(o, 12, unit_of(out_get(o, 12)))
+  out_set(o, 13, unit_of(out_get(o, 13)))
+  out_set(o, 14, unit_of(out_get(o, 14)))
+  out_set(o, 15, least(most(out_get(o, 15), 1.0), 3.0))
+  out_set(o, 19, here)
+  out_set(o, 20, most(out_get(o, 20), 0.0))
+  out_set(o, 21, most(out_get(o, 21), 0.0))
+  out_set(o, 22, most(out_get(o, 22), 0.0))
+  out_set(o, 23, 0.0)
+}
+
+// How far the place with weights b in the triangle p0 p1 p2 is from the sides that `bits` (frame.Mesh.edges) names: x sharp edges, y
+// hollow corners, in metres; 1000 when the triangle has none, for it is known that there is none.
+pub device fn edge_ways(p0: f32x4, p1: f32x4, p2: f32x4, b: f32x4, bits: u32) -> f32x2 effects {gpu} {
+  let ax: f32 = p1.x - p0.x
+  let ay: f32 = p1.y - p0.y
+  let az: f32 = p1.z - p0.z
+  let bx: f32 = p2.x - p0.x
+  let by: f32 = p2.y - p0.y
+  let bz: f32 = p2.z - p0.z
+  let cx: f32 = ay * bz - az * by
+  let cy: f32 = az * bx - ax * bz
+  let cz: f32 = ax * by - ay * bx
+  let twice: f32 = sqrt(cx * cx + cy * cy + cz * cz)
+  let ex: f32 = bx - ax
+  let ey: f32 = by - ay
+  let ez: f32 = bz - az
+  // A side's height over the opposite corner is twice the area through its length.
+  let h0: f32 = most(b.x, 0.0) * twice / most(sqrt(ex * ex + ey * ey + ez * ez), 0.000000001) + 0.000001
+  let h1: f32 = most(b.y, 0.0) * twice / most(sqrt(bx * bx + by * by + bz * bz), 0.000000001) + 0.000001
+  let h2: f32 = most(b.z, 0.0) * twice / most(sqrt(ax * ax + ay * ay + az * az), 0.000000001) + 0.000001
+  let none: f32 = 1000.0
+  v2(least(pick((bits & 1) != 0, h0, none), least(pick((bits & 2) != 0, h1, none), pick((bits & 4) != 0, h2, none))),
+    least(pick((bits & 8) != 0, h0, none), least(pick((bits & 16) != 0, h1, none), pick((bits & 32) != 0, h2, none))))
+}
+
+// ==== only on the card ====
+
+pub device fn surface(code: cptr<u32>, start: u32, p: f32x4, n: f32x4, low: f32x4, high: f32x4, world: f32x4, grain: u32, seed: u32, tint: f32x4, flags: u32,
+    o: ptr<f32>) effects {gpu} {
+  local r: [16]f32x2
+  local places: [4]f32x4
+  local sum: [24]f32
+  surface_with(code, start, p, n, low, high, world, grain, seed, tint, flags, r, places, sum, o)
+}
+// One place to a thread, for tests and for baking. points: six f32x4 each (p, n, low, high, world, tint). who: three u32 each (start, grain, seed).
+pub kernel fn many(code: cptr<u32>, points: cptr<f32x4>, who: cptr<u32>, out: ptr<f32>, first: u32, count: u32, flags: u32) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  if me >= count { return }
+  let i: u64 = u64(first + me)
+  let q: cptr<f32x4> = points + i * 6
+  let w: cptr<u32> = who + i * 3
+  local o: [24]f32
+  surface(code, w[0], q[0], q[1], q[2], q[3], q[4], w[1], w[2], q[5], flags, o)
+  comptime for c in range(0, 24) { out[i * 24 + u64(c)] = o[c] }
+}
+// A flat picture of 1920 x 1080 places `wide` metres apart, summed to one number per thread: only for measuring time.
+pub kernel fn timed(code: cptr<u32>, starts: cptr<u32>, materials: u32, out: ptr<f32>, first: u32, count: u32, wide: f32, flags: u32) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  if me >= count { return }
+  let i: u32 = first + me
+  let x: u32 = i % 1920
+  let y: u32 = i / 1920
+  // Six materials side by side, as in a room.
+  let which: u32 = (x / 640 + (y / 540) * 3) % materials
+  local o: [24]f32
+  surface(code, starts[which], f32x4(f32(x) * wide, 0.5, f32(y) * wide, wide), f32x4(0.0, 1.0, 0.0, 0.0), f32x4(0.0, 0.0, 0.0, 0.0), f32x4(4.0, 1.0, 3.0, 0.0),
+    f32x4(0.5, 1.0, 0.0, 0.0), 0, 7, f32x4(0.5, 0.5, 0.5, 0.0), flags, o)
+  var sum: f32 = 0.0
+  comptime for c in range(0, 24) { sum += o[c] }
+  out[i] = sum
+}

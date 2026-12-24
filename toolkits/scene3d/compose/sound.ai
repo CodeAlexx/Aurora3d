@@ -1,0 +1,212 @@
+// The sounds of a plan as one: each cut out of its file or made, looped, dulled, made louder or quieter over time, laid at its place, all
+// added up, loud peaks turned down for a few milliseconds, and silence where silence is wanted. Two channels, 48000 values a second.
+module toolkit.scene3d.compose.sound
+import "kinds.ai" as kinds
+import "plan.ai" as plan
+import "plane.ai" as plane
+import "../sound/track.ai" as track
+import std.audio as audio
+import std.files as files
+import std.float as fl
+import std.media.fft as fft
+import std.media.ffmpeg as ffmpeg
+import std.media.ffmpeg_decode as decode
+import std.path as path
+
+pub const RATE: u64 = 48000
+// Seconds a turned down peak takes to come back: short, so that a blow does not dull what follows it.
+const RELEASE: f64 = 0.005
+const PI: f64 = 3.141592653589793
+
+fn power(db: f64) -> f64 effects {} { fl.pow(10.0, db / 20.0) }
+/// The first value of a picture of the plan.
+pub fn place_of(frame: f64, fps: f64) -> u64 effects {} { cast.sat(fl.round(frame * plane.count_f(RATE) / fps)) }
+
+fn scramble(a: u64) -> u64 effects {} {
+  var v: u64 = mul.wrap(a ^ (a >> 30), 13787848793156543929)
+  v = mul.wrap(v ^ (v >> 27), 10723151780598845931)
+  v ^ (v >> 31)
+}
+fn mean_power(v: ref<array<f64>>) -> f64 effects {} {
+  var sum: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == array.len(v) { break }
+    sum += array.get(v, i) * array.get(v, i)
+    i += 1
+  }
+  if i == 0 { 0.0 } else { fl.sqrt(sum / plane.count_f(i)) }
+}
+// Low tones, each quieter than the one before, over noise that is louder the lower it is, from 30 to 1500 hertz.
+fn hum(n: ref<plan.Now>, count: u64) -> track.Track effects {alloc} {
+  var out: track.Track = track.quiet(count)
+  if count < 2 { return out }
+  var tones: array<f64> = plan.many(n, "tones")
+  var tone: array<f64> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == count { break }
+    var v: f64 = 0.0
+    var k: u64 = 0
+    loop {
+      if k == array.len(tones) { break }
+      v += fl.sin(2.0 * PI * array.get(tones, k) * plane.count_f(i) / plane.count_f(RATE) + plane.count_f(k)) / plane.count_f(k + 1)
+      k += 1
+    }
+    array.push(tone, v)
+    i += 1
+  }
+  let loud: f64 = mean_power(tone)
+  let share: f64 = plan.one(n, "noise")
+  let seed: u64 = cast.sat(plan.one(n, "seed"))
+  var side: u64 = 0
+  loop {
+    if side == 2 { break }
+    var noise: array<f64> = array.new()
+    i = 0
+    loop {
+      if i == count { break }
+      let r: u64 = scramble(add.wrap(mul.wrap(add.wrap(i * 2 + side, 1), 11400714819323198485), mul.wrap(seed, 14029467366897019727))) >> 11
+      array.push(noise, plane.count_f(r) / 9007199254740992.0 - 0.5)
+      i += 1
+    }
+    var s: fft.Complex = fft.rfft(array.view(noise))
+    i = 0
+    loop {
+      if i == array.len(s.re) { break }
+      let f: f64 = plane.count_f(i) * plane.count_f(RATE) / plane.count_f(count)
+      let keep: f64 = if f > 30.0 and f < 1500.0 { 1.0 / f } else { 0.0 }
+      array.set(s.re, i, array.get(s.re, i) * keep)
+      array.set(s.im, i, array.get(s.im, i) * keep)
+      i += 1
+    }
+    var brown: array<f64> = fft.irfft(s, count)
+    let rough: f64 = mean_power(brown)
+    i = 0
+    loop {
+      if i == count { break }
+      let v: f64 = (if loud > 0.0 { array.get(tone, i) / loud } else { 0.0 }) + (if rough > 0.0 { share * array.get(brown, i) / rough } else { 0.0 })
+      if side == 0 { array.set(out.left, i, v) } else { array.set(out.right, i, v) }
+      i += 1
+    }
+    side += 1
+  }
+  let is: f64 = fl.sqrt((mean_power(out.left) * mean_power(out.left) + mean_power(out.right) * mean_power(out.right)) * 0.5)
+  let m: f64 = if is > 0.0 { power(plan.one(n, "level")) / is } else { 0.0 }
+  i = 0
+  loop {
+    if i == count { break }
+    array.set(out.left, i, array.get(out.left, i) * m)
+    array.set(out.right, i, array.get(out.right, i) * m)
+    i += 1
+  }
+  out
+}
+// What was read before, by file name: a film's sound is often used more than once.
+type Shelf = struct { names: array<string>, tracks: array<track.Track> }
+fn on_shelf(s: ref<Shelf>, name: str) -> result<u64, string> effects {alloc, env, fs.meta, fs.read, fs.write, process, time} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(s.names) { break }
+    if str.eq(str.view(array.borrow(s.names, i)), name) { return result.ok(i) }
+    i += 1
+  }
+  let t: track.Track = try track.read(name)
+  array.push(s.names, string.copy(name))
+  array.push(s.tracks, t)
+  result.ok(i)
+}
+pub type Mixed = struct { track: track.Track, turned_down: f64 }
+/// All sounds of a plan together, as long as its pictures. `folder`: where names of files in it begin.
+pub fn mix(p: ref<plan.Plan>, folder: str) -> result<Mixed, string> effects {alloc, env, fs.meta, fs.read, fs.write, process, time} {
+  var list: array<kinds.Kind> = kinds.all()
+  let all: u64 = place_of(plane.count_f(p.frames), p.fps)
+  var out: track.Track = track.quiet(all)
+  var shelf: Shelf = Shelf {names: array.new(), tracks: array.new()}
+  var i: u64 = 0
+  loop {
+    if i == array.len(p.sounds) { break }
+    let s: ref<plan.Sound> = array.borrow(p.sounds, i)
+    i += 1
+    let kind: str = str.view(struct.borrow(struct.borrow(s, field=source), field=kind))
+    if s.off or s.from >= p.frames or s.frames == 0 or str.eq(kind, "silence") { continue }
+    let from: u64 = place_of(plane.count_f(s.from), p.fps)
+    let end: u64 = place_of(plane.count_f(if s.from + s.frames > p.frames { p.frames } else { s.from + s.frames }), p.fps)
+    let count: u64 = end - from
+    var n: plan.Now = plan.now(list, "sound", struct.borrow(s, field=source), 0.0)
+    var t: track.Track = track.quiet(0)
+    if str.eq(kind, "hum") { t = hum(n, count) } else {
+      let name: string = plan.words(n, "file")
+      let whole: string = if path.is_absolute(str.view(name)) or str.len(folder) == 0 { string.copy(str.view(name)) } else { path.join(folder, str.view(name)) }
+      let slot: u64 = try on_shelf(shelf, str.view(whole))
+      let source: ref<track.Track> = array.borrow(shelf.tracks, slot)
+      let begin: u64 = cast.sat(fl.floor(plan.one(n, "start") * plane.count_f(RATE) + 0.000001))
+      let until: f64 = plan.one(n, "until")
+      let most: u64 = if until > 0.0 { cast.sat(plane.greater(0.0, fl.round((until - plan.one(n, "start")) * plane.count_f(RATE)))) } else { count }
+      let loops: bool = plan.is(n, "loop", "yes")
+      let many: u64 = if loops and until <= 0.0 { if track.len(source) > begin { track.len(source) - begin } else { 0 } } else if most > count and not loops { count } else { most }
+      t = track.piece(source, begin, many)
+      let hz: f64 = plan.one(n, "low_pass")
+      if hz > 0.0 {
+        t.left = track.dulled(struct.borrow(t, field=left), hz)
+        t.right = track.dulled(struct.borrow(t, field=right), hz)
+      }
+      if loops { t = track.looped(t, count, cast.sat(fl.round(plan.one(n, "join") * plane.count_f(RATE)))) }
+    }
+    // Louder and quieter by the keyframes, looked up a hundred times a second and straight in between.
+    let up: u64 = place_of(plan.one(n, "fade_in"), p.fps)
+    let down: u64 = place_of(plan.one(n, "fade_out"), p.fps)
+    let step: u64 = RATE / 100
+    var gain: f64 = 0.0
+    var next: f64 = 0.0
+    var j: u64 = 0
+    loop {
+      if j == count or j == track.len(t) { break }
+      if j % step == 0 {
+        var a: plan.Now = plan.now(list, "sound", struct.borrow(s, field=source), plane.count_f(j) * p.fps / plane.count_f(RATE))
+        var b: plan.Now = plan.now(list, "sound", struct.borrow(s, field=source), plane.count_f(j + step) * p.fps / plane.count_f(RATE))
+        gain = plan.one(a, "gain")
+        next = plan.one(b, "gain")
+      }
+      var m: f64 = power(gain + (next - gain) * plane.count_f(j % step) / plane.count_f(step))
+      if j < up { m = m * plane.count_f(j) / plane.count_f(if up > 1 { up - 1 } else { 1 }) }
+      if count - 1 - j < down { m = m * plane.count_f(count - 1 - j) / plane.count_f(if down > 1 { down - 1 } else { 1 }) }
+      array.set(out.left, from + j, array.get(out.left, from + j) + array.get(t.left, j) * m)
+      array.set(out.right, from + j, array.get(out.right, from + j) + array.get(t.right, j) * m)
+      j += 1
+    }
+  }
+  let turned: f64 = track.limited(out, power(p.limit), RELEASE)
+  // Silence comes last, over everything.
+  i = 0
+  loop {
+    if i == array.len(p.sounds) { break }
+    let s: ref<plan.Sound> = array.borrow(p.sounds, i)
+    i += 1
+    if s.off or not str.eq(str.view(struct.borrow(struct.borrow(s, field=source), field=kind)), "silence") { continue }
+    var j: u64 = place_of(plane.count_f(s.from), p.fps)
+    let end: u64 = place_of(plane.count_f(s.from + s.frames), p.fps)
+    loop {
+      if j >= end or j >= all { break }
+      array.set(out.left, j, 0.0)
+      array.set(out.right, j, 0.0)
+      j += 1
+    }
+  }
+  result.ok(Mixed {track: out, turned_down: turned})
+}
+/// As a WAV file of full floats.
+pub fn write(t: ref<track.Track>, name: str) -> result<unit, string> effects {alloc, fs.write} {
+  var samples: array<f32> = array.new()
+  array.reserve(samples, track.len(t) * 2)
+  var i: u64 = 0
+  loop {
+    if i == track.len(t) { break }
+    array.push(samples, cast.float(array.get(t.left, i)))
+    array.push(samples, cast.float(array.get(t.right, i)))
+    i += 1
+  }
+  var b: audio.AudioBuffer = audio.AudioBuffer {samples: samples, rate: 48000, channels: 2}
+  let data: bytes = match audio.encode_wav_as(b, audio.WavSubtype.Float32) { ok(v) => v, err(why) => { return result.err(audio.message(why)) }, }
+  match files.write_bytes(name, bytes.view(data)) { ok(_) => result.ok(()), err(why) => result.err(string.copy(files.error_text(why))), }
+}

@@ -1,0 +1,458 @@
+// Putting things and people where they belong, and cameras where they see them. Every call only sets
+// ordinary fields or keyframes, which can be changed afterwards; on refusal the scene is as it was.
+//
+// An anchor is a named spot of a thing: "Table.left", "Chair.seat". Every thing has center, top, bottom,
+// left (-X), right (+X), front (+Z) and back (-Z), the sides at ground height, and seat (the top of its part
+// named ...-seat, or its top). A note named "anchor.NAME" with "x,y,z" in the thing's own metres adds one. It may go
+// on: "x,y,z,yaw" says which way is out from the thing there, in degrees from its front, and "x,y,z,yaw,floor" how high
+// above the thing's ground the feet of somebody at that spot are, such as on the floor of a car.
+module toolkit.scene3d.place
+import "space.ai" as space
+import "actor.ai" as actor
+import "scene.ai" as scene
+import "draw/marks.ai" as drawings
+import "motion.ai" as motion
+import std.codec as codec
+import std.float as fl
+import std.text as text
+
+fn no(expected: str, actual: str) -> codec.Error effects {alloc} { codec.error(codec.Code.Invalid, "", expected, actual) }
+
+// The box around a thing and everything drawn inside it, in the thing's own directions.
+pub type Bounds = struct { low: space.Vec, high: space.Vec }
+pub fn bounds(world: ref<scene.Scene>, slot: u64, time: f64) -> option<Bounds> effects {alloc} {
+  let holder: u64 = scene.id_at(world, scene.OBJECTS, slot)
+  let undo: space.Place = match space.inverse(motion.object_place(world, slot, time)) { some(value) => value, none => { return option.none() }, }
+  var low: space.Vec = space.vec(1.0e300, 1.0e300, 1.0e300)
+  var high: space.Vec = space.vec(-1.0e300, -1.0e300, -1.0e300)
+  var any: bool = false
+  var i: u64 = 0
+  loop {
+    if i == scene.count(world, scene.OBJECTS) { break }
+    let size: space.Vec = struct.get(array.borrow(struct.borrow(world, field=objects), i), field=size)
+    let shape: bool = scene.is_shape(str.view(struct.borrow(array.borrow(struct.borrow(world, field=objects), i), field=kind)))
+    // What is drawn on a thing does not make it larger.
+    if shape and scene.is_within(world, i, holder) and (i == slot or not drawings.is_drawing(world, scene.id_at(world, scene.OBJECTS, i))) {
+      any = true
+      let place: space.Place = space.inside(undo, motion.object_place(world, i, time))
+      var k: u64 = 0
+      loop {
+        if k == 8 { break }
+        let p: space.Vec = space.point(place, space.vec(size.x * (if k % 2 == 0 { -0.5 } else { 0.5 }), size.y * (if k / 2 % 2 == 0 { -0.5 } else { 0.5 }), size.z * (if k < 4 { -0.5 } else { 0.5 })))
+        low = space.vec(if p.x < low.x { p.x } else { low.x }, if p.y < low.y { p.y } else { low.y }, if p.z < low.z { p.z } else { low.z })
+        high = space.vec(if p.x > high.x { p.x } else { high.x }, if p.y > high.y { p.y } else { high.y }, if p.z > high.z { p.z } else { high.z })
+        k = k + 1
+      }
+    }
+    i = i + 1
+  }
+  if not any { return option.none() }
+  option.some(Bounds {low: low, high: high})
+}
+// A spot in the world, and the way out from the thing there (length 1; for center, top, bottom and seat
+// the thing's front). raised: how high feet are there above where the thing stands.
+pub type Spot = struct { at: space.Vec, out: space.Vec, raised: f64 = 0.0 }
+type Noted = struct { at: space.Vec, yaw: f64, raised: f64 }
+fn numbers(words: str) -> option<Noted> effects {alloc} {
+  var parts: array<string> = text.split(words, ",")
+  if array.len(parts) < 3 or array.len(parts) > 5 { return option.none() }
+  var values: array<f64> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == 5 { break }
+    if i >= array.len(parts) { array.push(values, 0.0) } else {
+      match text.parse_f64(text.trim(str.view(array.borrow(parts, i)))) { some(value) => { array.push(values, value) }, none => { return option.none() }, }
+    }
+    if not (fl.abs(array.get(values, i)) <= 10000.0) { return option.none() }
+    i = i + 1
+  }
+  option.some(Noted {at: space.vec(array.get(values, 0), array.get(values, 1), array.get(values, 2)), yaw: array.get(values, 3), raised: array.get(values, 4)})
+}
+// The middle of what is on top. A thing that stands has its own +Y there; one that lies, as a log does, has a side there, not its end.
+fn upper(place: space.Place, b: Bounds, mid: space.Vec, front: space.Vec) -> Spot effects {} {
+  let y: f64 = space.unit_or(place.y, space.vec(0.0, 1.0, 0.0)).y
+  let x: f64 = space.unit_or(place.x, space.vec(1.0, 0.0, 0.0)).y
+  let z: f64 = space.unit_or(place.z, space.vec(0.0, 0.0, 1.0)).y
+  if fl.abs(y) >= fl.abs(x) - 0.000001 and fl.abs(y) >= fl.abs(z) - 0.000001 { return Spot {at: space.point(place, space.vec(mid.x, if y > -0.5 { b.high.y } else { b.low.y }, mid.z)), out: front} }
+  if fl.abs(x) >= fl.abs(z) { return Spot {at: space.point(place, space.vec(if x > 0.0 { b.high.x } else { b.low.x }, mid.y, mid.z)), out: front} }
+  // Its front looks up or down: one looks along what was its height.
+  Spot {at: space.point(place, space.vec(mid.x, mid.y, if z > 0.0 { b.high.z } else { b.low.z })), out: space.unit_or(place.y, front)}
+}
+pub fn anchor(world: ref<scene.Scene>, thing: u64, name: str, time: f64) -> result<Spot, codec.Error> effects {alloc} {
+  let slot: u64 = match scene.slot_of(world, scene.OBJECTS, thing) { some(value) => value, none => { return result.err(no("the id of an object", string.from_int(thing))) }, }
+  let place: space.Place = motion.object_place(world, slot, time)
+  let front: space.Vec = space.unit_or(place.z, space.vec(0.0, 0.0, 1.0))
+  match numbers(scene.note(world, thing, text.concat("anchor.", name))) { some(v) => {
+    let out: space.Vec = if v.yaw == 0.0 { front } else { space.unit_or(space.along(place, space.turned(space.yaw(v.yaw), space.vec(0.0, 0.0, 1.0))), front) }
+    return result.ok(Spot {at: space.point(place, v.at), out: out, raised: v.raised}) }, none => {}, }
+  let b: Bounds = match bounds(world, slot, time) { some(value) => value, none => { return result.err(no("a thing with something to see", scene.name_at(world, scene.OBJECTS, slot))) }, }
+  let mid: space.Vec = space.between(b.low, b.high, 0.5)
+  let right: space.Vec = space.unit_or(place.x, space.vec(1.0, 0.0, 0.0))
+  if str.eq(name, "center") { return result.ok(Spot {at: space.point(place, mid), out: front}) }
+  if str.eq(name, "top") { return result.ok(upper(place, b, mid, front)) }
+  if str.eq(name, "bottom") { return result.ok(Spot {at: space.point(place, space.vec(mid.x, b.low.y, mid.z)), out: front}) }
+  if str.eq(name, "left") { return result.ok(Spot {at: space.point(place, space.vec(b.low.x, b.low.y, mid.z)), out: space.times(right, -1.0)}) }
+  if str.eq(name, "right") { return result.ok(Spot {at: space.point(place, space.vec(b.high.x, b.low.y, mid.z)), out: right}) }
+  if str.eq(name, "front") { return result.ok(Spot {at: space.point(place, space.vec(mid.x, b.low.y, b.high.z)), out: front}) }
+  if str.eq(name, "back") { return result.ok(Spot {at: space.point(place, space.vec(mid.x, b.low.y, b.low.z)), out: space.times(front, -1.0)}) }
+  if str.eq(name, "seat") {
+    var i: u64 = 0
+    loop {
+      if i == scene.count(world, scene.OBJECTS) { break }
+      if scene.is_within(world, i, thing) and text.ends_with(scene.name_at(world, scene.OBJECTS, i), "-seat") {
+        let size: space.Vec = struct.get(array.borrow(struct.borrow(world, field=objects), i), field=size)
+        return result.ok(Spot {at: space.point(motion.object_place(world, i, time), space.vec(0.0, size.y * 0.5, 0.0)), out: front})
+      }
+      i = i + 1
+    }
+    return result.ok(upper(place, b, mid, front))
+  }
+  result.err(no("center|top|bottom|left|right|front|back|seat, or an anchor of its own", name))
+}
+
+fn person_slot(world: ref<scene.Scene>, who: u64) -> result<u64, codec.Error> effects {alloc} {
+  match scene.slot_of(world, scene.ACTORS, who) { some(slot) => result.ok(slot), none => result.err(no("the id of an actor", string.from_int(who))), }
+}
+fn yaw_of(way: space.Vec) -> f64 effects {} { space.degrees(fl.atan2(way.x, way.z)) }
+fn whole(world: ref<scene.Scene>, before: scene.Scene own) -> result<unit, codec.Error> effects {alloc} {
+  match scene.problem(world) { ok(_) => result.ok(()), err(failure) => { let _ = ref.swap(world, before)
+    result.err(failure) }, }
+}
+// Where a person or a thing is on the ground, whichever it is.
+fn middle_of(world: ref<scene.Scene>, target: u64) -> result<space.Vec, codec.Error> effects {alloc} {
+  match scene.slot_of(world, scene.ACTORS, target) { some(slot) => { return result.ok(motion.ground_place(world, slot, 0.0)) }, none => {}, }
+  let spot: Spot = try anchor(world, target, "center", 0.0)
+  result.ok(spot.at)
+}
+
+fn height_of(world: ref<scene.Scene>, thing: u64) -> f64 effects {alloc} {
+  match scene.slot_of(world, scene.OBJECTS, thing) { some(slot) => motion.object_place(world, slot, 0.0).at.y, none => 0.0, }
+}
+// Stand a person at an anchor, `gap` metres out from it, facing the thing.
+pub fn stand_at(world: ref<scene.Scene>, who: u64, thing: u64, name: str, gap: f64) -> result<unit, codec.Error> effects {alloc} {
+  let slot: u64 = try person_slot(world, who)
+  let spot: Spot = try anchor(world, thing, name, 0.0)
+  let base: f64 = height_of(world, thing)
+  let before: scene.Scene = scene.copy(world)
+  let e: ref<scene.Actor> = array.borrow(struct.borrow(world, field=actors), slot)
+  let ground: f64 = if spot.raised != 0.0 { base + spot.raised } else { e.at.y }
+  let there: space.Vec = space.plus(spot.at, space.times(spot.out, gap))
+  e.at = space.vec(there.x, ground, there.z)
+  e.yaw = yaw_of(space.times(spot.out, -1.0))
+  whole(world, before)
+}
+// Stand a person next to another, facing the same way; gap is from middle to middle, minus for the right side.
+pub fn stand_beside(world: ref<scene.Scene>, who: u64, other: u64, gap: f64) -> result<unit, codec.Error> effects {alloc} {
+  let slot: u64 = try person_slot(world, who)
+  let near: u64 = try person_slot(world, other)
+  let before: scene.Scene = scene.copy(world)
+  let at: space.Vec = struct.get(array.borrow(struct.borrow(world, field=actors), near), field=at)
+  let yaw: f64 = struct.get(array.borrow(struct.borrow(world, field=actors), near), field=yaw)
+  let e: ref<scene.Actor> = array.borrow(struct.borrow(world, field=actors), slot)
+  e.at = space.plus(at, space.turned(space.yaw(yaw), space.vec(gap, 0.0, 0.0)))
+  e.yaw = yaw
+  whole(world, before)
+}
+// Turn a person toward a thing or another person, as they stand before anything moves them.
+pub fn face(world: ref<scene.Scene>, who: u64, target: u64) -> result<unit, codec.Error> effects {alloc} {
+  let slot: u64 = try person_slot(world, who)
+  let there: space.Vec = try middle_of(world, target)
+  let e: ref<scene.Actor> = array.borrow(struct.borrow(world, field=actors), slot)
+  let way: space.Vec = space.flat(space.minus(there, e.at))
+  if space.length(way) < 0.001 { return result.err(no("something that is not right where they stand", string.from_int(target))) }
+  e.yaw = yaw_of(way)
+  result.ok(())
+}
+// How somebody of this height sits on a spot of a thing: where the feet are, which way he looks, how high the seat is above them.
+pub type Seating = struct { feet: space.Vec, yaw: f64, high: f64, ground: f64 }
+// The feet are a thigh's length before the hips. On a thing that is closed below, a crate, a log, a stone, that may be inside it: then he sits further forward,
+// so that his knees are over its front edge and his shins before it. A thing with a seat of its own, a chair, a sofa, a car, is sat on where its maker meant it.
+pub fn seating(world: ref<scene.Scene>, height: f64, thing: u64, name: str, spot: Spot, ground: f64, time: f64) -> Seating effects {alloc} {
+  let high: f64 = spot.at.y - ground
+  let pose: actor.Pose = actor.named("sit", height, high)
+  let front: space.Vec = space.unit_or(space.flat(spot.out), space.vec(0.0, 0.0, 1.0))
+  let thigh: f64 = -pose.shift.z
+  // The calves need as much room behind the ankles as the heels.
+  let short: f64 = if has_seat(world, thing, name) { 0.0 } else { closed_to(world, height, thing, spot, front, ground, time) + 0.05 * height - thigh }
+  let feet: space.Vec = space.plus(spot.at, space.times(front, thigh + (if short > 0.0 { short } else { 0.0 })))
+  Seating {feet: space.vec(feet.x, ground, feet.z), yaw: yaw_of(front), high: high, ground: ground}
+}
+// Whether a thing says itself where one sits on it: by a note, or by a part named so.
+fn has_seat(world: ref<scene.Scene>, thing: u64, name: str) -> bool effects {alloc} {
+  if str.len(str.view(scene.note(world, thing, text.concat("anchor.", name)))) > 0 { return true }
+  var i: u64 = 0
+  loop {
+    if i == scene.count(world, scene.OBJECTS) { return false }
+    if scene.is_within(world, i, thing) and text.ends_with(scene.name_at(world, scene.OBJECTS, i), "-seat") { return true }
+    i = i + 1
+  }
+  false
+}
+// How far forward of the spot the thing goes on being solid where shins would be; far behind it when there is nothing. Only what carries the seat counts: it is
+// under the hips, and its top is no higher than the seat and not much lower.
+fn closed_to(world: ref<scene.Scene>, height: f64, thing: u64, spot: Spot, front: space.Vec, ground: f64, time: f64) -> f64 effects {alloc} {
+  var out: f64 = -1000.0
+  let high: f64 = spot.at.y - ground
+  if high < 0.1 * height { return out }
+  let right: space.Vec = space.cross(space.vec(0.0, 1.0, 0.0), front)
+  var i: u64 = 0
+  loop {
+    if i == scene.count(world, scene.OBJECTS) { return out }
+    let which: u64 = i
+    i = i + 1
+    if not scene.is_within(world, which, thing) or not scene.is_shape(str.view(struct.borrow(array.borrow(struct.borrow(world, field=objects), which), field=kind))) { continue }
+    let size: space.Vec = struct.get(array.borrow(struct.borrow(world, field=objects), which), field=size)
+    let at: space.Place = motion.object_place(world, which, time)
+    var low: space.Vec = space.vec(1.0e300, 1.0e300, 1.0e300)
+    var top: space.Vec = space.vec(-1.0e300, -1.0e300, -1.0e300)
+    var k: u64 = 0
+    loop {
+      if k == 8 { break }
+      let p: space.Vec = space.minus(space.point(at, space.vec(size.x * (if k % 2 == 0 { -0.5 } else { 0.5 }), size.y * (if k / 2 % 2 == 0 { -0.5 } else { 0.5 }), size.z * (if k < 4 { -0.5 } else { 0.5 }))), spot.at)
+      let q: space.Vec = space.vec(space.dot(p, right), p.y, space.dot(p, front))
+      low = space.vec(if q.x < low.x { q.x } else { low.x }, if q.y < low.y { q.y } else { low.y }, if q.z < low.z { q.z } else { low.z })
+      top = space.vec(if q.x > top.x { q.x } else { top.x }, if q.y > top.y { q.y } else { top.y }, if q.z > top.z { q.z } else { top.z })
+      k = k + 1
+    }
+    // Between the outsides of both shins, and down to where they are.
+    let beside: bool = low.x > 0.085 * height or top.x < -0.085 * height
+    let carries: bool = (top.y < 0.06) and (top.y > -0.45 * high) and (low.y < -0.4 * high)
+    if beside or not carries or low.z > 0.02 or top.z < 0.0 { continue }
+    if top.z > out { out = top.z }
+  }
+  out
+}
+// Seat a person on a chair from the start: their feet go in front of it and the pose is "sit".
+pub fn sit_on(world: ref<scene.Scene>, who: u64, chair: u64) -> result<unit, codec.Error> effects {alloc} { sit_at(world, who, chair, "seat") }
+// The same on one of several seats, by the name of its anchor, such as "seat 2" of a sofa.
+// A thing without a seat of its own is sat on where it is highest; on a bus or a wardrobe nobody means that.
+// So begins what is wanted when there is no seat; the window says it in a sentence of its own (editor/document.ai).
+pub const SEAT: str = "something with a place to sit"
+pub fn is_seat(world: ref<scene.Scene>, thing: u64, high: f64) -> result<unit, codec.Error> effects {alloc} {
+  if high <= 1.5 and high >= 0.05 { return result.ok(()) }
+  let name: string = match scene.slot_of(world, scene.OBJECTS, thing) { some(slot) => scene.name_at(world, scene.OBJECTS, slot), none => string.new(), }
+  result.err(no(text.concat(SEAT, ", 0.05 to 1.5 metres up: a chair, a bench or a car"), text.concat(name, ", which has no seats")))
+}
+pub fn sit_at(world: ref<scene.Scene>, who: u64, chair: u64, name: str) -> result<unit, codec.Error> effects {alloc} {
+  let slot: u64 = try person_slot(world, who)
+  let seat: Spot = try anchor(world, chair, name, 0.0)
+  let base: f64 = height_of(world, chair)
+  let stood: f64 = struct.get(array.borrow(struct.borrow(world, field=actors), slot), field=at).y
+  let ground: f64 = if seat.raised != 0.0 { base + seat.raised } else { stood }
+  let high: f64 = seat.at.y - ground
+  try is_seat(world, chair, high)
+  let before: scene.Scene = scene.copy(world)
+  let tall: f64 = struct.get(array.borrow(struct.borrow(world, field=actors), slot), field=height)
+  let how: Seating = seating(world, tall, chair, name, seat, ground, 0.0)
+  let e: ref<scene.Actor> = array.borrow(struct.borrow(world, field=actors), slot)
+  e.seat = how.high
+  e.pose = string.copy("sit")
+  e.yaw = yaw_of(seat.out)
+  e.at = how.feet
+  whole(world, before)
+}
+// Put a thing on top of another at an anchor's place, `aside` metres along the lower thing's own right and
+// front from the middle of its top.
+pub fn put_on(world: ref<scene.Scene>, thing: u64, below: u64, aside_right: f64, aside_front: f64) -> result<unit, codec.Error> effects {alloc} {
+  let slot: u64 = match scene.slot_of(world, scene.OBJECTS, thing) { some(value) => value, none => { return result.err(no("the id of an object", string.from_int(thing))) }, }
+  if thing == below { return result.err(no("two different things", string.from_int(thing))) }
+  let top: Spot = try anchor(world, below, "top", 0.0)
+  let bottom: Spot = try anchor(world, thing, "bottom", 0.0)
+  let front: space.Vec = space.unit_or(space.flat(top.out), space.vec(0.0, 0.0, 1.0))
+  let right: space.Vec = space.cross(space.vec(0.0, 1.0, 0.0), front)
+  let goal: space.Vec = space.plus(top.at, space.plus(space.times(right, aside_right), space.times(front, aside_front)))
+  let before: scene.Scene = scene.copy(world)
+  let by: space.Vec = space.minus(goal, bottom.at)
+  let above: u64 = struct.get(array.borrow(struct.borrow(world, field=objects), slot), field=parent)
+  var local: space.Vec = by
+  match scene.slot_of(world, scene.OBJECTS, above) {
+    some(holder) => { match space.inverse(motion.object_place(world, holder, 0.0)) { some(undo) => { local = space.along(undo, by) }, none => {}, } },
+    none => {},
+  }
+  let e: ref<scene.Object> = array.borrow(struct.borrow(world, field=objects), slot)
+  e.at = space.plus(e.at, local)
+  whole(world, before)
+}
+// Carry a thing in a hand: from `start` it keeps the place it has in the palm then, for `duration`, through
+// a keyframe every 24th of a second, and stays where it is let go. Do this after the person's motion is set.
+pub fn hold(world: ref<scene.Scene>, thing: u64, who: u64, left: bool, start: f64, duration: f64) -> result<unit, codec.Error> effects {alloc} {
+  let person: u64 = try person_slot(world, who)
+  let slot: u64 = match scene.slot_of(world, scene.OBJECTS, thing) { some(value) => value, none => { return result.err(no("the id of an object", string.from_int(thing))) }, }
+  if not (duration > 0.0 and duration <= 600.0) { return result.err(no("0 to 600 seconds", string.from_float(duration))) }
+  let before: scene.Scene = scene.copy(world)
+  match carry(world, thing, slot, person, if left { actor.LEFT_ARM + 2 } else { actor.RIGHT_ARM + 2 }, start, duration) {
+    ok(_) => result.ok(()),
+    err(failure) => { let _ = ref.swap(world, before)
+      result.err(failure) },
+  }
+}
+fn hand_place(world: ref<scene.Scene>, person: u64, hand: u64, time: f64) -> space.Place effects {alloc} {
+  var figure: motion.Figure = motion.figure_at(world, person, time)
+  array.get(struct.borrow(figure, field=places), hand)
+}
+fn carry(world: ref<scene.Scene>, thing: u64, slot: u64, person: u64, hand: u64, start: f64, duration: f64) -> result<unit, codec.Error> effects {alloc} {
+  let first: space.Place = motion.object_place(world, slot, start)
+  let undo_hand: space.Place = match space.inverse(hand_place(world, person, hand, start)) { some(value) => value, none => { return result.err(no("a hand", "none")) }, }
+  let in_hand: space.Place = space.inside(undo_hand, first)
+  let above: u64 = struct.get(array.borrow(struct.borrow(world, field=objects), slot), field=parent)
+  // Where the hand is at every key, read before any key is written: a person may be reaching for this thing.
+  let count: u64 = cast.sat(fl.round(duration * 24.0) + 1.0)
+  let pieces: u64 = if count < 2 { 2 } else { count }
+  var hands: array<space.Place> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == pieces { break }
+    let n: f64 = cast.float(i)
+    let all: f64 = cast.float(pieces - 1)
+    array.push(hands, hand_place(world, person, hand, start + duration * n / all))
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == pieces { break }
+    let n: f64 = cast.float(i)
+    let all: f64 = cast.float(pieces - 1)
+    let time: f64 = start + duration * n / all
+    var place: space.Place = space.inside(array.get(hands, i), in_hand)
+    match scene.slot_of(world, scene.OBJECTS, above) {
+      some(holder) => { match space.inverse(motion.object_place(world, holder, time)) { some(undo) => { place = space.inside(undo, place) }, none => {}, } },
+      none => {},
+    }
+    let ease: str = if i + 1 == pieces { "hold" } else { "linear" }
+    let q: space.Quat = space.rotation(place)
+    var at: array<f64> = [place.at.x, place.at.y, place.at.z]
+    var turn: array<f64> = [q.x, q.y, q.z, q.w]
+    let _ = try scene.set_key(world, thing, "position", time, ease, at)
+    let _ = try scene.set_key(world, thing, "rotation", time, ease, turn)
+    i = i + 1
+  }
+  result.ok(())
+}
+
+// ---------------------------------------------------------------- framings
+pub fn framings() -> str effects {} { "wide|two-shot|over-shoulder|medium|close-up|insert|top-down|point-of-view" }
+// Set a camera to a usual framing of a shot this wide and high, at a time in the scene.
+//   wide, medium, close-up   on a person: all of them, from the waist up, head and shoulders
+//   two-shot                 on two people, from the side where `angle` leans
+//   over-shoulder            past `on` toward `other`
+//   point-of-view            what `on` sees, looking at `other` when there is one
+//   insert, top-down         on a thing (or a person's hands and place)
+// angle turns the camera around them, in degrees toward the right of the frame; 0 is straight on. The camera stays inside `room`
+// (0: anywhere), coming nearer when a wall is in the way, and keeps its lens except for close-ups, which
+// want at least 50 mm. A camera with keyframes for its place is refused: a framing would not be seen.
+pub fn framing(world: ref<scene.Scene>, camera: u64, kind: str, on: u64, other: u64, angle: f64, width: f64, height: f64, room: u64, time: f64) -> result<unit, codec.Error> effects {alloc} {
+  let slot: u64 = match scene.slot_of(world, scene.CAMERAS, camera) { some(value) => value, none => { return result.err(no("the id of a camera", string.from_int(camera))) }, }
+  if motion.is_animated(world, camera, "position") or motion.is_animated(world, camera, "aim") or motion.is_animated(world, camera, "lens") { return result.err(no("a camera without keyframes; take them out first", scene.name_at(world, scene.CAMERAS, slot))) }
+  if not text.contains(text.concat("|", str.view(text.concat(framings(), "|"))), str.view(text.concat("|", str.view(text.concat(kind, "|"))))) { return result.err(no(framings(), kind)) }
+  if not (width > 0.0 and height > 0.0) { return result.err(no("a picture with a size", "none")) }
+  let subject: Subject = try subject_of(world, on, time)
+  let before: scene.Scene = scene.copy(world)
+  let e: ref<scene.Camera> = array.borrow(struct.borrow(world, field=cameras), slot)
+  if str.eq(kind, "close-up") and not e.by_angle and e.lens < 50.0 { e.lens = 50.0 }
+  let fov: f64 = if e.by_angle { space.radians(e.lens) } else { space.lens_angle(e.lens, width, height) }
+  let tall: f64 = fl.tan(fov * 0.5) * 2.0
+  let wide: f64 = tall * width / height
+  let around: space.Vec = space.turned(space.yaw(angle), subject.front)
+  var aim: space.Vec = subject.middle
+  var eye: space.Vec = space.zero()
+  if str.eq(kind, "wide") {
+    eye = space.plus(aim, space.times(around, larger(subject.high * 1.3 / tall, subject.wide * 1.6 / wide)))
+    eye.y = subject.base.y + subject.high * 0.8
+  }
+  if str.eq(kind, "medium") {
+    aim = space.vec(subject.face.x, subject.base.y + subject.high * 0.76, subject.face.z)
+    eye = space.plus(aim, space.times(around, larger(subject.high * 0.58 / tall, subject.wide * 1.25 / wide)))
+    eye.y = subject.face.y
+  }
+  if str.eq(kind, "close-up") {
+    aim = space.vec(subject.face.x, subject.face.y - 0.03 * subject.high, subject.face.z)
+    eye = space.plus(aim, space.times(around, larger(subject.high * 0.34 / tall, subject.high * 0.27 / wide)))
+    eye.y = subject.face.y
+  }
+  if str.eq(kind, "insert") {
+    eye = space.plus(aim, space.times(space.unit_or(space.plus(around, space.vec(0.0, 0.7, 0.0)), around), larger(larger(subject.high * 2.2 / tall, subject.wide * 2.2 / wide), 0.25)))
+  }
+  if str.eq(kind, "top-down") {
+    eye = space.plus(aim, space.vec(0.0, subject.high * 0.5 + larger(subject.wide * 2.6 / tall, subject.wide * 2.6 / wide), 0.0))
+    // Not quite straight down, so that up in the picture is away from the front.
+    eye = space.plus(eye, space.times(around, 0.01))
+  }
+  if str.eq(kind, "two-shot") or str.eq(kind, "over-shoulder") {
+    if other == 0 { return result.err(no("two people for this framing", "one")) }
+    let second: Subject = try subject_of(world, other, time)
+    let gap: space.Vec = space.flat(space.minus(second.middle, subject.middle))
+    let line: space.Vec = space.unit_or(gap, space.vec(1.0, 0.0, 0.0))
+    let square: space.Vec = space.vec(-line.z, 0.0, line.x)
+    if str.eq(kind, "two-shot") {
+      // From the side both faces are nearer to.
+      let lean: f64 = space.dot(square, space.plus(subject.front, second.front))
+      let side: space.Vec = space.turned(space.yaw(angle), if lean < 0.0 { space.times(square, -1.0) } else { square })
+      let high: f64 = larger(subject.high, second.high)
+      aim = space.between(subject.middle, second.middle, 0.5)
+      aim.y = subject.base.y + high * 0.62
+      eye = space.plus(aim, space.times(side, larger(high * 0.85 / tall, (space.length(gap) + 0.55) * 1.35 / wide) + 0.15))
+      eye.y = subject.base.y + high * 0.85
+    } else {
+      let lean: f64 = if angle < 0.0 { -1.0 } else { 1.0 }
+      aim = space.vec(second.face.x, second.face.y - 0.02, second.face.z)
+      eye = space.plus(subject.face, space.plus(space.times(line, -0.75), space.times(square, 0.42 * lean)))
+      eye.y = subject.face.y + 0.08
+    }
+  }
+  if str.eq(kind, "point-of-view") {
+    eye = space.plus(subject.face, space.times(subject.front, 0.14))
+    aim = if other == 0 { space.plus(eye, subject.front) } else { subject_middle(try subject_of(world, other, time)) }
+  }
+  eye = kept_inside(world, room, eye, aim, time)
+  let made: ref<scene.Camera> = array.borrow(struct.borrow(world, field=cameras), slot)
+  made.at = eye
+  made.aim = aim
+  if space.distance(eye, aim) < 0.05 {
+    let _ = ref.swap(world, before)
+    return result.err(no("room for the camera", "a wall right behind what it looks at"))
+  }
+  whole(world, before)
+}
+fn larger(a: f64, b: f64) -> f64 effects {} { if a > b { a } else { b } }
+fn subject_middle(s: Subject) -> space.Vec effects {} { s.face }
+// What a framing needs to know. A thing's "face" is its middle and its front its +Z side.
+type Subject = struct { middle: space.Vec, face: space.Vec, front: space.Vec, base: space.Vec, high: f64, wide: f64 }
+fn subject_of(world: ref<scene.Scene>, id: u64, time: f64) -> result<Subject, codec.Error> effects {alloc} {
+  match scene.slot_of(world, scene.ACTORS, id) {
+    some(slot) => {
+      var figure: motion.Figure = motion.figure_at(world, slot, time)
+      let height: f64 = figure.height
+      let face_at: space.Vec = actor.face_middle(struct.borrow(figure, field=places), height)
+      let ground: space.Vec = figure.root.at
+      let front: space.Vec = space.unit_or(space.flat(array.get(struct.borrow(figure, field=places), actor.TORSO).z), space.vec(0.0, 0.0, 1.0))
+      let top: f64 = face_at.y + 0.08 * height - ground.y
+      return result.ok(Subject {middle: space.vec(face_at.x, ground.y + top * 0.5, face_at.z), face: face_at, front: front, base: ground, high: top, wide: 0.42 * height}) },
+    none => {},
+  }
+  let slot: u64 = match scene.slot_of(world, scene.OBJECTS, id) { some(value) => value, none => { return result.err(no("the id of an actor or object", string.from_int(id))) }, }
+  let b: Bounds = match bounds(world, slot, time) { some(value) => value, none => { return result.err(no("a thing with something to see", scene.name_at(world, scene.OBJECTS, slot))) }, }
+  let place: space.Place = motion.object_place(world, slot, time)
+  let size: space.Vec = space.minus(b.high, b.low)
+  let mid: space.Vec = space.point(place, space.between(b.low, b.high, 0.5))
+  let low: space.Vec = space.vec(mid.x, mid.y - size.y * 0.5, mid.z)
+  result.ok(Subject {middle: mid, face: mid, front: space.unit_or(space.flat(place.z), space.vec(0.0, 0.0, 1.0)), base: low, high: size.y, wide: larger(size.x, size.z)})
+}
+// Move the camera along its line toward what it looks at until it is a hand's breadth inside the walls.
+fn kept_inside(world: ref<scene.Scene>, room: u64, eye: space.Vec, aim: space.Vec, time: f64) -> space.Vec effects {alloc} {
+  let slot: u64 = match scene.slot_of(world, scene.OBJECTS, room) { some(value) => value, none => { return eye }, }
+  let size: space.Vec = struct.get(array.borrow(struct.borrow(world, field=objects), slot), field=size)
+  let place: space.Place = motion.object_place(world, slot, time)
+  let undo: space.Place = match space.inverse(place) { some(value) => value, none => { return eye }, }
+  let a: space.Vec = space.point(undo, aim)
+  let b: space.Vec = space.point(undo, eye)
+  var part: f64 = 1.0
+  part = cut(part, a.x, b.x, size.x * 0.5 - 0.2)
+  part = cut(part, a.z, b.z, size.z * 0.5 - 0.2)
+  space.point(place, space.between(a, b, part))
+}
+fn cut(part: f64, from_here: f64, to: f64, edge: f64) -> f64 effects {} {
+  if edge <= 0.0 or fl.abs(from_here) >= edge or fl.abs(to) <= edge { return part }
+  let wall: f64 = if to > 0.0 { edge } else { -edge }
+  let mine: f64 = (wall - from_here) / (to - from_here)
+  if mine < part { mine } else { part }
+}

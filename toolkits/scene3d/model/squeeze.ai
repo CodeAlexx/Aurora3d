@@ -1,0 +1,393 @@
+// Packing bytes with our own code: the zlib format (RFC 1950 and 1951), so that body files need no library beside the program and older
+// ones still open. Matches of 4 to 258 bytes within the last 32 KiB, a Huffman code of its own for every block.
+module toolkit.scene3d.model.squeeze
+import "body.ai" as body
+import std.format.deflate_portable as inflate
+
+const WINDOW: u64 = 32768
+const SLOTS: u64 = 65536
+const LOOKS: u64 = 12
+const TOKENS: u64 = 60000
+
+type Bits = struct { out: array<byte>, held: u64, count: u64 }
+fn put_bits(b: ref<Bits>, value: u64, count: u64) -> unit effects {alloc} {
+  b.held = b.held | (value << b.count)
+  b.count += count
+  loop {
+    if b.count < 8 { break }
+    let one: u8 = cast.wrap(b.held & 255)
+    array.push(b.out, cast.bits(one))
+    b.held = b.held >> 8
+    b.count -= 8
+  }
+}
+fn at(data: view<byte>, i: u64) -> u64 effects {} {
+  let one: u8 = cast.bits(view.get(data, i))
+  cast.wrap(one)
+}
+fn hash_at(data: view<byte>, i: u64) -> u64 effects {} {
+  let four: u64 = at(data, i) | (at(data, i + 1) << 8) | (at(data, i + 2) << 16) | (at(data, i + 3) << 24)
+  ((four * 2654435761) >> 16) & (SLOTS - 1)
+}
+// The code of a length or a distance: which symbol, how many bits more, and what they start from.
+type Step = struct { symbol: u64, more: u64, base: u64 }
+fn step_of(value: u64, low: u64, each: u64, first: u64) -> Step effects {} {
+  // `each` symbols share a number of extra bits; from the second group on it grows by one.
+  var symbol: u64 = first
+  var base: u64 = low
+  var more: u64 = 0
+  var group: u64 = 0
+  loop {
+    let wide: u64 = 1 << more
+    if value < base + wide { return Step {symbol: symbol, more: more, base: base} }
+    base += wide
+    symbol += 1
+    group += 1
+    if group % each == 0 and group >= each * 2 { more += 1 }
+  }
+  Step {symbol: symbol, more: more, base: base}
+}
+fn length_step(long: u64) -> Step effects {} {
+  if long == 258 { return Step {symbol: 285, more: 0, base: 258} }
+  step_of(long, 3, 4, 257)
+}
+fn distance_step(far: u64) -> Step effects {} { step_of(far, 1, 2, 0) }
+
+// How many bits each symbol gets: a Huffman code no longer than `most`.
+fn lengths_of(counts: ref<array<u32>>, most: u64) -> array<u8> effects {alloc} {
+  let n: u64 = array.len(counts)
+  var weights: array<u64> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == n { break }
+    array.push(weights, body.wide(array.get(counts, i)))
+    i += 1
+  }
+  loop {
+    var out: array<u8> = array.repeat(0, n)
+    // Symbols in use by weight, lightest first; then two rows are merged: these, and the pairs made so far.
+    var keys: array<u64> = array.new()
+    i = 0
+    loop {
+      if i == n { break }
+      if array.get(weights, i) > 0 { array.push(keys, (array.get(weights, i) << 16) | i) }
+      i += 1
+    }
+    let used: u64 = array.len(keys)
+    if used == 0 { return out }
+    if used == 1 {
+      array.set(out, array.get(keys, 0) & 65535, 1)
+      return out
+    }
+    sort_few(keys)
+    var weight: array<u64> = array.new()
+    var up: array<u64> = array.repeat(0, used * 2)
+    i = 0
+    loop {
+      if i == used { break }
+      array.push(weight, array.get(keys, i) >> 16)
+      i += 1
+    }
+    var leaf: u64 = 0
+    var pair: u64 = used
+    loop {
+      if array.len(weight) == used * 2 - 1 { break }
+      var sum: u64 = 0
+      let node: u64 = array.len(weight)
+      var k: u64 = 0
+      loop {
+        if k == 2 { break }
+        var take: u64 = 0
+        if leaf < used and (pair >= node or array.get(weight, leaf) <= array.get(weight, pair_or(pair, node))) {
+          take = leaf
+          leaf += 1
+        } else {
+          take = pair
+          pair += 1
+        }
+        sum += array.get(weight, take)
+        array.set(up, take, node)
+        k += 1
+      }
+      array.push(weight, sum)
+    }
+    var depth: array<u64> = array.repeat(0, used * 2)
+    var deepest: u64 = 0
+    i = used * 2 - 2
+    loop {
+      if i == 0 { break }
+      i -= 1
+      let d: u64 = array.get(depth, array.get(up, i)) + 1
+      array.set(depth, i, d)
+      if i < used {
+        if d > deepest { deepest = d }
+        array.set(out, array.get(keys, i) & 65535, cast.wrap(d))
+      }
+    }
+    if deepest <= most { return out }
+    // Too deep: flatter weights, and again.
+    i = 0
+    loop {
+      if i == n { break }
+      if array.get(weights, i) > 0 { array.set(weights, i, (array.get(weights, i) + 3) / 4 + 1) }
+      i += 1
+    }
+  }
+  array.repeat(0, n)
+}
+fn pair_or(pair: u64, node: u64) -> u64 effects {} { if pair < node { pair } else { node - 1 } }
+fn sort_few(keys: ref<array<u64>>) -> unit effects {} {
+  // Shell's sort: at most 286 numbers.
+  var gap: u64 = 121
+  loop {
+    if gap == 0 { break }
+    var i: u64 = gap
+    loop {
+      if i >= array.len(keys) { break }
+      var j: u64 = i
+      loop {
+        if j < gap { break }
+        if array.get(keys, j - gap) <= array.get(keys, j) { break }
+        array.swap(keys, j - gap, j)
+        j -= gap
+      }
+      i += 1
+    }
+    gap = gap / 3
+  }
+}
+// The codes that belong to the lengths, already turned round: the format sends them highest bit first.
+fn codes_of(lengths: ref<array<u8>>) -> array<u32> effects {alloc} {
+  var many: array<u64> = array.repeat(0, 17)
+  var i: u64 = 0
+  loop {
+    if i == array.len(lengths) { break }
+    let l: u64 = cast.wrap(array.get(lengths, i))
+    if l > 0 { array.set(many, l, array.get(many, l) + 1) }
+    i += 1
+  }
+  var next: array<u64> = array.repeat(0, 17)
+  var code: u64 = 0
+  i = 1
+  loop {
+    if i == 17 { break }
+    code = (code + array.get(many, i - 1)) << 1
+    array.set(next, i, code)
+    i += 1
+  }
+  var out: array<u32> = array.new()
+  i = 0
+  loop {
+    if i == array.len(lengths) { break }
+    let l: u64 = cast.wrap(array.get(lengths, i))
+    var turned: u64 = 0
+    if l > 0 {
+      var c: u64 = array.get(next, l)
+      array.set(next, l, c + 1)
+      var k: u64 = 0
+      loop {
+        if k == l { break }
+        turned = (turned << 1) | (c & 1)
+        c = c >> 1
+        k += 1
+      }
+    }
+    array.push(out, body.slim(turned))
+    i += 1
+  }
+  out
+}
+fn put_code(b: ref<Bits>, codes: ref<array<u32>>, lengths: ref<array<u8>>, symbol: u64) -> unit effects {alloc} {
+  put_bits(b, body.at32(codes, symbol), cast.wrap(array.get(lengths, symbol)))
+}
+fn count_in(counts: ref<array<u32>>, symbol: u64) -> unit effects {} { array.set(counts, symbol, array.get(counts, symbol) + 1) }
+// tokens: a byte as it is, or length << 16 | distance with the top bit set.
+const MATCH: u32 = 2147483648
+fn block(b: ref<Bits>, tokens: ref<array<u32>>, last: bool) -> unit effects {alloc} {
+  var literal_counts: array<u32> = array.repeat(0, 286)
+  var distance_counts: array<u32> = array.repeat(0, 30)
+  count_in(literal_counts, 256)
+  var i: u64 = 0
+  loop {
+    if i == array.len(tokens) { break }
+    let t: u32 = array.get(tokens, i)
+    if t & MATCH == 0 { count_in(literal_counts, body.wide(t)) } else {
+      count_in(literal_counts, length_step(body.wide((t >> 16) & 32767)).symbol)
+      count_in(distance_counts, distance_step(body.wide(t & 65535) + 1).symbol)
+    }
+    i += 1
+  }
+  // One distance code must be there even when none is used.
+  if array.get(distance_counts, 0) == 0 { array.set(distance_counts, 0, 1) }
+  var literal_lengths: array<u8> = lengths_of(literal_counts, 15)
+  var distance_lengths: array<u8> = lengths_of(distance_counts, 15)
+  var literal_codes: array<u32> = codes_of(literal_lengths)
+  var distance_codes: array<u32> = codes_of(distance_lengths)
+  // Both lists of lengths in one row, with runs of zeros and of repeats, packed by a small code of their own.
+  var row: array<u8> = array.copy(array.view(literal_lengths))
+  i = 0
+  loop {
+    if i == 30 { break }
+    array.push(row, array.get(distance_lengths, i))
+    i += 1
+  }
+  var runs: array<u32> = array.new()
+  i = 0
+  loop {
+    if i == array.len(row) { break }
+    let l: u8 = array.get(row, i)
+    var same: u64 = 1
+    loop {
+      if i + same == array.len(row) or same == 138 { break }
+      if array.get(row, i + same) != l { break }
+      same += 1
+    }
+    let plain: u32 = cast.wrap(l)
+    if l == 0 and same >= 11 { array.push(runs, 18 | body.slim((same - 11) << 8)) } else if l == 0 and same >= 3 { array.push(runs, 17 | body.slim((same - 3) << 8)) }
+    else if same >= 4 {
+      array.push(runs, plain)
+      if same > 7 { same = 7 }
+      array.push(runs, 16 | body.slim((same - 4) << 8))
+    } else {
+      same = 1
+      array.push(runs, plain)
+    }
+    i += same
+  }
+  var small_counts: array<u32> = array.repeat(0, 19)
+  i = 0
+  loop {
+    if i == array.len(runs) { break }
+    count_in(small_counts, body.wide(array.get(runs, i) & 255))
+    i += 1
+  }
+  var small_lengths: array<u8> = lengths_of(small_counts, 7)
+  var small_codes: array<u32> = codes_of(small_lengths)
+  put_bits(b, if last { 1 } else { 0 }, 1)
+  put_bits(b, 2, 2)
+  put_bits(b, 286 - 257, 5)
+  put_bits(b, 30 - 1, 5)
+  put_bits(b, 19 - 4, 4)
+  let order: array<u64> = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+  i = 0
+  loop {
+    if i == 19 { break }
+    put_bits(b, cast.wrap(array.get(small_lengths, array.get(order, i))), 3)
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == array.len(runs) { break }
+    let r: u32 = array.get(runs, i)
+    let symbol: u64 = body.wide(r & 255)
+    put_code(b, small_codes, small_lengths, symbol)
+    if symbol == 16 { put_bits(b, body.wide(r >> 8), 2) } else if symbol == 17 { put_bits(b, body.wide(r >> 8), 3) } else if symbol == 18 { put_bits(b, body.wide(r >> 8), 7) }
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == array.len(tokens) { break }
+    let t: u32 = array.get(tokens, i)
+    if t & MATCH == 0 { put_code(b, literal_codes, literal_lengths, body.wide(t)) } else {
+      let long: u64 = body.wide((t >> 16) & 32767)
+      let l: Step = length_step(long)
+      put_code(b, literal_codes, literal_lengths, l.symbol)
+      if l.more > 0 { put_bits(b, long - l.base, l.more) }
+      let far: u64 = body.wide(t & 65535) + 1
+      let d: Step = distance_step(far)
+      put_code(b, distance_codes, distance_lengths, d.symbol)
+      if d.more > 0 { put_bits(b, far - d.base, d.more) }
+    }
+    i += 1
+  }
+  put_code(b, literal_codes, literal_lengths, 256)
+}
+fn adler(data: view<byte>) -> u64 effects {} {
+  var a: u64 = 1
+  var b: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i == view.len(data) { break }
+    let stop: u64 = if i + 5000 < view.len(data) { i + 5000 } else { view.len(data) }
+    loop {
+      if i == stop { break }
+      a += at(data, i)
+      b += a
+      i += 1
+    }
+    a = a % 65521
+    b = b % 65521
+  }
+  (b << 16) | a
+}
+pub fn pack(data: view<byte>) -> bytes effects {alloc} {
+  let n: u64 = view.len(data)
+  var b: Bits = Bits {out: array.new(), held: 0, count: 0}
+  put_bits(b, 120, 8)
+  put_bits(b, 1, 8)
+  // The last place each hash was seen, and before that place the one before it, round the window.
+  var heads: array<u32> = array.repeat(body.NONE, SLOTS)
+  var chain: array<u32> = array.repeat(body.NONE, WINDOW)
+  var tokens: array<u32> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == n { break }
+    var best: u64 = 0
+    var where: u64 = 0
+    if i + 4 <= n {
+      let h: u64 = hash_at(data, i)
+      var there: u32 = array.get(heads, h)
+      let most: u64 = if n - i < 258 { n - i } else { 258 }
+      var looks: u64 = 0
+      loop {
+        if (there == body.NONE) or looks == LOOKS { break }
+        let p: u64 = body.wide(there)
+        if i - p > WINDOW { break }
+        var long: u64 = 0
+        loop {
+          if long == most { break }
+          if at(data, p + long) != at(data, i + long) { break }
+          long += 1
+        }
+        if long > best {
+          best = long
+          where = p
+        }
+        if best == most { break }
+        there = array.get(chain, p % WINDOW)
+        looks += 1
+      }
+    }
+    var step: u64 = 1
+    if best >= 4 {
+      array.push(tokens, MATCH | body.slim(best << 16) | body.slim(i - where - 1))
+      step = best
+    } else { array.push(tokens, body.slim(at(data, i))) }
+    var k: u64 = 0
+    loop {
+      if k == step { break }
+      if i + k + 4 <= n {
+        let h: u64 = hash_at(data, i + k)
+        array.set(chain, (i + k) % WINDOW, array.get(heads, h))
+        array.set(heads, h, body.slim(i + k))
+      }
+      k += 1
+    }
+    i += step
+    if array.len(tokens) >= TOKENS and i < n {
+      block(b, tokens, false)
+      body.shorten(tokens, 0)
+    }
+  }
+  block(b, tokens, true)
+  if b.count > 0 { put_bits(b, 0, 8 - b.count) }
+  let sum: u64 = adler(data)
+  put_bits(b, (sum >> 24) & 255, 8)
+  put_bits(b, (sum >> 16) & 255, 8)
+  put_bits(b, (sum >> 8) & 255, 8)
+  put_bits(b, sum & 255, 8)
+  bytes.from_array(struct.replace(b, array.new(), field=out))
+}
+pub fn unpack(data: view<byte>, most: u64) -> result<bytes, string> effects {alloc} {
+  match inflate.inflate_zlib(data, most) { ok(value) => result.ok(value), err(failure) => result.err(inflate.message(failure)), }
+}

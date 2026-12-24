@@ -1,0 +1,885 @@
+// The paintings that are open in the window, and how they go with the scene: one step in the scene for every step of a painting, undo through
+// the scene, files written when the scene is saved.
+//
+// After a step the painting has a name nobody else has, and the scene's note says it; the names of all states are kept (`log`). When the
+// note says another name after undo, `follow` takes the painting to that state. Files are named by what is in them, so on saving the scene gets that
+// name instead, which means the same state.
+module toolkit.scene3d.paint.window.hold
+import "../../editor/app.ai" as app
+import "../../editor/kit.ai" as kit
+import "../../editor/session.ai" as session
+import "../../editor/states.ai" as states
+import "../../gltf/library.ai" as library
+import "../../model/bodies.ai" as bodies
+import "../../model/body.ai" as body
+import "../../model/store.ai" as body_store
+import "../../scene.ai" as scene
+import "../../space.ai" as space
+import "../brush.ai" as brush
+import "../commands.ai" as commands
+import "../easel.ai" as easel
+import "../fit.ai" as fit
+import "../layers.ai" as layers
+import "../models.ai" as models
+import "../people.ai" as people
+import "../store.ai" as store
+import "../surface.ai" as surface
+import "../things.ai" as things
+import "../unwrap.ai" as unwrap
+import "../words.ai" as words
+import "../../editor/work.ai" as work
+import "posed.ai" as posed
+import "state.ai" as state
+import std.path as path
+import std.text as text
+
+pub fn mine(a: ref<app.App>) -> ref<state.State> from a effects {} { struct.borrow(struct.borrow(a, field=states), field=paint) }
+fn lib_of(a: ref<app.App>) -> ref<library.Library> from a effects {} { struct.borrow(struct.borrow(a, field=stage), field=lib) }
+// The thing that is chosen, 0 for none.
+pub fn chosen(a: ref<app.App>) -> u64 effects {} {
+  let id: u64 = session.active(app.ses(a))
+  match things.slot_of(app.world(a), id) { some(_) => id, none => 0, }
+}
+fn large(said: str) -> string effects {alloc} { if str.len(said) == 0 { string.new() } else { text.concat(text.upper_ascii(str.slice(said, 0, 1)), str.slice(said, 1, str.len(said))) } }
+pub fn refused(a: ref<app.App>, said: str) -> unit effects {alloc} {
+  if str.len(said) > 0 { kit.complain(a, str.view(large(str.view(text.trim(said))))) }
+}
+pub fn why(problem: words.Fault own) -> string effects {alloc} {
+  var held: words.Fault = problem
+  string.copy(str.view(struct.borrow(held, field=words)))
+}
+
+// ---------------------------------------------------------------- names
+// Thirty-two letters like those of a file, but of nothing that is on disk.
+fn fresh_name(m: ref<state.State>) -> string effects {alloc} {
+  m.count += 1
+  var said: string = string.copy("a state in memory ")
+  string.append(said, string.from_int(m.nonce))
+  string.append(said, " ")
+  string.append(said, string.from_int(m.count))
+  let digest: bytes = hash.sha256(str.bytes(str.view(said)))
+  bytes.hex(view.slice(bytes.view(digest), 0, 16))
+}
+fn steps_of(h: ref<state.Held>) -> u64 effects {} { h.easel.gone + h.easel.done }
+fn at_of(h: ref<state.Held>, name: str) -> option<u64> effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(h.log) { return option.none() }
+    if str.eq(str.view(struct.borrow(array.borrow(h.log, i), field=name)), name) { return option.some(array.borrow(h.log, i).at) }
+    i += 1
+  }
+  option.none()
+}
+// Whether the painting is, now, in the state that had this name.
+pub fn same_state(h: ref<state.Held>, name: str) -> bool effects {} { match at_of(h, name) { some(at) => at == steps_of(h), none => false, } }
+// Undo or do again until the painting is in this state. False when the step is too long ago.
+fn go_to(h: ref<state.Held>, at: u64) -> bool effects {alloc} {
+  loop {
+    let here: u64 = steps_of(h)
+    if here == at { return true }
+    let moved: option<string> = if here > at { easel.undo(struct.borrow(h, field=easel)) } else { easel.redo(struct.borrow(h, field=easel)) }
+    match moved { some(_) => {}, none => { return false }, }
+  }
+  false
+}
+// The painting as the scene names it: what was begun and given up is undone.
+pub fn back_to_named(m: ref<state.State>, i: u64) -> unit effects {alloc} {
+  let h: ref<state.Held> = array.borrow(struct.borrow(m, field=held), i)
+  let name: string = string.copy(str.view(h.name))
+  match at_of(h, str.view(name)) { some(at) => { let _ = go_to(h, at) }, none => {}, }
+}
+// The open paintings as the scene names them now. True when any of them changed. Nothing is read from disk here: `load_missing` does that.
+pub fn follow(m: ref<state.State>, world: ref<scene.Scene>) -> bool effects {alloc} {
+  if state.drawing(m) { return false }
+  var any: bool = false
+  var i: u64 = 0
+  loop {
+    if i == array.len(m.held) { break }
+    let h: ref<state.Held> = array.borrow(struct.borrow(m, field=held), i)
+    i += 1
+    let slot: u64 = match things.slot_of(world, h.id) { some(value) => value, none => { continue }, }
+    let name: string = store.of_object(world, h.id)
+    if str.len(str.view(name)) == 0 { continue }
+    let other: bool = not str.eq(str.view(things.made_from(world, slot)), str.view(h.print))
+    if other != h.other {
+      h.other = other
+      any = true
+    }
+    if str.eq(str.view(name), str.view(h.name)) { continue }
+    match at_of(h, str.view(name)) {
+      some(at) => {
+        let _ = go_to(h, at)
+        h.name = name
+        any = true },
+      none => {},
+    }
+  }
+  any
+}
+pub fn follow_now(a: ref<app.App>) -> bool effects {alloc} {
+  let docs: u64 = app.ses(a).docs
+  if mine(a).docs != docs {
+    state.begin_anew(mine(a))
+    struct.set(mine(a), docs, field=docs)
+  }
+  follow(struct.borrow(struct.borrow(a, field=states), field=paint), struct.borrow(struct.borrow(struct.borrow(a, field=s), field=doc), field=world))
+}
+fn is_right(m: ref<state.State>, id: u64, name: str) -> bool effects {} {
+  match state.slot_of(m, id) { some(i) => str.eq(str.view(struct.borrow(array.borrow(m.held, i), field=name)), name), none => false, }
+}
+fn is_lost(m: ref<state.State>, name: str) -> bool effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(m.lost) { return false }
+    if str.eq(str.view(array.borrow(m.lost, i)), name) { return true }
+    i += 1
+  }
+  false
+}
+pub fn ink_of(world: ref<scene.Scene>, slot: u64) -> u32 effects {} { things.ink_of(world, slot) }
+// The shape as it is drawn, with all modifiers.
+fn body_of(lib: ref<library.Library>, world: ref<scene.Scene>, slot: u64) -> result<body.Body, string> effects {alloc} {
+  things.body_in(lib, world, slot)
+}
+fn put(m: ref<state.State>, h: state.Held own) -> unit effects {alloc} {
+  // What the view worked out was for another painting.
+  m.cells = state.no_cells()
+  match state.slot_of(m, h.id) { some(i) => { let _ = ref.swap(array.borrow(struct.borrow(m, field=held), i), h) }, none => { array.push(struct.borrow(m, field=held), h) }, }
+}
+fn held_of(id: u64, e: easel.Easel own, name: str, print: string own) -> state.Held effects {alloc} {
+  var made: easel.Easel = e
+  // The scene keeps three hundred steps; the painting as many, but no more memory than this.
+  made.most_steps = 300
+  made.most_bytes = 600000000
+  let at: u64 = made.gone + made.done
+  state.Held {id: id, easel: made, log: [state.Named {name: string.copy(name), at: at}], name: string.copy(name), base: string.copy(name), print: print, other: false, shown_real: string.new(), packed: string.new(), log_packed: false}
+}
+// A copy of a painted thing names the same state; it gets a painting of its own.
+fn twin_of(m: ref<state.State>, name: str) -> option<easel.Easel> effects {alloc} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(m.held) { return option.none() }
+    let h: ref<state.Held> = array.borrow(struct.borrow(m, field=held), i)
+    i += 1
+    match at_of(h, name) {
+      some(at) => {
+        let back: u64 = steps_of(h)
+        if not go_to(h, at) { continue }
+        let made: result<easel.Easel, string> = easel.twin(struct.borrow(h, field=easel))
+        let _ = go_to(h, back)
+        match made { ok(e) => { return option.some(e) }, err(_) => {}, } },
+      none => {},
+    }
+  }
+  option.none()
+}
+// The realistic picture finds the places of every state by the unwrapping they share.
+fn alike(a: ref<app.App>) -> unit effects {alloc} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(mine(a).held) { return () }
+    let name: string = string.copy(str.view(array.borrow(mine(a).held, i).name))
+    let base: string = string.copy(str.view(array.borrow(mine(a).held, i).base))
+    fit.also(struct.borrow(lib_of(a), field=paints), str.view(name), str.view(base))
+    i += 1
+  }
+}
+// The next thing whose painting is named and not open: its place in the list of things.
+fn next_missing(a: ref<app.App>) -> option<u64> effects {alloc} {
+  if state.drawing(mine(a)) or mine(a).opening != 0 { return option.none() }
+  let file: string = string.copy(str.view(struct.borrow(app.ses(a), field=doc).path))
+  if not str.eq(str.view(file), str.view(mine(a).scene_file)) {
+    let _ = struct.replace(mine(a), file, field=scene_file)
+    let _ = struct.replace(mine(a), array.new(), field=lost)
+  }
+  var k: u64 = 0
+  loop {
+    if k == things.count(app.world(a)) { return option.none() }
+    let i: u64 = things.at(app.world(a), k)
+    k += 1
+    let id: u64 = things.id_at(app.world(a), i)
+    let name: string = store.of_object(app.world(a), id)
+    if str.len(str.view(name)) > 0 and not is_right(mine(a), id, str.view(name)) and not is_lost(mine(a), str.view(name)) and things.is_ready(struct.borrow(struct.borrow(a, field=stage), field=lib), struct.borrow(struct.borrow(struct.borrow(a, field=s), field=doc), field=world), i) { return option.some(i) }
+  }
+  option.none()
+}
+// Work out some more of these tiles of a painting, in some hundredths of a second. True when there was something to do.
+pub fn go_on_with(m: ref<state.State>, i: u64, tiles: ref<array<bool>>) -> bool effects {alloc, thread, time} {
+  let pace: u64 = m.pace
+  let until: u64 = time.monotonic_ns() + 15000000
+  var any: bool = false
+  // Few at a time: how long one takes differs a hundredfold with the layers.
+  loop {
+    var some_of: array<bool> = array.copy(array.view(tiles))
+    let share: state.Share = state.first_of(easel_of(m, i), some_of, pace)
+    if share.now == 0 { break }
+    let _ = easel.freshen_some(easel_of(m, i), some_of)
+    any = true
+    if share.later == 0 or time.monotonic_ns() > until { break }
+  }
+  any
+}
+// What the 3D view still wants.
+pub fn finish_view(a: ref<app.App>) -> bool effects {alloc, thread, time} {
+  if mine(a).left_of == 0 {
+    // The eye stands still now: the finer picture.
+    if mine(a).cells.draft {
+      kit.redraw(a)
+      return true
+    }
+    return false
+  }
+  let of: u64 = mine(a).left_of
+  let i: u64 = match state.slot_of(mine(a), of) { some(value) => value, none => {
+      struct.set(mine(a), 0, field=left_of)
+      return false }, }
+  var tiles: array<bool> = array.copy(array.view(mine(a).left))
+  let fits: bool = array.len(tiles) == array.len(easel_of(mine(a), i).stale)
+  let any: bool = if fits { go_on_with(mine(a), i, tiles) } else { false }
+  if any { kit.redraw(a) } else { struct.set(mine(a), 0, field=left_of) }
+  any
+}
+// Now and then, also while another page is shown: what the scene names is opened.
+pub fn tick(a: ref<app.App>, now: u64) -> bool effects {alloc} {
+  if mine(a).nonce == 0 { struct.set(mine(a), now, field=nonce) }
+  if follow_now(a) {
+    kit.fresh(a)
+    kit.redraw(a)
+  }
+  alike(a)
+  match next_missing(a) { some(_) => {
+      kit.ask(a, "paint.load", "")
+      true }, none => false, }
+}
+pub fn load_missing(a: ref<app.App>, _said: str) -> unit effects {alloc, env, fs.meta, fs.read, fs.write, gpu, io.write, process, thread, time} {
+  let _ = follow_now(a)
+  let i: u64 = match next_missing(a) { some(value) => value, none => { return }, }
+  let id: u64 = things.id_at(app.world(a), i)
+  let name: string = store.of_object(app.world(a), id)
+  let file: string = string.copy(str.view(mine(a).scene_file))
+  let trouble: string = match open_one(a, i, id, str.view(name), str.view(file)) { ok(_) => string.new(), err(said) => said, }
+  if str.len(str.view(trouble)) > 0 {
+    var line: string = things.name_at(app.world(a), i)
+    string.append(line, ": its painting cannot be used: ")
+    string.append(line, str.view(trouble))
+    kit.complain(a, str.view(line))
+    array.push(struct.borrow(mine(a), field=lost), name)
+  }
+  kit.fresh(a)
+  kit.redraw(a)
+}
+fn open_one(a: ref<app.App>, slot: u64, id: u64, name: str, file: str) -> result<unit, string> effects {alloc, fs.meta, fs.read} {
+  let print: string = things.made_from(app.world(a), slot)
+  match twin_of(mine(a), name) {
+    some(e) => {
+      put(mine(a), held_of(id, e, name, print))
+      return result.ok(()) },
+    none => {},
+  }
+  // Work that was brought back after a crash has its files beside the copy the program kept.
+  let spare: string = path.join(path.join(str.view(struct.borrow(a, field=root)), "unsaved"), "copy.json")
+  let near: bool = str.len(file) > 0 and store.is_there(file, name)
+  if not near and not store.is_there(str.view(spare), name) {
+    // The program ended before the last strokes were packed: the paint before them is still there.
+    let kept: string = scene.note(app.world(a), id, KEPT)
+    let folder: string = path.join(path.join(str.view(struct.borrow(a, field=root)), "paint"), "packed.json")
+    if str.len(str.view(kept)) > 0 and store.is_there(str.view(folder), str.view(kept)) {
+      try store.give(app.world(a), id, str.view(kept))
+      kit.complain(a, str.view(text.concat(str.view(things.name_at(app.world(a), slot)), ": its last strokes were lost, the paint before them is back.")))
+      return open_from(a, slot, id, str.view(kept), str.view(folder))
+    }
+    return result.err(if str.len(file) == 0 { "it was never saved" } else { "its file is missing" })
+  }
+  let where: string = if near { string.copy(file) } else { spare }
+  open_from(a, slot, id, name, str.view(where))
+}
+// The rest goes on beside the window: `open_on`, then `opened`.
+fn open_from(a: ref<app.App>, slot: u64, id: u64, name: str, file: str) -> result<unit, string> effects {alloc} {
+  var b: body.Body = try body_of(struct.borrow(struct.borrow(a, field=stage), field=lib), struct.borrow(struct.borrow(struct.borrow(a, field=s), field=doc), field=world), slot)
+  let packed: body_store.Packed = try body_store.pack(b)
+  var said: string = text.concat("Opening the paint of ", str.view(things.name_at(app.world(a), slot)))
+  var o: work.Order = work.order("paint.open", str.view(said))
+  o.data = array.copy(bytes.view(packed.data))
+  o.mark = id
+  o.milliseconds = 200
+  var words: string = string.copy(file)
+  string.append(words, "\n")
+  string.append(words, name)
+  string.append(words, "\n")
+  string.append(words, string.from_int(body.wide(ink_of(app.world(a), slot))))
+  string.append(words, "\n0\nsame")
+  o.words = words
+  struct.set(mine(a), id, field=opening)
+  let _ = kit.order(a, o)
+  kit.fresh(a)
+  result.ok(())
+}
+// words: the scene's file, the painting, the ink of the thing, the sheet to go on with, and "other" when it lies on its old shape.
+pub fn open_on(wanted: work.Order own) -> work.Answer effects {alloc, fs.read, time} {
+  var o: work.Order = wanted
+  let until: u64 = time.monotonic_ns() + o.milliseconds * 1000000
+  var parts: array<string> = text.split(str.view(struct.borrow(o, field=words)), "\n")
+  if array.len(parts) != 5 { return work.failed(o, "The order is not complete.") }
+  let file: string = string.copy(str.view(array.borrow(parts, 0)))
+  let name: string = string.copy(str.view(array.borrow(parts, 1)))
+  var from: u64 = match text.parse_u64(str.view(array.borrow(parts, 3))) { some(value) => value, none => 0, }
+  var shape: string = string.copy(str.view(array.borrow(parts, 4)))
+  let had: option<easel.Easel> = struct.replace(o, option.none(), field=painting)
+  var e: easel.Easel = match had { some(value) => value, none => {
+      let ink: u64 = match text.parse_u64(str.view(array.borrow(parts, 2))) { some(value) => value, none => 0, }
+      let raw: array<byte> = struct.replace(o, array.new(), field=data)
+      var b: body.Body = match body_store.unpack(array.view(raw), "") { ok(value) => value, err(said) => { return work.failed(o, str.view(said)) }, }
+      match store.load_first(str.view(file), str.view(name), b, body.slim(ink)) {
+        ok(value) => value,
+        err(said) => {
+          // On another shape: it is opened on the one it was painted on, and can be carried over from there.
+          if not text.contains(str.view(said), "not the ones it was painted on") { return work.failed(o, str.view(said)) }
+          var old: body.Body = match store.load_shape(str.view(file), str.view(name)) { ok(value) => value, err(why_not) => { return work.failed(o, str.view(why_not)) }, }
+          shape = string.copy("other")
+          match store.load_first(str.view(file), str.view(name), old, body.slim(ink)) { ok(value) => value, err(why_not) => { return work.failed(o, str.view(why_not)) }, } },
+      } }, }
+  var all: u64 = 0
+  loop {
+    match store.load_more(e, str.view(file), str.view(name), from, 1) {
+      ok(part) => {
+        from = part.next
+        all = part.all },
+      err(said) => { return work.failed(o, str.view(said)) },
+    }
+    if from >= all or time.monotonic_ns() >= until { break }
+  }
+  var out: work.Answer = work.answer(o)
+  out.finished = from >= all
+  out.done = from + 1
+  out.all = all + 1
+  var words: string = file
+  string.append(words, "\n")
+  string.append(words, str.view(name))
+  string.append(words, "\n0\n")
+  string.append(words, string.from_int(from))
+  string.append(words, "\n")
+  string.append(words, str.view(shape))
+  out.words = words
+  out.painting = option.some(e)
+  out
+}
+pub fn opened(a: ref<app.App>, answer: ref<work.Answer>) -> unit effects {alloc} {
+  let id: u64 = answer.mark
+  let waited: bool = mine(a).opening == id
+  if waited { struct.set(mine(a), 0, field=opening) }
+  kit.fresh(a)
+  kit.redraw(a)
+  let slot: u64 = match things.slot_of(app.world(a), id) { some(value) => value, none => { return }, }
+  let wanted: string = store.of_object(app.world(a), id)
+  if not waited or str.len(str.view(wanted)) == 0 { return }
+  if answer.stopped or str.len(str.view(struct.borrow(answer, field=problem))) > 0 {
+    array.push(struct.borrow(mine(a), field=lost), wanted)
+    var line: string = things.name_at(app.world(a), slot)
+    if answer.stopped {
+      string.append(line, ": its paint was not opened.")
+      kit.say(a, str.view(line))
+      return
+    }
+    string.append(line, ": its painting cannot be used: ")
+    string.append(line, str.view(struct.borrow(answer, field=problem)))
+    kit.complain(a, str.view(line))
+    return
+  }
+  var parts: array<string> = text.split(str.view(struct.borrow(answer, field=words)), "\n")
+  if array.len(parts) != 5 { return }
+  // After undo meanwhile another state may be wanted; then the next tick asks for that.
+  if not str.eq(str.view(array.borrow(parts, 1)), str.view(wanted)) { return }
+  let given: option<easel.Easel> = struct.replace(answer, option.none(), field=painting)
+  let e: easel.Easel = match given { some(value) => value, none => { return }, }
+  let other: bool = str.eq(str.view(array.borrow(parts, 4)), "other")
+  let print: string = if other { string.new() } else { things.made_from(app.world(a), slot) }
+  var h: state.Held = held_of(id, e, str.view(wanted), print)
+  h.other = other
+  put(mine(a), h)
+}
+
+// ---------------------------------------------------------------- the one at work
+// The painting of the chosen thing; none when it has none that can be used, see `trouble`.
+pub fn ready(a: ref<app.App>) -> option<u64> effects {alloc} {
+  let id: u64 = chosen(a)
+  if id == 0 { return option.none() }
+  if str.len(str.view(store.of_object(app.world(a), id))) == 0 { return option.none() }
+  let _ = follow_now(a)
+  let i: u64 = match state.slot_of(mine(a), id) { some(value) => value, none => { return option.none() }, }
+  let name: string = store.of_object(app.world(a), id)
+  if not is_right(mine(a), id, str.view(name)) { return option.none() }
+  if mine(a).seams_of != id {
+    let list: array<u32> = array.copy(array.view(array.borrow(mine(a).held, i).easel.map.seams))
+    let _ = struct.replace(mine(a), list, field=seams)
+    struct.set(mine(a), id, field=seams_of)
+  }
+  choose_layer(mine(a), i)
+  option.some(i)
+}
+// The chosen layer, or the highest when that one is gone.
+fn choose_layer(m: ref<state.State>, i: u64) -> unit effects {} {
+  let d: ref<layers.Doc> = struct.borrow(struct.borrow(array.borrow(struct.borrow(m, field=held), i), field=easel), field=doc)
+  let there: bool = match layers.slot_of(d, m.layer) { some(_) => true, none => false, }
+  if there { return () }
+  let many: u64 = array.len(d.layers)
+  let top: u64 = if many == 0 { 0 } else { array.borrow(d.layers, many - 1).id }
+  m.layer = top
+  m.on_mask = false
+}
+pub fn easel_of(m: ref<state.State>, i: u64) -> ref<easel.Easel> from m effects {} { struct.borrow(array.borrow(struct.borrow(m, field=held), i), field=easel) }
+// From the body's own space into the scene, now.
+pub fn place_of(a: ref<app.App>, id: u64) -> space.Place effects {alloc} { match things.slot_of(app.world(a), id) { some(slot) => things.into_scene(struct.borrow(struct.borrow(a, field=stage), field=lib), struct.borrow(struct.borrow(struct.borrow(a, field=s), field=doc), field=world), slot, struct.borrow(a, field=s).time), none => space.here(), } }
+// Where a line of sight in the scene first meets a painted thing, in the painting's own space.
+pub fn aim(a: ref<app.App>, i: u64, ray: space.Ray) -> option<surface.Hit> effects {alloc} {
+  let id: u64 = array.borrow(mine(a).held, i).id
+  if things.is_many_id(app.world(a), id) {
+    let time: f64 = struct.borrow(a, field=s).time
+    let changes: u64 = struct.borrow(a, field=s).changes
+    let corners: u64 = array.len(easel_of(mine(a), i).floor.at)
+    let world: ref<scene.Scene> = struct.borrow(struct.borrow(struct.borrow(a, field=s), field=doc), field=world)
+    let m: ref<state.State> = struct.borrow(struct.borrow(a, field=states), field=paint)
+    return match posed.refresh(m, struct.borrow(struct.borrow(a, field=stage), field=lib), world, id, corners, time, changes) {
+      some(which) => posed.pick(array.borrow(struct.borrow(m, field=stands), which), struct.borrow(array.borrow(struct.borrow(m, field=held), i), field=easel), ray),
+      none => option.none(),
+    }
+  }
+  match space.inverse(place_of(a, id)) {
+    some(back) => brush.pick(easel_of(mine(a), i), space.Ray {from_point: space.point(back, ray.from_point), along: space.along(back, ray.along)}),
+    none => option.none(),
+  }
+}
+// How many metres of the body a metre of the scene is, on the mean: things may be stretched.
+pub fn metres(p: space.Place) -> f64 effects {} {
+  let sum: f64 = space.length(p.x) + space.length(p.y) + space.length(p.z)
+  if sum < 0.000001 { 1.0 } else { 3.0 / sum }
+}
+
+// ---------------------------------------------------------------- steps
+// The painting has changed: another name, and one step in the scene. False when nothing changed, or when the scene did not take it; then the painting is
+// as it was.
+pub fn commit(a: ref<app.App>, id: u64, what: str) -> bool effects {alloc} { step(a, id, what, true) }
+// same_places: every place of the body is where it was on the picture.
+fn step(a: ref<app.App>, id: u64, what: str, same_places: bool) -> bool effects {alloc} {
+  let i: u64 = match state.slot_of(mine(a), id) { some(value) => value, none => { return false }, }
+  let last: string = string.copy(str.view(array.borrow(mine(a).held, i).name))
+  let was: u64 = match at_of(array.borrow(mine(a).held, i), str.view(last)) { some(at) => at, none => 0, }
+  let now: u64 = steps_of(array.borrow(mine(a).held, i))
+  if now == was { return false }
+  let name: string = fresh_name(mine(a))
+  let base: string = string.copy(str.view(array.borrow(mine(a).held, i).base))
+  if same_places { fit.also(struct.borrow(lib_of(a), field=paints), str.view(name), str.view(base)) }
+  kit.grab(a)
+  let given: bool = match store.give(kit.world(a), id, str.view(name)) { ok(_) => true, err(said) => {
+      refused(a, str.view(said))
+      false }, }
+  if not given { kit.put_back(a) }
+  if not given or not kit.keep(a, what) {
+    let _ = go_to(array.borrow(struct.borrow(mine(a), field=held), i), was)
+    return false
+  }
+  named(array.borrow(struct.borrow(mine(a), field=held), i), name, was, now)
+  true
+}
+// A new state after `was`: what came after that before can never come again.
+fn named(h: ref<state.Held>, name: string own, was: u64, now: u64) -> unit effects {alloc} {
+  var list: array<state.Named> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(h.log) { break }
+    if array.borrow(h.log, i).at <= was { array.push(list, state.Named {name: string.copy(str.view(array.borrow(h.log, i).name)), at: array.borrow(h.log, i).at}) }
+    i += 1
+  }
+  array.push(list, state.Named {name: string.copy(str.view(name)), at: now})
+  h.log = list
+  h.name = name
+}
+// Commands of commands.ai for the painting, done right after this input as one step called `what`.
+pub fn wish(a: ref<app.App>, id: u64, what: str, line: array<string> own) -> unit effects {alloc} {
+  let m: ref<state.State> = mine(a)
+  if m.todo_for != id { m.todo = array.new() }
+  m.todo_for = id
+  m.todo_what = string.copy(what)
+  array.push(m.todo, line)
+  kit.ask(a, "paint.do", "")
+}
+pub fn do_wishes(a: ref<app.App>, _said: str) -> unit effects {alloc, env, fs.meta, fs.read, fs.write, gpu, io.write, process, thread, time} {
+  let id: u64 = mine(a).todo_for
+  let what: string = string.copy(str.view(mine(a).todo_what))
+  var list: array<array<string>> = struct.replace(mine(a), array.new(), field=todo)
+  let i: u64 = match state.slot_of(mine(a), id) { some(value) => value, none => { return }, }
+  let was: u64 = steps_of(array.borrow(mine(a).held, i))
+  let before: u64 = array.len(easel_of(mine(a), i).doc.layers)
+  var k: u64 = 0
+  loop {
+    if k == array.len(list) { break }
+    match commands.change(easel_of(mine(a), i), array.borrow(list, k)) {
+      ok(_) => {},
+      err(problem) => {
+        let _ = go_to(array.borrow(struct.borrow(mine(a), field=held), i), was)
+        refused(a, str.view(why(problem)))
+        kit.fresh(a)
+        return },
+    }
+    k += 1
+  }
+  // A layer that is new is the one to go on with.
+  let now: u64 = array.len(easel_of(mine(a), i).doc.layers)
+  if now > before {
+    let newest: u64 = easel_of(mine(a), i).doc.next - 1
+    struct.set(mine(a), newest, field=layer)
+    struct.set(mine(a), false, field=on_mask)
+  }
+  if commit(a, id, str.view(what)) { kit.say(a, str.view(what)) }
+  kit.fresh(a)
+}
+
+// ---------------------------------------------------------------- unwrapping, beside the window
+// For a thing without a painting this begins one; for one that has it the paint is carried over.
+pub fn ask_unwrap(a: ref<app.App>, id: u64, how: unwrap.How, seams: ref<array<u32>>) -> unit effects {alloc} {
+  let slot: u64 = match things.slot_of(app.world(a), id) { some(value) => value, none => { return }, }
+  var b: body.Body = match body_of(struct.borrow(struct.borrow(a, field=stage), field=lib), struct.borrow(struct.borrow(struct.borrow(a, field=s), field=doc), field=world), slot) { ok(value) => value, err(said) => {
+      refused(a, str.view(said))
+      return }, }
+  let packed: body_store.Packed = match body_store.pack(b) { ok(value) => value, err(said) => {
+      refused(a, str.view(said))
+      return }, }
+  var o: work.Order = work.order("paint.unwrap", "Unwrapping")
+  o.data = array.copy(bytes.view(packed.data))
+  o.mark = id
+  var said: string = string.from_int(how.way)
+  let numbers: array<f64> = [body.count_f(how.size), body.count_f(how.margin), how.bend, how.limit, how.frame.x.x, how.frame.x.y, how.frame.x.z, how.frame.y.x, how.frame.y.y, how.frame.y.z,
+    how.frame.z.x, how.frame.z.y, how.frame.z.z, how.frame.at.x, how.frame.at.y, how.frame.at.z, how.fov_y]
+  var i: u64 = 0
+  loop {
+    if i == array.len(numbers) { break }
+    string.append(said, " ")
+    string.append(said, string.from_float(array.get(numbers, i)))
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == array.len(seams) { break }
+    string.append(said, " ")
+    string.append(said, string.from_int(body.wide(array.get(seams, i))))
+    i += 1
+  }
+  o.words = said
+  // For a thing that is painted a twin goes along, and comes back on the new unwrapping; the painting itself stays here meanwhile.
+  if str.len(str.view(store.of_object(app.world(a), id))) > 0 {
+    let at: u64 = match state.slot_of(mine(a), id) { some(value) => value, none => { return }, }
+    match easel.twin(easel_of(mine(a), at)) { ok(e) => { o.painting = option.some(e) }, err(said) => {
+        refused(a, str.view(said))
+        return }, }
+  }
+  let state_now: string = store.of_object(app.world(a), id)
+  let ink: u32 = ink_of(app.world(a), slot)
+  o.title = text.concat("Unwrapping ", str.view(things.name_at(app.world(a), slot)))
+  string.append(struct.borrow(o, field=words), "\n")
+  string.append(struct.borrow(o, field=words), str.view(state_now))
+  string.append(struct.borrow(o, field=words), "\n")
+  string.append(struct.borrow(o, field=words), string.from_int(body.wide(ink)))
+  // A model's file goes along by its name: its own places and its own pictures are in it.
+  if things.is_model(app.world(a), slot) {
+    string.append(struct.borrow(o, field=words), "\n")
+    string.append(struct.borrow(o, field=words), str.view(struct.borrow(app.ses(a), field=doc).path))
+    string.append(struct.borrow(o, field=words), "\n")
+    string.append(struct.borrow(o, field=words), str.view(struct.borrow(array.borrow(struct.borrow(app.world(a), field=objects), slot), field=asset)))
+    string.append(struct.borrow(o, field=words), "\n")
+    string.append(struct.borrow(o, field=words), string.from_int(body.wide(models.tint_of(app.world(a), slot))))
+  }
+  if things.is_actor(slot) {
+    match people.layout_of(struct.borrow(struct.borrow(struct.borrow(a, field=stage), field=lib), field=people), struct.borrow(struct.borrow(struct.borrow(a, field=s), field=doc), field=world), slot - things.PEOPLE) { ok(value) => {
+        var l: people.Layout = value
+        string.append(struct.borrow(o, field=words), "\n")
+        string.append(struct.borrow(o, field=words), str.view(people.written(l))) }, err(why) => {
+        refused(a, str.view(why))
+        return }, }
+  }
+  let _ = kit.order(a, o)
+  kit.fresh(a)
+}
+fn number(parts: ref<array<string>>, i: u64) -> f64 effects {alloc} { match text.parse_f64(str.view(array.borrow(parts, i))) { some(value) => value, none => 0.0, } }
+fn whole(parts: ref<array<string>>, i: u64) -> u64 effects {alloc} { cast.sat(number(parts, i)) }
+// In another thread. The answer has the painting on its new unwrapping, and in words the state it was made of.
+pub fn unwrap_on(wanted: work.Order own) -> work.Answer effects {alloc, fs.read, thread} {
+  var o: work.Order = wanted
+  var lines: array<string> = text.split(str.view(struct.borrow(o, field=words)), "\n")
+  let is_model: bool = array.len(lines) == 6
+  if array.len(lines) != 3 and array.len(lines) != 4 and not is_model { return work.failed(o, "The order is not complete.") }
+  var parts: array<string> = text.split(str.view(array.borrow(lines, 0)), " ")
+  let raw: array<byte> = struct.replace(o, array.new(), field=data)
+  var b: body.Body = match body_store.unpack(array.view(raw), "") { ok(value) => value, err(said) => { return work.failed(o, str.view(said)) }, }
+  if array.len(parts) < 18 { return work.failed(o, "The order is not complete.") }
+  let ink: u32 = match text.parse_u64(str.view(array.borrow(lines, 2))) { some(value) => body.slim(value), none => 0, }
+  var seams: array<u32> = array.new()
+  var i: u64 = 18
+  loop {
+    if i >= array.len(parts) { break }
+    match text.parse_u64(str.view(array.borrow(parts, i))) { some(id) => { array.push(seams, body.slim(id)) }, none => {}, }
+    i += 1
+  }
+  var how: unwrap.How = unwrap.plain(whole(parts, 1))
+  how.way = whole(parts, 0)
+  how.margin = whole(parts, 2)
+  how.bend = number(parts, 3)
+  how.limit = number(parts, 4)
+  how.frame = space.Place {x: space.vec(number(parts, 5), number(parts, 6), number(parts, 7)), y: space.vec(number(parts, 8), number(parts, 9), number(parts, 10)),
+    z: space.vec(number(parts, 11), number(parts, 12), number(parts, 13)), at: space.vec(number(parts, 14), number(parts, 15), number(parts, 16))}
+  how.fov_y = number(parts, 17)
+  var source: option<models.Source> = option.none()
+  if is_model {
+    match models.source(str.view(array.borrow(lines, 3)), str.view(array.borrow(lines, 4))) { ok(value) => { source = option.some(value) }, err(said) => { return work.failed(o, str.view(large(str.view(said)))) }, }
+  }
+  let person: string = if array.len(lines) == 4 { string.copy(str.view(array.borrow(lines, 3))) } else { string.new() }
+  var map: unwrap.Unwrap = match laid_out(source, str.view(person), b, seams, how) { ok(value) => value, err(said) => { return work.failed(o, str.view(large(str.view(said)))) }, }
+  let margin: u64 = unwrap.margin_of(how)
+  let had: option<easel.Easel> = struct.replace(o, option.none(), field=painting)
+  let outcome: result<easel.Easel, string> = match had {
+    some(value) => {
+      let is: body.State = body.state(b)
+      refitted(value, b, map, how.size, margin, ink, space.distance(is.low, is.high) * 0.03) },
+    none => {
+      let tint: u32 = if is_model { match text.parse_u64(str.view(array.borrow(lines, 5))) { some(value) => body.slim(value), none => 0xFFFFFF, } } else { 0xFFFFFF }
+      match source { some(value) => {
+          var its: models.Source = value
+          models.start(struct.borrow(its, field=asset), struct.borrow(its, field=taken), map, how.size, margin, tint) }, none => started(b, map, how.size, margin, ink), } },
+  }
+  let e: easel.Easel = match outcome { ok(value) => value, err(said) => { return work.failed(o, str.view(large(str.view(said)))) }, }
+  var out: work.Answer = work.answer(o)
+  out.words = string.copy(str.view(array.borrow(lines, 1)))
+  out.painting = option.some(e)
+  out
+}
+fn laid_out(source: ref<option<models.Source>>, person: str, b: ref<body.Body>, seams: ref<array<u32>>, how: unwrap.How) -> result<unwrap.Unwrap, string> effects {alloc, thread} {
+  if str.len(person) == 0 { return models.places(source, b, seams, how) }
+  match people.read(person) { some(value) => {
+      var l: people.Layout = value
+      people.places(b, l, how) }, none => result.err("the order is not complete"), }
+}
+fn refitted(given: easel.Easel own, b: ref<body.Body>, map: unwrap.Unwrap own, size: u64, margin: u64, ink: u32, within: f64) -> result<easel.Easel, string> effects {alloc} {
+  var e: easel.Easel = given
+  try easel.refit(e, b, map, size, margin, ink, within)
+  result.ok(e)
+}
+fn started(b: ref<body.Body>, map: unwrap.Unwrap own, size: u64, margin: u64, ink: u32) -> result<easel.Easel, string> effects {alloc} {
+  var e: easel.Easel = try easel.start(b, map, size, margin, ink)
+  let _ = try easel.add(e, "paint", "Paint")
+  result.ok(e)
+}
+pub fn unwrapped(a: ref<app.App>, answer: ref<work.Answer>) -> unit effects {alloc} {
+  kit.fresh(a)
+  if str.len(str.view(struct.borrow(answer, field=problem))) > 0 {
+    kit.complain(a, str.view(struct.borrow(answer, field=problem)))
+    return
+  }
+  if answer.stopped {
+    kit.say(a, "Stopped.")
+    return
+  }
+  let trouble: string = match taken(a, answer) { ok(_) => string.new(), err(said) => said, }
+  refused(a, str.view(trouble))
+}
+fn taken(a: ref<app.App>, answer: ref<work.Answer>) -> result<bool, string> effects {alloc} {
+  let id: u64 = answer.mark
+  let slot: u64 = match things.slot_of(app.world(a), id) { some(value) => value, none => { return result.err("the thing is gone") }, }
+  let given: option<easel.Easel> = struct.replace(answer, option.none(), field=painting)
+  var e: easel.Easel = match given { some(value) => value, none => { return result.err("the unwrapping came back damaged") }, }
+  // Saving meanwhile only gives the same state another name.
+  let made_of: string = string.copy(str.view(struct.borrow(answer, field=words)))
+  let renamed: bool = match state.slot_of(mine(a), id) { some(at) => same_state(array.borrow(mine(a).held, at), str.view(made_of)), none => false, }
+  if not renamed and not str.eq(str.view(store.of_object(app.world(a), id)), str.view(made_of)) { return result.err("it was painted on meanwhile; press it again") }
+  var b: body.Body = try body_of(struct.borrow(struct.borrow(a, field=stage), field=lib), struct.borrow(struct.borrow(struct.borrow(a, field=s), field=doc), field=world), slot)
+  if not str.eq(str.view(unwrap.shape_of(b)), str.view(e.map.shape)) { return result.err("the shape was changed meanwhile; press it again") }
+  let kept: unwrap.Unwrap = easel.copy_map(struct.borrow(e, field=map))
+  let has: bool = str.len(str.view(struct.borrow(answer, field=words))) > 0
+  if has {
+    let _ = follow_now(a)
+    let at_slot: u64 = match state.slot_of(mine(a), id) { some(value) => value, none => { return result.err("its painting is not open") }, }
+    easel.take_over(easel_of(mine(a), at_slot), e)
+    if not step(a, id, "Unwrap", false) { return result.ok(false) }
+    let print: string = things.made_from(app.world(a), slot)
+    let h: ref<state.Held> = array.borrow(struct.borrow(mine(a), field=held), at_slot)
+    h.print = print
+    h.other = false
+    h.base = string.copy(str.view(h.name))
+  } else {
+    let layer: u64 = easel.layer_at(e, 0).id
+    let name: string = fresh_name(mine(a))
+    kit.grab(a)
+    let made: result<unit, string> = begun(a, slot, id, b, str.view(name))
+    match made { ok(_) => {}, err(said) => {
+        kit.put_back(a)
+        return result.err(said) }, }
+    if not kit.keep(a, "Start painting") { return result.ok(false) }
+    let print: string = things.made_from(app.world(a), slot)
+    put(mine(a), held_of(id, e, str.view(name), print))
+    struct.set(mine(a), layer, field=layer)
+    struct.set(mine(a), false, field=on_mask)
+  }
+  struct.set(mine(a), 0, field=seams_of)
+  hold_map(a, id, kept)
+  kit.redraw(a)
+  // The tool says itself what can be done with it.
+  if not has { if not kit.in_hand(a, "paint") { kit.take_tool(a, "paint") } } else { kit.say(a, "Unwrapped. The paint was carried over.") }
+  result.ok(true)
+}
+fn begun(a: ref<app.App>, slot: u64, id: u64, b: ref<body.Body>, name: str) -> result<unit, string> effects {alloc} {
+  // Only bodies can be painted; a plain shape becomes one, and looks as before.
+  if not things.is_many(app.world(a), slot) and not scene.is_body(array.borrow(struct.borrow(app.world(a), field=objects), slot)) {
+    let _ = try bodies.give(struct.borrow(struct.borrow(struct.borrow(a, field=stage), field=lib), field=bodies), struct.borrow(struct.borrow(struct.borrow(a, field=s), field=doc), field=world), slot, body.copy(b))
+  }
+  store.give(app.world(a), id, name)
+}
+fn hold_map(a: ref<app.App>, id: u64, map: unwrap.Unwrap own) -> unit effects {alloc} {
+  let name: string = store.of_object(app.world(a), id)
+  fit.hold(struct.borrow(lib_of(a), field=paints), str.view(name), map)
+}
+
+// ---------------------------------------------------------------- saving
+// Before the scene is written to this file: every painting it names, and the names of the files instead of those in memory. No step to undo.
+// The paint that was packed last, for a copy of unsaved work that was made before the newest was packed.
+const KEPT: str = "painting.kept"
+pub fn save_all(known: ref<states.States>, s: ref<session.Session>, file: str) -> result<unit, string> effects {alloc, fs.meta, fs.read, fs.write} {
+  let m: ref<state.State> = struct.borrow(known, field=paint)
+  let beside: string = string.copy(str.view(struct.borrow(s, field=doc).path))
+  let world: ref<scene.Scene> = session.world(s)
+  let _ = follow(m, world)
+  // The window's own copy of unsaved work, made every few seconds.
+  let is_copy: bool = text.ends_with(str.view(text.replace(file, "\\", "/")), "unsaved/copy.json")
+  var i: u64 = 0
+  loop {
+    if i == array.len(m.held) { return result.ok(()) }
+    let id: u64 = array.borrow(m.held, i).id
+    let name: string = store.of_object(world, id)
+    if str.len(str.view(name)) > 0 and is_right(m, id, str.view(name)) and not state.drawing(m) {
+      // Packed already beside the window: only to be copied.
+      let ready_name: string = string.copy(str.view(array.borrow(m.held, i).packed))
+      let from: string = string.copy(str.view(m.packed_in))
+      let is_packed: bool = array.borrow(m.held, i).log_packed and str.len(str.view(ready_name)) > 0 and same_state(array.borrow(m.held, i), str.view(ready_name))
+      let is_beside: bool = str.len(str.view(beside)) > 0 and store.is_there(str.view(beside), str.view(name))
+      if is_copy {
+        // Work brought back finds what lies beside its scene's own file. And this must not take long, so what is not packed yet waits for the next copy;
+        // until then the copy names the paint that was packed last.
+        if is_beside or not is_packed {
+          if not is_beside {
+            m.copy_waits = true
+            let before: string = if array.borrow(m.held, i).log_packed { string.copy(str.view(ready_name)) } else { string.new() }
+            match scene.set_note(world, id, KEPT, str.view(before)) { ok(_) => {}, err(_) => {}, }
+          }
+          i += 1
+          continue
+        }
+      }
+      let kept: string = if is_packed { try copied(str.view(from), str.view(ready_name), file) } else if is_beside { try copied(str.view(beside), str.view(name), file) } else { try store.save(easel_of(m, i), file) }
+      match scene.set_note(world, id, KEPT, "") { ok(_) => {}, err(_) => {}, }
+      if not str.eq(str.view(kept), str.view(name)) {
+        try store.give(world, id, str.view(kept))
+        let h: ref<state.Held> = array.borrow(struct.borrow(m, field=held), i)
+        let at: u64 = steps_of(h)
+        array.push(h.log, state.Named {name: string.copy(str.view(kept)), at: at})
+        h.name = kept
+      }
+    }
+    i += 1
+  }
+  result.ok(())
+}
+// The scene says the chosen thing has a painting, whether it is open or not.
+pub fn has_note(a: ref<app.App>) -> bool effects {alloc} {
+  let id: u64 = chosen(a)
+  str.len(str.view(store.of_object(app.world(a), id))) > 0
+}
+fn copied(from: str, name: str, file: str) -> result<string, string> effects {alloc, fs.meta, fs.read, fs.write} {
+  try store.copy_one(from, name, file)
+  result.ok(string.copy(name))
+}
+// Half a second after the last stroke each painting is packed beside the window into the program's own folder, as if a scene stood there. True: come again soon.
+pub fn pack_soon(a: ref<app.App>, now: u64) -> bool effects {alloc} {
+  if mine(a).packing or state.drawing(mine(a)) or mine(a).opening != 0 { return false }
+  var i: u64 = 0
+  loop {
+    if i == array.len(mine(a).held) { return false }
+    let h: ref<state.Held> = array.borrow(mine(a).held, i)
+    if array.len(h.easel.steps) > 0 and not same_state(h, str.view(h.packed)) { break }
+    i += 1
+  }
+  if now - mine(a).touched < 500000000 { return true }
+  if str.len(str.view(mine(a).packed_in)) == 0 {
+    let folder: string = path.join(path.join(str.view(struct.borrow(a, field=root)), "paint"), "packed.json")
+    let _ = struct.replace(mine(a), folder, field=packed_in)
+  }
+  let file: string = string.copy(str.view(mine(a).packed_in))
+  let id: u64 = array.borrow(mine(a).held, i).id
+  let e: easel.Easel = match easel.for_files(easel_of(mine(a), i)) { ok(value) => value, err(_) => { return false }, }
+  var o: work.Order = work.order("paint.pack", "Keeping the paint safe")
+  o.mark = id
+  var words: string = file
+  string.append(words, "\n")
+  string.append(words, str.view(array.borrow(mine(a).held, i).name))
+  o.words = words
+  o.painting = option.some(e)
+  struct.set(mine(a), true, field=packing)
+  let _ = kit.order(a, o)
+  false
+}
+pub fn pack_on(wanted: work.Order own) -> work.Answer effects {alloc, fs.meta, fs.read, fs.write} {
+  var o: work.Order = wanted
+  var parts: array<string> = text.split(str.view(struct.borrow(o, field=words)), "\n")
+  let given: option<easel.Easel> = struct.replace(o, option.none(), field=painting)
+  var e: easel.Easel = match given { some(value) => value, none => { return work.failed(o, "There is nothing to keep.") }, }
+  if array.len(parts) != 2 { return work.failed(o, "The order is not complete.") }
+  let name: string = match store.save(e, str.view(array.borrow(parts, 0))) { ok(value) => value, err(why_not) => { return work.failed(o, str.view(why_not)) }, }
+  var out: work.Answer = work.answer(o)
+  var words: string = string.copy(str.view(array.borrow(parts, 1)))
+  string.append(words, "\n")
+  string.append(words, str.view(name))
+  out.words = words
+  out
+}
+pub fn packed(a: ref<app.App>, answer: ref<work.Answer>) -> unit effects {alloc} {
+  struct.set(mine(a), false, field=packing)
+  let i: u64 = match state.slot_of(mine(a), answer.mark) { some(value) => value, none => { return }, }
+  let h: ref<state.Held> = array.borrow(struct.borrow(mine(a), field=held), i)
+  if answer.stopped or str.len(str.view(struct.borrow(answer, field=problem))) > 0 {
+    // Then saving packs it itself, and says what is wrong if that fails too.
+    h.packed = string.copy(str.view(h.name))
+    h.log_packed = false
+    return
+  }
+  var parts: array<string> = text.split(str.view(struct.borrow(answer, field=words)), "\n")
+  if array.len(parts) != 2 { return }
+  // The state it was made of has this name too from now on.
+  match at_of(h, str.view(array.borrow(parts, 0))) {
+    some(at) => {
+      array.push(struct.borrow(h, field=log), state.Named {name: string.copy(str.view(array.borrow(parts, 1))), at: at})
+      h.packed = string.copy(str.view(array.borrow(parts, 1)))
+      h.log_packed = true },
+    none => {},
+  }
+  // A copy of unsaved work was made without it: the next one is made in any case.
+  if mine(a).copy_waits {
+    struct.set(mine(a), false, field=copy_waits)
+    struct.set(struct.borrow(a, field=copy), 0, field=mark)
+  }
+}
+// A name for a layer that no other has: Paint, Paint 2 and so on.
+pub fn free_name(e: ref<easel.Easel>, wanted: str) -> string effects {alloc} {
+  var n: u64 = 1
+  loop {
+    var name: string = string.copy(wanted)
+    if n > 1 {
+      string.append(name, " ")
+      string.append(name, string.from_int(n))
+    }
+    var there: bool = false
+    var k: u64 = 0
+    loop {
+      if k == array.len(e.doc.layers) { break }
+      if str.eq(str.view(easel.layer_at(e, k).name), str.view(name)) { there = true }
+      k += 1
+    }
+    if not there { return name }
+    n += 1
+  }
+  string.copy(wanted)
+}

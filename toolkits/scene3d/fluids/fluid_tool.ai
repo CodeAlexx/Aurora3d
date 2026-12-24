@@ -1,0 +1,549 @@
+// scene3d-fluid ...: say what smokes and burns in a scene file, work it out, and look at the outcome. A program of its own, because it needs
+// the graphics card. Every command that changes the file does so only when the whole scene still makes sense. Exit 0: done, 1: refused,
+// 2: not understood, 77: no card.
+module toolkit.scene3d.fluids.fluid_tool
+import "../file.ai" as file
+import "../gltf/library.ai" as library
+import "../gltf/store.ai" as store
+import "../render.ai" as render
+import "../rig/crowd.ai" as crowd
+import "../scene.ai" as scene
+import "../sim/shared.ai" as shared
+import "../space.ai" as space
+import "bake.ai" as bake
+import "ready.ai" as ready
+import "setup.ai" as setup
+import "stage.ai" as stage
+import "surface.ai" as surface
+import "water_bake.ai" as film
+import "water_setup.ai" as notes
+import "water_stage.ai" as wet
+import std.codec as codec
+import std.text as text
+
+pub fn help() -> str effects {} {
+  """scene3d-fluid COMMAND FILE ...   (places are x,y,z in metres, Y up; WHAT is a name or id)
+
+  add FILE campfire|candle|chimney|basin|pour|tub [--at X,Y,Z]      ready-made, with everything it needs; basin: a tap over
+             a basin, pour: a glass that is filled, tub: a ball falls into water
+  source FILE WHAT smoke|steam|fire [--density D] [--heat K] [--fuel F] [--rate R] [--uneven 0-1] [--blow X,Y,Z]
+             [--from T] [--until T] [--grown N] [--seed N]
+             smoke, steam or fire comes out of this thing, which may be hidden; density: light lost in a metre of it;
+             heat: kelvin above the air; blow: metres a second along the thing's own axes; from 0: as soon as
+             its air moves, until 0: to the end
+  wall FILE WHAT yes|no        whether it is in the way; what nobody says anything about is, unless it is hidden or a source
+  air FILE [--of WHAT] [--start T] [--length T] [--rate N] [--cell M] [--at X,Y,Z --size X,Y,Z] [--around yes] [--closed yes|no]
+             [--ground yes|no] [--wind X,Y,Z] [--swirl 0-1] [--lift N] [--weight N] [--fades N] [--cools N] [--glows N]
+             [--fast N] [--lights K] [--warms K] [--soots N] [--swells N] [--sends 0-1]
+             when it begins, for how long, and the box it is worked out in: around yes lays it around the sources;
+             of: a thing or group whose fire and smoke get air of their own, as each campfire, candle and chimney has.
+             --rate and --sends count for the whole scene, from the air without --of
+
+  water FILE WHAT              this box, cylinder or sphere is water when it begins; hide the thing itself
+  vessel FILE WHAT [--wall M] [--floor M] [--full 0-1]
+             this box or cylinder is hollow and open at the top; full: how much of its height holds water at first
+  tap FILE WHAT [--litres N] [--width M] [--from T] [--until T]
+             water runs down out of the lower end of this thing; litres: a second; width: of the mouth, 0: of the thing
+  pool FILE [--start T] [--length T] [--rate N] [--cell M] [--at X,Y,Z --size X,Y,Z] [--around yes] [--closed yes|no]
+             [--ground yes|no] [--pull N]
+             as air, for the water: around yes lays its box around vessels and water; closed yes: its sides hold the water
+
+  clear FILE WHAT|scene        forget what was said about it, smoke and water
+  list FILE                    everything that is said, and how its bake stands
+  bake FILE [--again yes] [--until N]      work it out: smoke and fire into FILE's .fluid, water into its .water; --again goes on with one that was stopped,
+             --until stops after that many frames
+  inspect FILE [--frame N]     how the bake stands, and what is in a frame
+"""
+}
+type Fault = struct { code: i32, words: string }
+fn fault(code: i32, words: str) -> Fault effects {alloc} { Fault {code: code, words: string.copy(words)} }
+fn done<T>(outcome: result<T, codec.Error> own) -> result<T, Fault> effects {alloc} { match outcome { ok(value) => result.ok(value), err(why) => result.err(Fault {code: 1, words: codec.describe(why)}), } }
+type Options = struct { names: array<string>, values: array<string>, used: array<bool>, words: array<string> }
+fn read_options(args: view<str>) -> result<Options, Fault> effects {alloc} {
+  var out: Options = Options {names: array.new(), values: array.new(), used: array.new(), words: array.new()}
+  var i: u64 = 1
+  loop {
+    if i >= view.len(args) { break }
+    let word: str = view.get(args, i)
+    i = i + 1
+    if not str.starts_with(word, "--") {
+      array.push(struct.borrow(out, field=words), string.copy(word))
+      continue
+    }
+    if option.is_some(find(out, word)) { return result.err(fault(2, text.concat(word, " is given twice"))) }
+    if i >= view.len(args) { return result.err(fault(2, text.concat(word, " needs a value"))) }
+    array.push(struct.borrow(out, field=names), string.copy(word))
+    array.push(struct.borrow(out, field=used), false)
+    array.push(struct.borrow(out, field=values), string.copy(view.get(args, i)))
+    i = i + 1
+  }
+  result.ok(out)
+}
+fn find(o: ref<Options>, name: str) -> option<u64> effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(o, field=names)) { break }
+    if str.eq(str.view(array.borrow(struct.borrow(o, field=names), i)), name) { return option.some(i) }
+    i = i + 1
+  }
+  option.none()
+}
+fn take(o: ref<Options>, name: str) -> option<string> effects {alloc} {
+  match find(o, name) {
+    some(i) => {
+      array.set(struct.borrow(o, field=used), i, true)
+      option.some(string.copy(str.view(array.borrow(struct.borrow(o, field=values), i))))
+    },
+    none => option.none(),
+  }
+}
+fn word_at(o: ref<Options>, i: u64, what: str) -> result<string, Fault> effects {alloc} {
+  if i >= array.len(struct.borrow(o, field=words)) { return result.err(fault(2, text.concat(what, " is missing; see scene3d-fluid help"))) }
+  result.ok(string.copy(str.view(array.borrow(struct.borrow(o, field=words), i))))
+}
+fn all_used(o: ref<Options>, words: u64) -> result<unit, Fault> effects {alloc} {
+  if array.len(struct.borrow(o, field=words)) > words { return result.err(fault(2, "too many words; put quotes around names with spaces")) }
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(o, field=used)) { break }
+    if not array.get(struct.borrow(o, field=used), i) { return result.err(fault(2, text.concat(str.view(array.borrow(struct.borrow(o, field=names), i)), " means nothing here; see scene3d-fluid help"))) }
+    i = i + 1
+  }
+  result.ok(())
+}
+fn numbers(word: str, name: str, count: u64) -> result<array<f64>, Fault> effects {alloc} {
+  var out: array<f64> = array.new()
+  var parts: array<string> = text.split(word, ",")
+  var i: u64 = 0
+  loop {
+    if i == array.len(parts) { break }
+    match text.parse_f64(text.trim(str.view(array.borrow(parts, i)))) { some(v) => { array.push(out, v) }, none => { return result.err(fault(2, text.concat(name, " takes numbers"))) }, }
+    i = i + 1
+  }
+  if array.len(out) != count { return result.err(fault(2, text.concat(name, if count == 1 { " takes one number" } else { " takes three numbers with commas between" }))) }
+  result.ok(out)
+}
+fn number(o: ref<Options>, name: str, otherwise: f64) -> result<f64, Fault> effects {alloc} {
+  match take(o, name) {
+    some(word) => {
+      let v: array<f64> = try numbers(str.view(word), name, 1)
+      result.ok(array.get(v, 0))
+    },
+    none => result.ok(otherwise),
+  }
+}
+fn count_of(o: ref<Options>, name: str, otherwise: u64) -> result<u64, Fault> effects {alloc} {
+  match take(o, name) { some(word) => match text.parse_u64(word) { some(v) => result.ok(v), none => result.err(fault(2, text.concat(name, " takes a whole number"))), }, none => result.ok(otherwise), }
+}
+fn yes(word: str, name: str) -> result<bool, Fault> effects {alloc} {
+  if str.eq(word, "yes") { return result.ok(true) }
+  if str.eq(word, "no") { return result.ok(false) }
+  result.err(fault(2, text.concat(name, " is yes or no")))
+}
+fn yes_no(o: ref<Options>, name: str, otherwise: bool) -> result<bool, Fault> effects {alloc} { match take(o, name) { some(word) => yes(str.view(word), name), none => result.ok(otherwise), } }
+
+fn set_source(world: ref<scene.Scene>, o: ref<Options>) -> result<unit, Fault> effects {alloc} {
+  let id: u64 = try done(scene.named(world, str.view(try word_at(o, 2, "the thing it comes out of"))))
+  let what: string = try word_at(o, 3, "smoke, steam or fire")
+  var s: setup.Source = setup.new_source(str.view(what))
+  // The same kind again: only what is said now changes.
+  match try done(setup.source_of(world, id)) { some(held) => {
+      var old: setup.Source = held
+      if str.eq(str.view(struct.borrow(old, field=what)), str.view(what)) { s = old }
+    }, none => {}, }
+  s.density = try number(o, "--density", s.density)
+  s.heat = try number(o, "--heat", s.heat)
+  s.fuel = try number(o, "--fuel", s.fuel)
+  s.rate = try number(o, "--rate", s.rate)
+  s.uneven = try number(o, "--uneven", s.uneven)
+  s.from_ = try number(o, "--from", s.from_)
+  s.until = try number(o, "--until", s.until)
+  s.grown = try number(o, "--grown", s.grown)
+  s.seed = try count_of(o, "--seed", s.seed)
+  match take(o, "--blow") {
+    some(word) => {
+      let v: array<f64> = try numbers(str.view(word), "--blow", 3)
+      s.vx = array.get(v, 0)
+      s.vy = array.get(v, 1)
+      s.vz = array.get(v, 2)
+      s.blows = s.vx != 0.0 or s.vy != 0.0 or s.vz != 0.0
+    },
+    none => {},
+  }
+  try all_used(o, 4)
+  done(setup.set_source(world, id, s))
+}
+fn set_air(world: ref<scene.Scene>, o: ref<Options>) -> result<unit, Fault> effects {alloc} {
+  let owner: u64 = match take(o, "--of") { some(word) => try done(scene.named(world, str.view(word))), none => 0 }
+  var a: setup.Air = try done(setup.air_for(world, owner))
+  a.start = try number(o, "--start", a.start)
+  a.length = try number(o, "--length", a.length)
+  a.rate = try count_of(o, "--rate", a.rate)
+  a.cell = try number(o, "--cell", a.cell)
+  match take(o, "--at") {
+    some(word) => {
+      let v: array<f64> = try numbers(str.view(word), "--at", 3)
+      a.x = array.get(v, 0)
+      a.y = array.get(v, 1)
+      a.z = array.get(v, 2)
+    },
+    none => {},
+  }
+  match take(o, "--size") {
+    some(word) => {
+      let v: array<f64> = try numbers(str.view(word), "--size", 3)
+      a.wide = array.get(v, 0)
+      a.high = array.get(v, 1)
+      a.deep = array.get(v, 2)
+    },
+    none => {},
+  }
+  if try yes_no(o, "--around", false) {
+    a.wide = 0.0
+    a.high = 0.0
+    a.deep = 0.0
+  }
+  a.closed = try yes_no(o, "--closed", a.closed)
+  a.ground = try yes_no(o, "--ground", a.ground)
+  match take(o, "--wind") {
+    some(word) => {
+      let v: array<f64> = try numbers(str.view(word), "--wind", 3)
+      a.wind_x = array.get(v, 0)
+      a.wind_y = array.get(v, 1)
+      a.wind_z = array.get(v, 2)
+    },
+    none => {},
+  }
+  a.swirl = try number(o, "--swirl", a.swirl)
+  a.lift = try number(o, "--lift", a.lift)
+  a.weight = try number(o, "--weight", a.weight)
+  a.fades = try number(o, "--fades", a.fades)
+  a.cools = try number(o, "--cools", a.cools)
+  a.glows = try number(o, "--glows", a.glows)
+  a.fast = try number(o, "--fast", a.fast)
+  a.lights = try number(o, "--lights", a.lights)
+  a.warms = try number(o, "--warms", a.warms)
+  a.soots = try number(o, "--soots", a.soots)
+  a.swells = try number(o, "--swells", a.swells)
+  a.sends = try number(o, "--sends", a.sends)
+  try all_used(o, 2)
+  done(setup.set_air_for(world, owner, a))
+}
+fn set_vessel(world: ref<scene.Scene>, o: ref<Options>) -> result<unit, Fault> effects {alloc} {
+  let id: u64 = try done(scene.named(world, str.view(try word_at(o, 2, "the thing that is a vessel"))))
+  var v: notes.Vessel = match try done(notes.vessel_of(world, id)) { some(held) => held, none => notes.Vessel {}, }
+  v.wall = try number(o, "--wall", v.wall)
+  v.floor = try number(o, "--floor", v.floor)
+  v.full = try number(o, "--full", v.full)
+  try all_used(o, 3)
+  done(notes.set_vessel(world, id, v))
+}
+fn set_tap(world: ref<scene.Scene>, o: ref<Options>) -> result<unit, Fault> effects {alloc} {
+  let id: u64 = try done(scene.named(world, str.view(try word_at(o, 2, "the thing it runs out of"))))
+  var t: notes.Tap = match try done(notes.tap_of(world, id)) { some(held) => held, none => notes.Tap {}, }
+  t.litres = try number(o, "--litres", t.litres)
+  t.width = try number(o, "--width", t.width)
+  t.from_ = try number(o, "--from", t.from_)
+  t.until = try number(o, "--until", t.until)
+  try all_used(o, 3)
+  done(notes.set_tap(world, id, t))
+}
+fn set_pool(world: ref<scene.Scene>, o: ref<Options>) -> result<unit, Fault> effects {alloc} {
+  var p: notes.Pool = try done(notes.pool_of(world))
+  p.start = try number(o, "--start", p.start)
+  p.length = try number(o, "--length", p.length)
+  p.rate = try count_of(o, "--rate", p.rate)
+  p.cell = try number(o, "--cell", p.cell)
+  match take(o, "--at") {
+    some(word) => {
+      let v: array<f64> = try numbers(str.view(word), "--at", 3)
+      p.x = array.get(v, 0)
+      p.y = array.get(v, 1)
+      p.z = array.get(v, 2)
+    },
+    none => {},
+  }
+  match take(o, "--size") {
+    some(word) => {
+      let v: array<f64> = try numbers(str.view(word), "--size", 3)
+      p.wide = array.get(v, 0)
+      p.high = array.get(v, 1)
+      p.deep = array.get(v, 2)
+    },
+    none => {},
+  }
+  if try yes_no(o, "--around", false) {
+    p.wide = 0.0
+    p.high = 0.0
+    p.deep = 0.0
+  }
+  p.closed = try yes_no(o, "--closed", p.closed)
+  p.ground = try yes_no(o, "--ground", p.ground)
+  p.pull = try number(o, "--pull", p.pull)
+  try all_used(o, 2)
+  done(notes.set_pool(world, p))
+}
+fn cells_told(out: ref<string>, b: stage.Box) -> unit effects {alloc} {
+  string.append(out, string.from_int(b.nx))
+  string.append(out, " x ")
+  string.append(out, string.from_int(b.ny))
+  string.append(out, " x ")
+  string.append(out, string.from_int(b.nz))
+  string.append(out, " cells of ")
+  string.append(out, string.from_float(b.cell))
+  line(out, " m")
+}
+fn line(out: ref<string>, words: str) -> unit effects {alloc} {
+  string.append(out, words)
+  string.append(out, "\n")
+  ()
+}
+fn listed(world: ref<scene.Scene>, path: str) -> result<string, Fault> effects {alloc, fs.meta, fs.read} {
+  var out: string = string.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(world, field=notes)) { break }
+    let n: ref<scene.Note> = array.borrow(struct.borrow(world, field=notes), i)
+    let name: str = str.view(struct.borrow(n, field=name))
+    let wets: bool = setup.is_of(name, "water")
+    if wets or setup.is_of(name, "fluid") {
+      if n.owner == 0 { string.append(out, if wets { "the water" } else { "the air" }) } else {
+        string.append(out, string.from_int(n.owner))
+        match scene.find(world, n.owner) {
+          some(at) => {
+            string.append(out, " ")
+            string.append(out, str.view(scene.name_at(world, at.list, at.slot)))
+          },
+          none => {},
+        }
+        string.append(out, if str.eq(name, "fluid.source") { ", a source" } else if str.eq(name, "fluid.wall") { ", as a wall" } else if str.eq(name, "water.tap") { ", a tap" } else if str.eq(name, "water.vessel") { ", a vessel" } else if wets { ", water" } else { ", its air" })
+      }
+      string.append(out, ": ")
+      line(out, str.view(struct.borrow(n, field=text)))
+    }
+    i = i + 1
+  }
+  let wets: bool = try done(notes.is_used(world))
+  if wets {
+    string.append(out, "the box of the water: ")
+    cells_told(out, try done(wet.box_of(world)))
+    var held: bake.State = try done(wet.look(world, str.view(film.beside(path))))
+    string.append(out, "the bake of the water: ")
+    line(out, str.view(bake.told(held)))
+  }
+  if not setup.is_used(world) {
+    line(out, if wets { "nothing smokes or burns here" } else { "nothing smokes or burns here, and there is no water" })
+    return result.ok(out)
+  }
+  let all: array<u64> = try done(stage.owners(world))
+  i = 0
+  loop {
+    if i == array.len(all) { break }
+    let b: stage.Box = try done(stage.box_of(world, array.get(all, i)))
+    string.append(out, "the box: ")
+    if array.get(all, i) != 0 { match scene.find(world, array.get(all, i)) { some(at) => {
+      string.append(out, str.view(scene.name_at(world, at.list, at.slot)))
+      string.append(out, ", ")
+    }, none => {}, } }
+    cells_told(out, b)
+    i = i + 1
+  }
+  var state: bake.State = try done(bake.look(world, str.view(bake.beside(path))))
+  string.append(out, "the bake: ")
+  line(out, str.view(bake.told(state)))
+  result.ok(out)
+}
+fn water_inspected(world: ref<scene.Scene>, path: str, wanted: option<u64>) -> result<string, Fault> effects {alloc, fs.meta, fs.read} {
+  let file_: string = film.beside(path)
+  var state: bake.State = try done(wet.look(world, str.view(file_)))
+  var out: string = string.copy("the water: ")
+  line(out, str.view(bake.told(state)))
+  if not bake.can_show(state) { return result.err(Fault {code: 1, words: out}) }
+  var f: film.Film = try done(wet.open(world, str.view(file_)))
+  let number: u64 = match wanted { some(n) => n, none => f.frames - 1 }
+  var k: surface.Skin = try done(film.read(f, number))
+  string.append(out, "frame ")
+  string.append(out, string.from_int(number))
+  string.append(out, ": ")
+  string.append(out, string.from_float(surface.litres(k)))
+  string.append(out, " litres in ")
+  string.append(out, string.from_int(array.len(struct.borrow(k, field=indices)) / 3))
+  line(out, " triangles")
+  result.ok(out)
+}
+fn inspected(world: ref<scene.Scene>, path: str, wanted: option<u64>) -> result<string, Fault> effects {alloc, fs.meta, fs.read} {
+  let file_: string = bake.beside(path)
+  var state: bake.State = try done(bake.look(world, str.view(file_)))
+  var out: string = bake.told(state)
+  string.append(out, "\n")
+  if not bake.can_show(state) { return result.err(Fault {code: 1, words: bake.told(state)}) }
+  var b: bake.Bake = try done(bake.open(world, str.view(file_)))
+  let number: u64 = match wanted { some(n) => n, none => b.frames - 1 }
+  var all: array<shared.Volume> = try done(bake.read(b, number))
+  var k: u64 = 0
+  loop {
+    if k == array.len(all) { break }
+    var sum: f64 = 0.0
+    var most: f32 = 0.0
+    var hottest: f32 = 0.0
+    var cells: u64 = 0
+    var i: u64 = 0
+    loop {
+      if i == array.len(struct.borrow(array.borrow(all, k), field=density)) { break }
+      let d: f32 = array.get(struct.borrow(array.borrow(all, k), field=density), i)
+      sum = sum + cast.float(d)
+      if d > most { most = d }
+      if d > 0.0 { cells = cells + 1 }
+      if array.len(struct.borrow(array.borrow(all, k), field=heat)) > 0 { if array.get(struct.borrow(array.borrow(all, k), field=heat), i) > hottest { hottest = array.get(struct.borrow(array.borrow(all, k), field=heat), i) } }
+      i = i + 1
+    }
+    string.append(out, "frame ")
+    string.append(out, string.from_int(number))
+    string.append(out, " of ")
+    string.append(out, string.from_int(b.wanted))
+    string.append(out, ": ")
+    string.append(out, string.from_int(cells))
+    string.append(out, " cells with smoke, at most ")
+    let most_: f64 = cast.float(most)
+    string.append(out, string.from_float(most_))
+    string.append(out, " per metre, together ")
+    string.append(out, string.from_float(sum * array.get(struct.borrow(b, field=boxes), k).cell * array.get(struct.borrow(b, field=boxes), k).cell * array.get(struct.borrow(b, field=boxes), k).cell))
+    string.append(out, ", hottest ")
+    let hottest_: f64 = cast.float(hottest)
+    string.append(out, string.from_float(hottest_))
+    line(out, " kelvin")
+    k = k + 1
+  }
+  result.ok(out)
+}
+fn outcome_told(said: ref<string>, made: bake.Outcome, out: str) -> unit effects {alloc} {
+  string.append(said, if made.full { "the disk is nearly full: stopped after " } else if made.cancelled { "stopped after " } else { "baked " })
+  string.append(said, string.from_int(made.frames))
+  string.append(said, " frames, ")
+  string.append(said, string.from_int(made.bytes / 1024))
+  string.append(said, " KB: ")
+  line(said, out)
+}
+type Progress = struct { until: u64, told: u64, begun: u64 }
+fn go_on(p: ref<Progress>, made: u64, wanted: u64) -> bool effects {alloc, fs.meta, fs.read, fs.write, io.write, sync, thread, time} {
+  let tenth: u64 = made * 10 / wanted
+  if tenth > p.told or made == wanted {
+    p.told = tenth
+    var said: string = string.copy("frame ")
+    string.append(said, string.from_int(made))
+    string.append(said, " of ")
+    string.append(said, string.from_int(wanted))
+    string.append(said, ", ")
+    string.append(said, string.from_int((time.monotonic_ns() - p.begun) / 1000000))
+    string.append(said, " ms\n")
+    io.write(str.view(said))
+  }
+  p.until == 0 or made < p.until
+}
+fn work(args: view<str>) -> result<string, Fault> effects {alloc, env, fs.meta, fs.read, fs.write, gpu, io.write, process, sync, thread, time} {
+  var o: Options = try read_options(args)
+  let name: string = try word_at(o, 0, "a command")
+  let command: str = str.view(name)
+  if str.eq(command, "help") { return result.ok(string.copy(help())) }
+  let path: string = try word_at(o, 1, "the scene file")
+  var world: scene.Scene = try done(file.load(str.view(path)))
+  if str.eq(command, "list") {
+    try all_used(o, 2)
+    return listed(world, str.view(path))
+  }
+  if str.eq(command, "inspect") {
+    let wanted: option<u64> = match take(o, "--frame") { some(word) => match text.parse_u64(word) { some(n) => option.some(n), none => { return result.err(fault(2, "--frame takes a whole number")) }, }, none => option.none(), }
+    try all_used(o, 2)
+    if not try done(notes.is_used(world)) { return inspected(world, str.view(path), wanted) }
+    var both: string = try water_inspected(world, str.view(path), wanted)
+    if setup.is_used(world) { string.append(both, str.view(try inspected(world, str.view(path), wanted))) }
+    return result.ok(both)
+  }
+  if str.eq(command, "bake") {
+    let again: bool = try yes_no(o, "--again", false)
+    let until: u64 = try count_of(o, "--until", 0)
+    try all_used(o, 2)
+    var lib: library.Library = library.empty()
+    let unread: array<string> = store.fill(lib, world, str.view(path))
+    if array.len(unread) > 0 { return result.err(fault(1, str.view(text.join(unread, "\n")))) }
+    lib.people = crowd.with_folder(crowd.usual_folder())
+    let missing: array<string> = crowd.fill(struct.borrow(lib, field=people), world)
+    if array.len(missing) > 0 { return result.err(fault(1, str.view(text.join(missing, "\n")))) }
+    let wets: bool = try done(notes.is_used(world))
+    let burns: bool = setup.is_used(world) or not wets
+    if burns {
+      let most: u64 = try done(bake.at_most(world))
+      var before: string = string.copy("at most ")
+      string.append(before, string.from_int(most / 1048576))
+      string.append(before, " MB, mostly much less; free on the disk: ")
+      match bake.free_at(str.view(path)) { some(left) => { string.append(before, string.from_int(left / 1048576)) }, none => { string.append(before, "unknown,") }, }
+      string.append(before, " MB\n")
+      io.write(str.view(before))
+    }
+    var context: GpuContext = match render.open_gpu() { ok(v) => v, err(why) => { return result.err(fault(77, str.view(why))) }, }
+    var said: string = string.new()
+    if burns {
+      var p: Progress = Progress {until: until, told: 0, begun: time.monotonic_ns()}
+      let out: string = bake.beside(str.view(path))
+      let made: bake.Outcome = try done(bake.make(context, world, lib, str.view(out), again, p, go_on))
+      outcome_told(said, made, str.view(out))
+    }
+    if wets {
+      io.write("the water\n")
+      var p: Progress = Progress {until: until, told: 0, begun: time.monotonic_ns()}
+      let out: string = film.beside(str.view(path))
+      let made: bake.Outcome = try done(wet.make(context, world, lib, str.view(out), again, bake.SPARE_BYTES, p, go_on))
+      outcome_told(said, made, str.view(out))
+    }
+    return result.ok(said)
+  }
+  if str.eq(command, "add") {
+    let what: string = try word_at(o, 2, "campfire, candle, chimney, basin, pour or tub")
+    var at: space.Vec = space.zero()
+    match take(o, "--at") {
+      some(word) => {
+        let v: array<f64> = try numbers(str.view(word), "--at", 3)
+        at = space.vec(array.get(v, 0), array.get(v, 1), array.get(v, 2))
+      },
+      none => {},
+    }
+    try all_used(o, 3)
+    let _ = try done(ready.add(world, str.view(what), at))
+  } else if str.eq(command, "source") { let _ = try set_source(world, o) } else if str.eq(command, "air") { let _ = try set_air(world, o) } else if str.eq(command, "wall") {
+    let id: u64 = try done(scene.named(world, str.view(try word_at(o, 2, "the thing"))))
+    let in_the_way: bool = try yes(str.view(try word_at(o, 3, "yes or no")), "the last word")
+    try all_used(o, 4)
+    let _ = try done(setup.set_wall(world, id, in_the_way))
+  } else if str.eq(command, "water") {
+    let id: u64 = try done(scene.named(world, str.view(try word_at(o, 2, "the thing that is water"))))
+    try all_used(o, 3)
+    let _ = try done(notes.set_body(world, id))
+  } else if str.eq(command, "vessel") { let _ = try set_vessel(world, o) } else if str.eq(command, "tap") { let _ = try set_tap(world, o) } else if str.eq(command, "pool") { let _ = try set_pool(world, o) } else if str.eq(command, "clear") {
+    let what: string = try word_at(o, 2, "the thing, or scene")
+    let id: u64 = if str.eq(str.view(what), "scene") { 0 } else { try done(scene.named(world, str.view(what))) }
+    try all_used(o, 3)
+    let _ = try done(setup.clear(world, id))
+    let _ = try done(notes.clear(world, id))
+  } else { return result.err(fault(2, text.concat("there is no such command: ", command))) }
+  try done(file.save(world, str.view(path)))
+  result.ok(string.new())
+}
+pub fn main(args: view<str>) -> i32 effects {alloc, env, fs.meta, fs.read, fs.write, gpu, io.write, process, sync, thread, time} {
+  if view.len(args) < 2 {
+    io.write(help())
+    return 2
+  }
+  match work(args) {
+    ok(said) => {
+      io.write(str.view(said))
+      0
+    },
+    err(failed) => {
+      var problem: Fault = failed
+      io.ewrite("scene3d-fluid: ")
+      io.ewrite(str.view(struct.borrow(problem, field=words)))
+      io.ewrite("\n")
+      problem.code
+    },
+  }
+}

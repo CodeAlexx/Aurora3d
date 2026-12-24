@@ -1,0 +1,985 @@
+// Everything a person or a program can do to a document, each as one step to undo. An editor window, a
+// command line and another program use these same calls. A refusal is a plain sentence and changes nothing.
+module toolkit.scene3d.editor.edits
+import "../movers/aboard.ai" as aboard
+import "../movers/parts.ai" as movers_parts
+import "../space.ai" as space
+import "../actor.ai" as actor
+import "../colour.ai" as colour
+import "../moves.ai" as moves
+import "../scene.ai" as scene
+import "../motion.ai" as motion
+import "../place.ai" as place_rules
+import "../furniture.ai" as furniture
+import "../gltf/commands.ai" as models
+import "../library/catalog.ai" as catalog
+import "../cars/coat.ai" as sports_coat
+import "../cars/plain.ai" as sports_plain
+import "../library/places.ai" as places
+import "../library/surfaces.ai" as place_surfaces
+import "../library/acts.ai" as acts
+import "../library/held.ai" as held
+import "../library/use.ai" as library_use
+import "../gltf/library.ai" as library
+import "document.ai" as document
+import "keys.ai" as keys
+import "looks.ai" as looks
+import "props.ai" as props
+import std.codec as codec
+import std.path as path
+import std.text as text
+
+fn world(doc: ref<document.Document>) -> ref<scene.Scene> from doc { struct.borrow(doc, field=world) }
+fn close(doc: ref<document.Document>, before: scene.Scene own, outcome: result<unit, codec.Error> own, what: str, join: str) -> result<unit, string> effects {alloc} {
+  match outcome {
+    ok(_) => document.finish(doc, before, what, join),
+    err(problem) => {
+      document.give_up(doc, before)
+      result.err(document.plain(problem)) },
+  }
+}
+fn close_new(doc: ref<document.Document>, before: scene.Scene own, outcome: result<u64, codec.Error> own, what: str) -> result<u64, string> effects {alloc} {
+  match outcome {
+    ok(id) => {
+      try document.finish(doc, before, what, "")
+      result.ok(id) },
+    err(problem) => {
+      document.give_up(doc, before)
+      result.err(document.plain(problem)) },
+  }
+}
+
+// ---------------------------------------------------------------- names and colours
+fn name_taken(w: ref<scene.Scene>, name: str) -> bool effects {alloc} {
+  var list: u64 = 0
+  loop {
+    if (list == scene.WALKS) { break }
+    var slot: u64 = 0
+    loop {
+      if slot == scene.count(w, list) { break }
+      let other: string = scene.name_at(w, list, slot)
+      if str.eq(other, name) { return true }
+      slot = slot + 1
+    }
+    list = list + 1
+  }
+  false
+}
+// "Box", "Box 2", "Box 3"; a number at the end of the wish counts on.
+pub fn free_name(w: ref<scene.Scene>, wish: str) -> string effects {alloc} {
+  if not name_taken(w, wish) { return string.copy(wish) }
+  var parts: array<string> = text.split(wish, " ")
+  var stem: string = string.copy(wish)
+  let size: u64 = array.len(parts)
+  if size > 1 {
+    if option.is_some(text.parse_u64(array.borrow(parts, size - 1))) {
+      let _ = array.pop(parts)
+      stem = text.join(parts, " ")
+    }
+  }
+  var number: u64 = 2
+  var next: string = string.copy(wish)
+  loop {
+    next = text.concat(text.concat(stem, " "), string.from_int(number))
+    if not name_taken(w, next) { break }
+    number = number + 1
+  }
+  next
+}
+// "Camera A", "Camera B" ... then numbers.
+fn lettered(w: ref<scene.Scene>, stem: str) -> string effects {alloc} {
+  var i: u64 = 0
+  loop {
+    if i == 26 { break }
+    let next: string = text.concat(text.concat(stem, " "), str.slice("ABCDEFGHIJKLMNOPQRSTUVWXYZ", i, i + 1))
+    if not name_taken(w, next) { return next }
+    i = i + 1
+  }
+  free_name(w, stem)
+}
+const PEOPLE_COLOURS: str = "#1e2a6b #6b7a1e #7a1230 #0f766e #c2410c #6d28d9 #b91c8c #15803d #a16207 #0284c7 #dc2626 #4d2c14"
+// A colour for a new person that is as far as can be from everything already in the scene.
+pub fn free_colour(w: ref<scene.Scene>) -> props.Colour effects {alloc} {
+  var used: array<colour.Lab> = array.new()
+  array.push(used, colour.lab(w.back_r, w.back_g, w.back_b))
+  var i: u64 = 0
+  loop {
+    if i == scene.count(w, scene.OBJECTS) { break }
+    let one: ref<scene.Object> = array.borrow(struct.borrow(w, field=objects), i)
+    array.push(used, colour.lab(one.r, one.g, one.b))
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == scene.count(w, scene.ACTORS) { break }
+    let one: ref<scene.Actor> = array.borrow(struct.borrow(w, field=actors), i)
+    array.push(used, colour.lab(one.r, one.g, one.b))
+    i = i + 1
+  }
+  var wishes: array<string> = text.split(PEOPLE_COLOURS, " ")
+  var best: props.Colour = props.Colour {r: 30, g: 42, b: 107}
+  var far: f64 = -1.0
+  i = 0
+  loop {
+    if i == array.len(wishes) { break }
+    match props.typed_colour(array.borrow(wishes, i)) {
+      ok(c) => {
+        let there: colour.Lab = colour.lab(c.r, c.g, c.b)
+        var nearest: f64 = 1000.0
+        var j: u64 = 0
+        loop {
+          if j == array.len(used) { break }
+          let gap: f64 = colour.apart(there, array.get(used, j))
+          if gap < nearest { nearest = gap }
+          j = j + 1
+        }
+        // The first one that is clearly different will do, so the first people get the usual colours.
+        if far < 40.0 and nearest > far {
+          far = nearest
+          best = c
+        } },
+      err(_) => {},
+    }
+    i = i + 1
+  }
+  best
+}
+
+// ---------------------------------------------------------------- a scene to begin with
+// A room with a floor and walls, a camera and a shot, so there is something to look at and to change.
+pub fn starter() -> document.Document effects {alloc} {
+  var doc: document.Document = document.create("New scene")
+  let w: ref<scene.Scene> = struct.borrow(doc, field=world)
+  let room: u64 = match scene.add_room(w, "Room", space.vec(6.0, 2.7, 5.0), space.zero()) { ok(id) => id, err(_) => 0, }
+  let eye: u64 = match scene.add_camera(w, scene.camera("Camera A", space.vec(1.5, 1.5, 2.2), space.vec(-0.3, 1.0, -0.6), 28.0)) { ok(id) => id, err(_) => 0, }
+  var shot: scene.Shot = scene.shot("Shot 1", eye, 0.0)
+  shot.room = room
+  let _ = scene.add_shot(w, shot)
+  doc
+}
+
+// ---------------------------------------------------------------- adding
+fn usual_size(kind: str) -> space.Vec effects {} {
+  if str.eq(kind, "plane") { return space.vec(1.0, 0.0, 1.0) }
+  if str.eq(kind, "cylinder") { return space.vec(0.6, 0.75, 0.6) }
+  if str.eq(kind, "sphere") { return space.vec(0.4, 0.4, 0.4) }
+  if str.eq(kind, "capsule") { return space.vec(0.3, 1.0, 0.3) }
+  if str.eq(kind, "box") { return space.vec(0.8, 0.75, 0.8) }
+  space.vec(1.0, 1.0, 1.0)
+}
+// `at` is the point on the floor it stands on.
+pub fn add_object(doc: ref<document.Document>, kind: str, at: space.Vec) -> result<u64, string> effects {alloc} {
+  let before: scene.Scene = document.begin(doc)
+  let w: ref<scene.Scene> = world(doc)
+  let name: string = free_name(w, props.kind_label(kind))
+  let what: string = text.concat("Add ", name)
+  let outcome: result<u64, codec.Error> = if str.eq(kind, "room") { scene.add_room(w, name, space.vec(6.0, 2.7, 5.0), space.flat(at)) } else {
+    let size: space.Vec = usual_size(kind)
+    let lift: f64 = if scene.is_shape(kind) and not str.eq(kind, "plane") { size.y * 0.5 } else { 0.0 }
+    var one: scene.Object = scene.object(name, kind, size, space.vec(at.x, at.y + lift, at.z))
+    scene.add_object(w, one)
+  }
+  close_new(doc, before, outcome, what)
+}
+pub fn add_actor(doc: ref<document.Document>, at: space.Vec, yaw: f64) -> result<u64, string> effects {alloc} {
+  let before: scene.Scene = document.begin(doc)
+  let w: ref<scene.Scene> = world(doc)
+  let name: string = lettered(w, "Actor")
+  let paint: props.Colour = free_colour(w)
+  var one: scene.Actor = scene.person(name, 1.72, at, yaw)
+  one.r = paint.r
+  one.g = paint.g
+  one.b = paint.b
+  close_new(doc, before, scene.add_actor(w, one), text.concat("Add ", name))
+}
+// Somebody beside somebody else (`other`, 0 for nobody), who turns a little toward them as part of the same step.
+pub fn add_person(doc: ref<document.Document>, at: space.Vec, yaw: f64, other: u64, other_yaw: f64) -> result<u64, string> effects {alloc} {
+  let before: scene.Scene = document.begin(doc)
+  let w: ref<scene.Scene> = world(doc)
+  let name: string = lettered(w, "Actor")
+  let paint: props.Colour = free_colour(w)
+  var one: scene.Actor = scene.person(name, 1.72, at, yaw)
+  one.r = paint.r
+  one.g = paint.g
+  one.b = paint.b
+  match scene.slot_of(w, scene.ACTORS, other) { some(slot) => {
+      let there: ref<scene.Actor> = array.borrow(struct.borrow(w, field=actors), slot)
+      there.yaw = other_yaw }, none => {}, }
+  close_new(doc, before, scene.add_actor(w, one), text.concat("Add ", name))
+}
+pub fn add_camera(doc: ref<document.Document>, at: space.Vec, aim: space.Vec) -> result<u64, string> effects {alloc} {
+  let before: scene.Scene = document.begin(doc)
+  let w: ref<scene.Scene> = world(doc)
+  let name: string = lettered(w, "Camera")
+  close_new(doc, before, scene.add_camera(w, scene.camera(name, at, aim, 35.0)), text.concat("Add ", name))
+}
+// A shot like the last one, right after it.
+// Every shot's clip gets this size, in one step.
+pub fn size_all(doc: ref<document.Document>, wide: u64, high: u64, what: str) -> result<unit, string> effects {alloc} {
+  let before: scene.Scene = document.begin(doc)
+  shape_shots(world(doc), wide, high)
+  document.finish(doc, before, what, "")
+}
+pub fn shape_shots(w: ref<scene.Scene>, wide: u64, high: u64) -> unit effects {alloc} {
+  var i: u64 = 0
+  loop {
+    if i == scene.count(w, scene.SHOTS) { return }
+    let one: ref<scene.Shot> = array.borrow(struct.borrow(w, field=shots), i)
+    one.width = wide
+    one.height = high
+    i = i + 1
+  }
+}
+pub fn add_shot(doc: ref<document.Document>, camera: u64) -> result<u64, string> effects {alloc} {
+  let before: scene.Scene = document.begin(doc)
+  let w: ref<scene.Scene> = world(doc)
+  let many: u64 = scene.count(w, scene.SHOTS)
+  let name: string = free_name(w, text.concat("Shot ", string.from_int(many + 1)))
+  var one: scene.Shot = scene.shot(name, camera, 0.0)
+  if many > 0 {
+    let last: ref<scene.Shot> = array.borrow(struct.borrow(w, field=shots), many - 1)
+    one.room = last.room
+    one.start = last.start + last.duration
+    one.duration = last.duration
+    one.fps = last.fps
+    one.width = last.width
+    one.height = last.height
+    one.hide = array.copy(array.view(struct.borrow(last, field=hide)))
+  }
+  let made: result<u64, codec.Error> = scene.add_shot(w, one)
+  if scene.count(w, scene.SHOTS) > many { let _ = place_surfaces.seen_from_above(w, scene.id_at(w, scene.SHOTS, many)) }
+  close_new(doc, before, made, text.concat("Add ", name))
+}
+pub fn add_walk(doc: ref<document.Document>, who: u64, to: space.Vec, when: keys.Moment) -> result<u64, string> effects {alloc} {
+  let before: scene.Scene = document.begin(doc)
+  let one: scene.Walk = scene.Walk {id: 0, actor: who, start: when.time, duration: 2.0, path: [to.x, to.z], face: option.none(), step: 0.0}
+  close_new(doc, before, scene.add_walk(world(doc), one), "Add a walk")
+}
+pub fn add_pose(doc: ref<document.Document>, who: u64, pose: str, when: keys.Moment) -> result<u64, string> effects {alloc} {
+  let before: scene.Scene = document.begin(doc)
+  let one: scene.Pose = scene.Pose {id: 0, actor: who, start: when.time, duration: 0.8, pose: string.copy(pose), seat: 0.45}
+  close_new(doc, before, scene.add_pose(world(doc), one), "Add a pose")
+}
+// Reach to a thing, or with target 0 to a place.
+pub fn add_reach(doc: ref<document.Document>, who: u64, left: bool, target: u64, at: space.Vec, when: keys.Moment) -> result<u64, string> effects {alloc} {
+  let before: scene.Scene = document.begin(doc)
+  close_new(doc, before, scene.add_reach(world(doc), scene.Reach {id: 0, actor: who, start: when.time, duration: 0.8, hold: 0.8, release: 0.8,
+    left: left, target: target, at: at}), "Add a reach")
+}
+pub fn add_look(doc: ref<document.Document>, who: u64, target: u64, at: space.Vec, ahead: bool, when: keys.Moment) -> result<u64, string> effects {alloc} {
+  let before: scene.Scene = document.begin(doc)
+  close_new(doc, before, scene.add_look(world(doc), scene.Look {id: 0, actor: who, start: when.time, duration: 0.5, target: target, at: at,
+    ahead: ahead}), "Add a look")
+}
+
+// ---------------------------------------------------------------- changing
+pub fn set(doc: ref<document.Document>, id: u64, name: str, words: str, when: keys.Moment, join: str) -> result<unit, string> effects {alloc} {
+  let before: scene.Scene = document.begin(doc)
+  var what: string = string.copy("Change ")
+  match scene.find(world(doc), id) {
+    some(found) => { if (found.list < scene.WALKS) { string.append(what, scene.name_at(world(doc), found.list, found.slot)) } else { string.append(what, "an action") } },
+    none => { string.append(what, "the light and camera") },
+  }
+  let old: string = match props.read(world(doc), id, name, when.time) { ok(value) => value, err(_) => string.new(), }
+  let outcome: result<unit, codec.Error> = props.write(world(doc), id, name, words, when)
+  let fresh: string = match props.read(world(doc), id, name, when.time) { ok(value) => value, err(_) => string.new(), }
+  // Who chooses another colour for a thing wants to see it. The same one written again changes nothing.
+  if str.eq(name, "colour") and result.is_ok(outcome) and not str.eq(str.view(old), str.view(fresh)) {
+    match scene.slot_of(world(doc), scene.OBJECTS, id) { some(slot) => {
+      let e: ref<scene.Object> = array.borrow(struct.borrow(world(doc), field=objects), slot)
+      e.colored = true
+      // A vehicle is a group: its bodywork takes the colour, not its tyres and windows.
+      let tone: scene.Tone = scene.Tone {r: e.r, g: e.g, b: e.b}
+      let _ = movers_parts.paint(world(doc), id, tone) }, none => {}, }
+  }
+  close(doc, before, outcome, what, join)
+}
+pub fn place(doc: ref<document.Document>, id: u64, to: space.Vec, when: keys.Moment, join: str) -> result<unit, string> effects {alloc} {
+  let before: scene.Scene = document.begin(doc)
+  let w: ref<scene.Scene> = world(doc)
+  let found: scene.Found = match scene.find(w, id) { some(value) => value, none => { return result.err("That thing is no longer in the scene.") }, }
+  let outcome: result<unit, codec.Error> = props.set_position(w, found, to, when)
+  close(doc, before, outcome, "Move", join)
+}
+pub fn aim(doc: ref<document.Document>, camera: u64, to: space.Vec, when: keys.Moment, join: str) -> result<unit, string> effects {alloc} {
+  let before: scene.Scene = document.begin(doc)
+  let w: ref<scene.Scene> = world(doc)
+  let slot: u64 = match scene.slot_of(w, scene.CAMERAS, camera) { some(value) => value, none => { return result.err("That camera is no longer in the scene.") }, }
+  let outcome: result<unit, codec.Error> = props.set_aim(w, slot, to, when)
+  close(doc, before, outcome, "Aim the camera", join)
+}
+fn stood(w: ref<scene.Scene>, slot: u64, at: space.Vec, target: space.Vec, when: keys.Moment) -> result<unit, codec.Error> effects {alloc} {
+  try props.set_position(w, scene.Found {list: scene.CAMERAS, slot: slot}, at, when)
+  props.set_aim(w, slot, target, when)
+}
+// A camera's place and aim together, as when a person looks through it and moves about.
+pub fn stand_camera(doc: ref<document.Document>, camera: u64, at: space.Vec, target: space.Vec, when: keys.Moment, join: str) -> result<unit, string> effects {alloc} {
+  let before: scene.Scene = document.begin(doc)
+  let w: ref<scene.Scene> = world(doc)
+  let slot: u64 = match scene.slot_of(w, scene.CAMERAS, camera) { some(value) => value, none => { return result.err("That camera is no longer in the scene.") }, }
+  let outcome: result<unit, codec.Error> = stood(w, slot, at, target, when)
+  close(doc, before, outcome, "Move the camera", join)
+}
+// Turn an object (in its parent's directions), a person (only their yaw) or a joint.
+pub fn turn(doc: ref<document.Document>, id: u64, joint: option<u64>, to: space.Quat, yaw: f64, when: keys.Moment, join: str) -> result<unit, string> effects {alloc} {
+  let before: scene.Scene = document.begin(doc)
+  let w: ref<scene.Scene> = world(doc)
+  let found: scene.Found = match scene.find(w, id) { some(value) => value, none => { return result.err("That thing is no longer in the scene.") }, }
+  let outcome: result<unit, codec.Error> = if (found.list == scene.OBJECTS) { props.set_object_turn(w, found.slot, to, when) }
+    else if (found.list == scene.ACTORS) { match joint { some(which) => props.set_joint_turn(w, found.slot, which, to, when), none => props.set_actor_yaw(w, found.slot, yaw, when), } }
+    else { result.ok(()) }
+  close(doc, before, outcome, "Turn", join)
+}
+pub fn resize(doc: ref<document.Document>, id: u64, to: space.Vec, changed: str, join: str) -> result<unit, string> effects {alloc} {
+  let before: scene.Scene = document.begin(doc)
+  let w: ref<scene.Scene> = world(doc)
+  match scene.find(w, id) {
+    some(found) => {
+      if (found.list == scene.OBJECTS) { props.set_size(w, found.slot, to, changed) }
+      if (found.list == scene.ACTORS) { struct.set(array.borrow(struct.borrow(w, field=actors), found.slot), space.clamp(to.y, 0.4, 3.0), field=height) } },
+    none => {},
+  }
+  document.finish(doc, before, "Change the size", join)
+}
+// The size, frame rate and length of a shot in one step.
+pub fn shot_shape(doc: ref<document.Document>, slot: u64, width: u64, height: u64, fps: f64, duration: f64) -> result<unit, string> effects {alloc} {
+  let before: scene.Scene = document.begin(doc)
+  let one: ref<scene.Shot> = array.borrow(struct.borrow(world(doc), field=shots), slot)
+  one.width = width
+  one.height = height
+  one.fps = fps
+  one.duration = duration
+  document.finish(doc, before, "Change the shot's size and length", "")
+}
+// Show or hide something in one shot only.
+pub fn leave_out(doc: ref<document.Document>, shot: u64, id: u64, out: bool) -> result<unit, string> effects {alloc} {
+  let before: scene.Scene = document.begin(doc)
+  let w: ref<scene.Scene> = world(doc)
+  match scene.slot_of(w, scene.SHOTS, shot) {
+    some(slot) => {
+      let held: ref<array<u64>> = struct.borrow(array.borrow(struct.borrow(w, field=shots), slot), field=hide)
+      var rest: array<u64> = array.new()
+      var i: u64 = 0
+      loop {
+        if i == array.len(held) { break }
+        if array.get(held, i) != id { array.push(rest, array.get(held, i)) }
+        i = i + 1
+      }
+      if out { array.push(rest, id) }
+      let _ = ref.swap(held, rest) },
+    none => {},
+  }
+  document.finish(doc, before, if out { "Leave out of the shot" } else { "Show in the shot" }, "")
+}
+pub fn is_left_out(w: ref<scene.Scene>, shot: u64, id: u64) -> bool effects {} {
+  let slot: u64 = match scene.slot_of(w, scene.SHOTS, shot) { some(value) => value, none => { return false }, }
+  let held: ref<array<u64>> = struct.borrow(array.borrow(struct.borrow(w, field=shots), slot), field=hide)
+  var i: u64 = 0
+  var out: bool = false
+  loop {
+    if i == array.len(held) { break }
+    if array.get(held, i) == id { out = true }
+    i = i + 1
+  }
+  out
+}
+
+// ---------------------------------------------------------------- putting things where they belong
+// A table, round table or chair of the usual size, standing on the floor.
+pub fn add_furniture(doc: ref<document.Document>, kind: str, at: space.Vec) -> result<u64, string> effects {alloc} {
+  let before: scene.Scene = document.begin(doc)
+  let w: ref<scene.Scene> = world(doc)
+  let name: string = free_name(w, if str.eq(kind, "chair") { "Chair" } else if str.eq(kind, "round table") { "Round table" } else { "Table" })
+  let outcome: result<u64, codec.Error> = if str.eq(kind, "chair") { furniture.chair(w, name, 0, space.vec(0.45, 0.9, 0.45), at, 0.0) }
+    else if str.eq(kind, "round table") { furniture.round_table(w, name, 0, space.vec(0.9, 0.75, 0.9), at, 0.0) }
+    else { furniture.table(w, name, 0, space.vec(1.2, 0.75, 0.8), at, 0.0) }
+  close_new(doc, before, outcome, text.concat("Add ", name))
+}
+// A light for realistic pictures: point, spot or area. It shines downward until it is turned.
+pub fn add_light(doc: ref<document.Document>, kind: str, at: space.Vec) -> result<u64, string> effects {alloc} {
+  let before: scene.Scene = document.begin(doc)
+  let w: ref<scene.Scene> = world(doc)
+  let name: string = free_name(w, if str.eq(kind, "spot") { "Spot light" } else if str.eq(kind, "area") { "Flat light" } else { "Bulb" })
+  close_new(doc, before, lit(w, name, kind, at), text.concat("Add ", name))
+}
+fn lit(w: ref<scene.Scene>, name: str, kind: str, at: space.Vec) -> result<u64, codec.Error> effects {alloc} {
+  var one: scene.Object = scene.object(name, "group", space.vec(1.0, 1.0, 1.0), space.vec(at.x, at.y + 2.2, at.z))
+  let id: u64 = try scene.add_object(w, one)
+  var light: looks.Light = looks.usual_light(kind)
+  try looks.keep_light(w, id, light)
+  result.ok(id)
+}
+// The same material for several things and people, as one step.
+pub fn dress(doc: ref<document.Document>, ids: ref<array<u64>>, material: str) -> result<unit, string> effects {alloc} {
+  let before: scene.Scene = document.begin(doc)
+  close(doc, before, dress_each(world(doc), ids, material), text.concat("Make it of ", material), "")
+}
+fn dress_each(w: ref<scene.Scene>, ids: ref<array<u64>>, material: str) -> result<unit, codec.Error> effects {alloc} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(ids) { break }
+    let id: u64 = array.get(ids, i)
+    let wears: bool = match scene.find(w, id) { some(found) => found.list <= scene.ACTORS and not looks.is_light(w, id), none => false, }
+    if wears { let _ = try looks.write(w, id, "look.material", material) }
+    i = i + 1
+  }
+  result.ok(())
+}
+// A material of its own for a thing, that begins as what it has now.
+pub fn own_material(doc: ref<document.Document>, id: u64) -> result<unit, string> effects {alloc} {
+  let before: scene.Scene = document.begin(doc)
+  let outcome: result<unit, codec.Error> = match looks.make_own(world(doc), id) { ok(_) => result.ok(()), err(problem) => result.err(problem), }
+  close(doc, before, outcome, "Give it a material of its own", "")
+}
+// A model from a .glb or .gltf file, kept beside the scene's own file. The words say what came in.
+pub fn bring(doc: ref<document.Document>, lib: ref<library.Library>, file: str) -> result<models.Brought, string> effects {alloc, fs.meta, fs.read, fs.write} {
+  let scene_file: string = string.copy(str.view(struct.borrow(doc, field=path)))
+  let before: scene.Scene = document.begin(doc)
+  var wishes: models.Wishes = models.wishes()
+  let title: string = free_name(world(doc), path.stem(text.replace(file, "\\", "/")))
+  match models.bring_in(world(doc), lib, file, scene_file, title, wishes) {
+    ok(done) => {
+      try document.finish(doc, before, text.concat("Bring in ", title), "")
+      result.ok(done) },
+    err(problem) => {
+      document.give_up(doc, before)
+      result.err(problem) },
+  }
+}
+// ---------------------------------------------------------------- ready-made things
+pub fn add_item(doc: ref<document.Document>, item: ref<catalog.Item>, at: space.Vec, yaw: f64) -> result<u64, string> effects {alloc} { add_item_as(doc, item, at, yaw, false) }
+// detail: vehicles and animals with smooth surfaces (movers/coats.ai, cars/coat.ai); other things have no such form and stay as they are.
+pub fn add_item_as(doc: ref<document.Document>, item: ref<catalog.Item>, at: space.Vec, yaw: f64, detail: bool) -> result<u64, string> effects {alloc} {
+  let before: scene.Scene = document.begin(doc)
+  let name: string = free_name(world(doc), str.view(struct.borrow(item, field=title)))
+  let made: result<u64, codec.Error> = catalog.add(world(doc), item, name, 0, space.zero(), at, yaw)
+  let kind: str = str.view(struct.borrow(item, field=kind))
+  if detail and (str.eq(kind, "vehicles") or str.eq(kind, "animals")) {
+    match made {
+      ok(id) => {
+        let noted: result<unit, codec.Error> = scene.set_note(world(doc), id, "detail", "yes")
+        if str.eq(str.view(struct.borrow(item, field=name)), sports_plain.NAME) { sports_coat.name_materials(world(doc), id) }
+        return close_new(doc, before, match noted { ok(_) => result.ok(id), err(why) => result.err(why), }, text.concat("Add ", name)) },
+      err(why) => { return close_new(doc, before, result.err(why), text.concat("Add ", name)) },
+    }
+  }
+  close_new(doc, before, made, text.concat("Add ", name))
+}
+// A whole place with its cameras and shots, whatever is in the scene already.
+pub fn add_place(doc: ref<document.Document>, place: ref<places.Place>, people: bool) -> result<u64, string> effects {alloc} {
+  let before: scene.Scene = document.begin(doc)
+  let name: string = free_name(world(doc), str.view(struct.borrow(place, field=title)))
+  close_new(doc, before, placed(world(doc), place, name, people), text.concat("Add ", name))
+}
+fn placed(w: ref<scene.Scene>, place: ref<places.Place>, name: str, people: bool) -> result<u64, codec.Error> effects {alloc} {
+  let id: u64 = try place_surfaces.add(w, place, name)
+  if people { let _ = try places.people(w, id) }
+  result.ok(id)
+}
+pub fn has_wheels(w: ref<scene.Scene>, thing: u64) -> bool effects {alloc} {
+  var moving: array<library_use.Mover> = library_use.movers(w, thing)
+  var found: bool = false
+  var i: u64 = 0
+  loop {
+    if i == array.len(moving) { break }
+    if str.eq(str.view(struct.borrow(array.borrow(moving, i), field=way)), "roll") { found = true }
+    i = i + 1
+  }
+  found
+}
+// Straight ahead by so many metres from a time on, the wheels turning as fast as it goes.
+pub fn drive(doc: ref<document.Document>, thing: u64, start: f64, duration: f64, metres: f64, gently: bool) -> result<unit, string> effects {alloc} {
+  let before: scene.Scene = document.begin(doc)
+  let w: ref<scene.Scene> = world(doc)
+  let outcome: result<unit, codec.Error> = driven(w, thing, start, duration, metres, gently)
+  close(doc, before, outcome, "Drive", "")
+}
+// Whoever is in it goes along.
+fn driven(w: ref<scene.Scene>, thing: u64, start: f64, duration: f64, metres: f64, gently: bool) -> result<unit, codec.Error> effects {alloc} {
+  var inside: array<u64> = acts.aboard(w, thing, start)
+  try library_use.drive(w, thing, start, duration, metres, gently)
+  var i: u64 = 0
+  loop {
+    if i == array.len(inside) { break }
+    if not rides(w, array.get(inside, i), thing, start) { let _ = try acts.ride(w, array.get(inside, i), thing, start, duration) }
+    i = i + 1
+  }
+  result.ok(())
+}
+fn rides(w: ref<scene.Scene>, who: u64, thing: u64, time: f64) -> bool effects {} {
+  var i: u64 = 0
+  loop {
+    if i == scene.count(w, scene.WALKS) { return false }
+    let one: ref<scene.Walk> = array.borrow(struct.borrow(w, field=walks), i)
+    if one.actor == who and one.on == thing and one.start <= time and one.start + one.duration > time { return true }
+    i = i + 1
+  }
+  false
+}
+// how: sit on, face, stand beside, put on, hold (in the right hand from `start` for `duration` seconds).
+pub fn belong(doc: ref<document.Document>, how: str, one: u64, other: u64, start: f64, duration: f64) -> result<unit, string> effects {alloc} {
+  let before: scene.Scene = document.begin(doc)
+  let w: ref<scene.Scene> = world(doc)
+  let outcome: result<unit, codec.Error> = if str.eq(how, "sit on") { aboard.seat_free(w, one, other) }
+    else if str.eq(how, "face") { place_rules.face(w, one, other) }
+    else if str.eq(how, "stand beside") { aboard.placed(w, one, place_rules.stand_beside(w, one, other, 0.7)) }
+    else if str.eq(how, "put on") { place_rules.put_on(w, one, other, 0.0, 0.0) }
+    else { held.hold(w, one, other, held.RIGHT, start, duration, "handle", true) }
+  close(doc, before, outcome, "Put in place", "")
+}
+pub const FRAMINGS: u64 = 8
+pub fn framing_name(index: u64) -> string effects {alloc} {
+  var names: array<string> = text.split(place_rules.framings(), "|")
+  string.copy(array.borrow(names, index))
+}
+pub fn framing_label(index: u64) -> str effects {} {
+  if index == 0 { return "Wide" }
+  if index == 1 { return "Two people" }
+  if index == 2 { return "Over the shoulder" }
+  if index == 3 { return "Medium" }
+  if index == 4 { return "Close up" }
+  if index == 5 { return "Detail" }
+  if index == 6 { return "From above" }
+  "Through their eyes"
+}
+pub fn framing_needs_two(index: u64) -> bool effects {} { index == 1 or index == 2 }
+// Set a camera to a usual framing, for the shape and the room of a shot.
+pub fn frame_shot(doc: ref<document.Document>, camera: u64, index: u64, on: u64, other: u64, angle: f64, shot: u64, time: f64) -> result<unit, string> effects {alloc} {
+  if on == 0 or (framing_needs_two(index) and other == 0) { return result.err(if framing_needs_two(index) { "This framing needs two people. Choose both." } else { "Choose who or what the camera shows." }) }
+  let before: scene.Scene = document.begin(doc)
+  let w: ref<scene.Scene> = world(doc)
+  let slot: u64 = match scene.slot_of(w, scene.SHOTS, shot) { some(value) => value, none => { return result.err("There is no shot yet. Add one first.") }, }
+  let one: ref<scene.Shot> = array.borrow(struct.borrow(w, field=shots), slot)
+  let wide: f64 = cast.float(one.width)
+  let high: f64 = cast.float(one.height)
+  let room: u64 = one.room
+  let outcome: result<unit, codec.Error> = place_rules.framing(w, camera, framing_name(index), on, other, angle, wide, high, room, time)
+  close(doc, before, outcome, text.concat("Framing: ", framing_label(index)), "")
+}
+
+// ---------------------------------------------------------------- taking away and copying
+// Why this cannot go, or nothing.
+fn needed(w: ref<scene.Scene>, id: u64, name: str) -> option<string> effects {alloc} {
+  var slot: u64 = 0
+  loop {
+    if slot == scene.count(w, scene.SHOTS) { break }
+    let shot: ref<scene.Shot> = array.borrow(struct.borrow(w, field=shots), slot)
+    if shot.camera == id or shot.room == id {
+      let camera: bool = shot.camera == id
+      var words: string = string.copy(name)
+      string.append(words, " is used by ")
+      string.append(words, struct.borrow(shot, field=name))
+      string.append(words, if camera { ". Give that shot another camera first." } else { ". Give that shot another room first." })
+      return option.some(words)
+    }
+    slot = slot + 1
+  }
+  if not option.is_some(scene.slot_of(w, scene.OBJECTS, id)) { return option.none() }
+  match scene.effect_using(w, id) {
+    some(user) => {
+      let other: string = scene.name_at(w, scene.OBJECTS, option.unwrap(scene.slot_of(w, scene.OBJECTS, user)))
+      var words: string = string.copy(name)
+      string.append(words, " stays: the effect ")
+      string.append(words, str.view(other))
+      string.append(words, " uses it. Delete that effect first, or hide this thing.")
+      option.some(words) },
+    none => option.none(),
+  }
+}
+pub fn remove(doc: ref<document.Document>, id: u64) -> result<unit, string> effects {alloc} {
+  if not option.is_some(scene.find(world(doc), id)) { return result.err("That thing is no longer in the scene.") }
+  let left: string = try remove_all(doc, [id])
+  if str.len(str.view(left)) > 0 { result.err(left) } else { result.ok(()) }
+}
+// Take one thing out of the scene; whoever rides in it gets out first. When it cannot go, everything is as it was, and the answer says why.
+fn taken_away(w: ref<scene.Scene>, id: u64) -> option<string> effects {alloc} {
+  if scene.combined_with(w, id) { return option.some("Something else is combined with it. Take that away first.") }
+  aboard.leaving(w, id)
+  match scene.remove(w, id) { ok(_) => option.none(), err(problem) => option.some(document.plain(problem)), }
+}
+// Delete all these in one step. What a shot needs stays, and the answer says so; empty when everything is gone.
+pub fn remove_all(doc: ref<document.Document>, ids: array<u64> own) -> result<string, string> effects {alloc} {
+  let before: scene.Scene = document.begin(doc)
+  var left: array<u64> = ids
+  var told: string = string.new()
+  var only: string = string.new()
+  var gone: u64 = 0
+  // Again while it helps: a thing that another is combined with can go when that one is gone.
+  loop {
+    var still: array<u64> = array.new()
+    var i: u64 = 0
+    let had: u64 = gone
+    told = string.new()
+    loop {
+      if i == array.len(left) { break }
+      let id: u64 = array.get(left, i)
+      i = i + 1
+      // What lay inside another one went with it.
+      let found: scene.Found = match scene.find(world(doc), id) { some(value) => value, none => { continue }, }
+      let name: string = scene.name_at(world(doc), found.list, found.slot)
+      let why: option<string> = match needed(world(doc), id, str.view(name)) {
+        some(words) => option.some(words),
+        none => taken_away(world(doc), id),
+      }
+      match why {
+        some(words) => {
+          array.push(still, id)
+          told = words },
+        none => {
+          gone = gone + 1
+          only = name },
+      }
+    }
+    left = still
+    if gone == had or array.len(left) == 0 { break }
+  }
+  if gone == 0 {
+    document.give_up(doc, before)
+    return result.ok(told)
+  }
+  try document.finish(doc, before, if gone == 1 { text.concat("Delete ", only) } else { text.concat(text.concat("Delete ", string.from_int(gone)), " things") }, "")
+  result.ok(told)
+}
+fn moved_along(w: ref<scene.Scene>, target: u64, copy: u64, by: space.Vec) -> result<unit, codec.Error> effects {alloc} {
+  var slot: u64 = 0
+  let many: u64 = scene.count(w, scene.TRACKS)
+  loop {
+    if slot == many { break }
+    if struct.get(array.borrow(struct.borrow(w, field=tracks), slot), field=target) == target {
+      let channel: string = keys.channel_of(w, slot)
+      let shifts: bool = str.eq(channel, "position") or str.eq(channel, "aim")
+      var key: u64 = 0
+      loop {
+        if key == keys.key_count(w, slot) { break }
+        var value: array<f64> = keys.key_value(w, slot, key)
+        if shifts {
+          array.set(value, 0, array.get(value, 0) + by.x)
+          array.set(value, 1, array.get(value, 1) + by.y)
+          array.set(value, 2, array.get(value, 2) + by.z)
+        }
+        let _ = try scene.set_key(w, copy, channel, keys.key_time(w, slot, key), keys.key_ease(w, slot, key), value)
+        key = key + 1
+      }
+    }
+    slot = slot + 1
+  }
+  result.ok(())
+}
+fn copy_actions(w: ref<scene.Scene>, who: u64, copy: u64, by: space.Vec) -> result<unit, codec.Error> effects {alloc} {
+  var i: u64 = 0
+  var many: u64 = scene.count(w, scene.WALKS)
+  loop {
+    if i == many { break }
+    let one: ref<scene.Walk> = array.borrow(struct.borrow(w, field=walks), i)
+    if one.actor == who {
+      var path: array<f64> = array.copy(array.view(struct.borrow(one, field=path)))
+      var j: u64 = 0
+      loop {
+        if j == array.len(path) { break }
+        array.set(path, j, array.get(path, j) + (if j % 2 == 0 { by.x } else { by.z }))
+        j = j + 1
+      }
+      let fresh: scene.Walk = scene.Walk {id: 0, actor: copy, start: one.start, duration: one.duration, path: path, face: one.face, step: one.step,
+        pace: string.copy(str.view(struct.borrow(one, field=pace))), on: one.on, rise: one.rise, mood: string.copy(str.view(struct.borrow(one, field=mood)))}
+      let _ = try scene.add_walk(w, fresh)
+    }
+    i = i + 1
+  }
+  i = 0
+  many = scene.count(w, scene.POSES)
+  loop {
+    if i == many { break }
+    let one: ref<scene.Pose> = array.borrow(struct.borrow(w, field=poses), i)
+    if one.actor == who {
+      let fresh: scene.Pose = scene.Pose {id: 0, actor: copy, start: one.start, duration: one.duration, pose: string.copy(str.view(struct.borrow(one, field=pose))), seat: one.seat}
+      let _ = try scene.add_pose(w, fresh)
+    }
+    i = i + 1
+  }
+  i = 0
+  many = scene.count(w, scene.REACHES)
+  loop {
+    if i == many { break }
+    var one: scene.Reach = array.get(struct.borrow(w, field=reaches), i)
+    if one.actor == who and one.target != copy {
+      one.actor = copy
+      if one.target == 0 { one.at = space.plus(one.at, by) }
+      let _ = try scene.add_reach(w, one)
+    }
+    i = i + 1
+  }
+  i = 0
+  many = scene.count(w, scene.LOOKS)
+  loop {
+    if i == many { break }
+    var one: scene.Look = array.get(struct.borrow(w, field=looks), i)
+    if one.actor == who and one.target != copy {
+      one.actor = copy
+      let _ = try scene.add_look(w, one)
+    }
+    i = i + 1
+  }
+  result.ok(())
+}
+fn taken<T>(items: ref<array<T>>, slot: u64) -> T effects {} {
+  array.swap(items, slot, array.len(items) - 1)
+  option.unwrap(array.pop(items))
+}
+// What a copied person keeps besides their looks: hair and clothes that swing, and how face and hands are. Not what they hold, ride or do.
+fn copy_person(w: ref<scene.Scene>, from_id: u64, to_id: u64) -> result<unit, codec.Error> effects {alloc} {
+  var names: array<string> = array.new()
+  var words: array<string> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(w.notes) { break }
+    let n: ref<scene.Note> = array.borrow(w.notes, i)
+    i += 1
+    if n.owner != from_id { continue }
+    let name: str = str.view(n.name)
+    if not (str.starts_with(name, "sim.hair") or str.starts_with(name, "sim.wear") or str.eq(name, "smile") or str.eq(name, "brows") or str.eq(name, "hands")) { continue }
+    array.push(names, string.copy(name))
+    array.push(words, string.copy(str.view(n.text)))
+  }
+  i = 0
+  loop {
+    if i == array.len(names) { break }
+    let _ = try scene.set_note(w, to_id, str.view(array.borrow(names, i)), str.view(array.borrow(words, i)))
+    i += 1
+  }
+  result.ok(())
+}
+fn doubled(w: ref<scene.Scene>, found: scene.Found, id: u64) -> result<u64, codec.Error> effects {alloc} {
+  let name: string = free_name(w, scene.name_at(w, found.list, found.slot))
+  let by: space.Vec = space.vec(0.6, 0.0, 0.0)
+  if (found.list == scene.OBJECTS) {
+    let copy: u64 = try scene.duplicate(w, id, by)
+    try looks.copy_notes(w, id, copy)
+    match scene.slot_of(w, scene.OBJECTS, copy) { some(slot) => { let _ = ref.swap(struct.borrow(array.borrow(struct.borrow(w, field=objects), slot), field=name), string.copy(name)) }, none => {}, }
+    let _ = try moved_along(w, id, copy, by)
+    return result.ok(copy)
+  }
+  var spare: scene.Scene = scene.copy(w)
+  if (found.list == scene.ACTORS) {
+    var one: scene.Actor = taken(struct.borrow(spare, field=actors), found.slot)
+    one.name = name
+    one.at = space.plus(one.at, by)
+    let paint: props.Colour = free_colour(w)
+    one.r = paint.r
+    one.g = paint.g
+    one.b = paint.b
+    one.picture = string.new()
+    let copy: u64 = try scene.add_actor(w, one)
+    try looks.copy_notes(w, id, copy)
+    try copy_person(w, id, copy)
+    let _ = try moved_along(w, id, copy, by)
+    let _ = try copy_actions(w, id, copy, by)
+    return result.ok(copy)
+  }
+  if (found.list == scene.CAMERAS) {
+    var one: scene.Camera = taken(struct.borrow(spare, field=cameras), found.slot)
+    one.name = name
+    one.at = space.plus(one.at, by)
+    one.aim = space.plus(one.aim, by)
+    let copy: u64 = try scene.add_camera(w, one)
+    let _ = try moved_along(w, id, copy, by)
+    return result.ok(copy)
+  }
+  if (found.list == scene.SHOTS) {
+    var one: scene.Shot = taken(struct.borrow(spare, field=shots), found.slot)
+    one.name = name
+    return scene.add_shot(w, one)
+  }
+  result.err(codec.error(codec.Code.Invalid, "", "a thing, a person, a camera or a shot", "something else"))
+}
+// A copy beside the original with what it does; a copied person gets a colour of their own.
+pub fn duplicate(doc: ref<document.Document>, id: u64) -> result<u64, string> effects {alloc} {
+  let before: scene.Scene = document.begin(doc)
+  let w: ref<scene.Scene> = world(doc)
+  let found: scene.Found = match scene.find(w, id) { some(value) => value, none => { return result.err("That thing is no longer in the scene.") }, }
+  let outcome: result<u64, codec.Error> = doubled(w, found, id)
+  close_new(doc, before, outcome, "Make a copy")
+}
+
+// Copies of all these in one step; what lies inside another of them comes with that one, so it is not copied by itself.
+pub fn duplicate_all(doc: ref<document.Document>, ids: ref<array<u64>>) -> result<array<u64>, string> effects {alloc} {
+  let before: scene.Scene = document.begin(doc)
+  var owners: array<u64> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(ids) { break }
+    if not within_one(world(doc), array.get(ids, i), ids) { array.push(owners, array.get(ids, i)) }
+    i = i + 1
+  }
+  var made: array<u64> = array.new()
+  var trouble: string = string.new()
+  i = 0
+  loop {
+    if i == array.len(owners) { break }
+    let id: u64 = array.get(owners, i)
+    i = i + 1
+    let found: scene.Found = match scene.find(world(doc), id) { some(value) => value, none => { continue }, }
+    match doubled(world(doc), found, id) {
+      ok(copy) => { array.push(made, copy) },
+      err(problem) => {
+        trouble = document.plain(problem)
+        break },
+    }
+  }
+  if str.len(str.view(trouble)) > 0 {
+    document.give_up(doc, before)
+    return result.err(trouble)
+  }
+  try document.finish(doc, before, if array.len(made) == 1 { string.copy("Make a copy") } else { text.concat(text.concat("Make copies of ", string.from_int(array.len(made))), " things") }, "")
+  result.ok(made)
+}
+fn within_one(w: ref<scene.Scene>, id: u64, ids: ref<array<u64>>) -> bool effects {} {
+  var at: u64 = id
+  loop {
+    let slot: u64 = match scene.slot_of(w, scene.OBJECTS, at) { some(value) => value, none => { return false }, }
+    at = struct.get(array.borrow(struct.borrow(w, field=objects), slot), field=parent)
+    if at == 0 { return false }
+    var i: u64 = 0
+    loop {
+      if i == array.len(ids) { break }
+      if array.get(ids, i) == at { return true }
+      i = i + 1
+    }
+  }
+  false
+}
+
+// ---------------------------------------------------------------- keyframes
+fn close_marks(doc: ref<document.Document>, before: scene.Scene own, outcome: result<array<keys.Mark>, codec.Error> own, what: str, join: str)
+    -> result<array<keys.Mark>, string> effects {alloc} {
+  match outcome {
+    ok(marks) => {
+      try document.finish(doc, before, what, join)
+      result.ok(marks) },
+    err(problem) => {
+      document.give_up(doc, before)
+      result.err(document.plain(problem)) },
+  }
+}
+pub fn move_keys(doc: ref<document.Document>, marks: ref<array<keys.Mark>>, by: f64, join: str) -> result<array<keys.Mark>, string> effects {alloc} {
+  let before: scene.Scene = document.begin(doc)
+  let outcome: result<array<keys.Mark>, codec.Error> = keys.move(world(doc), marks, by)
+  close_marks(doc, before, outcome, "Move keyframes", join)
+}
+pub fn paste_keys(doc: ref<document.Document>, lifted: ref<array<keys.Lifted>>, time: f64, target: u64) -> result<array<keys.Mark>, string> effects {alloc} {
+  let before: scene.Scene = document.begin(doc)
+  let outcome: result<array<keys.Mark>, codec.Error> = keys.paste(world(doc), lifted, time, target)
+  close_marks(doc, before, outcome, "Paste keyframes", "")
+}
+pub fn remove_keys(doc: ref<document.Document>, marks: ref<array<keys.Mark>>) -> result<unit, string> effects {alloc} {
+  let before: scene.Scene = document.begin(doc)
+  let _ = keys.remove(world(doc), marks)
+  document.finish(doc, before, "Delete keyframes", "")
+}
+pub fn ease_keys(doc: ref<document.Document>, marks: ref<array<keys.Mark>>, ease: str) -> result<unit, string> effects {alloc} {
+  let before: scene.Scene = document.begin(doc)
+  let outcome: result<unit, codec.Error> = keys.set_ease(world(doc), marks, ease)
+  close(doc, before, outcome, "Change the easing", "")
+}
+fn pin(w: ref<scene.Scene>, id: u64, channel: str, time: f64, value: array<f64> own) -> result<unit, codec.Error> effects {alloc} {
+  let _ = try keys.put(w, id, channel, keys.Moment {time: time, from: time, record: true}, "sine_in_out", array.copy(array.view(value)), value)
+  result.ok(())
+}
+fn pinned(w: ref<scene.Scene>, found: scene.Found, id: u64, joint: option<u64>, time: f64) -> result<unit, codec.Error> effects {alloc} {
+  let at: space.Vec = props.position(w, found, time)
+  if (found.list == scene.OBJECTS) {
+    let q: space.Quat = props.object_turn(w, found.slot, time)
+    try pin(w, id, "position", time, [at.x, at.y, at.z])
+    return pin(w, id, "rotation", time, [q.x, q.y, q.z, q.w])
+  }
+  if (found.list == scene.ACTORS) {
+    match joint {
+      some(which) => {
+        let q: space.Quat = props.joint_turn(w, found.slot, which, time)
+        return pin(w, id, text.concat("joint:", actor.joint_name(which)), time, [q.x, q.y, q.z, q.w]) },
+      none => {},
+    }
+    let yaw: f64 = props.actor_yaw(w, found.slot, time)
+    try pin(w, id, "position", time, [at.x, at.y, at.z])
+    return pin(w, id, "yaw", time, [yaw])
+  }
+  if (found.list == scene.CAMERAS) {
+    let to: space.Vec = props.aim(w, found.slot, time)
+    let one: ref<scene.Camera> = array.borrow(struct.borrow(w, field=cameras), found.slot)
+    let rest: f64 = one.lens
+    let lens: f64 = motion.number_value(w, id, "lens", time, rest)
+    try pin(w, id, "position", time, [at.x, at.y, at.z])
+    try pin(w, id, "aim", time, [to.x, to.y, to.z])
+    return pin(w, id, "lens", time, [lens])
+  }
+  result.err(codec.error(codec.Code.Invalid, "", "a thing, a person or a camera to be chosen", "something else"))
+}
+// Keep how something stands now with keyframes at this time.
+pub fn add_keys(doc: ref<document.Document>, id: u64, joint: option<u64>, time: f64) -> result<unit, string> effects {alloc} {
+  let before: scene.Scene = document.begin(doc)
+  let w: ref<scene.Scene> = world(doc)
+  let found: scene.Found = match scene.find(w, id) { some(value) => value, none => { return result.err("Choose a thing, a person or a camera first.") }, }
+  let outcome: result<unit, codec.Error> = pinned(w, found, id, joint, time)
+  close(doc, before, outcome, "Add keyframes", "")
+}
+pub fn move_action(doc: ref<document.Document>, id: u64, start: f64, duration: f64, join: str) -> result<unit, string> effects {alloc} {
+  let before: scene.Scene = document.begin(doc)
+  let _ = keys.set_event_start(world(doc), id, start)
+  if duration > 0.0 { let _ = keys.set_event_duration(world(doc), id, duration) }
+  document.finish(doc, before, "Change when it happens", join)
+}
+
+// ---------------------------------------------------------------- ready camera moves
+pub const MOVES: u64 = 9
+pub fn move_name(index: u64) -> str effects {} {
+  if index == 0 { return "push in" }
+  if index == 1 { return "pull back" }
+  if index == 2 { return "pan" }
+  if index == 3 { return "tilt" }
+  if index == 4 { return "truck" }
+  if index == 5 { return "orbit" }
+  if index == 6 { return "crane" }
+  if index == 7 { return "follow" }
+  "still with shake"
+}
+pub fn move_label(index: u64) -> str effects {} {
+  if index == 0 { return "Push in" }
+  if index == 1 { return "Pull back" }
+  if index == 2 { return "Pan (turn right)" }
+  if index == 3 { return "Tilt (turn up)" }
+  if index == 4 { return "Truck (slide right)" }
+  if index == 5 { return "Orbit (around the aim)" }
+  if index == 6 { return "Crane (rise)" }
+  if index == 7 { return "Follow a person" }
+  "Still, with hand-held shake"
+}
+// What the amount of a move means, and a usual one.
+pub fn move_unit(index: u64) -> str effects {} {
+  if index == 2 or index == 3 or index == 5 { return "degrees" }
+  if index == 7 { return "" }
+  "metres"
+}
+pub fn move_usual(index: u64) -> f64 effects {} {
+  if index == 2 { return 25.0 }
+  if index == 3 { return 12.0 }
+  if index == 5 { return 40.0 }
+  if index == 7 { return 0.0 }
+  if index == 8 { return 0.01 }
+  0.8
+}
+fn moved(w: ref<scene.Scene>, camera: u64, index: u64, start: f64, duration: f64, amount: f64, ease: str, who: u64) -> result<unit, codec.Error> effects {alloc} {
+  if index == 0 { return moves.push_in(w, camera, start, duration, amount, ease) }
+  if index == 1 { return moves.pull_back(w, camera, start, duration, amount, ease) }
+  if index == 2 { return moves.pan(w, camera, start, duration, amount, ease) }
+  if index == 3 { return moves.tilt(w, camera, start, duration, amount, ease) }
+  if index == 4 { return moves.truck(w, camera, start, duration, amount, ease) }
+  if index == 5 { return moves.orbit(w, camera, start, duration, amount, ease) }
+  if index == 6 { return moves.crane(w, camera, start, duration, amount, ease) }
+  if index == 7 { return moves.follow(w, camera, who, start, duration) }
+  moves.still_with_shake(w, camera, start, duration, amount, amount * 40.0, 1)
+}
+pub fn camera_move(doc: ref<document.Document>, camera: u64, index: u64, start: f64, duration: f64, amount: f64, ease: str, who: u64) -> result<unit, string> effects {alloc} {
+  if index == 7 and who == 0 { return result.err("Choose the person the camera follows.") }
+  let before: scene.Scene = document.begin(doc)
+  let outcome: result<unit, codec.Error> = moved(world(doc), camera, index, start, duration, amount, ease, who)
+  close(doc, before, outcome, text.concat("Camera move: ", move_label(index)), "")
+}

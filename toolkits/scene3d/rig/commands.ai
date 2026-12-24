@@ -1,0 +1,669 @@
+// `scene3d rig ...`: make, fit, weigh, pose and move characters from a command line. A character lives in a file of its
+// own (file.ai). Every change is saved only when the whole character is still sound.
+module toolkit.scene3d.rig.commands
+import "../space.ai" as space
+import "../gltf/pack.ai" as pack
+import "../gltf/read.ai" as read
+import "../gltf/write.ai" as write
+import "../gltf/model.ai" as model
+import "skeleton.ai" as skeleton
+import "pose.ai" as pose
+import "skin.ai" as skin
+import "mesh.ai" as mesh
+import "weigh.ai" as weigh
+import "clip.ai" as clip
+import "solve.ai" as solve
+import "retarget.ai" as retarget
+import "fit.ai" as fit
+import "people.ai" as people
+import "character.ai" as character
+import "bridge.ai" as bridge
+import "bvh.ai" as bvh
+import "file.ai" as file
+import "edits.ai" as edits
+import std.codec as codec
+import std.files as files
+import std.float as fl
+import std.text as text
+
+pub fn help() -> str effects {} {
+  """scene3d rig COMMAND FILE ...   FILE is a character file; BONE is a bone's name; places are x,y,z in metres
+
+  new FILE [--kind adult|child] [--height M] [--fine F]      a person made here, ready to move
+  import MODEL.glb FILE                    a model with or without bones as a character
+  export FILE OUT.glb [--bake START,END,FPS]
+  export FILE OUT.bvh --clip NAME [--fps F] [--unit cm|m]
+                                           --bake puts all layers and rules into one plain movement first
+  info FILE                                bones, surfaces, poses, movements, layers and rules
+  check FILE                               is it sound, and which vertices are held badly
+  fit FILE [--guides JOINT=x,y,z;...] [--force yes]          find a human skeleton in an upright shape and hang it on that
+                                           joints: hips neck head top crotch, and with left_ or right_: thigh shin foot
+                                           toe_tip upper_arm forearm hand finger_tip. Without --force a doubted one is not kept
+  weigh FILE [--fine N] [--fall P] [--holds N] [--smooth N]  new weights from the skeleton
+  smooth FILE SURFACE [--rounds N]
+  mirror FILE SURFACE --from left|right    make one side's weights like the other's
+  volume FILE 0..1                         how surfaces bend: 0 linear, 1 keeping their volume
+  bone FILE BONE [--name N] [--at P] [--roll A] [--low BEND,SIDE,TWIST --high BEND,SIDE,TWIST] [--stretch LOW,HIGH]
+  add-bone FILE NAME --from P --to P [--parent BONE]
+  pose FILE NAME [--set BONE=BEND,SIDE,TWIST;...] [--on POSE]         keep a pose; angles as actor joints have them
+  pose FILE NAME --mirror POSE
+  move FILE stand|walk|"sit down"|reach|wave [--height M]    add a movement that comes along
+  learn FILE MOTION.bvh|MODEL.glb|CHARACTER [--clip NAME] [--fps F] [--unit M] [--feet yes|no]
+                                           add somebody else's movement, fitted to this one
+  clean FILE CLIP [--smooth SECONDS] [--reduce DEGREES,METRES]
+  play FILE CLIP [--start T] [--end T] [--skip T] [--speed S] [--amount A] [--fade IN,OUT] [--loops yes] [--travels yes]
+                 [--over yes] [--under BONE]                 lay a movement on the character
+  reach FILE BONE --to P [--chain N] [--pole P] [--keep-turn yes]     a rule: the end of BONE goes to a point
+  look FILE BONE --to P                    a rule: the bone's front looks at a point
+  remove FILE WHAT                         a bone, or a pose, movement, surface or rule by name, or anything by #ID
+  dump FILE --time T                       where every bone stands at a moment, as JSON
+"""
+}
+
+type Options = struct { names: array<string>, values: array<string>, used: array<bool>, words: array<string> }
+pub type Fault = struct { code: i32, words: string }
+fn fault(code: i32, words: str) -> Fault effects {alloc} { Fault {code: code, words: string.copy(words)} }
+fn refused(words: string own) -> Fault effects {} { Fault {code: 1, words: words} }
+fn read_options(args: view<str>, first: u64) -> result<Options, Fault> effects {alloc} {
+  var out: Options = Options {names: array.new(), values: array.new(), used: array.new(), words: array.new()}
+  var i: u64 = first
+  loop {
+    if i >= view.len(args) { break }
+    let word: str = view.get(args, i)
+    i = i + 1
+    if not str.starts_with(word, "--") {
+      array.push(struct.borrow(out, field=words), string.copy(word))
+      continue
+    }
+    if i >= view.len(args) { return result.err(fault(2, str.view(text.concat(word, " needs a value")))) }
+    array.push(struct.borrow(out, field=names), string.copy(word))
+    array.push(struct.borrow(out, field=values), string.copy(view.get(args, i)))
+    array.push(struct.borrow(out, field=used), false)
+    i = i + 1
+  }
+  result.ok(out)
+}
+fn take(o: ref<Options>, name: str) -> option<string> effects {alloc} {
+  var i: u64 = 0
+  var out: option<string> = option.none()
+  loop {
+    if i == array.len(struct.borrow(o, field=names)) { return out }
+    if str.eq(str.view(array.borrow(struct.borrow(o, field=names), i)), name) {
+      array.set(struct.borrow(o, field=used), i, true)
+      out = option.some(string.copy(str.view(array.borrow(struct.borrow(o, field=values), i))))
+    }
+    i = i + 1
+  }
+  out
+}
+fn need(o: ref<Options>, name: str) -> result<string, Fault> effects {alloc} {
+  match take(o, name) { some(value) => result.ok(value), none => result.err(fault(2, str.view(text.concat(name, " is needed here")))), }
+}
+fn word_at(o: ref<Options>, i: u64, what: str) -> result<string, Fault> effects {alloc} {
+  if i >= array.len(struct.borrow(o, field=words)) { return result.err(fault(2, str.view(text.concat(what, " is missing; see scene3d rig help")))) }
+  result.ok(string.copy(str.view(array.borrow(struct.borrow(o, field=words), i))))
+}
+fn numbers(source: str, name: str, count: u64) -> result<array<f64>, Fault> effects {alloc} {
+  var out: array<f64> = array.new()
+  var parts: array<string> = text.split(source, ",")
+  var i: u64 = 0
+  loop {
+    if i == array.len(parts) { break }
+    match text.parse_f64(str.view(text.trim(str.view(array.borrow(parts, i))))) {
+      some(value) => { if fl.is_finite(value) { array.push(out, value) } },
+      none => {},
+    }
+    i = i + 1
+  }
+  if array.len(out) != count or array.len(parts) != count {
+    var words: string = string.copy(name)
+    string.append(words, " needs ")
+    string.append(words, string.from_int(count))
+    string.append(words, if count == 1 { " number" } else { " numbers with commas between them" })
+    return result.err(fault(2, str.view(words)))
+  }
+  result.ok(out)
+}
+fn number_or(o: ref<Options>, name: str, otherwise: f64) -> result<f64, Fault> effects {alloc} {
+  match take(o, name) { some(value) => result.ok(array.get(try numbers(str.view(value), name, 1), 0)), none => result.ok(otherwise), }
+}
+fn count_or(o: ref<Options>, name: str, otherwise: u64) -> result<u64, Fault> effects {alloc} {
+  match take(o, name) {
+    some(value) => match text.parse_u64(str.view(value)) { some(n) => result.ok(n), none => result.err(fault(2, str.view(text.concat(name, " needs a whole number")))), },
+    none => result.ok(otherwise),
+  }
+}
+fn yes_or(o: ref<Options>, name: str, otherwise: bool) -> result<bool, Fault> effects {alloc} {
+  match take(o, name) {
+    some(value) => {
+      if str.eq(str.view(value), "yes") { return result.ok(true) }
+      if str.eq(str.view(value), "no") { return result.ok(false) }
+      result.err(fault(2, str.view(text.concat(name, " is yes or no")))) },
+    none => result.ok(otherwise),
+  }
+}
+fn spot(source: str, name: str) -> result<space.Vec, Fault> effects {alloc} {
+  let v: array<f64> = try numbers(source, name, 3)
+  result.ok(space.vec(array.get(v, 0), array.get(v, 1), array.get(v, 2)))
+}
+fn finish(o: ref<Options>, words: u64) -> result<unit, Fault> effects {alloc} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(o, field=names)) { break }
+    if not array.get(struct.borrow(o, field=used), i) { return result.err(fault(2, str.view(text.concat("this command has no option ", str.view(array.borrow(struct.borrow(o, field=names), i)))))) }
+    i = i + 1
+  }
+  if array.len(struct.borrow(o, field=words)) > words { return result.err(fault(2, str.view(text.concat("one word too many: ", str.view(array.borrow(struct.borrow(o, field=words), words)))))) }
+  result.ok(())
+}
+fn bone_id(c: ref<character.Character>, name: str) -> result<u64, Fault> effects {alloc} {
+  match skeleton.named(struct.borrow(c, field=bones), name) {
+    some(slot) => result.ok(array.borrow(struct.borrow(struct.borrow(c, field=bones), field=bones), slot).id),
+    none => result.err(fault(1, str.view(text.concat("There is no bone named ", name)))),
+  }
+}
+fn surface_id(c: ref<character.Character>, name: str) -> result<u64, Fault> effects {alloc} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(c, field=surfaces)) { break }
+    let s: ref<skin.Surface> = array.borrow(struct.borrow(c, field=surfaces), i)
+    if str.eq(str.view(struct.borrow(s, field=name)), name) { return result.ok(s.id) }
+    i = i + 1
+  }
+  result.err(fault(1, str.view(text.concat("There is no surface named ", name))))
+}
+fn say(out: ref<string>, parts: ref<array<string>>) -> unit effects {alloc} {
+  string.append(out, str.view(text.join(parts, " ")))
+  string.append(out, "\n")
+}
+fn line2(a: str, b: str) -> string effects {alloc} {
+  var out: string = string.copy(a)
+  string.append(out, b)
+  string.append(out, "\n")
+  out
+}
+fn short(v: f64) -> string effects {alloc} { string.from_float(fl.round(v * 1000.0) / 1000.0) }
+
+fn account(c: ref<character.Character>) -> string effects {alloc} {
+  var out: string = line2("Character: ", str.view(struct.borrow(c, field=name)))
+  let bones: ref<skeleton.Skeleton> = struct.borrow(c, field=bones)
+  var places: array<space.Place> = skeleton.rest_places(bones)
+  string.append(out, str.view(line2("Bones: ", str.view(string.from_int(skeleton.count(bones))))))
+  var i: u64 = 0
+  loop {
+    if i == skeleton.count(bones) { break }
+    let b: ref<skeleton.Bone> = array.borrow(struct.borrow(bones, field=bones), i)
+    var row: string = string.copy("  ")
+    var up: u64 = b.parent
+    loop {
+      if (up == skeleton.NONE) { break }
+      string.append(row, "  ")
+      up = array.borrow(struct.borrow(bones, field=bones), up).parent
+    }
+    string.append(row, str.view(struct.borrow(b, field=name)))
+    string.append(row, "  #")
+    string.append(row, string.from_int(b.id))
+    string.append(row, "  at ")
+    let at: space.Vec = array.get(places, i).at
+    string.append(row, short(at.x))
+    string.append(row, ",")
+    string.append(row, short(at.y))
+    string.append(row, ",")
+    string.append(row, short(at.z))
+    string.append(row, "  long ")
+    string.append(row, short(skeleton.length(b)))
+    if b.limited { string.append(row, "  limited") }
+    string.append(row, "\n")
+    string.append(out, row)
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(c, field=surfaces)) { break }
+    let s: ref<skin.Surface> = array.borrow(struct.borrow(c, field=surfaces), i)
+    var row: string = string.copy("Surface ")
+    string.append(row, str.view(struct.borrow(s, field=name)))
+    string.append(row, "  #")
+    string.append(row, string.from_int(s.id))
+    string.append(row, "  ")
+    string.append(row, string.from_int(skin.triangles(s)))
+    string.append(row, " triangles, held by ")
+    string.append(row, string.from_int(array.len(struct.borrow(s, field=bones))))
+    string.append(row, " bones")
+    if array.len(struct.borrow(s, field=targets)) > 0 {
+      string.append(row, ", shapes ")
+      string.append(row, string.from_int(array.len(struct.borrow(s, field=targets))))
+    }
+    string.append(row, "\n")
+    string.append(out, row)
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(c, field=poses)) { break }
+    let k: ref<pose.Kept> = array.borrow(struct.borrow(c, field=poses), i)
+    var row: string = string.copy(str.view(struct.borrow(k, field=name)))
+    string.append(row, "  #")
+    string.append(row, string.from_int(k.id))
+    string.append(out, str.view(line2("Pose ", str.view(row))))
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(c, field=clips)) { break }
+    let k: ref<clip.Clip> = array.borrow(struct.borrow(c, field=clips), i)
+    var row: string = string.copy(str.view(struct.borrow(k, field=name)))
+    string.append(row, "  #")
+    string.append(row, string.from_int(k.id))
+    string.append(row, "  ")
+    string.append(row, short(k.seconds))
+    string.append(row, " s")
+    if k.loops { string.append(row, ", goes round") }
+    string.append(out, str.view(line2("Movement ", str.view(row))))
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(c, field=layers)) { break }
+    let l: ref<clip.Layer> = array.borrow(struct.borrow(c, field=layers), i)
+    var row: string = string.copy("#")
+    string.append(row, string.from_int(l.id))
+    string.append(row, " plays movement #")
+    string.append(row, string.from_int(l.clip))
+    string.append(row, " from ")
+    string.append(row, short(l.start))
+    string.append(row, " s")
+    string.append(out, str.view(line2("Layer ", str.view(row))))
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(c, field=rules)) { break }
+    let r: ref<solve.Rule> = array.borrow(struct.borrow(c, field=rules), i)
+    var row: string = string.copy(str.view(struct.borrow(r, field=name)))
+    string.append(row, "  #")
+    string.append(row, string.from_int(r.id))
+    string.append(row, "  ")
+    string.append(row, solve.kind_name(r.kind))
+    string.append(out, str.view(line2("Rule ", str.view(row))))
+    i = i + 1
+  }
+  out
+}
+fn has_end(name: str, end: str) -> bool effects {alloc} { text.ends_with(str.view(text.lower_ascii(name)), end) }
+fn from_glb(name: str) -> result<bridge.Brought, Fault> effects {alloc, fs.meta, fs.read} {
+  var packed: pack.Packed = try pack.load(name) map_err refused
+  var made: model.Model = try read.from_bytes(bytes.view(struct.borrow(packed, field=data))) map_err refused
+  result.ok(try bridge.from_model(made) map_err refused)
+}
+fn vertices_held_badly(c: ref<character.Character>) -> u64 effects {} {
+  var out: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(c, field=surfaces)) { return out }
+    let s: ref<skin.Surface> = array.borrow(struct.borrow(c, field=surfaces), i)
+    var v: u64 = 0
+    loop {
+      if v == skin.vertices(s) { break }
+      var sum: f64 = 0.0
+      var k: u64 = 0
+      loop {
+        if k == s.holds { break }
+        let w: f64 = cast.float(array.get(struct.borrow(s, field=weights), v * s.holds + k))
+        sum = sum + w
+        k = k + 1
+      }
+      if fl.abs(sum - 1.0) > 0.001 { out = out + 1 }
+      v = v + 1
+    }
+    i = i + 1
+  }
+  out
+}
+fn turns_in(c: ref<character.Character>, source: str, p: ref<pose.Pose>) -> result<unit, Fault> effects {alloc} {
+  var parts: array<string> = text.split(source, ";")
+  var i: u64 = 0
+  loop {
+    if i == array.len(parts) { break }
+    let one: string = text.trim(str.view(array.borrow(parts, i)))
+    i = i + 1
+    if str.len(str.view(one)) == 0 { continue }
+    let cut: u64 = match str.find(str.view(one), "=") { some(at) => at, none => { return result.err(fault(2, "--set needs BONE=BEND,SIDE,TWIST;...")) }, }
+    let slot: u64 = match skeleton.named(struct.borrow(c, field=bones), str.slice(str.view(one), 0, cut)) { some(value) => value, none => { return result.err(fault(1, str.view(text.concat("There is no bone named ", str.slice(str.view(one), 0, cut))))) }, }
+    let v: space.Vec = try spot(str.slice(str.view(one), cut + 1, str.len(str.view(one))), "--set")
+    pose.set_joint(struct.borrow(c, field=bones), p, slot, space.turn(v.x, v.y, v.z))
+  }
+  result.ok(())
+}
+fn guides_in(source: str) -> result<array<fit.Guide>, Fault> effects {alloc} {
+  var out: array<fit.Guide> = array.new()
+  var parts: array<string> = text.split(source, ";")
+  var i: u64 = 0
+  loop {
+    if i == array.len(parts) { break }
+    let one: string = text.trim(str.view(array.borrow(parts, i)))
+    i = i + 1
+    if str.len(str.view(one)) == 0 { continue }
+    let cut: u64 = match str.find(str.view(one), "=") { some(at) => at, none => { return result.err(fault(2, "--guides needs JOINT=x,y,z;...")) }, }
+    let joint: u64 = match fit.joint_number(str.slice(str.view(one), 0, cut)) { some(value) => value, none => { return result.err(fault(2, str.view(text.concat("no such joint to guide: ", str.slice(str.view(one), 0, cut))))) }, }
+    array.push(out, fit.Guide {joint: joint, at: try spot(str.slice(str.view(one), cut + 1, str.len(str.view(one))), "--guides")})
+  }
+  result.ok(out)
+}
+fn learn(c: ref<character.Character>, from: str, o: ref<Options>) -> result<string, Fault> effects {alloc, fs.meta, fs.read} {
+  let wanted: string = match take(o, "--clip") { some(value) => value, none => string.new(), }
+  let rate: f64 = try number_or(o, "--fps", 30.0)
+  let unit: f64 = try number_or(o, "--unit", 0.0)
+  let feet: bool = try yes_or(o, "--feet", true)
+  try finish(o, 3)
+  var teacher: character.Character = character.create("teacher")
+  var said: string = string.new()
+  if has_end(from, ".bvh") {
+    var m: bvh.Motion = try bvh.load(from, unit) map_err refused
+    said = text.join(struct.borrow(m, field=notes), "\n")
+    let motion: clip.Clip = struct.replace(m, clip.create("", 0.0), field=clip)
+    teacher.bones = struct.replace(m, skeleton.create(), field=bones)
+    let _ = character.add_clip(teacher, motion)
+  } else if has_end(from, ".glb") or has_end(from, ".gltf") {
+    var brought: bridge.Brought = try from_glb(from)
+    teacher = struct.replace(brought, character.create(""), field=character)
+  } else { teacher = try file.load(from) map_err refused }
+  if array.len(struct.borrow(teacher, field=clips)) == 0 { return result.err(fault(1, "There is no movement in that file.")) }
+  let slot: u64 = if str.len(str.view(wanted)) == 0 { 0 } else { match character.clip_named(teacher, str.view(wanted)) { some(value) => value, none => { return result.err(fault(1, "There is no movement of that name.")) }, } }
+  var movement: clip.Clip = clip.copy(array.borrow(struct.borrow(teacher, field=clips), slot))
+  let id: u64 = try edits.learn(c, movement, struct.borrow(teacher, field=bones), rate, feet) map_err refused
+  if str.len(str.view(said)) > 0 { string.append(said, "\n") }
+  string.append(said, "Learnt as movement #")
+  string.append(said, string.from_int(id))
+  string.append(said, "\n")
+  result.ok(said)
+}
+fn by_name(c: ref<character.Character>, name: str) -> option<u64> effects {alloc} {
+  if str.starts_with(name, "#") { return text.parse_u64(str.slice(name, 1, str.len(name))) }
+  match character.clip_named(c, name) { some(slot) => { return option.some(array.borrow(struct.borrow(c, field=clips), slot).id) }, none => {}, }
+  match character.pose_named(c, name) { some(slot) => { return option.some(array.borrow(struct.borrow(c, field=poses), slot).id) }, none => {}, }
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(c, field=rules)) { break }
+    let r: ref<solve.Rule> = array.borrow(struct.borrow(c, field=rules), i)
+    if str.eq(str.view(struct.borrow(r, field=name)), name) { return option.some(r.id) }
+    i = i + 1
+  }
+  match surface_id(c, name) { ok(id) => option.some(id), err(_) => option.none(), }
+}
+fn send_out(c: ref<character.Character>, to: str, o: ref<Options>) -> result<string, Fault> effects {alloc, fs.read, fs.write} {
+  if has_end(to, ".bvh") {
+    let name: string = try need(o, "--clip")
+    let rate: f64 = try number_or(o, "--fps", 30.0)
+    let unit: string = match take(o, "--unit") { some(value) => value, none => string.copy("cm"), }
+    try finish(o, 3)
+    if not str.eq(str.view(unit), "cm") and not str.eq(str.view(unit), "m") { return result.err(fault(2, "--unit is cm or m")) }
+    let slot: u64 = match character.clip_named(c, str.view(name)) { some(value) => value, none => { return result.err(fault(1, "There is no movement of that name.")) }, }
+    var made: bvh.Written = try bvh.write(array.borrow(struct.borrow(c, field=clips), slot), struct.borrow(c, field=bones), rate, if str.eq(str.view(unit), "cm") { 100.0 } else { 1.0 }) map_err refused
+    match files.write_atomic(to, str.view(text.concat(to, ".new")), str.view(struct.borrow(made, field=words))) { ok(_) => {}, err(failure) => { return result.err(refused(text.concat("The file cannot be written: ", str.view(files.error_text(failure))))) }, }
+    if made.left_out > 0 { return result.ok(string.copy("Written. A motion file holds one tree of bones; the others were left out.\n")) }
+    return result.ok(string.copy("Written.\n"))
+  }
+  if not has_end(to, ".glb") { return result.err(fault(2, "a character goes out as .glb or .bvh")) }
+  let bake: option<string> = take(o, "--bake")
+  try finish(o, 3)
+  var whole: character.Character = character.copy(c)
+  var said: string = string.copy("Written.\n")
+  match bake {
+    some(value) => {
+      let v: array<f64> = try numbers(str.view(value), "--bake", 3)
+      let made: clip.Clip = match character.baked(c, "baked", array.get(v, 0), array.get(v, 1), array.get(v, 2)) { some(one) => one, none => { return result.err(fault(2, "--bake needs START,END,FPS")) }, }
+      let _ = character.add_clip(whole, made) },
+    none => { if array.len(struct.borrow(c, field=rules)) > 0 or array.len(struct.borrow(c, field=layers)) > 0 { said = string.copy("Written. Layers and rules have no place in this format; --bake puts them into a movement.\n") } },
+  }
+  var made: model.Model = try bridge.to_model(whole) map_err refused
+  let data: bytes = try write.to_bytes(made) map_err refused
+  match files.write_atomic_bytes(to, str.view(text.concat(to, ".new")), bytes.view(data)) { ok(_) => {}, err(failure) => { return result.err(refused(text.concat("The file cannot be written: ", str.view(files.error_text(failure))))) }, }
+  result.ok(said)
+}
+fn places_at(c: ref<character.Character>, time: f64) -> result<string, Fault> effects {alloc} {
+  var m: character.Moment = character.at(c, time)
+  var w: codec.Writer = codec.writer()
+  codec.begin_object(w)
+  codec.field_f64(w, "time", time)
+  codec.field_f64(w, "miss", m.miss)
+  codec.key(w, "bones")
+  codec.begin_array(w)
+  let bones: ref<skeleton.Skeleton> = struct.borrow(c, field=bones)
+  var i: u64 = 0
+  loop {
+    if i == skeleton.count(bones) { break }
+    let at: space.Vec = array.get(struct.borrow(m, field=places), i).at
+    let end: space.Vec = pose.tail_at(bones, struct.borrow(m, field=pose), struct.borrow(m, field=places), i)
+    var a: array<f64> = [at.x, at.y, at.z]
+    var b: array<f64> = [end.x, end.y, end.z]
+    codec.begin_object(w)
+    codec.field_text(w, "name", str.view(skeleton.name_of(bones, i)))
+    codec.field_f64_array(w, "from", a)
+    codec.field_f64_array(w, "to", b)
+    codec.end_object(w)
+    i = i + 1
+  }
+  codec.end_array(w)
+  codec.end_object(w)
+  match codec.finish(w) { ok(words) => result.ok(text.concat(str.view(words), "\n")), err(failure) => result.err(refused(codec.describe(failure))), }
+}
+
+// args[first] is the command after `rig`.
+pub fn work(args: view<str>, first: u64) -> result<string, Fault> effects {alloc, fs.meta, fs.read, fs.write} {
+  if view.len(args) <= first { return result.err(fault(2, help())) }
+  let command: str = view.get(args, first)
+  if str.eq(command, "help") { return result.ok(string.copy(help())) }
+  var o: Options = try read_options(args, first + 1)
+  let name: string = try word_at(o, 0, "the character file")
+  let path: str = str.view(name)
+  if str.eq(command, "new") {
+    let kind: string = match take(o, "--kind") { some(value) => value, none => string.copy("adult"), }
+    let small: bool = str.eq(str.view(kind), "child")
+    if not small and not str.eq(str.view(kind), "adult") { return result.err(fault(2, "--kind is adult or child")) }
+    let height: f64 = try number_or(o, "--height", if small { 1.15 } else { 1.75 })
+    let fine: f64 = try number_or(o, "--fine", 1.0)
+    try finish(o, 1)
+    var made: character.Character = try people.person(str.view(kind), if small { "boy" } else { "man" }, height, fine) map_err refused
+    try file.save(made, path) map_err refused
+    return result.ok(string.new())
+  }
+  if str.eq(command, "import") {
+    let to: string = try word_at(o, 1, "the character file to make")
+    try finish(o, 2)
+    var brought: bridge.Brought = try from_glb(path)
+    try file.save(struct.borrow(brought, field=character), str.view(to)) map_err refused
+    var said: string = text.join(struct.borrow(brought, field=notes), "\n")
+    if str.len(str.view(said)) > 0 { string.append(said, "\n") }
+    return result.ok(said)
+  }
+  var c: character.Character = try file.load(path) map_err refused
+  var said: string = string.new()
+  if str.eq(command, "info") {
+    try finish(o, 1)
+    return result.ok(account(c))
+  }
+  if str.eq(command, "check") {
+    try finish(o, 1)
+    let bad: u64 = vertices_held_badly(c)
+    if bad == 0 { return result.ok(string.copy("Sound.\n")) }
+    said = string.from_int(bad)
+    string.append(said, " vertices are not wholly held; `weigh` or `smooth` mends that.\n")
+    return result.ok(said)
+  }
+  if str.eq(command, "dump") {
+    let time: f64 = try number_or(o, "--time", 0.0)
+    try finish(o, 1)
+    return places_at(c, time)
+  }
+  if str.eq(command, "export") { return send_out(c, str.view(try word_at(o, 1, "the file to write")), o) }
+  if str.eq(command, "fit") {
+    var guides: array<fit.Guide> = match take(o, "--guides") { some(value) => try guides_in(str.view(value)), none => array.new(), }
+    let force: bool = try yes_or(o, "--force", false)
+    try finish(o, 1)
+    var found: fit.Found = try edits.fit_human(c, guides) map_err refused
+    said = text.join(struct.borrow(found, field=doubts), "\n")
+    if str.len(str.view(said)) > 0 { string.append(said, "\n") }
+    if not found.trusted and not force {
+      string.append(said, "Nothing was changed. Set guides, or say --force yes.\n")
+      return result.err(refused(said))
+    }
+  } else if str.eq(command, "weigh") {
+    var how: weigh.Settings = weigh.usual()
+    how.fine = try count_or(o, "--fine", how.fine)
+    how.fall = try number_or(o, "--fall", how.fall)
+    how.holds = try count_or(o, "--holds", how.holds)
+    how.smooth = try count_or(o, "--smooth", how.smooth)
+    try finish(o, 1)
+    let lost: u64 = try edits.weigh_all(c, how) map_err refused
+    if lost > 0 {
+      said = string.from_int(lost)
+      string.append(said, " vertices are joined to nothing; the nearest bone holds them.\n")
+    }
+  } else if str.eq(command, "smooth") {
+    let id: u64 = try surface_id(c, str.view(try word_at(o, 1, "the surface")))
+    let rounds: u64 = try count_or(o, "--rounds", 2)
+    try finish(o, 2)
+    let _ = try edits.smooth_weights(c, id, rounds) map_err refused
+  } else if str.eq(command, "mirror") {
+    let id: u64 = try surface_id(c, str.view(try word_at(o, 1, "the surface")))
+    let from: string = try need(o, "--from")
+    try finish(o, 2)
+    let left: bool = str.eq(str.view(from), "left")
+    if not left and not str.eq(str.view(from), "right") { return result.err(fault(2, "--from is left or right")) }
+    let _ = try edits.mirror_weights(c, id, left) map_err refused
+  } else if str.eq(command, "volume") {
+    let value: string = try word_at(o, 1, "a number from 0 to 1")
+    try finish(o, 2)
+    c.volume = array.get(try numbers(str.view(value), "volume", 1), 0)
+  } else if str.eq(command, "bone") {
+    let id: u64 = try bone_id(c, str.view(try word_at(o, 1, "the bone")))
+    let title: option<string> = take(o, "--name")
+    let at: option<string> = take(o, "--at")
+    let roll: option<string> = take(o, "--roll")
+    let low: option<string> = take(o, "--low")
+    let high: option<string> = take(o, "--high")
+    let stretch: option<string> = take(o, "--stretch")
+    try finish(o, 2)
+    match title { some(value) => { let _ = try edits.rename_bone(c, id, str.view(value)) map_err refused }, none => {}, }
+    match at { some(value) => { let _ = try edits.move_joint(c, id, try spot(str.view(value), "--at")) map_err refused }, none => {}, }
+    match roll { some(value) => { let _ = try edits.set_roll(c, id, array.get(try numbers(str.view(value), "--roll", 1), 0)) map_err refused }, none => {}, }
+    if option.is_some(low) != option.is_some(high) { return result.err(fault(2, "--low and --high go together")) }
+    match low {
+      some(value) => {
+        let a: space.Vec = try spot(str.view(value), "--low")
+        let b: space.Vec = try spot(str.view(option.unwrap(high)), "--high")
+        let _ = try edits.set_limits(c, id, true, space.turn(a.x, a.y, a.z), space.turn(b.x, b.y, b.z)) map_err refused },
+      none => {},
+    }
+    match stretch { some(value) => {
+      let v: array<f64> = try numbers(str.view(value), "--stretch", 2)
+      let _ = try edits.set_stretch(c, id, array.get(v, 0), array.get(v, 1)) map_err refused }, none => {}, }
+  } else if str.eq(command, "add-bone") {
+    let title: string = try word_at(o, 1, "the bone's name")
+    let from: space.Vec = try spot(str.view(try need(o, "--from")), "--from")
+    let to: space.Vec = try spot(str.view(try need(o, "--to")), "--to")
+    let parent: u64 = match take(o, "--parent") { some(value) => try bone_id(c, str.view(value)), none => 0, }
+    try finish(o, 2)
+    let _ = try edits.add_bone(c, parent, str.view(title), from, to) map_err refused
+  } else if str.eq(command, "pose") {
+    let title: string = try word_at(o, 1, "the pose's name")
+    let over: option<string> = take(o, "--mirror")
+    let set: option<string> = take(o, "--set")
+    let on: option<string> = take(o, "--on")
+    try finish(o, 2)
+    match over {
+      some(value) => { let _ = try edits.mirror_pose(c, str.view(value), str.view(title)) map_err refused },
+      none => {
+        var p: pose.Pose = pose.rest(struct.borrow(c, field=bones))
+        match on { some(value) => {
+          let slot: u64 = match character.pose_named(c, str.view(value)) { some(found) => found, none => { return result.err(fault(1, "There is no pose of that name.")) }, }
+          p = pose.taken_out(struct.borrow(c, field=bones), array.borrow(struct.borrow(c, field=poses), slot)) }, none => {}, }
+        match set { some(value) => { let _ = try turns_in(c, str.view(value), p) }, none => {}, }
+        let _ = character.keep_pose(c, str.view(title), p) },
+    }
+  } else if str.eq(command, "move") {
+    let title: string = try word_at(o, 1, "the movement")
+    var box: mesh.Box = mesh.nothing()
+    var i: u64 = 0
+    loop {
+      if i == array.len(struct.borrow(c, field=surfaces)) { break }
+      box = mesh.reach(struct.borrow(array.borrow(struct.borrow(c, field=surfaces), i), field=positions), box)
+      i = i + 1
+    }
+    let height: f64 = try number_or(o, "--height", if box.empty { 1.75 } else { box.high.y - box.low.y })
+    try finish(o, 2)
+    let _ = try edits.add_movement(c, str.view(title), height) map_err refused
+  } else if str.eq(command, "learn") {
+    said = try learn(c, str.view(try word_at(o, 1, "the file with the movement")), o)
+  } else if str.eq(command, "clean") {
+    let title: string = try word_at(o, 1, "the movement")
+    let seconds: f64 = try number_or(o, "--smooth", 0.0)
+    let less: option<string> = take(o, "--reduce")
+    try finish(o, 2)
+    let slot: u64 = match character.clip_named(c, str.view(title)) { some(value) => value, none => { return result.err(fault(1, "There is no movement of that name.")) }, }
+    let k: ref<clip.Clip> = array.borrow(struct.borrow(c, field=clips), slot)
+    if seconds > 0.0 { clip.smooth(k, seconds) }
+    match less { some(value) => {
+      let v: array<f64> = try numbers(str.view(value), "--reduce", 2)
+      if array.get(v, 0) < 0.0 or array.get(v, 1) < 0.0 { return result.err(fault(2, "--reduce needs how far keys may be off")) }
+      said = string.from_int(clip.reduce(k, array.get(v, 0), array.get(v, 1)))
+      string.append(said, " keys were not needed.\n") }, none => {}, }
+  } else if str.eq(command, "play") {
+    let title: string = try word_at(o, 1, "the movement")
+    let slot: u64 = match character.clip_named(c, str.view(title)) { some(value) => value, none => { return result.err(fault(1, "There is no movement of that name.")) }, }
+    let id: u64 = array.borrow(struct.borrow(c, field=clips), slot).id
+    let loops: bool = array.borrow(struct.borrow(c, field=clips), slot).loops
+    var l: clip.Layer = clip.layer(id, try number_or(o, "--start", 0.0))
+    l.end = try number_or(o, "--end", 0.0)
+    l.skip = try number_or(o, "--skip", 0.0)
+    l.speed = try number_or(o, "--speed", 1.0)
+    l.amount = try number_or(o, "--amount", 1.0)
+    match take(o, "--fade") { some(value) => {
+      let v: array<f64> = try numbers(str.view(value), "--fade", 2)
+      l.fade_in = array.get(v, 0)
+      l.fade_out = array.get(v, 1) }, none => {}, }
+    l.loops = try yes_or(o, "--loops", loops)
+    l.travels = try yes_or(o, "--travels", false)
+    l.over = try yes_or(o, "--over", false)
+    l.under = match take(o, "--under") { some(value) => try bone_id(c, str.view(value)), none => 0, }
+    try finish(o, 2)
+    let _ = character.add_layer(c, l)
+  } else if str.eq(command, "reach") or str.eq(command, "look") {
+    let bone: string = try word_at(o, 1, "the bone")
+    let id: u64 = try bone_id(c, str.view(bone))
+    let looks: bool = str.eq(command, "look")
+    var r: solve.Rule = solve.rule(if looks { 1 } else { 0 }, id)
+    r.name = text.concat(str.view(bone), if looks { " looks" } else { " reaches" })
+    r.at = try spot(str.view(try need(o, "--to")), "--to")
+    if looks {
+      r.aim = space.vec(0.0, 0.0, 1.0)
+      r.up = space.vec(0.0, 1.0, 0.0)
+    } else {
+      r.chain = try count_or(o, "--chain", 3)
+      r.pole = match take(o, "--pole") { some(value) => try spot(str.view(value), "--pole"), none => space.zero(), }
+      r.keep_turn = try yes_or(o, "--keep-turn", false)
+      r.tip = array.borrow(struct.borrow(struct.borrow(c, field=bones), field=bones), option.unwrap(skeleton.slot_of(struct.borrow(c, field=bones), id))).tail
+    }
+    try finish(o, 2)
+    let _ = character.add_rule(c, r)
+    var m: character.Moment = character.at(c, 0.0)
+    if m.miss > 0.001 {
+      said = string.copy("At the start it falls short by ")
+      string.append(said, short(m.miss))
+      string.append(said, " metres.\n")
+    }
+  } else if str.eq(command, "remove") {
+    let what: string = try word_at(o, 1, "what to remove")
+    try finish(o, 2)
+    match skeleton.named(struct.borrow(c, field=bones), str.view(what)) {
+      some(slot) => { let _ = try edits.remove_bone(c, array.borrow(struct.borrow(struct.borrow(c, field=bones), field=bones), slot).id) map_err refused },
+      none => match by_name(c, str.view(what)) {
+        some(id) => { let _ = try edits.remove(c, id) map_err refused },
+        none => { return result.err(fault(1, str.view(text.concat("There is nothing named ", str.view(what))))) },
+      },
+    }
+  } else { return result.err(fault(2, str.view(text.concat("no such command: rig ", command)))) }
+  try file.save(c, path) map_err refused
+  result.ok(said)
+}

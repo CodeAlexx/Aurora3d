@@ -1,0 +1,1226 @@
+// People seen from close by: tests with known answers, and portraits drawn on the processor for the eye to judge.
+//   airc run toolkits/scene3d/tests/rig_close.ai --mode release                                the tests
+//   ...                                                          -- views OUT.png WHO[|WHO..] [ZOOM]          front, half and side of each
+//   ...                                                          -- picture OUT.png WHO[|WHO..] [SHOW] [ZOOM]     portraits side by side
+// WHO is what scene3d's --person takes, with `height=` besides; SHOW is calm, smile, brows, blink, jaw, side, front, top (from above), hand (its back) or hand2 (its palm). The light is a simple one, a lamp from the
+// upper left and a pale sky: it shows form, colour and shine, not light under the skin.
+module toolkit.scene3d.tests.rig_close
+import "../frame.ai" as frame
+import "../rig/character.ai" as character
+import "../rig/close.ai" as close
+import "../rig/closer.ai" as closer
+import "../rig/complexion.ai" as complexion
+import "../rig/crowd.ai" as crowd
+import "../rig/face.ai" as face
+import "../rig/form.ai" as form
+import "../rig/people.ai" as people
+import "../rig/shine.ai" as shining
+import "../rig/skin.ai" as skin
+import "../rig/who.ai" as who
+import "../space.ai" as space
+import "../materials/run.ai" as run
+import std.draw as draw
+import std.files as files
+import std.float as fl
+import std.image.png_tools as png
+import std.testing as t
+import std.text as text
+
+fn yes(s: ref<t.Suite>, right: bool, what: str) -> unit effects {alloc} {
+  let _ = t.check(s, right, what)
+  ()
+}
+fn number(words: str, value: f64) -> string effects {alloc} { text.concat(words, str.view(string.from_float(value))) }
+
+// ---------------------------------------------------------------- a small picture maker
+type Buffer = struct { wide: u64, high: u64, depth: array<f64>, colour: array<f64> }
+type Colour = struct { r: f64, g: f64, b: f64 }
+fn linear(v: f64) -> f64 effects {} { if v <= 0.04045 { v / 12.92 } else { fl.pow((v + 0.055) / 1.055, 2.4) } }
+fn of_ink(c: u32) -> Colour effects {} { Colour {r: linear(cast.float((c >> 16) & 255) / 255.0), g: linear(cast.float((c >> 8) & 255) / 255.0), b: linear(cast.float(c & 255) / 255.0)} }
+fn byte_at(p: ref<draw.Surface>, x: i64, y: i64, k: u64) -> f64 effects {} {
+  let wide: i64 = cast.wrap(p.width)
+  let high: i64 = cast.wrap(p.height)
+  let cx: i64 = if x < 0 { 0 } else if x >= wide { wide - 1 } else { x }
+  let cy: i64 = if y < 0 { 0 } else if y >= high { high - 1 } else { y }
+  let at: u64 = cast.wrap((cy * wide + cx) * 4)
+  let b: u8 = cast.bits(array.get(struct.borrow(p, field=pixels), at + k))
+  cast.float(b) / 255.0
+}
+// Between four texels; u, v as in frame.Mesh.
+fn smooth_at(p: ref<draw.Surface>, u: f64, v: f64, k: u64) -> f64 effects {} {
+  let x: f64 = u * cast.float(p.width) - 0.5
+  let y: f64 = (1.0 - v) * cast.float(p.height) - 0.5
+  let fx: f64 = fl.floor(x)
+  let fy: f64 = fl.floor(y)
+  let ix: i64 = cast.sat(fx)
+  let iy: i64 = cast.sat(fy)
+  space.mix(space.mix(byte_at(p, ix, iy, k), byte_at(p, ix + 1, iy, k), x - fx), space.mix(byte_at(p, ix, iy + 1, k), byte_at(p, ix + 1, iy + 1, k), x - fx), y - fy)
+}
+fn shine(n: space.Vec, l: space.Vec, e: space.Vec, rough: f64, f0: f64) -> f64 effects {} {
+  let h: space.Vec = space.unit_or(space.plus(l, e), n)
+  let a: f64 = rough * rough
+  let nh: f64 = space.clamp(space.dot(n, h), 0.0, 1.0)
+  let nl: f64 = space.clamp(space.dot(n, l), 0.0, 1.0)
+  let ne: f64 = space.clamp(space.dot(n, e), 0.05, 1.0)
+  let d: f64 = nh * nh * (a * a - 1.0) + 1.0
+  let fresnel: f64 = f0 + (1.0 - f0) * fl.pow(1.0 - space.clamp(space.dot(l, h), 0.0, 1.0), 5.0)
+  let k: f64 = 0.5 * a
+  a * a / (3.14159265 * d * d) * fresnel * nl / (4.0 * (ne * (1.0 - k) + k) * (nl * (1.0 - k) + k))
+}
+fn wrapped(d: f64, w: f64) -> f64 effects {} { space.clamp((d + w) / ((1.0 + w) * (1.0 + w)), 0.0, 1.0) }
+// One surface into the buffer. eye: a point the camera is at; ways: right, up, back. half: metres of half the width at the middle.
+fn lay(b: ref<Buffer>, m: ref<frame.Mesh>, tone: Colour, name: str, painted: ref<complexion.Painted>, right: space.Vec, up: space.Vec, back: space.Vec, middle: space.Vec, half: f64) -> unit effects {} {
+  let wide: f64 = cast.float(b.wide)
+  let high: f64 = cast.float(b.high)
+  let k: f64 = wide * 0.5 / half
+  let lamp: space.Vec = space.unit_or(space.plus(space.plus(space.times(right, -0.62), space.times(up, 0.55)), space.times(back, 0.62)), up)
+  let rim: space.Vec = space.unit_or(space.plus(space.plus(space.times(right, 0.9), space.times(up, 0.25)), space.times(back, -0.35)), up)
+  let has: bool = array.len(struct.borrow(m, field=paint_uvs)) > 0
+  let inked: bool = array.len(struct.borrow(m, field=inks)) > 0
+  let clear: bool = str.eq(name, "cornea")
+  let wet: bool = clear or str.eq(name, "eyes") or str.eq(name, "tears") or str.eq(name, "teeth")
+  var i: u64 = 0
+  loop {
+    if i + 2 >= array.len(struct.borrow(m, field=indices)) { return }
+    let ia: u64 = cast.wrap(array.get(struct.borrow(m, field=indices), i))
+    let ib: u64 = cast.wrap(array.get(struct.borrow(m, field=indices), i + 1))
+    let ic: u64 = cast.wrap(array.get(struct.borrow(m, field=indices), i + 2))
+    i = i + 3
+    let pa: space.Vec = skin.point_at(struct.borrow(m, field=positions), ia)
+    let pb: space.Vec = skin.point_at(struct.borrow(m, field=positions), ib)
+    let pc: space.Vec = skin.point_at(struct.borrow(m, field=positions), ic)
+    let ax: f64 = wide * 0.5 + space.dot(space.minus(pa, middle), right) * k
+    let ay: f64 = high * 0.5 - space.dot(space.minus(pa, middle), up) * k
+    let bx: f64 = wide * 0.5 + space.dot(space.minus(pb, middle), right) * k
+    let by: f64 = high * 0.5 - space.dot(space.minus(pb, middle), up) * k
+    let cx: f64 = wide * 0.5 + space.dot(space.minus(pc, middle), right) * k
+    let cy: f64 = high * 0.5 - space.dot(space.minus(pc, middle), up) * k
+    let det: f64 = (bx - ax) * (cy - ay) - (cx - ax) * (by - ay)
+    // Seen from behind, or too thin.
+    // Hair is ribbons, seen from both sides, as the renderers do.
+    let ribbon: bool = str.eq(name, "hair") or str.eq(name, "strands")
+    if fl.abs(det) < 0.000000001 or (det > 0.0 and not ribbon) { continue }
+    let x0: f64 = fl.ceil(least(ax, bx, cx) - 0.5)
+    let x1: f64 = 0.0 - least(-ax, -bx, -cx)
+    let y0: f64 = fl.ceil(least(ay, by, cy) - 0.5)
+    let y1: f64 = 0.0 - least(-ay, -by, -cy)
+    if x1 < 0.0 or y1 < 0.0 or x0 >= wide or y0 >= high { continue }
+    var y: f64 = if y0 < 0.0 { 0.0 } else { y0 }
+    loop {
+      if y > y1 or y >= high { break }
+      var x: f64 = if x0 < 0.0 { 0.0 } else { x0 }
+      loop {
+        if x > x1 or x >= wide { break }
+        let px: f64 = x + 0.5
+        let py: f64 = y + 0.5
+        let wb: f64 = ((px - ax) * (cy - ay) - (cx - ax) * (py - ay)) / det
+        let wc: f64 = ((bx - ax) * (py - ay) - (px - ax) * (by - ay)) / det
+        let wa: f64 = 1.0 - wb - wc
+        let column: u64 = cast.sat(x)
+        let row: u64 = cast.sat(y)
+        let at: u64 = row * b.wide + column
+        x = x + 1.0
+        if wa < 0.0 or wb < 0.0 or wc < 0.0 { continue }
+        let p: space.Vec = space.plus(space.plus(space.times(pa, wa), space.times(pb, wb)), space.times(pc, wc))
+        let near: f64 = space.dot(space.minus(p, middle), back)
+        if near <= array.get(struct.borrow(b, field=depth), at) { continue }
+        var n: space.Vec = space.unit_or(space.plus(space.plus(space.times(skin.point_at(struct.borrow(m, field=normals), ia), wa), space.times(skin.point_at(struct.borrow(m, field=normals), ib), wb)), space.times(skin.point_at(struct.borrow(m, field=normals), ic), wc)), back)
+        if ribbon and space.dot(n, back) < 0.0 { n = space.times(n, -1.0) }
+        var c: Colour = tone
+        var rough: f64 = if wet { 0.12 } else { 0.65 }
+        if inked {
+          let one: Colour = of_ink(array.get(struct.borrow(m, field=inks), ia))
+          let two: Colour = of_ink(array.get(struct.borrow(m, field=inks), ib))
+          let three: Colour = of_ink(array.get(struct.borrow(m, field=inks), ic))
+          c = Colour {r: one.r * wa + two.r * wb + three.r * wc, g: one.g * wa + two.g * wb + three.g * wc, b: one.b * wa + two.b * wb + three.b * wc}
+        }
+        if has {
+          let uv: ref<array<f32>> = struct.borrow(m, field=paint_uvs)
+          let u: f64 = cast.float(array.get(uv, ia * 2)) * wa + cast.float(array.get(uv, ib * 2)) * wb + cast.float(array.get(uv, ic * 2)) * wc
+          let v: f64 = cast.float(array.get(uv, ia * 2 + 1)) * wa + cast.float(array.get(uv, ib * 2 + 1)) * wb + cast.float(array.get(uv, ic * 2 + 1)) * wc
+          c = Colour {r: linear(smooth_at(struct.borrow(painted, field=colour), u, v, 0)), g: linear(smooth_at(struct.borrow(painted, field=colour), u, v, 1)), b: linear(smooth_at(struct.borrow(painted, field=colour), u, v, 2))}
+          rough = smooth_at(struct.borrow(painted, field=rough), u, v, 0)
+          // The way up from how fast the height grows with u and v.
+          let step: f64 = 1.0 / cast.float(struct.borrow(painted, field=bump).width)
+          let h0: f64 = smooth_at(struct.borrow(painted, field=bump), u, v, 0)
+          let hu: f64 = (smooth_at(struct.borrow(painted, field=bump), u + step, v, 0) - h0) * complexion.DEEP / step
+          let hv: f64 = (smooth_at(struct.borrow(painted, field=bump), u, v + step, 0) - h0) * complexion.DEEP / step
+          let bu: f64 = cast.float(array.get(uv, ib * 2)) - cast.float(array.get(uv, ia * 2))
+          let bv: f64 = cast.float(array.get(uv, ib * 2 + 1)) - cast.float(array.get(uv, ia * 2 + 1))
+          let cu: f64 = cast.float(array.get(uv, ic * 2)) - cast.float(array.get(uv, ia * 2))
+          let cv: f64 = cast.float(array.get(uv, ic * 2 + 1)) - cast.float(array.get(uv, ia * 2 + 1))
+          let d: f64 = bu * cv - cu * bv
+          if d != 0.0 {
+            let e1: space.Vec = space.minus(pb, pa)
+            let e2: space.Vec = space.minus(pc, pa)
+            let along_u: space.Vec = space.times(space.minus(space.times(e1, cv), space.times(e2, bv)), 1.0 / d)
+            let along_v: space.Vec = space.times(space.minus(space.times(e2, bu), space.times(e1, cu)), 1.0 / d)
+            let bn: space.Vec = space.cross(along_v, n)
+            let nt: space.Vec = space.cross(n, along_u)
+            let xx: f64 = space.dot(along_u, bn)
+            let yy: f64 = space.dot(along_v, nt)
+            if xx != 0.0 and yy != 0.0 { n = space.unit_or(space.minus(n, space.plus(space.times(bn, hu / xx), space.times(nt, hv / yy))), n) }
+          }
+        }
+        let soft: bool = has
+        let dl: f64 = space.dot(n, lamp)
+        let sky: f64 = 0.5 + 0.5 * space.dot(n, up)
+        var out: Colour = Colour {r: 0.0, g: 0.0, b: 0.0}
+        if not clear {
+          let r: f64 = wrapped(dl, if soft { 0.2 } else { 0.0 }) * 2.0 + 0.32 * sky + 0.1
+          let g: f64 = wrapped(dl, if soft { 0.12 } else { 0.0 }) * 1.95 + 0.34 * sky + 0.1
+          let bl: f64 = wrapped(dl, if soft { 0.09 } else { 0.0 }) * 1.85 + 0.38 * sky + 0.1
+          out = Colour {r: c.r * r, g: c.g * g, b: c.b * bl}
+        }
+        let gloss: f64 = 3.0 * shine(n, lamp, back, rough, 0.03) + 1.4 * shine(n, rim, back, rough, 0.03) + 0.06 * fl.pow(1.0 - space.clamp(space.dot(n, back), 0.0, 1.0), 4.0) * sky
+        if clear {
+          var k3: u64 = 0
+          loop {
+            if k3 == 3 { break }
+            let before: f64 = array.get(struct.borrow(b, field=colour), at * 3 + k3)
+            array.set(struct.borrow(b, field=colour), at * 3 + k3, before + gloss)
+            k3 = k3 + 1
+          }
+          continue
+        }
+        array.set(struct.borrow(b, field=depth), at, near)
+        array.set(struct.borrow(b, field=colour), at * 3, out.r + gloss)
+        array.set(struct.borrow(b, field=colour), at * 3 + 1, out.g + gloss)
+        array.set(struct.borrow(b, field=colour), at * 3 + 2, out.b + gloss)
+      }
+      y = y + 1.0
+    }
+  }
+}
+fn least(a: f64, b: f64, c: f64) -> f64 effects {} { if a < b and a < c { a } else if b < c { b } else { c } }
+fn screen(v: f64) -> u8 effects {} {
+  // A soft shoulder, as a film has it.
+  let x: f64 = v * 0.8
+  let y: f64 = x * (2.51 * x + 0.03) / (x * (2.43 * x + 0.59) + 0.14)
+  let c: f64 = space.clamp(y, 0.0, 1.0)
+  cast.sat(fl.round((if c <= 0.0031308 { c * 12.92 } else { 1.055 * fl.pow(c, 1.0 / 2.4) - 0.055 }) * 255.0))
+}
+type Somebody = struct { look: who.Look, height: f64, made: character.Character, near: close.Close }
+fn somebody(words: str, side: u64) -> result<Somebody, string> effects {alloc, thread} {
+  var height: f64 = 1.72
+  var parts: array<string> = text.split(words, ";")
+  var i: u64 = 0
+  loop {
+    if i == array.len(parts) { break }
+    let one: string = text.trim(str.view(array.borrow(parts, i)))
+    if str.starts_with(str.view(one), "height=") { match text.parse_f64(str.slice(str.view(one), 7, str.len(str.view(one)))) { some(v) => { height = v }, none => {}, } }
+    i = i + 1
+  }
+  var l: who.Look = who.whole(words, "", height, 0x5A6E82, 11)
+  var c: character.Character = try people.make_as("somebody", l, height, 1.0, true)
+  var near: close.Close = try close.up(c, l, height, "somebody", side)
+  try close.paint(near, c, 12)
+  result.ok(Somebody {look: l, height: height, made: c, near: near})
+}
+fn portrait(who_is: ref<Somebody>, show: face.Show, hand: bool, turn: f64, zoom: f64, wide: u64, high: u64) -> Buffer effects {alloc} {
+  var b: Buffer = Buffer {wide: wide, high: high, depth: array.repeat(-1.0e9, wide * high), colour: array.repeat(0.18, wide * high * 3)}
+  let f: face.Face = people.face_measures(struct.borrow(who_is, field=look), who_is.height)
+  let q: space.Quat = space.yaw(turn)
+  let right: space.Vec = space.turned(q, space.vec(1.0, 0.0, 0.0))
+  // From above for a turn of 360 and more.
+  let steep: f64 = if turn >= 360.0 { 1.05 } else { 0.0 }
+  let flat: space.Vec = space.turned(q, space.vec(0.0, 0.0, 1.0))
+  let back: space.Vec = space.plus(space.times(flat, fl.cos(steep)), space.vec(0.0, fl.sin(steep), 0.0))
+  let up: space.Vec = space.plus(space.vec(0.0, fl.cos(steep), 0.0), space.times(flat, -fl.sin(steep)))
+  var middle: space.Vec = space.vec(0.0, f.mid - 0.08 * f.k * (if zoom > 1.8 { 0.0 } else { 1.0 }), 0.0)
+  if zoom > 2.2 { middle = space.vec(0.0, f.mid + (f.eye_y - 0.22) * f.k, 0.0) }
+  if zoom > 4.0 { middle = space.vec(f.eyes * f.k, f.mid + (f.eye_y - 0.05) * f.k, 0.0) }
+  if hand { middle = people.finger_joint(struct.borrow(who_is, field=look), who_is.height, 2, 1) }
+  var grips: array<space.Place> = array.new()
+  var pass: u64 = 0
+  loop {
+    if pass == 2 { break }
+    var i: u64 = 0
+    loop {
+      if i == array.len(struct.borrow(struct.borrow(who_is, field=made), field=surfaces)) { break }
+      let s: ref<skin.Surface> = array.borrow(struct.borrow(struct.borrow(who_is, field=made), field=surfaces), i)
+      let name: string = string.copy(str.view(struct.borrow(s, field=name)))
+      // What is clear comes last, over the rest.
+      if str.eq(str.view(name), "cornea") == (pass == 1) {
+        let shape: skin.Shape = skin.bent(s, face.shares(s, show), grips, 0.0)
+        var m: frame.Mesh = mesh_of(struct.borrow(who_is, field=near), i, s, shape)
+        let tone: u32 = match close.colour_of(struct.borrow(who_is, field=look), str.view(name)) { some(v) => v, none => people.colour_of(struct.borrow(who_is, field=look), str.view(name)), }
+        match struct.borrow(struct.borrow(who_is, field=near), field=painted) { some(painted) => { lay(b, m, of_ink(tone), str.view(name), painted, right, up, back, middle, 1.3 * f.k / zoom) }, none => {}, }
+      }
+      i = i + 1
+    }
+    pass = pass + 1
+  }
+  b
+}
+fn mesh_of(near: ref<close.Close>, i: u64, s: ref<skin.Surface>, shape: skin.Shape own) -> frame.Mesh effects {alloc} {
+  var held: skin.Shape = shape
+  let layers: ref<array<closer.Layer>> = struct.borrow(struct.borrow(near, field=layout), field=layers)
+  var j: u64 = 0
+  loop {
+    if j == array.len(layers) { break }
+    let l: ref<closer.Layer> = array.borrow(layers, j)
+    if l.surface == i {
+      var out: frame.Mesh = frame.mesh(closer.spread(l, struct.borrow(held, field=positions), 3), closer.spread(l, struct.borrow(held, field=normals), 3), array.copy(array.view(struct.borrow(l, field=indices))))
+      out.paint_uvs = closer.paint_places(l, struct.borrow(near, field=layout).side)
+      return out
+    }
+    j = j + 1
+  }
+  var out: frame.Mesh = skin.mesh(s, held, 0, 0)
+  j = 0
+  loop {
+    if j == array.len(struct.borrow(near, field=inks)) { return out }
+    let inks: ref<close.Inks> = array.borrow(struct.borrow(near, field=inks), j)
+    if inks.surface == i { out.inks = array.copy(array.view(struct.borrow(inks, field=colours))) }
+    j = j + 1
+  }
+  out
+}
+fn show_named(name: str) -> face.Show effects {} {
+  var show: face.Show = face.calm()
+  show.blink = close.RESTING
+  if str.eq(name, "smile") { show.smile = 1.0 }
+  if str.eq(name, "brows") { show.brows = 1.0 }
+  if str.eq(name, "blink") { show.blink = 1.0 }
+  if str.eq(name, "jaw") { show.jaw = 0.7 }
+  if str.eq(name, "look") { show.right = 0.8 }
+  show
+}
+fn save(name: str, b: ref<Buffer>, also: ref<array<Buffer>>) -> result<unit, string> effects {alloc, fs.write} {
+  let count: u64 = array.len(also)
+  save_in(name, b, also, if count > 4 { (count + 1) / 2 } else { count })
+}
+fn save_in(name: str, b: ref<Buffer>, also: ref<array<Buffer>>, columns: u64) -> result<unit, string> effects {alloc, fs.write} {
+  let count: u64 = array.len(also)
+  let rows: u64 = (count + columns - 1) / columns
+  var pixels: array<byte> = array.new()
+  var y: u64 = 0
+  loop {
+    if y == rows * b.high { break }
+    var x: u64 = 0
+    loop {
+      if x == columns * b.wide { break }
+      let which: u64 = y / b.high * columns + x / b.wide
+      var k: u64 = 0
+      loop {
+        if k == 3 { break }
+        let v: f64 = if which < count { array.get(struct.borrow(array.borrow(also, which), field=colour), (y % b.high * b.wide + x % b.wide) * 3 + k) } else { 0.0 }
+        array.push(pixels, cast.bits(screen(v)))
+        k = k + 1
+      }
+      let full: u8 = 255
+      array.push(pixels, cast.bits(full))
+      x = x + 1
+    }
+    y = y + 1
+  }
+  var made: draw.Surface = match draw.surface_from_rgba(cast.wrap(columns * b.wide), cast.wrap(rows * b.high), array.view(pixels)) { some(v) => v, none => { return result.err(string.copy("the picture is too large")) }, }
+  let entries: array<png.TextEntry> = []
+  match png.encode_rgba_compressed(made, entries) { ok(data) => { match files.write_bytes(name, bytes.view(data)) { ok(_) => result.ok(()), err(_) => result.err(string.copy("cannot write the picture")), } }, err(_) => result.err(string.copy("cannot make the picture")), }
+}
+fn draw_them(args: view<str>) -> result<unit, string> effects {alloc, fs.write, io.write, thread, time} {
+  var list: array<string> = text.split(view.get(args, 3), "|")
+  let shown: string = string.copy(if view.len(args) > 4 { "asked" } else { "calm" })
+  let wish: string = if view.len(args) > 4 { string.copy(view.get(args, 4)) } else { shown }
+  let show: str = str.view(wish)
+  let zoom: f64 = if view.len(args) > 5 { match text.parse_f64(view.get(args, 5)) { some(v) => v, none => 1.0, } } else { 1.0 }
+  let turn: f64 = if str.eq(show, "top") { 380.0 } else if str.eq(show, "front") { 4.0 } else if str.eq(show, "side") { 62.0 } else if str.eq(show, "hand") { 80.0 } else if str.eq(show, "hand2") { -80.0 } else { 24.0 }
+  let wide: u64 = if array.len(list) < 5 { 1000 } else { 640 }
+  var all: array<Buffer> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { break }
+    let began: u64 = time.monotonic_ns()
+    var one: Somebody = try somebody(str.view(array.borrow(list, i)), close.SIDE)
+    let spent: f64 = cast.float(time.monotonic_ns() - began) / 1.0e9
+    io.write(str.view(number("seconds to make: ", spent)))
+    io.write(str.view(number(", pieces: ", cast.float(struct.borrow(struct.borrow(one, field=near), field=layout).pieces))))
+    io.write(str.view(number(", scale: ", struct.borrow(struct.borrow(one, field=near), field=layout).scale)))
+    io.write(str.view(number(", corners of skin: ", cast.float(skin.vertices(array.borrow(struct.borrow(struct.borrow(one, field=made), field=surfaces), 0))))))
+    var hair: u64 = 0
+    var m: u64 = 0
+    loop {
+      if m == array.len(struct.borrow(struct.borrow(one, field=made), field=surfaces)) { break }
+      let each: ref<skin.Surface> = array.borrow(struct.borrow(struct.borrow(one, field=made), field=surfaces), m)
+      if str.eq(str.view(struct.borrow(each, field=name)), "hair") or str.eq(str.view(struct.borrow(each, field=name)), "strands") { hair = hair + skin.triangles(each) }
+      m = m + 1
+    }
+    io.write(str.view(number(", triangles of hair: ", cast.float(hair))))
+    io.write("\n")
+    array.push(all, portrait(one, show_named(show), str.starts_with(show, "hand"), turn, zoom, wide, wide * 5 / 4))
+    if array.len(list) == 1 {
+      match struct.borrow(struct.borrow(one, field=near), field=painted) { some(p) => {
+          let entries: array<png.TextEntry> = []
+          let base: string = text.replace(view.get(args, 2), ".png", "")
+          match png.encode_rgba_compressed(struct.borrow(p, field=colour), entries) { ok(data) => { let _ = files.write_bytes(text.concat(str.view(base), "-colour.png"), bytes.view(data)) }, err(_) => {}, }
+        }, none => {}, }
+    }
+    i = i + 1
+  }
+  let first: Buffer = Buffer {wide: wide, high: wide * 5 / 4, depth: array.new(), colour: array.new()}
+  var size: Buffer = first
+  save(view.get(args, 2), size, all)
+}
+
+// ---------------------------------------------------------------- the tests
+fn within(s: ref<t.Suite>, got: f64, low: f64, high: f64, what: str) -> unit effects {alloc} {
+  if got >= low and got <= high { yes(s, true, what) } else {
+    var words: string = text.concat(what, ": got ")
+    string.append(words, str.view(string.from_float(got)))
+    string.append(words, " wanted ")
+    string.append(words, str.view(string.from_float(low)))
+    string.append(words, " to ")
+    string.append(words, str.view(string.from_float(high)))
+    yes(s, false, str.view(words))
+  }
+}
+fn look_like(words: str, height: f64) -> who.Look effects {alloc} { who.whole(words, "", height, 0x5A6E82, 11) }
+fn surface_at(c: ref<character.Character>, name: str) -> u64 effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(c, field=surfaces)) { return 9999 }
+    if str.eq(str.view(struct.borrow(array.borrow(struct.borrow(c, field=surfaces), i), field=name)), name) { return i }
+    i = i + 1
+  }
+  9999
+}
+fn same_floats(a: ref<array<f32>>, b: ref<array<f32>>) -> bool effects {} {
+  if array.len(a) != array.len(b) { return false }
+  var i: u64 = 0
+  loop {
+    if i == array.len(a) { return true }
+    if array.get(a, i) != array.get(b, i) { return false }
+    i = i + 1
+  }
+  true
+}
+fn same_pixels(a: ref<draw.Surface>, b: ref<draw.Surface>) -> bool effects {} {
+  if a.width != b.width or a.height != b.height { return false }
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(a, field=pixels)) { return true }
+    if array.get(struct.borrow(a, field=pixels), i) != array.get(struct.borrow(b, field=pixels), i) { return false }
+    i = i + 1
+  }
+  true
+}
+// Who is not asked for from close by is who he was.
+fn left_alone(s: ref<t.Suite>) -> result<unit, string> effects {alloc} {
+  var l: who.Look = look_like("kind=woman; skin=0.3; hair=bun; seed=4", 1.7)
+  var a: character.Character = try people.make("one", l, 1.7, 0.6)
+  var b: character.Character = try people.make_as("one", l, 1.7, 0.6, false)
+  var same: bool = array.len(struct.borrow(a, field=surfaces)) == array.len(struct.borrow(b, field=surfaces))
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(a, field=surfaces)) or not same { break }
+    let x: ref<skin.Surface> = array.borrow(struct.borrow(a, field=surfaces), i)
+    let y: ref<skin.Surface> = array.borrow(struct.borrow(b, field=surfaces), i)
+    same = same_floats(struct.borrow(x, field=positions), struct.borrow(y, field=positions)) and same_floats(struct.borrow(x, field=normals), struct.borrow(y, field=normals))
+    i = i + 1
+  }
+  yes(s, same, "seen from afar a person is what he was")
+  yes(s, surface_at(a, "cornea") == 9999 and surface_at(a, "lashes") == 9999 and surface_at(a, "glints") != 9999, "with painted glints and without a cornea")
+  // The marks change nobody's shape or name in the cache.
+  var freckled: who.Look = look_like("kind=woman; skin=0.3; hair=bun; seed=4; freckles=1; lines=1; oil=1; moles=1", 1.7)
+  yes(s, str.eq(str.view(who.shape_line(l, 1.7)), str.view(who.shape_line(freckled, 1.7))), "marks of the skin make no other shape")
+  result.ok(())
+}
+fn marks(s: ref<t.Suite>) -> unit effects {alloc} {
+  var child: f64 = 0.0
+  var grown: f64 = 0.0
+  var old: f64 = 0.0
+  var fair: f64 = 0.0
+  var dark: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == 40 { break }
+    let seed: string = string.from_int(i * 7 + 1)
+    var a: who.Look = look_like(str.view(text.concat("kind=girl; skin=0.1; seed=", str.view(seed))), 1.2)
+    var b: who.Look = look_like(str.view(text.concat("kind=man; skin=0.1; seed=", str.view(seed))), 1.8)
+    var c: who.Look = look_like(str.view(text.concat("kind=old man; skin=0.1; seed=", str.view(seed))), 1.7)
+    var d: who.Look = look_like(str.view(text.concat("kind=man; skin=0.9; seed=", str.view(seed))), 1.8)
+    child = child + who.mark(a, "lines") / 40.0
+    grown = grown + who.mark(b, "lines") / 40.0
+    old = old + who.mark(c, "lines") / 40.0
+    fair = fair + who.mark(b, "freckles") / 40.0
+    dark = dark + who.mark(d, "freckles") / 40.0
+    i = i + 1
+  }
+  yes(s, child < 0.1 and grown > child + 0.1 and old > grown + 0.3, "lines come with the years")
+  yes(s, fair > 2.0 * dark and dark >= 0.0, "freckles are for fair skin first")
+  var set: who.Look = look_like("kind=girl; skin=0.95; lines=0.9; freckles=0.8", 1.2)
+  yes(s, who.mark(set, "lines") == 0.9 and who.mark(set, "freckles") == 0.8, "what is asked for wins over age and tone")
+  var again: who.Look = look_like("kind=girl; skin=0.95; lines=0.9; freckles=0.8", 1.2)
+  yes(s, who.mark(set, "oil") == who.mark(again, "oil") and who.mark(set, "moles") == who.mark(again, "moles"), "the same person has the same marks")
+}
+fn places(s: ref<t.Suite>) -> unit effects {alloc} {
+  let cheek: f64 = complexion.redness(space.vec(0.43, -0.25, 0.7), 0.75)
+  let brow: f64 = complexion.redness(space.vec(0.1, 0.45, 0.85), 0.75)
+  let nose: f64 = complexion.redness(space.vec(0.0, -0.23, 1.1), 0.75)
+  let ear: f64 = complexion.redness(space.vec(0.8, -0.08, -0.1), 0.75)
+  let nape: f64 = complexion.redness(space.vec(0.1, -0.3, -0.8), 0.75)
+  yes(s, cheek > 0.3 and nose > 0.3 and ear > 0.6, "cheeks, nose and ears are red")
+  yes(s, brow < 0.03 and nape < 0.03, "forehead and nape are not")
+  yes(s, complexion.redness(space.vec(-0.43, -0.25, 0.7), 0.75) == cheek, "both cheeks alike")
+  yes(s, complexion.oily(space.vec(0.0, 0.46, 0.9)) > 0.9 and complexion.oily(space.vec(0.0, -0.1, 1.0)) > 0.9 and complexion.oily(space.vec(0.45, -0.3, 0.6)) < 0.05, "forehead and nose shine, cheeks do not")
+  // Nothing on a face begins at a line: in steps of a hundredth no share jumps.
+  var most: f64 = 0.0
+  var crease: f64 = 0.0
+  var f: face.Face = people.face_measures(look_like("kind=old man; seed=3", 1.7), 1.7)
+  var x: f64 = 0.0
+  loop {
+    if x > 0.8 { break }
+    var y: f64 = -0.95
+    loop {
+      if y > 0.8 { break }
+      var z: f64 = -0.3
+      loop {
+        if z > 1.0 { break }
+        let a: space.Vec = space.vec(x, y, z)
+        let b: space.Vec = space.vec(x, y, z + 0.01)
+        most = larger(most, fl.abs(complexion.redness(a, 0.75) - complexion.redness(b, 0.75)))
+        most = larger(most, fl.abs(complexion.oily(a) - complexion.oily(b)))
+        var k: u64 = 1
+        loop {
+          if k == 4 { break }
+          crease = larger(crease, fl.abs(face.crease(k, f, a, 3) - face.crease(k, f, b, 3)))
+          k = k + 1
+        }
+        z = z + 0.01
+      }
+      y = y + 0.05
+    }
+    x = x + 0.05
+  }
+  within(s, most, 0.0, 0.12, "red and oil fade out toward the sides")
+  within(s, crease, 0.0, 0.003, "creases fade out toward the sides")
+}
+fn larger(a: f64, b: f64) -> f64 effects {} { if a > b { a } else { b } }
+// Every tone: as light as it should be, each darker than the one before, and still red at the cheek.
+fn tones(s: ref<t.Suite>) -> result<unit, string> effects {alloc} {
+  var room: run.Room = run.room()
+  var before: f64 = 9.0
+  var i: u64 = 0
+  var falls: bool = true
+  var worst: f64 = 0.0
+  var redder: bool = true
+  var freckled: f64 = 0.0
+  loop {
+    if i == 11 { break }
+    var words: string = text.concat("kind=woman; seed=6; freckles=0; moles=0; lines=0.2; skin=", str.view(string.from_float(0.1 * cast.float(i))))
+    var l: who.Look = look_like(str.view(words), 1.7)
+    var w: complexion.Person = try complexion.person(l, 1.7, 0.75)
+    let want: Colour = of_ink(who.near_colour(l))
+    let got: Colour = mean_at(w, space.vec(0.1, 0.4, 0.8), room)
+    let cheek: Colour = mean_at(w, space.vec(0.43, -0.25, 0.7), room)
+    worst = larger(worst, larger(fl.abs(got.r / want.r - 1.0), larger(fl.abs(got.g / want.g - 1.0), fl.abs(got.b / want.b - 1.0))))
+    let bright: f64 = 0.21 * got.r + 0.72 * got.g + 0.07 * got.b
+    if bright >= before { falls = false }
+    before = bright
+    if cheek.r / cheek.g <= got.r / got.g { redder = false }
+    i = i + 1
+  }
+  within(s, worst, 0.0, 0.16, "the skin of a forehead is of the tone asked for, whichever it is")
+  yes(s, falls, "each tone is darker than the one before")
+  yes(s, redder, "cheeks are redder in every tone")
+  var plain: complexion.Person = try complexion.person(look_like("kind=woman; seed=6; skin=0.1; freckles=0; moles=0", 1.7), 1.7, 0.75)
+  var dotted: complexion.Person = try complexion.person(look_like("kind=woman; seed=6; skin=0.1; freckles=1; moles=0", 1.7), 1.7, 0.75)
+  let a: Colour = mean_at(plain, space.vec(0.3, -0.2, 0.8), room)
+  let b: Colour = mean_at(dotted, space.vec(0.3, -0.2, 0.8), room)
+  freckled = b.b / a.b
+  within(s, freckled, 0.5, 0.985, "freckles are browner than what is between them")
+  result.ok(())
+}
+// Light under the skin: never further than an ear is thick, less far the darker it is, whichever colours are asked.
+fn under_the_skin(s: ref<t.Suite>) -> unit effects {alloc} {
+  var last: f64 = 1.0
+  var falls: bool = true
+  var most: f64 = 0.0
+  var least_: f64 = 1.0
+  var i: u64 = 0
+  loop {
+    if i == 11 { break }
+    var l: who.Look = look_like("kind=man; seed=3", 1.8)
+    l.skin = 0.1 * cast.float(i)
+    let c: Colour = of_ink(who.near_colour(l))
+    // As the renderer works it out from what it is given.
+    let far: f64 = shining.depth_of(l.skin, who.near_colour(l)) * (1.9 - c.r + 3.5 * (c.r - 0.8) * (c.r - 0.8))
+    if far >= last { falls = false }
+    last = far
+    most = larger(most, far)
+    if far < least_ { least_ = far }
+    i = i + 1
+  }
+  yes(s, falls, "light gets less far in darker skin")
+  within(s, most, 0.0015, 0.0025, "two millimetres in the lightest")
+  within(s, least_, 0.0002, 0.0006, "half of one in the darkest")
+}
+// Half the width of a head at a height, in head units, on the shape itself: from outside inward.
+fn half_width(shape: ref<form.Form>, f: face.Face, y: f64, z: f64) -> f64 effects {} {
+  var x: f64 = 1.3
+  loop {
+    if x < 0.0 or form.value(shape, space.vec(x * f.k, f.mid + y * f.k, z * f.k)) < 0.0 { return x }
+    x = x - 0.004
+  }
+  x
+}
+// The widest at that height, wherever it is from front to back.
+fn widest(shape: ref<form.Form>, f: face.Face, y: f64) -> f64 effects {} {
+  var most: f64 = 0.0
+  var z: f64 = -0.6
+  loop {
+    if z > 0.7 { return most }
+    most = larger(most, half_width(shape, f, y, z))
+    z = z + 0.1
+  }
+  most
+}
+// Half as wide as the nose is at a height: how far from its middle the skin has gone back by 0.07 of half the head.
+fn nose_half(shape: ref<form.Form>, f: face.Face, y: f64) -> f64 effects {} {
+  let ridge: f64 = depth_there(shape, f, 0.0, y)
+  var x: f64 = 0.0
+  loop {
+    if x > 0.4 { return x }
+    if depth_there(shape, f, x, y) < ridge - 0.07 { return x }
+    x = x + 0.002
+  }
+  x
+}
+fn depth_there(shape: ref<form.Form>, f: face.Face, x: f64, y: f64) -> f64 effects {} {
+  var z: f64 = f.front + 0.45
+  var i: u64 = 0
+  loop {
+    if i == 80 { return z }
+    let d: f64 = form.value(shape, space.vec(x * f.k, f.mid + y * f.k, z * f.k)) / f.k
+    if d < 0.0005 { return z }
+    z = z - 0.6 * d
+    i = i + 1
+  }
+  z
+}
+fn noses(s: ref<t.Suite>) -> unit effects {alloc} {
+  var kinds: array<string> = text.split("woman|man|girl|old man", "|")
+  var k: u64 = 0
+  loop {
+    if k == array.len(kinds) { return () }
+    let kind: str = str.view(array.borrow(kinds, k))
+    let height: f64 = if k == 2 { 1.15 } else { 1.72 }
+    var ratio: f64 = 9.0
+    var least: f64 = 9.0
+    var most: f64 = 0.0
+    var i: u64 = 0
+    loop {
+      if i == 12 { break }
+      var words: string = text.concat("kind=", kind)
+      string.append(words, "; build=0; seed=")
+      string.append(words, str.view(string.from_int(i * 13 + 3)))
+      var l: who.Look = look_like(str.view(words), height)
+      let f: face.Face = people.face_measures(l, height)
+      var shape: form.Form = people.face_shape(l, height)
+      let wings: f64 = nose_half(shape, f, f.nose_y + 0.055)
+      let back: f64 = nose_half(shape, f, space.mix(f.eye_y, f.nose_y, 0.4))
+      if wings / back < ratio { ratio = wings / back }
+      if wings < least { least = wings }
+      if wings > most { most = wings }
+      i = i + 1
+    }
+    within(s, ratio, 1.25, 3.0, str.view(text.concat(kind, ": the nose is broader at its wings than at its back")))
+    within(s, least, 0.07, 0.17, "the narrowest nose")
+    within(s, most / least, 1.15, 1.8, "noses are of different widths")
+    k = k + 1
+  }
+}
+fn bright(c: u32) -> f64 effects {} { cast.float((c >> 16) & 255) + cast.float((c >> 8) & 255) + cast.float(c & 255) }
+fn whites(s: ref<t.Suite>) -> unit effects {alloc} {
+  var n: u64 = 0
+  loop {
+    if n == 3 { return () }
+    var l: who.Look = look_like(if n == 0 { "kind=woman; skin=0; seed=4" } else if n == 1 { "kind=woman; skin=1; seed=14" } else { "kind=old man; skin=0.5; seed=5" }, 1.7)
+    let open: u32 = close.white_at(l, 1.0, 0.0, 0.55)
+    let corner: u32 = close.white_at(l, 1.0, 0.0, 0.92)
+    let under: u32 = close.white_at(l, 0.75, 0.66, 0.6)
+    yes(s, bright(open) < 560.0 and bright(open) > 280.0, "the white of the eye is off-white")
+    yes(s, bright(corner) < 0.85 * bright(open), "it is darker in the corners")
+    yes(s, bright(under) < 0.8 * bright(open), "and under the upper lid")
+    yes(s, (open >> 16) & 255 > (open & 255) and (corner >> 16) & 255 > (corner & 255) + 15, "warm, and redder in the corners")
+    n = n + 1
+  }
+}
+// General anatomy, for forty people of each kind: the eyes halfway up and a fifth of the face wide, one eye apart; the nose ending and the mouth lying where they do;
+// a neck narrower than the jaw; and people who differ.
+fn proportions(s: ref<t.Suite>) -> unit effects {alloc} {
+  var kinds: array<string> = text.split("woman|man|girl|old woman|old man|boy", "|")
+  var k: u64 = 0
+  var widths: array<f64> = array.new()
+  loop {
+    if k == array.len(kinds) { break }
+    let kind: string = string.copy(str.view(array.borrow(kinds, k)))
+    let child: bool = str.eq(str.view(kind), "girl") or str.eq(str.view(kind), "boy")
+    let height: f64 = if child { 1.15 } else { 1.72 }
+    var eyes: bool = true
+    var fifth: bool = true
+    var apart: bool = true
+    var rows: bool = true
+    var neck: bool = true
+    var least_jaw: f64 = 9.0
+    var most_jaw: f64 = 0.0
+    var sum: f64 = 0.0
+    var i: u64 = 0
+    loop {
+      if i == 12 { break }
+      var words: string = text.concat("kind=", str.view(kind))
+      string.append(words, "; build=0; seed=")
+      string.append(words, str.view(string.from_int(i * 13 + 3)))
+      var l: who.Look = look_like(str.view(words), height)
+      let f: face.Face = people.face_measures(l, height)
+      var shape: form.Form = people.face_shape(l, height)
+      if (if child { f.eye_y > -0.12 or f.eye_y < -0.2 } else { fl.abs(f.eye_y) > 0.02 }) { eyes = false }
+      // Without the ears: a little before them.
+      let face_wide: f64 = 2.0 * half_width(shape, f, f.eye_y - 0.02, 0.25)
+      let one: f64 = 2.0 * f.open
+      if one / face_wide < 0.17 or one / face_wide > 0.24 { fifth = false }
+      let between: f64 = 2.0 * (f.eyes - f.open)
+      if between / one < 0.9 or between / one > 1.4 { apart = false }
+      // The nose ends 0.32 to 0.4 of the way from the eyes to the chin, the mouth lies at 0.52 to 0.63.
+      let down: f64 = f.eye_y + 1.0
+      let nose: f64 = (f.eye_y - f.nose_y) / down
+      let mouth: f64 = (f.eye_y - f.mouth_y) / down
+      if nose < 0.3 or nose > 0.42 or mouth < 0.5 or mouth > 0.64 { rows = false }
+      let jaw: f64 = widest(shape, f, -0.6)
+      if widest(shape, f, -1.25) > 0.93 * jaw { neck = false }
+      if jaw < least_jaw { least_jaw = jaw }
+      if jaw > most_jaw { most_jaw = jaw }
+      sum = sum + jaw / 12.0
+      i = i + 1
+    }
+    array.push(widths, sum)
+    yes(s, eyes, str.view(text.concat(str.view(kind), ": the eyes are at the height they should be")))
+    yes(s, fifth, str.view(text.concat(str.view(kind), ": an eye is a fifth of the face")))
+    yes(s, apart, str.view(text.concat(str.view(kind), ": the eyes are one eye apart")))
+    yes(s, rows, str.view(text.concat(str.view(kind), ": nose and mouth are where they should be")))
+    yes(s, neck, str.view(text.concat(str.view(kind), ": the neck is narrower than the jaw")))
+    yes(s, most_jaw > 1.05 * least_jaw, str.view(text.concat(str.view(kind), ": no two jaws alike")))
+    k = k + 1
+  }
+  yes(s, array.get(widths, 1) > 1.04 * array.get(widths, 0), "men have the broader jaw")
+  // Everybody's face is taken to the plain one without jumping or turning back.
+  var f: face.Face = people.face_measures(look_like("kind=girl; seed=3", 1.15), 1.15)
+  var y: f64 = -1.2
+  var before: f64 = -9.0
+  var steady: bool = true
+  loop {
+    if y > 1.1 { break }
+    let now: f64 = face.plain(f, space.vec(0.1, y, 0.5)).y
+    if now <= before or (before > -5.0 and now - before > 0.02) { steady = false }
+    before = now
+    y = y + 0.005
+  }
+  yes(s, steady, "every face goes over into the plain one evenly")
+  yes(s, fl.abs(face.plain(f, space.vec(0.0, f.mouth_y, 0.8)).y - face.MOUTH_LINE) < 1.0e-9 and fl.abs(face.plain(f, space.vec(0.0, f.eye_y, 0.8)).y) < 1.0e-9 and fl.abs(face.plain(f, space.vec(0.0, f.nose_y, 0.8)).y - face.NOSE_LINE) < 1.0e-9, "eyes on eyes, nose on nose, mouth on mouth")
+  yes(s, complexion.freckled(space.vec(0.27, -0.19, 0.7)) > 0.9 and complexion.freckled(space.vec(0.1, 0.45, 0.8)) < 0.2 and complexion.freckled(space.vec(0.2, -0.8, 0.6)) < 0.2, "freckles are for nose and cheeks")
+}
+// Hair: every setting of a look survives a copy; the scalp is covered whatever the hair; strands are thin; from afar nothing of it is there.
+fn hair(s: ref<t.Suite>) -> result<unit, string> effects {alloc} {
+  var full: who.Look = look_like("kind=woman; build=0.3; skin=0.4; hair=curly; hair_colour=#112233; beard=none; top=dress; top_colour=#445566; bottom=skirt; bottom_colour=#778899; shoes=boots; shoe_colour=#0A0B0C; seed=77; freckles=0.11; moles=0.22; lines=0.33; oil=0.44; curl=0.55", 1.7)
+  var again: who.Look = who.copy(full)
+  var names: array<string> = text.split(who.names(), "|")
+  var lost: string = string.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(names) { break }
+    let name: str = str.view(array.borrow(names, i))
+    if not str.eq(str.view(who.get(full, name)), str.view(who.get(again, name))) or str.len(str.view(who.get(full, name))) == 0 { string.append(lost, name) }
+    i = i + 1
+  }
+  yes(s, str.len(str.view(lost)) == 0 and who.mark(again, "curl") == 0.55, str.view(text.concat("a copy keeps every setting; lost: ", str.view(lost))))
+  var styles: array<string> = text.split("short|long|tail|curly; curl=0|curly; curl=1", "|")
+  i = 0
+  loop {
+    if i == array.len(styles) { return result.ok(()) }
+    let style: str = str.view(array.borrow(styles, i))
+    var l: who.Look = look_like(str.view(text.concat("kind=woman; build=0; seed=12; hair=", style)), 1.7)
+    var c: character.Character = try people.make_as("somebody", l, 1.7, 1.0, true)
+    let f: face.Face = people.face_measures(l, 1.7)
+    let bare: f64 = uncovered(c, l, f)
+    within(s, bare, 0.0, 0.03, str.view(text.concat("the scalp is covered: ", style)))
+    i = i + 1
+  }
+  result.ok(())
+}
+// The share of the scalp, well inside the hair line, without a strand within four millimetres.
+fn uncovered(c: ref<character.Character>, l: ref<who.Look>, f: face.Face) -> f64 effects {alloc} {
+  var cap: form.Form = people.hair_cap(l, 1.7)
+  let cell: f64 = 0.004
+  // Cells that hold a corner of a strand.
+  var held: array<bool> = array.repeat(false, 262144)
+  var which: u64 = 0
+  loop {
+    if which == 2 { break }
+    let s: ref<skin.Surface> = array.borrow(struct.borrow(c, field=surfaces), surface_at(c, if which == 0 { "hair" } else { "strands" }))
+    var i: u64 = 0
+    loop {
+      if i == array.len(struct.borrow(s, field=indices)) { break }
+      let p: space.Vec = skin.point_at(struct.borrow(s, field=positions), cast.wrap(array.get(struct.borrow(s, field=indices), i)))
+      match cell_at(p, f, cell, 0) { some(at) => { array.set(held, at, true) }, none => {}, }
+      i = i + 1
+    }
+    which = which + 1
+  }
+  let scalp: ref<skin.Surface> = array.borrow(struct.borrow(c, field=surfaces), surface_at(c, "skin"))
+  var all: f64 = 0.0
+  var bare: f64 = 0.0
+  var v: u64 = 0
+  loop {
+    if v == skin.vertices(scalp) { return if all > 0.0 { bare / all } else { 1.0 } }
+    let p: space.Vec = skin.point_at(struct.borrow(scalp, field=positions), v)
+    v = v + 1
+    if p.y < f.mid or form.value(cap, p) > -0.045 * f.k { continue }
+    all = all + 1.0
+    var found: bool = false
+    var n: u64 = 0
+    loop {
+      if n == 27 or found { break }
+      match cell_at(p, f, cell, n + 1) { some(at) => { found = array.get(held, at) }, none => {}, }
+      n = n + 1
+    }
+    if not found { bare = bare + 1.0 }
+  }
+  1.0
+}
+// near: 0 the cell of p itself, else one of the 27 about it.
+fn cell_at(p: space.Vec, f: face.Face, cell: f64, near: u64) -> option<u64> effects {} {
+  let n: u64 = if near == 0 { 13 } else { near - 1 }
+  let x: f64 = fl.floor(p.x / cell) + 32.0 + cast.float(n % 3) - 1.0
+  let y: f64 = fl.floor((p.y - f.mid) / cell) + 20.0 + cast.float(n / 3 % 3) - 1.0
+  let z: f64 = fl.floor(p.z / cell) + 32.0 + cast.float(n / 9) - 1.0
+  if x < 0.0 or y < 0.0 or z < 0.0 or x > 63.0 or y > 63.0 or z > 63.0 { return option.none() }
+  let a: u64 = cast.sat(x)
+  let b: u64 = cast.sat(y)
+  let c: u64 = cast.sat(z)
+  option.some(a + b * 64 + c * 4096)
+}
+// The mean of a patch of three centimetres, by places in head units. It leans, for a flat one could lie between two layers of freckles.
+fn mean_at(w: ref<complexion.Person>, h: space.Vec, room: ref<run.Room>) -> Colour effects {} {
+  let f: face.Face = w.f
+  var out: Colour = Colour {r: 0.0, g: 0.0, b: 0.0}
+  var i: u64 = 0
+  loop {
+    if i == 900 { return out }
+    let dx: f64 = (cast.float(i % 30) - 14.5) * 0.001
+    let dy: f64 = (cast.float(i / 30) - 14.5) * 0.001
+    let one: complexion.Seen = complexion.seen(w, false, space.vec(h.x * f.k + dx, f.mid + h.y * f.k + dy, h.z * f.k + 0.4 * dx + 0.3 * dy), space.vec(0.0, 0.0, 1.0), 0.00015, room)
+    out = Colour {r: out.r + one.colour.r / 900.0, g: out.g + one.colour.g / 900.0, b: out.b + one.colour.b / 900.0}
+    i = i + 1
+  }
+  out
+}
+// Sides that belong to one triangle only: where a surface ends, or is torn.
+fn rims(s: ref<skin.Surface>) -> u64 effects {alloc} {
+  // Open addressing: a side and how often it was met.
+  let size: u64 = 1048576
+  var keys: array<u64> = array.repeat(0, size)
+  var met: array<u64> = array.repeat(0, size)
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(s, field=indices)) { break }
+    let a: u64 = cast.wrap(array.get(struct.borrow(s, field=indices), i))
+    let b: u64 = cast.wrap(array.get(struct.borrow(s, field=indices), if i % 3 == 2 { i - 2 } else { i + 1 }))
+    let key: u64 = if a < b { (a << 32) + b + 1 } else { (b << 32) + a + 1 }
+    var at: u64 = (mul.wrap(key, 0x9E3779B97F4A7C15) >> 30) % size
+    loop {
+      let k: u64 = array.get(keys, at)
+      if k == 0 or k == key { break }
+      at = (at + 1) % size
+    }
+    array.set(keys, at, key)
+    array.set(met, at, array.get(met, at) + 1)
+    i = i + 1
+  }
+  var out: u64 = 0
+  i = 0
+  loop {
+    if i == size { return out }
+    if array.get(met, i) == 1 { out = out + 1 }
+    i = i + 1
+  }
+  out
+}
+// Where the foremost triangle of a shape is at x, y, looking along z; far back where there is none.
+fn front_of(s: ref<skin.Surface>, shape: ref<skin.Shape>, x: f64, y: f64) -> f64 effects {} {
+  var best: f64 = -9.0
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(s, field=indices)) { return best }
+    let a: space.Vec = skin.point_at(struct.borrow(shape, field=positions), cast.wrap(array.get(struct.borrow(s, field=indices), i)))
+    let b: space.Vec = skin.point_at(struct.borrow(shape, field=positions), cast.wrap(array.get(struct.borrow(s, field=indices), i + 1)))
+    let c: space.Vec = skin.point_at(struct.borrow(shape, field=positions), cast.wrap(array.get(struct.borrow(s, field=indices), i + 2)))
+    i = i + 3
+    let det: f64 = (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y)
+    if det == 0.0 { continue }
+    let wb: f64 = ((x - a.x) * (c.y - a.y) - (c.x - a.x) * (y - a.y)) / det
+    let wc: f64 = ((b.x - a.x) * (y - a.y) - (x - a.x) * (b.y - a.y)) / det
+    if wb < 0.0 or wc < 0.0 or wb + wc > 1.0 { continue }
+    let z: f64 = a.z + (b.z - a.z) * wb + (c.z - a.z) * wc
+    if z > best { best = z }
+  }
+  best
+}
+fn bent_by(c: ref<character.Character>, which: u64, show: face.Show) -> skin.Shape effects {alloc} {
+  var grips: array<space.Place> = array.new()
+  let s: ref<skin.Surface> = array.borrow(struct.borrow(c, field=surfaces), which)
+  skin.bent(s, face.shares(s, show), grips, 0.0)
+}
+// How rough a band of the forehead is: how much heights along the way out differ from their neighbours' mean, by moving with raised brows.
+fn furrows(one: ref<Somebody>, much: f64) -> f64 effects {alloc} {
+  let c: ref<character.Character> = struct.borrow(one, field=made)
+  let f: face.Face = people.face_measures(struct.borrow(one, field=look), one.height)
+  let which: u64 = surface_at(c, "skin")
+  var show: face.Show = face.calm()
+  show.brows = much
+  var after: skin.Shape = bent_by(c, which, show)
+  let s: ref<skin.Surface> = array.borrow(struct.borrow(c, field=surfaces), which)
+  // Along the middle of the forehead from below to above.
+  var sum: f64 = 0.0
+  var line: array<f64> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == 40 { break }
+    array.push(line, front_of(s, after, 0.08 * f.k, f.mid + (0.26 + 0.0085 * cast.float(i)) * f.k))
+    i = i + 1
+  }
+  i = 2
+  loop {
+    if i == 38 { return sum / 36.0 / f.k }
+    sum = sum + fl.abs(array.get(line, i) - 0.5 * (array.get(line, i - 2) + array.get(line, i + 2)))
+    i = i + 1
+  }
+  0.0
+}
+fn made_near(s: ref<t.Suite>) -> result<unit, string> effects {alloc, thread} {
+  let side: u64 = 2048
+  let words: str = "kind=old woman; skin=0.2; hair=bun; seed=9; freckles=0.5"
+  var l: who.Look = look_like(words, 1.65)
+  var far: character.Character = try people.make_as("one", l, 1.65, 1.0, true)
+  let torn: u64 = rims(array.borrow(struct.borrow(far, field=surfaces), surface_at(far, "skin")))
+  var one: Somebody = try somebody("kind=old woman; skin=0.2; hair=bun; seed=9; freckles=0.5; height=1.65", side)
+  let f: face.Face = people.face_measures(l, 1.65)
+  let c: ref<character.Character> = struct.borrow(one, field=made)
+  let near: ref<close.Close> = struct.borrow(one, field=near)
+  let which: u64 = surface_at(c, "skin")
+  let whole: ref<skin.Surface> = array.borrow(struct.borrow(c, field=surfaces), which)
+  yes(s, rims(whole) == torn, "dividing triangles tears nothing")
+  // Sides about the eyes, and normals everywhere.
+  var longest: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(whole, field=indices)) { break }
+    let a: space.Vec = skin.point_at(struct.borrow(whole, field=positions), cast.wrap(array.get(struct.borrow(whole, field=indices), i)))
+    let b: space.Vec = skin.point_at(struct.borrow(whole, field=positions), cast.wrap(array.get(struct.borrow(whole, field=indices), if i % 3 == 2 { i - 2 } else { i + 1 })))
+    let dx: f64 = fl.abs(0.5 * (a.x + b.x)) / f.k - f.eyes
+    let dy: f64 = (0.5 * (a.y + b.y) - f.mid) / f.k
+    if dx * dx + dy * dy < 0.045 and a.z > 0.2 * f.k { longest = larger(longest, space.distance(a, b) / f.k) }
+    i = i + 1
+  }
+  // The years stretch some of them a little when they are laid into the skin.
+  within(s, longest, 0.004, 0.018, "triangles about the eyes are as small as creases need")
+  // And they lie on the shape, not only their normals: light that goes through the skin sees the triangles. In the corners of the eye half a millimetre is
+  // left; the fold of the lid was a slit once, over which they hung at 0.005 and more. A young face, for the years are laid into an old one.
+  var calm_one: Somebody = try somebody("kind=man; skin=0.5; hair=bald; seed=8; height=1.75", 512)
+  within(s, off_shape(calm_one), 0.0, 0.0042, "the skin round the eyes lies on the shape it was made from")
+  var odd: string = string.new()
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(c, field=surfaces)) { break }
+    let each: ref<skin.Surface> = array.borrow(struct.borrow(c, field=surfaces), i)
+    var v: u64 = 0
+    loop {
+      if v == skin.vertices(each) { break }
+      let n: space.Vec = skin.point_at(struct.borrow(each, field=normals), v)
+      if fl.abs(space.length(n) - 1.0) > 0.001 or not space.finite(skin.point_at(struct.borrow(each, field=positions), v)) { if not text.ends_with(str.view(odd), str.view(struct.borrow(each, field=name))) { string.append(odd, str.view(struct.borrow(each, field=name))) } }
+      v = v + 1
+    }
+    i = i + 1
+  }
+  yes(s, str.len(str.view(odd)) == 0, str.view(text.concat("every place is a number and every normal is one long; not in: ", str.view(odd))))
+  laid_out(s, struct.borrow(near, field=layout))
+  match struct.borrow(near, field=painted) { some(p) => { seams(s, struct.borrow(near, field=layout), p) }, none => { yes(s, false, "it is painted") }, }
+  // The same again, on one thread instead of twelve.
+  var other: complexion.Painted = try complexion.paint(struct.borrow(c, field=surfaces), struct.borrow(near, field=layout), struct.borrow(near, field=person), 1)
+  match struct.borrow(near, field=painted) { some(p) => {
+      yes(s, same_pixels(struct.borrow(p, field=colour), struct.borrow(other, field=colour)) and same_pixels(struct.borrow(p, field=rough), struct.borrow(other, field=rough)) and same_pixels(struct.borrow(p, field=bump), struct.borrow(other, field=bump)), "one thread paints what twelve do") }, none => {}, }
+  eyes(s, c, f)
+  // Creases: none while the face rests, deeper the more it moves; an old face more than a young one.
+  let rest: f64 = furrows(one, 0.0)
+  let half: f64 = furrows(one, 0.5)
+  let full: f64 = furrows(one, 1.0)
+  yes(s, half > rest and full > half and full > 2.5 * rest, "raised brows furrow the forehead, more the higher")
+  var girl: Somebody = try somebody("kind=girl; skin=0.5; hair=tail; seed=9; height=1.2", 512)
+  let young: f64 = furrows(girl, 1.0) - furrows(girl, 0.0)
+  // Bare arms have the most skin; what the picture shows there is what the rule says.
+  var bare: Somebody = try somebody("kind=man; skin=0.95; seed=17; top=t-shirt", 4096)
+  within(s, astray(bare), 0.0, 0.012, "the picture shows on the hands what the skin is there")
+  yes(s, young < 0.4 * (full - rest), "a child's forehead hardly furrows")
+  result.ok(())
+}
+fn eyes(s: ref<t.Suite>, c: ref<character.Character>, f: face.Face) -> unit effects {alloc} {
+  let cornea: u64 = surface_at(c, "cornea")
+  let iris: u64 = surface_at(c, "irises")
+  let whole: u64 = surface_at(c, "skin")
+  let calm: face.Show = face.calm()
+  var shut: face.Show = face.calm()
+  shut.blink = 1.0
+  var clear: skin.Shape = bent_by(c, cornea, calm)
+  var coloured: skin.Shape = bent_by(c, iris, calm)
+  var open: skin.Shape = bent_by(c, whole, calm)
+  var closed: skin.Shape = bent_by(c, whole, shut)
+  var before: bool = true
+  var seen: bool = true
+  var hidden: bool = true
+  var i: u64 = 0
+  loop {
+    if i == 5 { break }
+    let x: f64 = (f.eyes + 0.02 * (cast.float(i) - 2.0)) * f.k
+    let y: f64 = f.mid + (f.eye_y - 0.008) * f.k
+    let glass: f64 = front_of(array.borrow(struct.borrow(c, field=surfaces), cornea), clear, x, y)
+    let ring: f64 = front_of(array.borrow(struct.borrow(c, field=surfaces), iris), coloured, x, y)
+    if glass <= ring + 0.008 * f.k { before = false }
+    if front_of(array.borrow(struct.borrow(c, field=surfaces), whole), open, x, y) > glass { seen = false }
+    if front_of(array.borrow(struct.borrow(c, field=surfaces), whole), closed, x, y) <= glass { hidden = false }
+    i = i + 1
+  }
+  yes(s, before, "the cornea stands clear before the iris")
+  yes(s, seen, "open eyes are open")
+  yes(s, hidden, "closed lids cover the cornea")
+  // The wet edge touches the ball: some of it in it, most of it out of it.
+  let tears: ref<skin.Surface> = array.borrow(struct.borrow(c, field=surfaces), surface_at(c, "tears"))
+  var low: f64 = 9.0
+  var high: f64 = 0.0
+  i = 0
+  loop {
+    // The line comes first, then the flesh of the corners: two times 11 rings of 14.
+    if i == skin.vertices(tears) - 308 { break }
+    let p: space.Vec = skin.point_at(struct.borrow(tears, field=positions), i)
+    let d: f64 = space.distance(space.vec(fl.abs(p.x) / f.k, (p.y - f.mid) / f.k, p.z / f.k), space.vec(f.eyes, f.eye_y, f.eye_deep)) / f.ball
+    if d < low { low = d }
+    if d > high { high = d }
+    i = i + 1
+  }
+  yes(s, low > 0.93 and low < 1.0 and high > 1.0 and high < 1.08, "tears lie on the ball along the lid")
+}
+// How far the middles of the triangles round the eyes are from the shape, in head units: the mean of the worst hundredth.
+fn off_shape(one: ref<Somebody>) -> f64 effects {alloc} {
+  let f: face.Face = people.face_measures(struct.borrow(one, field=look), one.height)
+  var shape: form.Form = people.face_shape(struct.borrow(one, field=look), one.height)
+  let c: ref<character.Character> = struct.borrow(one, field=made)
+  let s: ref<skin.Surface> = array.borrow(struct.borrow(c, field=surfaces), surface_at(c, "skin"))
+  // In steps of a five-thousandth, how many are that far off.
+  var steps: array<f64> = array.repeat(0.0, 200)
+  var all: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(s, field=indices)) { break }
+    var p: space.Vec = space.zero()
+    var c3: u64 = 0
+    loop {
+      if c3 == 3 { break }
+      p = space.plus(p, space.times(skin.point_at(struct.borrow(s, field=positions), cast.wrap(array.get(struct.borrow(s, field=indices), i + c3))), 0.3333333333333333))
+      c3 = c3 + 1
+    }
+    i = i + 3
+    let dx: f64 = fl.abs(p.x) / f.k - f.eyes
+    let dy: f64 = (p.y - f.mid) / f.k - f.eye_y
+    if dx * dx + dy * dy > 0.026 or p.z < 0.3 * f.k { continue }
+    let far: f64 = fl.abs(form.value(shape, p)) / f.k
+    let which: u64 = cast.sat(far * 5000.0)
+    let at: u64 = if which < 199 { which } else { 199 }
+    array.set(steps, at, array.get(steps, at) + 1.0)
+    all = all + 1.0
+  }
+  var left: f64 = 0.01 * all
+  var sum: f64 = 0.0
+  var k: u64 = 199
+  loop {
+    if k == 0 or left <= 0.0 { return sum / (0.01 * all) }
+    let take: f64 = if array.get(steps, k) < left { array.get(steps, k) } else { left }
+    sum = sum + take * cast.float(k) / 5000.0
+    left = left - take
+    k = k - 1
+  }
+  0.0
+}
+// The share of the corners of a hand where the picture shows another colour than the rule for the skin gives.
+fn astray(one: ref<Somebody>) -> f64 effects {alloc} {
+  let near: ref<close.Close> = struct.borrow(one, field=near)
+  let w: ref<complexion.Person> = struct.borrow(near, field=person)
+  let f: face.Face = w.f
+  var room: run.Room = run.room()
+  let l: ref<closer.Layer> = array.borrow(struct.borrow(struct.borrow(near, field=layout), field=layers), 0)
+  let wide: f64 = cast.float(struct.borrow(near, field=layout).side)
+  let s: ref<skin.Surface> = array.borrow(struct.borrow(struct.borrow(one, field=made), field=surfaces), l.surface)
+  var all: f64 = 0.0
+  var wrong: f64 = 0.0
+  match struct.borrow(near, field=painted) {
+    none => { return 1.0 },
+    some(p) => {
+      var i: u64 = 0
+      loop {
+        if i == array.len(struct.borrow(l, field=from)) { break }
+        let v: u64 = cast.wrap(array.get(struct.borrow(l, field=from), i))
+        let at: space.Vec = skin.point_at(struct.borrow(s, field=positions), v)
+        if fl.abs(at.x) > 0.1 * f.mid and at.y < 0.55 * f.mid {
+          let c: complexion.Seen = complexion.seen(w, false, at, skin.point_at(struct.borrow(s, field=normals), v), 0.0002, room)
+          let u: f64 = cast.float(array.get(struct.borrow(l, field=places), i * 2)) / wide
+          let y: f64 = 1.0 - cast.float(array.get(struct.borrow(l, field=places), i * 2 + 1)) / wide
+          all = all + 1.0
+          if fl.abs(linear(smooth_at(struct.borrow(p, field=colour), u, y, 0)) - c.colour.r) > 0.1 { wrong = wrong + 1.0 }
+        }
+        i = i + 1
+      } },
+  }
+  wrong / all
+}
+// No two triangles on one texel, and all of them on the picture.
+fn laid_out(s: ref<t.Suite>, l: ref<closer.Layout>) -> unit effects {alloc} {
+  let side: u64 = l.side
+  var taken: array<u8> = array.repeat(0, side * side)
+  var twice: u64 = 0
+  var covered: u64 = 0
+  var out: bool = false
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(l, field=layers)) { break }
+    let one: ref<closer.Layer> = array.borrow(struct.borrow(l, field=layers), i)
+    var k: u64 = 0
+    loop {
+      if k == array.len(struct.borrow(one, field=indices)) { break }
+      let a: space.Vec = place(one, k)
+      let b: space.Vec = place(one, k + 1)
+      let c: space.Vec = place(one, k + 2)
+      k = k + 3
+      let far: f64 = cast.float(side)
+      if least(a.x, b.x, c.x) < 0.0 or least(a.y, b.y, c.y) < 0.0 or least(-a.x, -b.x, -c.x) < -far or least(-a.y, -b.y, -c.y) < -far {
+        out = true
+        continue
+      }
+      let det: f64 = (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y)
+      if fl.abs(det) < 0.000001 { continue }
+      var y: f64 = fl.floor(least(a.y, b.y, c.y))
+      loop {
+        if y > -least(-a.y, -b.y, -c.y) { break }
+        var x: f64 = fl.floor(least(a.x, b.x, c.x))
+        loop {
+          if x > -least(-a.x, -b.x, -c.x) { break }
+          let px: f64 = x + 0.5
+          let py: f64 = y + 0.5
+          let wb: f64 = ((px - a.x) * (c.y - a.y) - (c.x - a.x) * (py - a.y)) / det
+          let wc: f64 = ((b.x - a.x) * (py - a.y) - (px - a.x) * (b.y - a.y)) / det
+          if wb > 0.001 and wc > 0.001 and wb + wc < 0.999 {
+            let row: u64 = cast.sat(y)
+            let column: u64 = cast.sat(x)
+            covered = covered + 1
+            if array.get(taken, row * side + column) == 1 { twice = twice + 1 }
+            array.set(taken, row * side + column, 1)
+          }
+          x = x + 1.0
+        }
+        y = y + 1.0
+      }
+    }
+    i = i + 1
+  }
+  yes(s, not out, "all of the skin is on the picture")
+  within(s, cast.float(covered) / cast.float(side * side), 0.25, 1.0, "which is used well")
+  within(s, cast.float(twice) / cast.float(covered), 0.0, 0.0002, "no two places of the skin share a dot")
+}
+fn place(one: ref<closer.Layer>, k: u64) -> space.Vec effects {} {
+  let v: u64 = cast.wrap(array.get(struct.borrow(one, field=indices), k))
+  space.vec(cast.float(array.get(struct.borrow(one, field=places), v * 2)), cast.float(array.get(struct.borrow(one, field=places), v * 2 + 1)), 0.0)
+}
+// A corner on the rim of two pieces has two places; they must look alike, or the rim is seen.
+fn seams(s: ref<t.Suite>, l: ref<closer.Layout>, p: ref<complexion.Painted>) -> unit effects {alloc} {
+  let one: ref<closer.Layer> = array.borrow(struct.borrow(l, field=layers), 0)
+  var first: array<u64> = array.repeat(0, 200000)
+  let wide: f64 = cast.float(l.side)
+  var pairs: f64 = 0.0
+  var sum: f64 = 0.0
+  var most: f64 = 0.0
+  var high: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(one, field=from)) { break }
+    let v: u64 = cast.wrap(array.get(struct.borrow(one, field=from), i))
+    let had: u64 = array.get(first, v)
+    if had == 0 { array.set(first, v, i + 1) } else {
+        let j: u64 = had - 1
+        let u0: f64 = cast.float(array.get(struct.borrow(one, field=places), i * 2)) / wide
+        let v0: f64 = 1.0 - cast.float(array.get(struct.borrow(one, field=places), i * 2 + 1)) / wide
+        let u1: f64 = cast.float(array.get(struct.borrow(one, field=places), j * 2)) / wide
+        let v1: f64 = 1.0 - cast.float(array.get(struct.borrow(one, field=places), j * 2 + 1)) / wide
+        let d: f64 = fl.abs(smooth_at(struct.borrow(p, field=colour), u0, v0, 1) - smooth_at(struct.borrow(p, field=colour), u1, v1, 1))
+        high = high + fl.abs(smooth_at(struct.borrow(p, field=bump), u0, v0, 1) - smooth_at(struct.borrow(p, field=bump), u1, v1, 1))
+        sum = sum + d
+        if d > 0.1 { most = most + 1.0 }
+        pairs = pairs + 1.0
+    }
+    i = i + 1
+  }
+  yes(s, pairs > 300.0, "there are rims to compare")
+  within(s, sum / pairs, 0.0, 0.012, "both sides of a rim have one colour")
+  within(s, most / pairs, 0.0, 0.01, "dots of another colour are rare on a rim: a freckle's edge now and then")
+  within(s, high / pairs, 0.0, 0.05, "and one height")
+}
+// Everybody from the front, half turned and from the side, one row each: for before and after.
+fn views(args: view<str>) -> result<unit, string> effects {alloc, fs.write, io.write, thread} {
+  var list: array<string> = text.split(view.get(args, 3), "|")
+  let zoom: f64 = if view.len(args) > 4 { match text.parse_f64(view.get(args, 4)) { some(v) => v, none => 1.0, } } else { 1.0 }
+  var all: array<Buffer> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { break }
+    var one: Somebody = try somebody(str.view(array.borrow(list, i)), 2048)
+    var k: u64 = 0
+    loop {
+      if k == 3 { break }
+      array.push(all, portrait(one, show_named("calm"), false, if k == 0 { 0.0 } else if k == 1 { 40.0 } else { 88.0 }, zoom, 480, 600))
+      k = k + 1
+    }
+    i = i + 1
+  }
+  var size: Buffer = Buffer {wide: 480, high: 600, depth: array.new(), colour: array.new()}
+  save_in(view.get(args, 2), size, all, 3)
+}
+pub fn main(args: view<str>) -> i32 effects {alloc, env, fs.meta, fs.read, fs.write, io.write, thread, time} {
+  if view.len(args) > 3 and (str.eq(view.get(args, 1), "picture") or str.eq(view.get(args, 1), "views")) {
+    return match (if str.eq(view.get(args, 1), "views") { views(args) } else { draw_them(args) }) {
+      ok(_) => 0,
+      err(words) => {
+        io.write(words)
+        io.write("\n")
+        1 },
+    }
+  }
+  var s: t.Suite = t.suite("scene3d people from close by", false)
+  if t.start(s, "marks and where they are") {
+    marks(s)
+    places(s)
+  }
+  let _ = t.done(s)
+  if t.start(s, "proportions") {
+    proportions(s)
+    noses(s)
+    whites(s)
+  }
+  let _ = t.done(s)
+  if t.start(s, "hair") { match hair(s) { ok(_) => {}, err(words) => { yes(s, false, str.view(words)) }, } }
+  let _ = t.done(s)
+  if t.start(s, "nobody else changes") { match left_alone(s) { ok(_) => {}, err(words) => { yes(s, false, str.view(words)) }, } }
+  let _ = t.done(s)
+  if t.start(s, "light under the skin") { under_the_skin(s) }
+  let _ = t.done(s)
+  if t.start(s, "every tone") { match tones(s) { ok(_) => {}, err(words) => { yes(s, false, str.view(words)) }, } }
+  let _ = t.done(s)
+  if t.start(s, "an old woman from close by") { match made_near(s) { ok(_) => {}, err(words) => { yes(s, false, str.view(words)) }, } }
+  let _ = t.done(s)
+  t.conclude(s, "", 64)
+}

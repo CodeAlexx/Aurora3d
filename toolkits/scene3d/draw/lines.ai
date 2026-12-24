@@ -1,0 +1,599 @@
+// The lines of a drawing: how the scene keeps them, how large they are, smoothing, and the rubber. No scene and no picture here.
+//
+// A drawing is kept as words in the note draw.lines. All numbers are whole hundredths of a millimetre, so writing and reading again changes
+// nothing:
+//
+//   air.draw 1
+//   box X Y Z X Y Z                       the part of the drawing's own space that fills its box
+//   line round|flat own|#rrggbb WIDTH X Y Z DX DY DZ ...
+//
+// Of a line the first place is whole and every other one is how far it is from the one before. The places of a flat line are six numbers: after
+// the place the way out of the surface it lies on, in thousandths. `own` is the colour of the box itself.
+module toolkit.scene3d.draw.lines
+import "../model/body.ai" as body
+import "../scene.ai" as scene
+import "../space.ai" as space
+import std.float as fl
+import std.text as text
+
+pub const UNIT: f64 = 0.00001
+// What one drawing may hold, so that a damaged or hostile file cannot stall a program.
+pub const MOST_POINTS: u64 = 100000
+pub const MOST_LINES: u64 = 10000
+// Ten kilometres, the widest a line may be, and the thinnest.
+const FARTHEST: i64 = 1000000000
+const WIDEST: i64 = 10000000
+pub const MOST_WIDTH: f64 = 100.0
+pub const LEAST_WIDTH: f64 = 0.0001
+// Half of how thick a flat line is.
+pub const HALF_THICK: f64 = 0.0005
+
+// at: its places, in metres. out: for a flat line the way out of the surface at each of them; empty for a round one. plain: in the colour of the
+// box, tone does not count then.
+pub type Line = struct { flat: bool, plain: bool, tone: scene.Tone, width: f64, at: array<space.Vec>, out: array<space.Vec> }
+pub type Drawing = struct { low: space.Vec, high: space.Vec, lines: array<Line> }
+pub fn nothing() -> Drawing effects {alloc} { Drawing {low: space.zero(), high: space.zero(), lines: array.new()} }
+pub fn line(flat: bool, width: f64) -> Line effects {alloc} { Line {flat: flat, plain: true, tone: scene.Tone {r: 0, g: 0, b: 0}, width: width, at: array.new(), out: array.new()} }
+pub fn copy_line(l: ref<Line>) -> Line effects {alloc} { Line {flat: l.flat, plain: l.plain, tone: l.tone, width: l.width, at: array.copy(array.view(l.at)), out: array.copy(array.view(l.out))} }
+pub fn copy(d: ref<Drawing>) -> Drawing effects {alloc} {
+  var out: Drawing = Drawing {low: d.low, high: d.high, lines: array.new()}
+  var i: u64 = 0
+  loop {
+    if i == array.len(d.lines) { return out }
+    array.push(out.lines, copy_line(array.borrow(d.lines, i)))
+    i += 1
+  }
+  out
+}
+pub fn points(d: ref<Drawing>) -> u64 effects {} {
+  var n: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i == array.len(d.lines) { return n }
+    n += array.len(array.borrow(d.lines, i).at)
+    i += 1
+  }
+  n
+}
+pub fn length(l: ref<Line>) -> f64 effects {} {
+  var sum: f64 = 0.0
+  var i: u64 = 1
+  loop {
+    if i >= array.len(l.at) { return sum }
+    sum += space.distance(array.get(l.at, i - 1), array.get(l.at, i))
+    i += 1
+  }
+  sum
+}
+
+// ---------------------------------------------------------------- reading
+type Reader = struct { i: u64 }
+// The next word of a line from r.i on, empty at its end.
+fn next(row: str, r: ref<Reader>) -> str from row effects {} {
+  let all: view<byte> = str.bytes(row)
+  let end: u64 = view.len(all)
+  loop {
+    if r.i >= end { break }
+    let b: u8 = cast.bits(view.get(all, r.i))
+    if b > 32 { break }
+    r.i += 1
+  }
+  let from: u64 = r.i
+  loop {
+    if r.i >= end { break }
+    let b: u8 = cast.bits(view.get(all, r.i))
+    if b <= 32 { break }
+    r.i += 1
+  }
+  str.slice(row, from, r.i)
+}
+fn whole(word: str, most: i64) -> option<i64> effects {} {
+  match text.parse_i64(word) { some(v) => if v >= -most and v <= most { option.some(v) } else { option.none() }, none => option.none(), }
+}
+fn metres(v: i64) -> f64 effects {} {
+  let x: f64 = cast.float(v)
+  x / 100000.0
+}
+fn units(v: f64) -> i64 effects {} { cast.sat(fl.round(v * 100000.0)) }
+// Where a number is after all rounding.
+pub fn snapped(p: space.Vec) -> space.Vec effects {} { space.vec(metres(units(p.x)), metres(units(p.y)), metres(units(p.z))) }
+fn hex(word: str) -> option<scene.Tone> effects {} {
+  if str.len(word) != 7 or not str.starts_with(word, "#") { return option.none() }
+  var v: u32 = 0
+  var i: u64 = 1
+  loop {
+    if i == 7 { return option.some(scene.Tone {r: cast.wrap(v >> 16), g: cast.wrap(v >> 8), b: cast.wrap(v)}) }
+    let c: u8 = cast.bits(view.get(str.bytes(word), i))
+    let d: u8 = if c >= 48 and c <= 57 { c - 48 } else if c >= 97 and c <= 102 { c - 87 } else if c >= 65 and c <= 70 { c - 55 } else { 255 }
+    if d == 255 { return option.none() }
+    v = (v << 4) | cast.wrap(d)
+    i += 1
+  }
+  option.none()
+}
+pub fn tone_of(word: str) -> option<scene.Tone> effects {} { hex(word) }
+fn wrong(number: u64, what: str) -> string effects {alloc} {
+  var out: string = string.copy("the drawing is damaged: row ")
+  string.append(out, string.from_int(number))
+  string.append(out, " ")
+  string.append(out, what)
+  out
+}
+pub fn read(words: str) -> result<Drawing, string> effects {alloc} {
+  var rows: array<string> = text.split(words, "\n")
+  if array.len(rows) < 2 or not str.eq(text.trim(str.view(array.borrow(rows, 0))), "air.draw 1") { return result.err("the drawing is damaged, or from a newer version of this program: it does not begin with \"air.draw 1\"") }
+  var out: Drawing = nothing()
+  var many: u64 = 0
+  var i: u64 = 1
+  loop {
+    if i == array.len(rows) { break }
+    let row: str = str.view(array.borrow(rows, i))
+    i += 1
+    var r: Reader = Reader {i: 0}
+    let first: str = next(row, r)
+    if str.len(first) == 0 { continue }
+    if i == 2 {
+      if not str.eq(first, "box") { return result.err(wrong(i, "has to say how large the box is")) }
+      var v: array<f64> = array.new()
+      loop {
+        if array.len(v) == 6 { break }
+        match whole(next(row, r), FARTHEST) { some(n) => { array.push(v, metres(n)) }, none => { return result.err(wrong(i, "has to be box and six whole numbers within ten kilometres")) }, }
+      }
+      out.low = space.vec(array.get(v, 0), array.get(v, 1), array.get(v, 2))
+      out.high = space.vec(array.get(v, 3), array.get(v, 4), array.get(v, 5))
+      if not (out.high.x >= out.low.x and out.high.y >= out.low.y and out.high.z >= out.low.z) { return result.err(wrong(i, "has a box whose end is before its beginning")) }
+      continue
+    }
+    if (array.len(out.lines) == MOST_LINES) { return result.err("a drawing has at most 10000 lines") }
+    if not str.eq(first, "line") { return result.err(wrong(i, "is no line")) }
+    let kind: str = next(row, r)
+    if not str.eq(kind, "flat") and not str.eq(kind, "round") { return result.err(wrong(i, "is a line that is neither round nor flat")) }
+    var l: Line = line(str.eq(kind, "flat"), 0.0)
+    let ink: str = next(row, r)
+    if not str.eq(ink, "own") {
+      l.plain = false
+      l.tone = match hex(ink) { some(t) => t, none => { return result.err(wrong(i, "has a colour that is neither own nor #rrggbb")) }, }
+    }
+    l.width = match whole(next(row, r), WIDEST) { some(n) => if n >= 10 { metres(n) } else { return result.err(wrong(i, "has a line thinner than a tenth of a millimetre")) }, none => { return result.err(wrong(i, "has a thickness that is no whole number up to a hundred metres")) }, }
+    var x: i64 = 0
+    var y: i64 = 0
+    var z: i64 = 0
+    loop {
+      let word: str = next(row, r)
+      if str.len(word) == 0 { break }
+      if many == MOST_POINTS { return result.err("a drawing has at most 100000 places") }
+      many += 1
+      let dx: i64 = match whole(word, 2 * FARTHEST) { some(n) => n, none => { return result.err(wrong(i, "has a place that is no whole number")) }, }
+      let dy: i64 = match whole(next(row, r), 2 * FARTHEST) { some(n) => n, none => { return result.err(wrong(i, "ends in the middle of a place")) }, }
+      let dz: i64 = match whole(next(row, r), 2 * FARTHEST) { some(n) => n, none => { return result.err(wrong(i, "ends in the middle of a place")) }, }
+      x += dx
+      y += dy
+      z += dz
+      if x > FARTHEST or x < -FARTHEST or y > FARTHEST or y < -FARTHEST or z > FARTHEST or z < -FARTHEST { return result.err(wrong(i, "goes farther than ten kilometres")) }
+      array.push(l.at, space.vec(metres(x), metres(y), metres(z)))
+      if l.flat {
+        var n: array<f64> = array.new()
+        loop {
+          if array.len(n) == 3 { break }
+          match whole(next(row, r), 1000) { some(v) => { array.push(n, cast.float(v)) }, none => { return result.err(wrong(i, "has a place on a surface without the way out of it")) }, }
+        }
+        let way: space.Vec = space.vec(array.get(n, 0), array.get(n, 1), array.get(n, 2))
+        if space.length(way) < 500.0 { return result.err(wrong(i, "has a place on a surface without the way out of it")) }
+        array.push(l.out, space.unit_or(way, space.vec(0.0, 1.0, 0.0)))
+      }
+    }
+    if array.len(l.at) == 0 { return result.err(wrong(i, "is a line without a place")) }
+    array.push(out.lines, l)
+  }
+  result.ok(out)
+}
+fn put_number(out: ref<string>, v: i64) -> unit effects {alloc} {
+  string.append(out, " ")
+  if v < 0 {
+    string.append(out, "-")
+    let up: u64 = cast.wrap(0 - v)
+    string.append(out, string.from_int(up))
+  } else {
+    let up: u64 = cast.wrap(v)
+    string.append(out, string.from_int(up))
+  }
+}
+fn put_place(out: ref<string>, p: space.Vec) -> unit effects {alloc} {
+  put_number(out, units(p.x))
+  put_number(out, units(p.y))
+  put_number(out, units(p.z))
+}
+fn put_hex(out: ref<string>, v: u8) -> unit effects {alloc} {
+  let digits: str = "0123456789abcdef"
+  let high: u64 = cast.wrap(v >> 4)
+  let low: u64 = cast.wrap(v & 15)
+  string.append(out, str.slice(digits, high, high + 1))
+  string.append(out, str.slice(digits, low, low + 1))
+}
+pub fn hex_of(t: scene.Tone) -> string effects {alloc} {
+  var out: string = string.copy("#")
+  put_hex(out, t.r)
+  put_hex(out, t.g)
+  put_hex(out, t.b)
+  out
+}
+pub fn write(d: ref<Drawing>) -> string effects {alloc} {
+  var out: string = string.copy("air.draw 1\nbox")
+  put_place(out, d.low)
+  put_place(out, d.high)
+  var i: u64 = 0
+  loop {
+    if i == array.len(d.lines) { return out }
+    let l: ref<Line> = array.borrow(d.lines, i)
+    i += 1
+    string.append(out, if l.flat { "\nline flat " } else { "\nline round " })
+    if l.plain { string.append(out, "own") } else { string.append(out, hex_of(l.tone)) }
+    let wide: i64 = units(l.width)
+    put_number(out, if wide < 10 { 10 } else { wide })
+    var x: i64 = 0
+    var y: i64 = 0
+    var z: i64 = 0
+    var k: u64 = 0
+    loop {
+      if k == array.len(l.at) { break }
+      let p: space.Vec = array.get(l.at, k)
+      put_number(out, units(p.x) - x)
+      put_number(out, units(p.y) - y)
+      put_number(out, units(p.z) - z)
+      x = units(p.x)
+      y = units(p.y)
+      z = units(p.z)
+      if l.flat {
+        let n: space.Vec = array.get(l.out, k)
+        put_number(out, cast.sat(fl.round(n.x * 1000.0)))
+        put_number(out, cast.sat(fl.round(n.y * 1000.0)))
+        put_number(out, cast.sat(fl.round(n.z * 1000.0)))
+      }
+      k += 1
+    }
+  }
+  out
+}
+// What makes a drawing more than the scene can keep, or nothing.
+pub fn fault(d: ref<Drawing>) -> option<string> effects {alloc} {
+  if (array.len(d.lines) > MOST_LINES) { return option.some("a drawing has at most 10000 lines; begin a new one") }
+  if (points(d) > MOST_POINTS) { return option.some("a drawing has at most 100000 places; begin a new one") }
+  var i: u64 = 0
+  loop {
+    if i == array.len(d.lines) { return option.none() }
+    let l: ref<Line> = array.borrow(d.lines, i)
+    i += 1
+    if not (l.width >= LEAST_WIDTH and l.width <= MOST_WIDTH) { return option.some("a line is from 0.0001 to 100 metres thick") }
+    if array.len(l.at) == 0 or (l.flat and array.len(l.out) != array.len(l.at)) { return option.some("a line needs a place, and a flat one the way out of the surface at each") }
+    var k: u64 = 0
+    loop {
+      if k == array.len(l.at) { break }
+      let p: space.Vec = array.get(l.at, k)
+      if not space.finite(p) or fl.abs(p.x) > 9990.0 or fl.abs(p.y) > 9990.0 or fl.abs(p.z) > 9990.0 { return option.some("a line goes at most ten kilometres away from where the drawing began") }
+      k += 1
+    }
+  }
+  option.none()
+}
+
+// ---------------------------------------------------------------- how large
+pub type Box = struct { low: space.Vec, high: space.Vec, any: bool }
+// The box round all lines with their thickness, in whole units outward.
+pub fn bounds(d: ref<Drawing>) -> Box effects {} {
+  var low: space.Vec = space.vec(1.0e300, 1.0e300, 1.0e300)
+  var high: space.Vec = space.vec(-1.0e300, -1.0e300, -1.0e300)
+  var any: bool = false
+  var i: u64 = 0
+  loop {
+    if i == array.len(d.lines) { break }
+    let l: ref<Line> = array.borrow(d.lines, i)
+    i += 1
+    let half: f64 = 0.5 * l.width
+    var k: u64 = 0
+    loop {
+      if k == array.len(l.at) { break }
+      any = true
+      let p: space.Vec = array.get(l.at, k)
+      var by: space.Vec = space.vec(half, half, half)
+      if l.flat {
+        let n: space.Vec = array.get(l.out, k)
+        by = space.vec(across(half, n.x), across(half, n.y), across(half, n.z))
+      }
+      low = body.low_of(low, space.minus(p, by))
+      high = body.high_of(high, space.plus(p, by))
+      k += 1
+    }
+  }
+  if not any { return Box {low: space.zero(), high: space.zero(), any: false} }
+  Box {low: space.vec(down(low.x), down(low.y), down(low.z)), high: space.vec(-down(-high.x), -down(-high.y), -down(-high.z)), any: true}
+}
+// How far a flat round spot reaches along an axis that is at `n` to its way out.
+fn across(half: f64, n: f64) -> f64 effects {} { half * fl.sqrt(body.greater(0.0, 1.0 - n * n)) + HALF_THICK * fl.abs(n) }
+// A hair is no unit: 0.3 is a little less than 30000 of them.
+fn down(v: f64) -> f64 effects {} { fl.floor(v * 100000.0 + 0.0001) / 100000.0 }
+
+// ---------------------------------------------------------------- smoother
+// The same line with a place every `step` metres (its ends stay). A line shorter than that keeps its two ends.
+pub fn evened(l: ref<Line>, step: f64) -> Line effects {alloc} {
+  let long: f64 = length(l)
+  var out: Line = line(l.flat, l.width)
+  out.plain = l.plain
+  out.tone = l.tone
+  let n: u64 = array.len(l.at)
+  if n < 2 or not (long > 0.0) {
+    array.push(out.at, array.get(l.at, 0))
+    if l.flat { array.push(out.out, array.get(l.out, 0)) }
+    return out
+  }
+  let pieces: u64 = cast.sat(space.clamp(fl.round(long / step), 1.0, 20000.0))
+  let each: f64 = long / body.count_f(pieces)
+  var k: u64 = 0
+  var i: u64 = 1
+  var before: f64 = 0.0
+  loop {
+    if k > pieces { return out }
+    let want: f64 = if k == pieces { long } else { each * body.count_f(k) }
+    var here: f64 = space.distance(array.get(l.at, i - 1), array.get(l.at, i))
+    loop {
+      if i + 1 == n or before + here >= want { break }
+      before += here
+      i += 1
+      here = space.distance(array.get(l.at, i - 1), array.get(l.at, i))
+    }
+    let t: f64 = if here > 0.0 { space.clamp((want - before) / here, 0.0, 1.0) } else { 1.0 }
+    array.push(out.at, space.between(array.get(l.at, i - 1), array.get(l.at, i), t))
+    if l.flat { array.push(out.out, space.unit_or(space.between(array.get(l.out, i - 1), array.get(l.out, i), t), array.get(l.out, i))) }
+    k += 1
+  }
+  out
+}
+// strength from 0, as it was drawn, to 1. step: how far apart the places are taken, the size of a tremble. The ends stay where they are.
+pub fn smoothed(l: ref<Line>, step: f64, strength: f64) -> Line effects {alloc} {
+  let passes: u64 = cast.sat(fl.round(space.clamp(strength, 0.0, 1.0) * 24.0))
+  if passes == 0 or array.len(l.at) < 3 { return thinned(l, 0.02 * step) }
+  var out: Line = evened(l, step)
+  let n: u64 = array.len(out.at)
+  var pass: u64 = 0
+  loop {
+    if pass == passes or n < 3 { break }
+    pass += 1
+    var last: space.Vec = array.get(out.at, 0)
+    var last_out: space.Vec = if out.flat { array.get(out.out, 0) } else { space.zero() }
+    var i: u64 = 1
+    loop {
+      if i + 1 == n { break }
+      let now: space.Vec = array.get(out.at, i)
+      array.set(out.at, i, space.plus(space.times(now, 0.5), space.times(space.plus(last, array.get(out.at, i + 1)), 0.25)))
+      last = now
+      if out.flat {
+        let way: space.Vec = array.get(out.out, i)
+        array.set(out.out, i, space.unit_or(space.plus(space.times(way, 0.5), space.times(space.plus(last_out, array.get(out.out, i + 1)), 0.25)), way))
+        last_out = way
+      }
+      i += 1
+    }
+  }
+  thinned(out, 0.05 * step)
+}
+type Span = struct { a: u64, b: u64 }
+// Without the places that lie within `least` metres of the line between their neighbours.
+pub fn thinned(l: ref<Line>, least: f64) -> Line effects {alloc} {
+  let n: u64 = array.len(l.at)
+  if n < 3 { return copy_line(l) }
+  var stays: array<bool> = array.repeat(false, n)
+  array.set(stays, 0, true)
+  array.set(stays, n - 1, true)
+  var open: array<Span> = [Span {a: 0, b: n - 1}]
+  loop {
+    let s: Span = match array.pop(open) { some(value) => value, none => { break }, }
+    if s.b < s.a + 2 { continue }
+    let a: space.Vec = array.get(l.at, s.a)
+    let b: space.Vec = array.get(l.at, s.b)
+    let way: space.Vec = space.minus(b, a)
+    let square: f64 = space.dot(way, way)
+    var far: f64 = 0.0
+    var which: u64 = s.a + 1
+    var i: u64 = s.a + 1
+    loop {
+      if i == s.b { break }
+      let p: space.Vec = array.get(l.at, i)
+      let t: f64 = if square > 0.0 { space.clamp(space.dot(space.minus(p, a), way) / square, 0.0, 1.0) } else { 0.0 }
+      var off: f64 = space.distance(p, space.plus(a, space.times(way, t)))
+      // A flat line that tilts is not straight either.
+      if l.flat { off += 0.5 * l.width * space.distance(array.get(l.out, i), space.between(array.get(l.out, s.a), array.get(l.out, s.b), t)) }
+      if off > far {
+        far = off
+        which = i
+      }
+      i += 1
+    }
+    if far > least {
+      array.set(stays, which, true)
+      array.push(open, Span {a: s.a, b: which})
+      array.push(open, Span {a: which, b: s.b})
+    }
+  }
+  var out: Line = line(l.flat, l.width)
+  out.plain = l.plain
+  out.tone = l.tone
+  var i: u64 = 0
+  loop {
+    if i == n { return out }
+    if array.get(stays, i) {
+      array.push(out.at, array.get(l.at, i))
+      if l.flat { array.push(out.out, array.get(l.out, i)) }
+    }
+    i += 1
+  }
+  out
+}
+
+// ---------------------------------------------------------------- the rubber
+// What a rubber takes: everything within `radius` metres of a place (ball), or of the ray from there, `grow` metres more for every metre along
+// it: that is a round spot on the screen.
+pub type Rubber = struct { ball: bool, from: space.Vec, along: space.Vec, radius: f64, grow: f64 }
+pub fn ball(at: space.Vec, radius: f64) -> Rubber effects {} { Rubber {ball: true, from: at, along: space.vec(0.0, 0.0, 1.0), radius: radius, grow: 0.0} }
+pub fn beam(ray: space.Ray, radius: f64, grow: f64) -> Rubber effects {} { Rubber {ball: false, from: ray.from_point, along: ray.along, radius: radius, grow: grow} }
+// Below 0 inside, 0 on the rim. Along a straight piece it is a square function of the way.
+fn rim(r: Rubber, p: space.Vec) -> f64 effects {} {
+  let d: space.Vec = space.minus(p, r.from)
+  if r.ball { return space.dot(d, d) - r.radius * r.radius }
+  let t: f64 = space.dot(d, r.along)
+  let wide: f64 = r.radius + r.grow * t
+  space.dot(d, d) - t * t - wide * wide
+}
+fn before_it(r: Rubber, p: space.Vec) -> bool effects {} { r.ball or space.dot(space.minus(p, r.from), r.along) > 0.0 }
+type Cuts = struct { first: f64, second: f64 }
+// Where a piece from a to b crosses the rim, in parts of it; 2 for none.
+fn cuts(r: Rubber, a: space.Vec, b: space.Vec) -> Cuts effects {} {
+  var out: Cuts = Cuts {first: 2.0, second: 2.0}
+  if not before_it(r, a) and not before_it(r, b) { return out }
+  let q0: f64 = rim(r, a)
+  let q1: f64 = rim(r, b)
+  let qm: f64 = rim(r, space.between(a, b, 0.5))
+  let k2: f64 = 2.0 * (q0 + q1 - 2.0 * qm)
+  let k1: f64 = 4.0 * qm - 3.0 * q0 - q1
+  let size: f64 = fl.abs(q0) + fl.abs(q1) + fl.abs(qm)
+  if fl.abs(k2) <= 1.0e-13 * size {
+    if k1 != 0.0 { out.first = within(-q0 / k1) }
+    return out
+  }
+  let under: f64 = k1 * k1 - 4.0 * k2 * q0
+  if under <= 0.0 { return out }
+  let root: f64 = fl.sqrt(under)
+  let s: f64 = -0.5 * (k1 + (if k1 < 0.0 { -root } else { root }))
+  let one: f64 = within(s / k2)
+  let two: f64 = if s != 0.0 { within(q0 / s) } else { 2.0 }
+  out.first = body.lesser(one, two)
+  out.second = body.greater(one, two)
+  out
+}
+fn within(t: f64) -> f64 effects {} { if t > 0.0 and t < 1.0 { t } else { 2.0 } }
+fn emptied(l: ref<Line>) -> Line effects {alloc} {
+  var out: Line = line(l.flat, l.width)
+  out.plain = l.plain
+  out.tone = l.tone
+  out
+}
+fn put(l: ref<Line>, to: ref<Line>, i: u64, t: f64) -> unit effects {alloc} {
+  if t <= 0.0 or i + 1 == array.len(l.at) {
+    array.push(to.at, array.get(l.at, i))
+    if l.flat { array.push(to.out, array.get(l.out, i)) }
+  } else {
+    array.push(to.at, space.between(array.get(l.at, i), array.get(l.at, i + 1), t))
+    if l.flat { array.push(to.out, space.unit_or(space.between(array.get(l.out, i), array.get(l.out, i + 1), t), array.get(l.out, i))) }
+  }
+}
+// The line without what the rubber takes: none when it does not touch it, else the pieces that are left. where: how the drawing's own space
+// stands in the scene the rubber is in.
+pub fn rubbed(l: ref<Line>, where: space.Place, r: Rubber) -> option<array<Line>> effects {alloc} {
+  let n: u64 = array.len(l.at)
+  var out: array<Line> = array.new()
+  var now: Line = emptied(l)
+  var touched: bool = false
+  var a: space.Vec = space.point(where, array.get(l.at, 0))
+  if n == 1 { return if before_it(r, a) and rim(r, a) < 0.0 { option.some(out) } else { option.none() } }
+  var i: u64 = 0
+  loop {
+    if i == n { break }
+    var gone: bool = before_it(r, a) and rim(r, a) < 0.0
+    if gone {
+      touched = true
+      if array.len(now.at) > 0 { array.push(out, struct_out(now, l)) }
+    } else { put(l, now, i, 0.0) }
+    if i + 1 == n { break }
+    let b: space.Vec = space.point(where, array.get(l.at, i + 1))
+    let c: Cuts = cuts(r, a, b)
+    var k: u64 = 0
+    loop {
+      if k == 2 { break }
+      let t: f64 = if k == 0 { c.first } else { c.second }
+      k += 1
+      if t > 1.0 { continue }
+      touched = true
+      put(l, now, i, t)
+      if not gone { array.push(out, struct_out(now, l)) }
+      gone = not gone
+    }
+    // Rounding: what the cuts say of the end and what the end says of itself may differ by a hair.
+    if gone and array.len(now.at) > 0 { now = emptied(l) }
+    a = b
+    i += 1
+  }
+  if not touched { return option.none() }
+  if array.len(now.at) > 0 { array.push(out, now) }
+  // Crumbs shorter than a unit are nothing.
+  var kept: array<Line> = array.new()
+  i = 0
+  loop {
+    if i == array.len(out) { break }
+    if length(array.borrow(out, i)) > UNIT { array.push(kept, copy_line(array.borrow(out, i))) }
+    i += 1
+  }
+  option.some(kept)
+}
+fn struct_out(now: ref<Line>, l: ref<Line>) -> Line effects {alloc} { ref.swap(now, emptied(l)) }
+// Rub over a whole drawing. True when anything went.
+pub fn rub(d: ref<Drawing>, where: space.Place, r: Rubber) -> bool effects {alloc} {
+  var fresh: array<Line> = array.new()
+  var any: bool = false
+  var i: u64 = 0
+  loop {
+    if i == array.len(d.lines) { break }
+    match rubbed(array.borrow(d.lines, i), where, r) {
+      some(value) => {
+        any = true
+        var list: array<Line> = value
+        var k: u64 = 0
+        loop {
+          if k == array.len(list) { break }
+          array.push(fresh, copy_line(array.borrow(list, k)))
+          k += 1
+        } },
+      none => { array.push(fresh, copy_line(array.borrow(d.lines, i))) },
+    }
+    i += 1
+  }
+  if any { d.lines = fresh }
+  any
+}
+// The line that comes nearest to the middle of a rubber's spot, if one comes within it at all.
+pub type Near = struct { line: u64, far: f64 }
+pub fn nearest(d: ref<Drawing>, where: space.Place, r: Rubber) -> option<Near> effects {} {
+  var best: option<Near> = option.none()
+  var least: f64 = 1.0
+  var i: u64 = 0
+  loop {
+    if i == array.len(d.lines) { return best }
+    let l: ref<Line> = array.borrow(d.lines, i)
+    var k: u64 = 0
+    loop {
+      if k == array.len(l.at) { break }
+      let a: space.Vec = space.point(where, array.get(l.at, k))
+      let b: space.Vec = if k + 1 < array.len(l.at) { space.point(where, array.get(l.at, k + 1)) } else { a }
+      k += 1
+      let far: f64 = off(r, a, b)
+      if far < least {
+        least = far
+        best = option.some(Near {line: i, far: far})
+      }
+    }
+    i += 1
+  }
+  best
+}
+// How far a piece stays from the middle, in parts of the spot's radius there.
+fn off(r: Rubber, a: space.Vec, b: space.Vec) -> f64 effects {} {
+  let way: space.Vec = space.minus(b, a)
+  let from: space.Vec = space.minus(a, r.from)
+  // Seen along the ray, everything is flat.
+  let w: space.Vec = if r.ball { way } else { space.minus(way, space.times(r.along, space.dot(way, r.along))) }
+  let f: space.Vec = if r.ball { from } else { space.minus(from, space.times(r.along, space.dot(from, r.along))) }
+  let square: f64 = space.dot(w, w)
+  let t: f64 = if square > 0.0 { space.clamp(-space.dot(f, w) / square, 0.0, 1.0) } else { 0.0 }
+  let p: space.Vec = space.plus(a, space.times(way, t))
+  if not before_it(r, p) { return 1.0e9 }
+  let wide: f64 = if r.ball { r.radius } else { r.radius + r.grow * space.dot(space.minus(p, r.from), r.along) }
+  if not (wide > 0.0) { return 1.0e9 }
+  space.length(space.plus(f, space.times(w, t))) / wide
+}

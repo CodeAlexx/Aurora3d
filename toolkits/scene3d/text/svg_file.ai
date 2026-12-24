@@ -1,0 +1,409 @@
+// An SVG file as a drawing of the scene (drawing.ai). std.format.svg reads the file: shapes with their paints, runs of colour, dashes, outlines
+// that cut, groups, and what is put in by reference. Here they become the parts of a drawing, seen with y upward. Letters come as outlines from
+// svg_letters.ai, which opens the fonts. What a file has that is not used is told by name, never passed over in silence.
+module toolkit.scene3d.text.svg_file
+import "../colour.ai" as colour
+import "../model/body.ai" as body
+import "curves.ai" as curves
+import "drawing.ai" as drawing
+import "region.ai" as region
+import "tinted.ai" as tinted
+import std.draw as draw
+import std.float as fl
+import std.format.svg as svg
+import std.text as text
+
+pub const MOST_BYTES: u64 = 16000000
+// So many dashes make one part, so that a long line of round ones has fewer points than a solid may have.
+const DASHES: u64 = 40
+const MOST_DASHES: u64 = 40000
+
+type Told = struct { list: array<string> }
+fn tell(t: ref<Told>, said: str) -> unit effects {alloc} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(t.list) { break }
+    if str.eq(str.view(array.borrow(t.list, i)), said) { return () }
+    i += 1
+  }
+  if array.len(t.list) < 40 { array.push(t.list, string.copy(said)) }
+}
+fn named(what: str, name: str) -> string effects {alloc} { text.concat(what, drawing.beginning(name, 40)) }
+fn unused_words(u: ref<svg.Unused>) -> string effects {alloc} {
+  let name: str = str.view(u.name)
+  match u.reason {
+    Sheet => string.copy("style sheets with more than plain names are not understood"),
+    Placing => named("this way of placing is not known: ", name),
+    Element => named("not used: ", name),
+    Property => named("not used: ", name),
+    Paint => named("runs of colour that are not in the file, and patterns, become the colour of the object: ", name),
+    Clip => named("parts cut by another shape (clip-path) are shown whole: ", name),
+    Mask => string.copy("parts cut by another shape (mask) are shown whole"),
+    Missing => named("not used: use of what is not in the file: ", name),
+    Ring => named("not used: what is made of itself: ", name),
+    Deep => string.copy("not used: what lies more than 200 deep in each other, or is repeated more than a million times"),
+    Window => string.copy("a drawing inside the drawing is placed without its own window (x, y, viewBox)"),
+    Focus => string.copy("a round run of colour that begins outside its circle begins at the rim"),
+    Colour => named("this colour is not known, black takes its place: ", name),
+  }
+}
+
+// ---------------------------------------------------------------- shapes to parts
+fn mapped(way: ref<array<svg.Segment>>, m: draw.Transform) -> array<svg.Segment> effects {alloc} {
+  var out: array<svg.Segment> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(way) { return out }
+    let s: svg.Segment = array.get(way, i)
+    // y goes down in a file and up in a scene.
+    array.push(out, svg.Segment {kind: s.kind, x: m.a * s.x + m.c * s.y + m.e, y: -(m.b * s.x + m.d * s.y + m.f), x1: m.a * s.x1 + m.c * s.y1 + m.e, y1: -(m.b * s.x1 + m.d * s.y1 + m.f), x2: m.a * s.x2 + m.c * s.y2 + m.e, y2: -(m.b * s.x2 + m.d * s.y2 + m.f)})
+    i += 1
+  }
+  out
+}
+// Give a part the paint of a shape. false: there is nothing to paint.
+fn paint(p: ref<drawing.Part>, c: ref<svg.Cover>, doc: ref<svg.Document>, told: ref<Told>) -> bool effects {alloc} {
+  if c.kind == svg.Inking.None or not (c.opacity > 0.0) { return false }
+  p.clear = c.opacity
+  if c.kind == svg.Inking.Colour { p.ink = drawing.ink_of(c.colour) } else if c.kind == svg.Inking.Unknown {
+    match colour.find(str.view(c.said)) { some(v) => { p.ink = 0xFF000000 | (v & 0xFFFFFF) }, none => { tell(told, text.concat("this colour is not known, the colour of the object takes its place: ", drawing.beginning(str.view(c.said), 40))) }, }
+  } else if c.kind == svg.Inking.Gradient { array.push(p.run, tinted.moved(array.borrow(doc.gradients, c.gradient), 1.0, 0.0, 0.0, true)) }
+  true
+}
+fn stroked(s: ref<svg.Shape>, size: f64, way: array<svg.Segment> own) -> drawing.Part effects {alloc} {
+  var p: drawing.Part = drawing.filled(0, false, way)
+  p.line = s.stroke_width * size
+  p.join = match s.join { Miter => drawing.MITER, Round => drawing.ROUND, Bevel => drawing.BEVEL, }
+  p.cap = match s.cap { Butt => drawing.BUTT, Round => drawing.ROUND, Square => drawing.SQUARE, }
+  p.limit = s.miter
+  p.scopes = array.copy(array.view(s.scopes))
+  p
+}
+// The dashes of a line, a few in each part.
+fn broken(s: ref<svg.Shape>, told: ref<Told>) -> array<array<svg.Segment>> effects {alloc} {
+  var out: array<array<svg.Segment>> = array.new()
+  var pattern: array<f64> = array.copy(array.view(s.dashes))
+  var from: f64 = s.dash_offset
+  if s.cap == svg.Cap.Square {
+    // A square dot turns with its line, so it is to be a line, if a very short one.
+    var i: u64 = 0
+    loop {
+      if i >= array.len(pattern) { break }
+      if array.get(pattern, i) == 0.0 { array.set(pattern, i, 0.002 * s.stroke_width) }
+      i += 1
+    }
+  }
+  match svg.dashed(struct.borrow(s, field=segments), pattern, from) {
+    ok(value) => {
+      var list: array<svg.Segment> = value
+      var many: u64 = 0
+      var i: u64 = 0
+      loop {
+        if i == array.len(list) { break }
+        if array.get(list, i).kind == svg.Kind.Move {
+          if many % DASHES == 0 { array.push(out, array.new()) }
+          many += 1
+        }
+        array.push(array.borrow(out, array.len(out) - 1), array.get(list, i))
+        i += 1
+      }
+      if many <= MOST_DASHES { return out } },
+    err(_) => {},
+  }
+  tell(told, "broken lines with more than 40000 pieces become whole ones")
+  var whole: array<array<svg.Segment>> = array.new()
+  array.push(whole, array.copy(array.view(s.segments)))
+  whole
+}
+fn scope_of(s: ref<svg.Scope>) -> drawing.Scope effects {alloc} {
+  var out: drawing.Scope = drawing.Scope {clips: s.clips, outline: array.new(), clear: s.opacity}
+  var i: u64 = 0
+  loop {
+    if i == array.len(s.clip) { return out }
+    let one: ref<svg.Outline> = array.borrow(s.clip, i)
+    array.push(out.outline, drawing.filled(0, one.even_odd, mapped(struct.borrow(one, field=segments), one.place)))
+    i += 1
+  }
+  out
+}
+
+// note: what the scene keeps. told: what of the file could not be used, as sentences. parts: how many there are to see.
+pub type Read = struct { note: string, told: array<string>, parts: u64 }
+pub fn open(source: str) -> result<svg.Document, string> effects {alloc} {
+  if (str.len(source) > MOST_BYTES) { return result.err("the drawing is larger than 16 MB") }
+  svg.open(source, MOST_BYTES)
+}
+// A file as text. Letters in it are told, not used: opening fonts is the work of svg_letters.read.
+pub fn read(source: str) -> result<Read, string> effects {alloc} {
+  var doc: svg.Document = try open(source)
+  var told: array<string> = array.new()
+  let some: bool = without_letters(doc)
+  if some { array.push(told, "not used: text (turn it into outlines in the drawing program, or set it here as a text)") }
+  drawn(doc, told)
+}
+fn without_letters(doc: ref<svg.Document>) -> bool effects {alloc} {
+  var kept: array<svg.Shape> = array.new()
+  var from: array<svg.Shape> = struct.replace(doc, array.new(), field=shapes)
+  var some: bool = false
+  loop { match array.pop(from) { some(one) => { if array.len(one.letters) == 0 { array.push(kept, one) } else { some = true } }, none => { break }, } }
+  loop { match array.pop(kept) { some(one) => { array.push(doc.shapes, one) }, none => { break }, } }
+  some
+}
+// The drawing a document comes to. Shapes that are letters are passed over. before: what is to be told ahead of the rest.
+pub fn drawn(doc: ref<svg.Document>, before: ref<array<string>>) -> result<Read, string> effects {alloc} {
+  var told: Told = Told {list: array.new()}
+  var i: u64 = 0
+  loop {
+    if i == array.len(before) { break }
+    tell(told, str.view(array.borrow(before, i)))
+    i += 1
+  }
+  var d: drawing.Drawn = drawing.Drawn {parts: array.new(), scopes: array.new()}
+  i = 0
+  loop {
+    if i == array.len(doc.scopes) { break }
+    array.push(d.scopes, scope_of(array.borrow(doc.scopes, i)))
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == array.len(doc.unused) { break }
+    tell(told, unused_words(array.borrow(doc.unused, i)))
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == array.len(doc.shapes) { break }
+    let s: ref<svg.Shape> = array.borrow(doc.shapes, i)
+    i += 1
+    let m: draw.Transform = s.place
+    if not str.eq(str.view(s.name), "line") {
+      var p: drawing.Part = drawing.filled(0, s.even_odd, mapped(struct.borrow(s, field=segments), m))
+      p.scopes = array.copy(array.view(s.scopes))
+      if paint(p, struct.borrow(s, field=fill), doc, told) { array.push(d.parts, p) }
+    }
+    let size: f64 = fl.sqrt(fl.abs(m.a * m.d - m.b * m.c))
+    if s.stroke_width * size > 0.0 {
+      var ways: array<array<svg.Segment>> = array.new()
+      if array.len(s.dashes) > 0 and s.stroke.kind != svg.Inking.None { ways = broken(s, told) } else { array.push(ways, array.copy(array.view(s.segments))) }
+      var k: u64 = 0
+      loop {
+        if k == array.len(ways) { break }
+        var p: drawing.Part = stroked(s, size, mapped(array.borrow(ways, k), m))
+        if paint(p, struct.borrow(s, field=stroke), doc, told) { array.push(d.parts, p) }
+        k += 1
+      }
+    }
+    if (array.len(d.parts) > drawing.MOST_PARTS) { return result.err("a drawing has at most 4000 parts") }
+  }
+  written(d, told)
+}
+
+// ---------------------------------------------------------------- the note
+fn checked(p: ref<drawing.Part>, before: f64) -> result<f64, string> effects {alloc} {
+  var reach: f64 = before
+  if not (p.line < 1.0e9) { return result.err("the drawing has a line that is too wide") }
+  var k: u64 = 0
+  loop {
+    if k == array.len(p.way) { return result.ok(reach) }
+    let s: svg.Segment = array.get(p.way, k)
+    if drawing.far(s, 1.0e9) { return result.err("the drawing has a point that is too far away") }
+    reach = body.greater(reach, body.greater(fl.abs(s.x), fl.abs(s.y)))
+    k += 1
+  }
+  result.ok(reach)
+}
+fn grows(low: ref<region.Point>, high: ref<region.Point>, b: region.Box) -> unit effects {} {
+  let _ = ref.swap(low, region.point(body.lesser(low.x, b.low.x), body.lesser(low.y, b.low.y)))
+  let _ = ref.swap(high, region.point(body.greater(high.x, b.high.x), body.greater(high.y, b.high.y)))
+}
+// Whether a run is so small, or so far away, that its numbers say nothing about a drawing of this size.
+fn tiny(g: ref<svg.Gradient>, reach: f64) -> bool effects {} {
+  let m: draw.Transform = g.place
+  not ((fl.abs(m.a) + fl.abs(m.b) + fl.abs(m.c) + fl.abs(m.d)) * reach + fl.abs(m.e) + fl.abs(m.f) < 1.0e10)
+}
+// Whether everything in `l` lies inside `by`: then it cuts nothing.
+fn cuts(l: ref<region.Loops>, by: ref<region.Loops>) -> result<bool, string> effects {alloc} {
+  let rest: region.Loops = try region.less(l, by)
+  var held: region.Loops = rest
+  result.ok(region.area(held) > 0.0000001 * region.area(l))
+}
+// The scopes of a part that do something to it, as they stand among all.
+fn wanted(d: ref<drawing.Drawn>, i: u64, used: ref<array<bool>>) -> array<u32> effects {alloc} {
+  let p: ref<drawing.Part> = array.borrow(d.parts, i)
+  var out: array<u32> = array.new()
+  var k: u64 = 0
+  loop {
+    if k == array.len(p.scopes) { return out }
+    if array.get(used, body.at32(p.scopes, k)) { array.push(out, array.get(p.scopes, k)) }
+    k += 1
+  }
+  out
+}
+// Colours that are see-through over nothing are solid there, which is told.
+fn over_nothing(d: ref<drawing.Drawn>, regions: ref<array<region.Loops>>, i: u64) -> result<bool, string> effects {alloc} {
+  var l: region.Loops = region.copy(array.borrow(regions, i))
+  let whole: f64 = region.area(l)
+  let mine: region.Box = region.box_of(l)
+  var k: u64 = i
+  loop {
+    if k == 0 or region.count(l) == 0 { break }
+    k -= 1
+    if not drawing.is_glass(d, k) and drawing.overlap(mine, region.box_of(array.borrow(regions, k))) { l = try region.less(l, array.borrow(regions, k)) }
+  }
+  result.ok(region.area(l) > 0.000001 * whole)
+}
+fn written(d: ref<drawing.Drawn>, told: ref<Told>) -> result<Read, string> effects {alloc} {
+  // Its size: everything that can be seen of it.
+  var reach: f64 = 1.0e-9
+  var i: u64 = 0
+  loop {
+    if i == array.len(d.parts) { break }
+    reach = try checked(array.borrow(d.parts, i), reach)
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == array.len(d.scopes) { break }
+    var k: u64 = 0
+    loop {
+      if k == array.len(array.borrow(d.scopes, i).outline) { break }
+      let _ = try checked(array.borrow(struct.borrow(array.borrow(d.scopes, i), field=outline), k), reach)
+      k += 1
+    }
+    i += 1
+  }
+  let f: curves.Fine = curves.Fine {far: reach * 0.00001, turn: 0.1}
+  // A scope is written down only when it does something.
+  var used: array<bool> = array.repeat(false, array.len(d.scopes))
+  var cutting: array<region.Loops> = try drawing.outlines(d, f)
+  var regions: array<region.Loops> = array.new()
+  var low: region.Point = region.point(1.0e300, 1.0e300)
+  var high: region.Point = region.point(-1.0e300, -1.0e300)
+  var any: u64 = 0
+  i = 0
+  loop {
+    if i == array.len(d.parts) { break }
+    var l: region.Loops = try drawing.region_of(array.borrow(d.parts, i), f)
+    var k: u64 = 0
+    loop {
+      if k == array.len(array.borrow(d.parts, i).scopes) or region.count(l) == 0 { break }
+      let s: u64 = body.at32(array.borrow(d.parts, i).scopes, k)
+      let clips: bool = array.borrow(d.scopes, s).clips
+      let bites: bool = if clips { try cuts(l, array.borrow(cutting, s)) } else { true }
+      if bites { array.set(used, s, true) }
+      if bites and clips { l = try region.both(l, array.borrow(cutting, s)) }
+      k += 1
+    }
+    let b: region.Box = region.box_of(l)
+    if b.some {
+      any += 1
+      grows(low, high, b)
+    }
+    array.push(regions, l)
+    i += 1
+  }
+  if any == 0 { return result.err("there is nothing to see in this drawing") }
+  // What cannot be done with colours is known only now.
+  i = 0
+  loop {
+    if i == array.len(d.parts) { break }
+    let p: ref<drawing.Part> = array.borrow(d.parts, i)
+    if array.len(p.run) > 0 and region.count(array.borrow(regions, i)) > 0 {
+      let often: bool = drawing.runs_too_often(array.borrow(p.run, 0), array.borrow(regions, i))
+      if often or tiny(array.borrow(p.run, 0), reach) {
+        tell(told, "a run of colour that repeats more than 50 times on one shape, or is a speck on it, becomes one colour")
+        let b: region.Box = region.box_of(array.borrow(regions, i))
+        let c: svg.Shade = svg.gradient_shade(array.borrow(p.run, 0), if often { 0.5 } else { svg.gradient_at(array.borrow(p.run, 0), 0.5 * (b.low.x + b.high.x), 0.5 * (b.low.y + b.high.y)) }, false)
+        p.ink = drawing.ink_of(draw.rgb(cast.sat(fl.round(c.r)), cast.sat(fl.round(c.g)), cast.sat(fl.round(c.b))))
+        p.run = array.new()
+      }
+    }
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == array.len(d.parts) { break }
+    if region.count(array.borrow(regions, i)) > 0 { if drawing.is_glass(d, i) {
+      let bare: bool = try over_nothing(d, regions, i)
+      if bare { tell(told, "half-clear parts become solid where nothing in the drawing lies below them") }
+      var sides: u64 = 0
+      var k: u64 = 0
+      loop {
+        if k == i { break }
+        if drawing.overlap(region.box_of(array.borrow(regions, i)), region.box_of(array.borrow(regions, k))) { sides += array.len(array.borrow(regions, k).at) }
+        k += 1
+      }
+      // Finer curves have up to four times as many.
+      if (sides * 2 > drawing.MOST_MARKS) {
+        tell(told, "half-clear parts over very many lines become solid")
+        let p: ref<drawing.Part> = array.borrow(d.parts, i)
+        p.clear = 1.0
+        p.scopes = solid_scopes(p, struct.borrow(d, field=scopes))
+        solid_run(p)
+      }
+    } }
+    i += 1
+  }
+  let tall: f64 = high.y - low.y
+  let broad: f64 = high.x - low.x
+  let by: f64 = 1.0 / (if tall > 0.001 * broad { tall } else { broad })
+  let middle: f64 = 0.5 * (low.x + high.x)
+  var out: Read = Read {note: string.new(), told: struct.replace(told, array.new(), field=list), parts: any}
+  var open: array<u32> = array.new()
+  i = 0
+  loop {
+    if i > array.len(d.parts) { return result.ok(out) }
+    let last: bool = i == array.len(d.parts)
+    let seen: bool = if last { true } else { region.count(array.borrow(regions, i)) > 0 }
+    if seen {
+      let mine: array<u32> = if last { array.new() } else { wanted(d, i, used) }
+      var now: array<u32> = mine
+      var same: u64 = 0
+      loop {
+        if same == array.len(open) or same == array.len(now) { break }
+        if array.get(open, same) != array.get(now, same) { break }
+        same += 1
+      }
+      loop {
+        if array.len(open) == same { break }
+        let _ = array.pop(open)
+        line(out, "end")
+      }
+      loop {
+        if same == array.len(now) { break }
+        array.push(open, array.get(now, same))
+        line(out, drawing.write_scope(array.borrow(d.scopes, body.at32(now, same)), middle, low.y, by))
+        same += 1
+      }
+      if not last { line(out, drawing.write_part(array.borrow(d.parts, i), middle, low.y, by)) }
+    }
+    i += 1
+  }
+  result.ok(out)
+}
+fn line(out: ref<Read>, words: str) -> unit effects {alloc} {
+  if str.len(out.note) > 0 { string.append(out.note, "\n") }
+  string.append(out.note, words)
+}
+fn solid_scopes(p: ref<drawing.Part>, scopes: ref<array<drawing.Scope>>) -> array<u32> effects {alloc} {
+  var out: array<u32> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(p.scopes) { return out }
+    if array.borrow(scopes, body.at32(p.scopes, i)).clips { array.push(out, array.get(p.scopes, i)) }
+    i += 1
+  }
+  out
+}
+fn solid_run(p: ref<drawing.Part>) -> unit effects {alloc} {
+  if array.len(p.run) == 0 { return () }
+  let g: ref<svg.Gradient> = array.borrow(p.run, 0)
+  var i: u64 = 0
+  loop {
+    if i == array.len(g.stops) { return () }
+    let s: svg.Stop = array.get(g.stops, i)
+    array.set(g.stops, i, svg.Stop {offset: s.offset, colour: s.colour, opacity: 1.0})
+    i += 1
+  }
+}

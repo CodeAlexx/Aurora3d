@@ -1,0 +1,451 @@
+// The tool Draw: the pointer draws lines on things or on a flat sheet, rubs them out, or takes whole ones away. While the pointer is down the
+// scene is not touched: what is seen is laid over the picture. Letting go makes one step to undo.
+module toolkit.scene3d.draw.window.tool
+import "../../editor/app.ai" as app
+import "../../editor/handles.ai" as handles
+import "../../editor/kit.ai" as kit
+import "../../editor/overlay.ai" as overlay
+import "../../editor/props.ai" as props
+import "../../editor/session.ai" as session
+import "../../editor/states.ai" as states
+import "../../frame.ai" as frame
+import "../../model/body.ai" as body
+import "../../motion.ai" as motion
+import "../../sample.ai" as sample
+import "../../scene.ai" as scene
+import "../../space.ai" as space
+import "../drawn.ai" as drawn
+import "../edit.ai" as edit
+import "../lines.ai" as lines
+import "../marks.ai" as marks
+import "state.ai" as state
+import std.float as fl
+import std.text as text
+
+// A flat line lies three millimetres over the surface: the checkerboard of a floor is two millimetres high.
+const LIFT: f64 = 0.003
+
+pub fn mine(a: ref<app.App>) -> ref<state.State> from a effects {} { struct.borrow(struct.borrow(a, field=states), field=drawing) }
+// The drawing lines go into now: the chosen one, else the one of the last line. 0: the next line begins another.
+pub fn current(a: ref<app.App>) -> u64 effects {} {
+  let id: u64 = session.active(app.ses(a))
+  if id != 0 and marks.is_drawing(app.world(a), id) { return id }
+  let last: u64 = mine(a).current
+  if last != 0 and marks.is_drawing(app.world(a), last) { last } else { 0 }
+}
+pub fn register(k: ref<kit.Kit>) -> unit effects {alloc} {
+  var t: kit.Tool = kit.new_tool("draw", "Draw", "Draw with the left button. Shift: a straight line. The page Draw has colour, thickness, sheets and the rubber. Esc puts the tool away.", "Scene|Shape")
+  // The lines themselves show what is chosen; a box round them would be in the way.
+  t.outline = false
+  t.pointer = pointer
+  t.lines = seen
+  t.live = live
+  t.leave = leave
+  kit.tool(k, t)
+}
+fn shot_of(s: ref<session.Session>) -> option<u64> effects {} { if s.through == 0 { option.none() } else { session.shot_slot(s) } }
+
+// ---------------------------------------------------------------- where the pointer draws
+type Spot = struct { at: space.Vec, out: space.Vec, id: u64 }
+// The picture that is drawn on: as the view shows it, without the drawings themselves.
+fn look(a: ref<app.App>, v: handles.View) -> unit effects {alloc} {
+  let s: ref<session.Session> = struct.borrow(a, field=s)
+  let time: f64 = s.time
+  let eye: motion.Eye = session.looking(s, v.width, v.height).eye
+  let shot: option<u64> = shot_of(s)
+  let away: array<u64> = session.cut_away(s, v.place.at)
+  var gone: array<u64> = away
+  var made: frame.Frame = sample.view_frame_with(struct.borrow(struct.borrow(struct.borrow(a, field=s), field=doc), field=world), struct.borrow(struct.borrow(a, field=stage), field=lib), time, eye, shot, false)
+  drawn.take_away(made, gone)
+  drawn.take_away_all(app.world(a), made)
+  // How many looks a step of the pointer may take: each looks at every triangle.
+  var many: u64 = 1
+  var i: u64 = 0
+  loop {
+    if i == array.len(made.instances) { break }
+    many += array.len(array.borrow(made.meshes, body.wide(array.borrow(made.instances, i).mesh)).indices) / 3
+    i += 1
+  }
+  let m: ref<state.State> = mine(a)
+  m.rays = if many > 800000 { 1 } else { 800000 / many }
+  if m.rays > 12 { m.rays = 12 }
+  let _ = struct.replace(m, option.some(made), field=ground)
+}
+fn sheet_of(m: ref<state.State>, v: handles.View) -> Spot effects {} {
+  let back: space.Vec = v.place.z
+  if (m.on == state.LYING) { return Spot {at: space.vec(0.0, m.height, 0.0), out: space.vec(0.0, if v.place.at.y < m.height and v.flat == 0.0 { -1.0 } else { 1.0 }, 0.0), id: 0} }
+  // Upright, facing the eye as well as an upright sheet can.
+  let out: space.Vec = if (m.on == state.STANDING) { space.unit_or(space.flat(back), space.unit_or(space.flat(v.place.y), space.vec(0.0, 0.0, 1.0))) } else { back }
+  Spot {at: space.minus(v.place.at, space.times(out, m.distance)), out: out, id: 0}
+}
+fn spot_at(m: ref<state.State>, v: handles.View, x: f64, y: f64) -> option<Spot> effects {alloc} {
+  let ray: space.Ray = handles.ray(v, x, y)
+  if (m.on != state.THINGS) {
+    return match handles.on_plane(ray, m.sheet, m.out) { some(p) => if space.distance(p, m.sheet) < 1000.0 { option.some(Spot {at: p, out: m.out, id: 0}) } else { option.none() }, none => option.none(), }
+  }
+  let lift: f64 = if m.flat { LIFT } else { 0.5 * m.width }
+  match struct.borrow(m, field=ground) {
+    some(picture) => match kit.hit_in(picture, ray, 0) { some(h) => option.some(Spot {at: space.plus(h.at, space.times(h.normal, lift)), out: h.normal, id: h.id}), none => option.none(), },
+    none => option.none(),
+  }
+}
+fn begin_piece(m: ref<state.State>, p: Spot) -> unit effects {alloc} {
+  var l: lines.Line = lines.line(m.flat, m.width)
+  l.plain = false
+  l.tone = m.ink
+  put(l, p)
+  array.push(m.raw, l)
+  m.torn = false
+}
+fn put(l: ref<lines.Line>, p: Spot) -> unit effects {alloc} {
+  array.push(l.at, p.at)
+  if l.flat { array.push(l.out, p.out) }
+}
+// One more place of the pointer. near: how far apart in the scene two places may be that belong to one line.
+fn follow(m: ref<state.State>, v: handles.View, x: f64, y: f64, pixels: f64) -> unit effects {alloc} {
+  let p: Spot = match spot_at(m, v, x, y) { some(value) => value, none => {
+      m.torn = true
+      return }, }
+  let last: u64 = array.len(m.raw) - 1
+  let l: ref<lines.Line> = array.borrow(m.raw, last)
+  let before: space.Vec = array.get(l.at, array.len(l.at) - 1)
+  let far: f64 = space.distance(before, p.at)
+  if p.id != m.thing { m.crossed = true }
+  // From the edge of a table to the floor behind it no line goes through the air.
+  if m.torn or ((m.on == state.THINGS) and far > 0.03 + m.width + 25.0 * pixels * handles.metres_per_pixel(v, p.at)) { begin_piece(m, p) } else if far > 0.000001 { put(array.borrow(m.raw, last), p) }
+  ()
+}
+
+// ---------------------------------------------------------------- the pointer
+fn spot_of_rubber(m: ref<state.State>, v: handles.View, scale: f64, x: f64, y: f64) -> lines.Rubber effects {} {
+  let ray: space.Ray = handles.ray(v, x, y)
+  let points: f64 = (if (m.mode == state.TAKE) { 8.0 } else { m.rubber }) * scale
+  let wide: f64 = points * handles.metres_per_pixel(v, space.plus(ray.from_point, ray.along))
+  if v.flat > 0.0 { lines.beam(ray, wide, 0.0) } else { lines.beam(ray, 0.0, wide) }
+}
+fn under(a: ref<app.App>, t: ref<kit.Touch>) -> drawn.Found effects {alloc} {
+  let r: lines.Rubber = spot_of_rubber(mine(a), t.view, t.scale, t.x, t.y)
+  let s: ref<session.Session> = struct.borrow(a, field=s)
+  let time: f64 = s.time
+  let shot: option<u64> = shot_of(s)
+  drawn.nearest(struct.borrow(struct.borrow(struct.borrow(a, field=stage), field=lib), field=drawings), struct.borrow(struct.borrow(struct.borrow(a, field=s), field=doc), field=world), time, shot, r)
+}
+fn drop(m: ref<state.State>) -> unit effects {alloc} {
+  m.busy = 0
+  m.raw = array.new()
+  m.hand = lines.nothing()
+  let _ = struct.replace(m, option.none(), field=ground)
+  ()
+}
+fn leave(a: ref<app.App>) -> unit effects {alloc} {
+  let m: ref<state.State> = mine(a)
+  drop(m)
+  m.current = 0
+  m.hot = 0
+  m.inside = false
+}
+fn pointer(a: ref<app.App>, t: ref<kit.Touch>) -> bool effects {alloc} {
+  let mode: u64 = mine(a).mode
+  let from_x: f64 = mine(a).x
+  let from_y: f64 = mine(a).y
+  struct.set(mine(a), t.x, field=x)
+  struct.set(mine(a), t.y, field=y)
+  if (t.kind == kit.HOVER) {
+    let was: u64 = mine(a).hot
+    let line: u64 = mine(a).line
+    let there: bool = mine(a).inside
+    struct.set(mine(a), t.inside, field=inside)
+    if (mode == state.TAKE) {
+      let f: drawn.Found = if t.inside { under(a, t) } else { drawn.Found {id: 0, line: 0, far: 2.0} }
+      struct.set(mine(a), f.id, field=hot)
+      struct.set(mine(a), f.line, field=line)
+      if f.id != was or f.line != line { kit.redraw(a) }
+    } else if (mode == state.RUB) or (mine(a).on != state.THINGS) { if t.inside or there { kit.redraw(a) } }
+    return false
+  }
+  if (t.kind == kit.CANCEL) {
+    drop(mine(a))
+    kit.redraw(a)
+    return true
+  }
+  if (t.kind == kit.DOWN) {
+    if (mode == state.TAKE) { take_line(a, t) } else if (mode == state.RUB) { rub_begin(a, t) } else { line_begin(a, t) }
+    kit.redraw(a)
+    return true
+  }
+  let busy: u64 = mine(a).busy
+  if busy == 1 {
+    line_goes(a, t, from_x, from_y)
+    if (t.kind == kit.UP) { line_ends(a) }
+  } else if busy == 2 {
+    rub_goes(a, t, from_x, from_y)
+    if (t.kind == kit.UP) { rub_ends(a) }
+  }
+  kit.redraw(a)
+  true
+}
+
+// ---------------------------------------------------------------- a line
+fn line_begin(a: ref<app.App>, t: ref<kit.Touch>) -> unit effects {alloc} {
+  drop(mine(a))
+  if (mine(a).on == state.THINGS) { look(a, t.view) } else {
+    let sheet: Spot = sheet_of(mine(a), t.view)
+    let m: ref<state.State> = mine(a)
+    m.sheet = sheet.at
+    m.out = sheet.out
+  }
+  let p: Spot = match spot_at(mine(a), t.view, t.x, t.y) { some(value) => value, none => {
+      drop(mine(a))
+      kit.complain(a, if (mine(a).on == state.THINGS) { "There is nothing here to draw on. Point at the floor or a thing, or choose a sheet on the page Draw." } else { "The sheet is not seen here. Look at it from another side, or change its number on the page Draw." })
+      return }, }
+  let person: bool = option.is_some(scene.slot_of(app.world(a), scene.ACTORS, p.id))
+  let m: ref<state.State> = mine(a)
+  m.thing = p.id
+  m.person = person
+  m.crossed = false
+  m.step = handles.metres_per_pixel(t.view, p.at)
+  begin_piece(m, p)
+  m.busy = 1
+}
+fn line_goes(a: ref<app.App>, t: ref<kit.Touch>, from_x: f64, from_y: f64) -> unit effects {alloc} {
+  let m: ref<state.State> = mine(a)
+  if m.straight or t.shift {
+    let p: Spot = match spot_at(m, t.view, t.x, t.y) { some(value) => value, none => { return }, }
+    loop {
+      if array.len(m.raw) < 2 { break }
+      let _ = array.pop(m.raw)
+    }
+    let l: ref<lines.Line> = array.borrow(m.raw, 0)
+    loop {
+      if array.len(l.at) < 2 { break }
+      let _ = array.pop(l.at)
+      if l.flat { let _ = array.pop(l.out) }
+    }
+    if p.id != m.thing { m.crossed = true }
+    m.torn = false
+    if space.distance(array.get(l.at, 0), p.at) > 0.000001 { put(l, p) }
+    return
+  }
+  // The pointer jumps when it is fast; what lies between is looked at as well.
+  let pixels: f64 = fl.hypot(t.x - from_x, t.y - from_y)
+  if pixels < 0.5 { return }
+  let most: u64 = if (m.on == state.THINGS) { m.rays } else { 1 }
+  let wanted: u64 = cast.sat(fl.ceil(pixels / 6.0))
+  let many: u64 = if wanted > most { most } else { wanted }
+  var i: u64 = 1
+  loop {
+    if i > many { return }
+    let k: f64 = body.count_f(i) / body.count_f(many)
+    follow(m, t.view, from_x + (t.x - from_x) * k, from_y + (t.y - from_y) * k, pixels / body.count_f(many))
+    i += 1
+  }
+}
+// The line as it will be kept.
+fn finished(m: ref<state.State>) -> array<lines.Line> effects {alloc} {
+  var out: array<lines.Line> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(m.raw) { return out }
+    let l: ref<lines.Line> = array.borrow(m.raw, i)
+    // A piece of one place beside others is only where the pointer slipped over an edge.
+    if array.len(m.raw) == 1 or array.len(l.at) > 1 { array.push(out, lines.smoothed(l, 3.0 * m.step, m.smooth)) }
+    i += 1
+  }
+  if array.len(out) == 0 { array.push(out, lines.copy_line(array.borrow(m.raw, 0))) }
+  out
+}
+fn name_of(a: ref<app.App>, id: u64) -> string effects {alloc} {
+  match scene.find(app.world(a), id) { some(f) => scene.name_at(app.world(a), f.list, f.slot), none => string.copy("something"), }
+}
+fn line_ends(a: ref<app.App>) -> unit effects {alloc} {
+  var list: array<lines.Line> = finished(mine(a))
+  let ink: scene.Tone = mine(a).ink
+  let thing: u64 = mine(a).thing
+  let person: bool = mine(a).person
+  let crossed: bool = mine(a).crossed
+  let on: u64 = mine(a).on
+  let out: space.Vec = mine(a).out
+  drop(mine(a))
+  let time: f64 = struct.borrow(a, field=s).time
+  let old: u64 = current(a)
+  kit.grab(a)
+  var id: u64 = old
+  if old == 0 {
+    // A drawing on a thing belongs to that thing; one on a sheet has its box turned like the sheet.
+    let parent: u64 = if (on == state.THINGS) and not person { thing } else { 0 }
+    let turn: option<space.Quat> = if (on == state.FACING) or (on == state.STANDING) { option.some(space.rotation(space.look_at(out, space.zero(), 0.0))) } else { option.none() }
+    match edit.make(kit.world(a), "Drawing", parent, turn, ink, list, time) { ok(made) => { id = made }, err(words) => {
+        kit.put_back(a)
+        kit.complain(a, words)
+        return }, }
+  } else {
+    match edit.add(kit.world(a), old, list, time) { ok(_) => {}, err(words) => {
+        kit.put_back(a)
+        kit.complain(a, words)
+        return }, }
+  }
+  if not kit.keep(a, "Draw a line") { return }
+  struct.set(mine(a), id, field=current)
+  session.choose(struct.borrow(a, field=s), id)
+  told(a, id, old == 0, thing, person, crossed, on)
+}
+// What a person should know about where the line has gone.
+fn told(a: ref<app.App>, id: u64, fresh: bool, thing: u64, person: bool, crossed: bool, on: u64) -> unit effects {alloc} {
+  if (on != state.THINGS) {
+    if fresh { kit.say(a, "A new drawing. It is only for you: films leave it out until you say otherwise on the page Draw.") }
+    return
+  }
+  let owner: u64 = match scene.slot_of(app.world(a), scene.OBJECTS, id) { some(slot) => array.borrow(struct.borrow(app.world(a), field=objects), slot).parent, none => 0, }
+  if person {
+    var line: string = text.concat("This line stays where it is. It does not go along when ", name_of(a, thing))
+    string.append(line, " moves: arms and legs bend, and a line cannot.")
+    kit.say(a, line)
+    return
+  }
+  if fresh {
+    var line: string = text.concat("A new drawing. It goes along with ", name_of(a, thing))
+    string.append(line, ", and is only for you: films leave it out until you say otherwise on the page Draw.")
+    kit.say(a, line)
+    return
+  }
+  if thing != owner and thing != 0 and not crossed {
+    var line: string = text.concat("This line is on ", name_of(a, thing))
+    string.append(line, if owner == 0 { string.copy(", but its drawing belongs to no thing") } else { text.concat(", but its drawing goes along with ", name_of(a, owner)) })
+    string.append(line, ". Press New drawing first to have it go along with ")
+    string.append(line, name_of(a, thing))
+    string.append(line, ".")
+    kit.say(a, line)
+  }
+}
+
+// ---------------------------------------------------------------- the rubber
+fn take_line(a: ref<app.App>, t: ref<kit.Touch>) -> unit effects {alloc} {
+  let f: drawn.Found = under(a, t)
+  if f.id == 0 {
+    kit.say(a, "There is no line here.")
+    return
+  }
+  kit.grab(a)
+  match edit.take_out(kit.world(a), f.id, f.line) { ok(_) => { let _ = kit.keep(a, "Take out a line") }, err(words) => {
+      kit.put_back(a)
+      kit.complain(a, words) }, }
+  struct.set(mine(a), 0, field=hot)
+}
+fn rub_begin(a: ref<app.App>, t: ref<kit.Touch>) -> unit effects {alloc} {
+  drop(mine(a))
+  // The drawing in hand; without one, whichever has a line here.
+  let now: u64 = current(a)
+  let id: u64 = if now != 0 { now } else { under(a, t).id }
+  if id == 0 {
+    kit.say(a, "There is no line here to rub out.")
+    return
+  }
+  match edit.read(app.world(a), id) { ok(d) => {
+      let m: ref<state.State> = mine(a)
+      m.hand = d
+      m.thing = id
+      m.crossed = false
+      m.busy = 2 }, err(words) => { kit.complain(a, words) }, }
+  rub_goes(a, t, t.x, t.y)
+}
+fn rub_goes(a: ref<app.App>, t: ref<kit.Touch>, from_x: f64, from_y: f64) -> unit effects {alloc} {
+  let id: u64 = mine(a).thing
+  if mine(a).busy != 2 { return }
+  let slot: u64 = match scene.slot_of(app.world(a), scene.OBJECTS, id) { some(value) => value, none => { return }, }
+  let time: f64 = struct.borrow(a, field=s).time
+  var hand: lines.Drawing = struct.replace(mine(a), lines.nothing(), field=hand)
+  let whole: space.Place = drawn.stands(app.world(a), slot, time, hand)
+  let m: ref<state.State> = mine(a)
+  m.hand = hand
+  // No gaps when the pointer is fast.
+  let many: u64 = 1 + cast.sat(space.clamp(fl.hypot(t.x - from_x, t.y - from_y) / (0.5 * m.rubber * t.scale), 0.0, 40.0))
+  var i: u64 = 1
+  loop {
+    if i > many { return }
+    let k: f64 = body.count_f(i) / body.count_f(many)
+    if lines.rub(struct.borrow(m, field=hand), whole, spot_of_rubber(m, t.view, t.scale, from_x + (t.x - from_x) * k, from_y + (t.y - from_y) * k)) { m.crossed = true }
+    i += 1
+  }
+}
+fn rub_ends(a: ref<app.App>) -> unit effects {alloc} {
+  let id: u64 = mine(a).thing
+  let any: bool = mine(a).crossed
+  var fresh: lines.Drawing = struct.replace(mine(a), lines.nothing(), field=hand)
+  drop(mine(a))
+  if not any { return }
+  kit.grab(a)
+  match edit.put(kit.world(a), id, fresh) { ok(_) => { let _ = kit.keep(a, "Rub out") }, err(words) => {
+      kit.put_back(a)
+      kit.complain(a, words) }, }
+  ()
+}
+
+// ---------------------------------------------------------------- what is seen meanwhile
+fn live(known: ref<states.States>, s: ref<session.Session>, picture: ref<frame.Frame>) -> unit effects {alloc} {
+  let m: ref<state.State> = struct.borrow(known, field=drawing)
+  if m.busy == 1 {
+    var loose: lines.Drawing = lines.nothing()
+    loose.lines = finished(m)
+    // It is no thing yet: number 0 is found by no click.
+    var plain: scene.Object = scene.object("", "box", space.vec(1.0, 1.0, 1.0), space.zero())
+    plain.colored = true
+    drawn.put_loose(loose, space.here(), plain, picture)
+  }
+  if m.busy == 2 {
+    let slot: u64 = match scene.slot_of(session.world(s), scene.OBJECTS, m.thing) { some(value) => value, none => { return }, }
+    var gone: array<u64> = [m.thing]
+    drawn.take_away(picture, gone)
+    drawn.put_loose(struct.borrow(m, field=hand), drawn.stands(session.world(s), slot, s.time, struct.borrow(m, field=hand)), array.borrow(struct.borrow(session.world(s), field=objects), slot), picture)
+  }
+}
+fn metres(v: f64) -> string effects {alloc} { text.concat(props.short(fl.round(v * 1000.0) / 1000.0), " m") }
+fn seen(known: ref<states.States>, s: ref<session.Session>, o: ref<overlay.Overlay>) -> unit effects {alloc} {
+  let m: ref<state.State> = struct.borrow(known, field=drawing)
+  if m.busy == 1 {
+    // How long a straight line is, beside its end.
+    let l: ref<lines.Line> = array.borrow(m.raw, array.len(m.raw) - 1)
+    if array.len(m.raw) == 1 and array.len(l.at) == 2 { overlay.say(o, array.get(l.at, 1), metres(lines.length(l))) }
+    return
+  }
+  if (m.mode == state.TAKE) {
+    if m.hot != 0 { hot_line(s, m, o) }
+    return
+  }
+  if not m.inside and m.busy == 0 { return }
+  let ray: space.Ray = handles.ray(o.view, m.x, m.y)
+  if (m.mode == state.RUB) {
+    let r: lines.Rubber = spot_of_rubber(m, o.view, o.scale, m.x, m.y)
+    overlay.ring(o, space.plus(ray.from_point, ray.along), ray.along, r.radius + r.grow, overlay.hot())
+    return
+  }
+  if (m.on == state.THINGS) { return }
+  // The sheet: a piece of it round the pointer, and its number.
+  let sheet: Spot = sheet_of(m, o.view)
+  let p: space.Vec = match handles.on_plane(ray, sheet.at, sheet.out) { some(at) => at, none => { return }, }
+  let side: space.Vec = space.unit_or(space.cross(if fl.abs(sheet.out.y) > 0.9 { space.vec(0.0, 0.0, -1.0) } else { space.vec(0.0, 1.0, 0.0) }, sheet.out), space.vec(1.0, 0.0, 0.0))
+  let up: space.Vec = space.cross(sheet.out, side)
+  let half: f64 = 40.0 * o.scale * handles.metres_per_pixel(o.view, p)
+  var i: u64 = 0
+  loop {
+    if i == 5 { break }
+    let k: f64 = half * (0.5 * body.count_f(i) - 1.0)
+    overlay.line(o, space.plus(p, space.plus(space.times(side, k), space.times(up, -half))), space.plus(p, space.plus(space.times(side, k), space.times(up, half))), overlay.quiet())
+    overlay.line(o, space.plus(p, space.plus(space.times(up, k), space.times(side, -half))), space.plus(p, space.plus(space.times(up, k), space.times(side, half))), overlay.quiet())
+    i += 1
+  }
+  overlay.say(o, space.plus(p, space.times(side, half)), text.concat(metres(if (m.on == state.LYING) { m.height } else { m.distance }), if (m.on == state.LYING) { " high" } else { " away" }))
+}
+fn hot_line(s: ref<session.Session>, m: ref<state.State>, o: ref<overlay.Overlay>) -> unit effects {alloc} {
+  let slot: u64 = match scene.slot_of(session.world(s), scene.OBJECTS, m.hot) { some(value) => value, none => { return }, }
+  var d: lines.Drawing = match edit.read(session.world(s), m.hot) { ok(value) => value, err(_) => { return }, }
+  if m.line >= array.len(d.lines) { return }
+  let whole: space.Place = drawn.stands(session.world(s), slot, s.time, d)
+  let l: ref<lines.Line> = array.borrow(d.lines, m.line)
+  if array.len(l.at) == 1 { overlay.dot(o, space.point(whole, array.get(l.at, 0)), 11.0, overlay.hot()) }
+  var i: u64 = 1
+  loop {
+    if i >= array.len(l.at) { return }
+    overlay.line(o, space.point(whole, array.get(l.at, i - 1)), space.point(whole, array.get(l.at, i)), overlay.hot())
+    i += 1
+  }
+}

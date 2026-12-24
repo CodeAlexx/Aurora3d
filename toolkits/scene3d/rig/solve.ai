@@ -1,0 +1,890 @@
+// Bones that follow something: limbs that reach a point, heads that look, hands that stay on a rail, feet that stay
+// above the floor. Every rule reads the pose as the rules before it left it and changes it; which comes first follows
+// from what they read and move, never from chance (`in_order`).
+//
+// A chain of two bones is solved by the triangle it makes. A longer one is laid round a circle, every bone a chord,
+// with the circle as wide as brings the ends to the right distance. Where a joint limit is in the way the chain is
+// swung about the line from its start to its goal, as little as makes it fit; what is still missing is won joint by
+// joint with the limits kept (cyclic coordinate descent, Wang and Chen 1991). Where a bone is too long for a circle,
+// the chain reaches forward and back (Aristidou and Lasenby, "FABRIK", 2011). Bones never change their length unless
+// they may stretch.
+module toolkit.scene3d.rig.solve
+import "../space.ai" as space
+import "skeleton.ai" as skeleton
+import "pose.ai" as pose
+import std.float as fl
+
+// ---------------------------------------------------------------- moving a bone in the world
+// Put a bone's origin at a world point: its place on its parent changes, not its turn.
+pub fn put_at(s: ref<skeleton.Skeleton>, p: ref<pose.Pose>, root: space.Place, places: ref<array<space.Place>>, slot: u64, world: space.Vec) -> bool effects {alloc} {
+  let parent: u64 = array.borrow(struct.borrow(s, field=bones), slot).parent
+  let above: space.Place = if (parent == skeleton.NONE) { root } else { array.get(places, parent) }
+  let undo: space.Place = match space.inverse(above) { some(m) => m, none => { return false }, }
+  var at: space.Vec = space.point(undo, world)
+  if (parent != skeleton.NONE) {
+    let by: f64 = pose.stretch_of(p, parent)
+    if by != 1.0 {
+      let way: space.Vec = skeleton.way(array.borrow(struct.borrow(s, field=bones), parent))
+      at = space.plus(at, space.times(way, space.dot(at, way) * (1.0 / by - 1.0)))
+    }
+  }
+  pose.set_at(p, slot, at)
+  pose.place_again(s, p, root, slot, places)
+  true
+}
+// Give a bone a world turn within its limits, and bring the places up to date.
+fn turn_to(s: ref<skeleton.Skeleton>, p: ref<pose.Pose>, root: space.Place, places: ref<array<space.Place>>, slot: u64, q: space.Quat) -> unit effects {alloc} {
+  pose.set_turn_in_world(s, p, slot, space.rotation(unscaled(root)), q)
+  pose.place_again(s, p, root, slot, places)
+}
+fn unscaled(m: space.Place) -> space.Place effects {} {
+  let x: space.Vec = space.unit_or(m.x, space.vec(1.0, 0.0, 0.0))
+  let y: space.Vec = space.unit_or(m.y, space.vec(0.0, 1.0, 0.0))
+  space.Place {x: x, y: y, z: space.unit_or(m.z, space.vec(0.0, 0.0, 1.0)), at: m.at}
+}
+fn world_turn(s: ref<skeleton.Skeleton>, p: ref<pose.Pose>, root: space.Place, slot: u64) -> space.Quat effects {} {
+  space.then_by(pose.turn_above(s, p, slot, space.rotation(unscaled(root))), pose.turn_of(p, slot))
+}
+
+// ---------------------------------------------------------------- limbs that reach
+// How a chain is to reach. tip: the point that should arrive, in the last bone's own axes. pole: a direction in the
+// world the middle of the chain goes to; zero leaves it on the side where it is, or where its hinges fold.
+pub type Reach = struct { tip: space.Vec, pole: space.Vec, amount: f64 }
+
+// The side of the line from a chain's start to its goal the middle joints go to.
+fn side_for(s: ref<skeleton.Skeleton>, points: ref<array<space.Vec>>, along: space.Vec, pole: space.Vec, hinge: space.Vec) -> space.Vec effects {} {
+  let start: space.Vec = array.get(points, 0)
+  var out: space.Vec = space.minus(pole, space.times(along, space.dot(pole, along)))
+  if space.length(out) > 1.0e-6 * space.length(pole) and space.length(pole) > 0.0 { return space.unit_or(out, along) }
+  // No pole: where the chain bulges now, measured against its length.
+  let last: space.Vec = array.get(points, array.len(points) - 1)
+  let line: space.Vec = space.unit_or(space.minus(last, start), along)
+  var bulge: space.Vec = space.zero()
+  var long: f64 = 0.0
+  var i: u64 = 1
+  loop {
+    if i == array.len(points) { break }
+    let v: space.Vec = space.minus(array.get(points, i), start)
+    bulge = space.plus(bulge, space.minus(v, space.times(line, space.dot(v, line))))
+    long = long + space.distance(array.get(points, i), array.get(points, i - 1))
+    i = i + 1
+  }
+  if space.length(bulge) > 1.0e-4 * long {
+    // Carried along as the line turns to the goal.
+    out = space.turned(skeleton.from_to(line, along), bulge)
+    out = space.minus(out, space.times(along, space.dot(out, along)))
+    if space.length(out) > 1.0e-6 * long { return space.unit_or(out, along) }
+  }
+  // Straight: a hinge folds square to its axis.
+  out = space.cross(along, hinge)
+  if space.length(out) > 1.0e-3 { return space.unit_or(out, along) }
+  let any: space.Vec = if fl.abs(along.z) < 0.9 { space.vec(0.0, 0.0, 1.0) } else { space.vec(0.0, 1.0, 0.0) }
+  space.unit_or(space.minus(any, space.times(along, space.dot(any, along))), space.vec(1.0, 0.0, 0.0))
+}
+
+// Bring the tip of a chain to a world point. The bones from slot `first` down to `last` turn; `first` keeps its
+// origin. The answer is how far the tip is from the point, in metres (with amount below 1, from where that wanted it).
+pub fn reach(s: ref<skeleton.Skeleton>, p: ref<pose.Pose>, root: space.Place, first: u64, last: u64, target: space.Vec, how: Reach) -> f64 effects {alloc} {
+  var chain: array<u64> = skeleton.chain(s, first, last)
+  let count: u64 = array.len(chain)
+  if count == 0 or how.amount <= 0.0 or not space.finite(target) { return 0.0 }
+  var before: pose.Pose = pose.copy(p)
+  var places: array<space.Place> = pose.places(s, p, root)
+  // Any stretch is decided afresh.
+  var i: u64 = 0
+  loop {
+    if i == count { break }
+    pose.set_stretch(p, array.get(chain, i), 1.0)
+    i = i + 1
+  }
+  places = pose.places(s, p, root)
+  var points: array<space.Vec> = chain_points(places, chain, how.tip)
+  var lengths: array<f64> = array.new()
+  var total: f64 = 0.0
+  i = 0
+  loop {
+    if i == count { break }
+    let d: f64 = space.distance(array.get(points, i), array.get(points, i + 1))
+    array.push(lengths, d)
+    total = total + d
+    i = i + 1
+  }
+  let start: space.Vec = array.get(points, 0)
+  let way: space.Vec = space.minus(target, start)
+  let far: f64 = space.length(way)
+  if not (total > 1.0e-9) { return space.distance(array.get(points, count), target) }
+  if far > total { stretch(s, p, chain, lengths, far) }
+  let hinge: space.Vec = space.turned(world_turn(s, p, root, first), folds_about(s, chain, 0))
+  let along: space.Vec = space.unit_or(way, space.unit_or(space.minus(array.get(points, count), start), space.vec(0.0, -1.0, 0.0)))
+  let out: space.Vec = side_for(s, points, along, how.pole, hinge)
+  let small: f64 = 1.0e-7 + 1.0e-9 * far
+  var miss: f64 = lay(s, p, before, root, places, chain, points, lengths, along, out, target, how.tip)
+  if miss > small and far <= total and any_limited(s, chain) {
+    // Swing the chain about the line to its goal, further and further to both sides, until the limits let it be; then
+    // back to the least swing that will do, so that the answer moves evenly as the goal does.
+    var best: pose.Pose = pose.copy(p)
+    var least_miss: f64 = miss
+    var angle: f64 = 0.0
+    var step: u64 = 1
+    loop {
+      if step > 72 or least_miss <= small { break }
+      let half: f64 = cast.float((step + 1) / 2)
+      angle = space.radians(5.0 * (if step % 2 == 1 { half } else { -half }))
+      miss = lay(s, p, before, root, places, chain, points, lengths, along, space.turned(space.about(along, angle), out), target, how.tip)
+      if miss < least_miss {
+        least_miss = miss
+        best = pose.copy(p)
+      }
+      step = step + 1
+    }
+    if least_miss <= small {
+      var good: f64 = angle
+      var bad: f64 = angle - (if angle > 0.0 { space.radians(5.0) } else { -space.radians(5.0) })
+      step = 0
+      loop {
+        if step == 24 { break }
+        let middle: f64 = (good + bad) * 0.5
+        if lay(s, p, before, root, places, chain, points, lengths, along, space.turned(space.about(along, middle), out), target, how.tip) <= small {
+          good = middle
+          best = pose.copy(p)
+        } else { bad = middle }
+        step = step + 1
+      }
+    }
+    let _ = ref.swap(p, best)
+  }
+  places = pose.places(s, p, root)
+  miss = improve(s, p, root, places, chain, target, how.tip)
+  if how.amount < 1.0 {
+    // Part of the way: each joint turns its share.
+    let whole: pose.Pose = pose.copy(p)
+    var done: pose.Pose = whole
+    var no_share: array<f64> = array.new()
+    let mixed: pose.Pose = pose.blend(before, done, how.amount, no_share)
+    let _ = ref.swap(p, mixed)
+    // Halfway between two turns a joint allows may lie one it does not.
+    i = 0
+    loop {
+      if i == count { break }
+      let slot: u64 = array.get(chain, i)
+      pose.set_turn(p, slot, skeleton.within(array.borrow(struct.borrow(s, field=bones), slot), pose.turn_of(p, slot)))
+      i = i + 1
+    }
+  }
+  miss
+}
+// The axis the middle joint of a limb folds about, in the axes of its first or its second bone.
+fn folds_about(s: ref<skeleton.Skeleton>, chain: ref<array<u64>>, i: u64) -> space.Vec effects {} {
+  if array.len(chain) == 1 { return array.borrow(struct.borrow(s, field=bones), array.get(chain, 0)).hinge }
+  let b: ref<skeleton.Bone> = array.borrow(struct.borrow(s, field=bones), array.get(chain, 1))
+  if i == 0 { space.turned(b.turn, b.hinge) } else { b.hinge }
+}
+fn any_limited(s: ref<skeleton.Skeleton>, chain: ref<array<u64>>) -> bool effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(chain) { return false }
+    if array.borrow(struct.borrow(s, field=bones), array.get(chain, i)).limited { return true }
+    i = i + 1
+  }
+  false
+}
+// Lay the chain out toward its goal on the side `out`, turn the bones along it as far as their limits go, and say how
+// far the tip is from the target.
+fn lay(s: ref<skeleton.Skeleton>, p: ref<pose.Pose>, base: ref<pose.Pose>, root: space.Place, places: ref<array<space.Place>>, chain: ref<array<u64>>, points: ref<array<space.Vec>>,
+  lengths: ref<array<f64>>, along: space.Vec, out: space.Vec, target: space.Vec, tip: space.Vec) -> f64 effects {alloc} {
+  let first: u64 = array.get(chain, 0)
+  let count: u64 = array.len(chain)
+  arrange(points, lengths, along, out, space.distance(array.get(points, 0), target))
+  let q: space.Quat = space.rotation(unscaled(root))
+  // Turn the bones along the new line, from the first on.
+  let folding: space.Vec = space.cross(out, along)
+  // Always from the same beginning, so that trying one way leaves no trace in the next.
+  var i: u64 = 0
+  loop {
+    if i == count { break }
+    pose.set_turn(p, array.get(chain, i), pose.turn_of(base, array.get(chain, i)))
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == count { break }
+    let slot: u64 = array.get(chain, i)
+    let want: space.Vec = space.minus(array.get(points, i + 1), array.get(points, i))
+    if array.get(lengths, i) > 1.0e-9 {
+      let mine: space.Vec = reaching_axis(s, p, chain, i, tip)
+      let now: space.Quat = space.then_by(pose.turn_above(s, p, slot, q), pose.turn_of(p, slot))
+      let goes: space.Vec = space.unit_or(space.turned(now, mine), along)
+      var next: space.Quat = space.then_by(skeleton.from_to(goes, space.unit_or(want, goes)), now)
+      // A limb of two bones that knows its hinges folds about them.
+      let axis: space.Vec = folds_about(s, chain, i)
+      if count == 2 and space.length(axis) > 0.5 {
+        let line: space.Vec = space.unit_or(want, goes)
+        let have: space.Vec = space.turned(next, axis)
+        let square: space.Vec = space.minus(have, space.times(line, space.dot(have, line)))
+        if space.length(square) > 0.01 {
+          let angle: f64 = fl.atan2(space.dot(space.cross(square, folding), line), space.dot(square, folding))
+          next = space.then_by(space.about(line, angle), next)
+        }
+      }
+      pose.set_turn_in_world(s, p, slot, q, next)
+    }
+    i = i + 1
+  }
+  pose.place_again(s, p, root, first, places)
+  space.distance(space.point(array.get(places, array.get(chain, count - 1)), tip), target)
+}
+fn chain_points(places: ref<array<space.Place>>, chain: ref<array<u64>>, tip: space.Vec) -> array<space.Vec> effects {alloc} {
+  var out: array<space.Vec> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(chain) { break }
+    array.push(out, array.get(places, array.get(chain, i)).at)
+    i = i + 1
+  }
+  array.push(out, space.point(array.get(places, array.get(chain, i - 1)), tip))
+  out
+}
+// Which way, in a chain bone's own axes, the next joint (or the tip) is.
+fn reaching_axis(s: ref<skeleton.Skeleton>, p: ref<pose.Pose>, chain: ref<array<u64>>, i: u64, tip: space.Vec) -> space.Vec effects {} {
+  let v: space.Vec = if i + 1 < array.len(chain) { pose.at_of(p, array.get(chain, i + 1)) } else { tip }
+  let k: space.Vec = pose.scale_of(p, array.get(chain, i))
+  space.vec(v.x * k.x, v.y * k.y, v.z * k.z)
+}
+// Lengthen the bones that may, evenly, until the chain is `far` long or can no more.
+fn stretch(s: ref<skeleton.Skeleton>, p: ref<pose.Pose>, chain: ref<array<u64>>, lengths: ref<array<f64>>, far: f64) -> unit effects {} {
+  var round: u64 = 0
+  loop {
+    if round == 16 { break }
+    var fast: f64 = 0.0
+    var free: f64 = 0.0
+    var i: u64 = 0
+    loop {
+      if i == array.len(chain) { break }
+      let slot: u64 = array.get(chain, i)
+      let room: bool = pose.stretch_of(p, slot) < array.borrow(struct.borrow(s, field=bones), slot).longest
+      if room { free = free + array.get(lengths, i) } else { fast = fast + array.get(lengths, i) }
+      i = i + 1
+    }
+    if free <= 0.0 or fast + free >= far * 0.9999999 { break }
+    let by: f64 = (far - fast) / free
+    i = 0
+    loop {
+      if i == array.len(chain) { break }
+      let slot: u64 = array.get(chain, i)
+      let most: f64 = array.borrow(struct.borrow(s, field=bones), slot).longest
+      let now: f64 = pose.stretch_of(p, slot)
+      if now < most {
+        let next: f64 = space.clamp(now * by, 1.0, most)
+        pose.set_stretch(p, slot, next)
+        array.set(lengths, i, array.get(lengths, i) * next / now)
+      }
+      i = i + 1
+    }
+    round = round + 1
+  }
+  ()
+}
+// Lay the points of a chain so that its end is `far` along from its start, bulging toward `out`, every length kept.
+fn arrange(points: ref<array<space.Vec>>, lengths: ref<array<f64>>, along: space.Vec, out: space.Vec, far: f64) -> unit effects {} {
+  let count: u64 = array.len(lengths)
+  let start: space.Vec = array.get(points, 0)
+  var total: f64 = 0.0
+  var longest: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == count { break }
+    let d: f64 = array.get(lengths, i)
+    total = total + d
+    if d > longest { longest = d }
+    i = i + 1
+  }
+  if far >= total * (1.0 - 1.0e-12) or count == 1 {
+    // Straight at it.
+    i = 0
+    loop {
+      if i == count { break }
+      array.set(points, i + 1, space.plus(array.get(points, i), space.times(along, array.get(lengths, i))))
+      i = i + 1
+    }
+    return ()
+  }
+  // Nearer than the longest bone can be made up for by the others is out of reach.
+  let nearest: f64 = if 2.0 * longest > total { 2.0 * longest - total } else { 0.0 }
+  let goal: f64 = if far < nearest { nearest } else { far }
+  let end: space.Vec = space.plus(start, space.times(along, goal))
+  if count == 2 {
+    let a: f64 = array.get(lengths, 0)
+    let b: f64 = array.get(lengths, 1)
+    let x: f64 = if goal > 1.0e-9 { (a * a - b * b + goal * goal) / (2.0 * goal) } else { 0.0 }
+    let rest: f64 = a * a - x * x
+    let y: f64 = fl.sqrt(if rest > 0.0 { rest } else { 0.0 })
+    array.set(points, 1, space.plus(start, space.plus(space.times(along, x), space.times(out, y))))
+    array.set(points, 2, end)
+    return ()
+  }
+  if on_circle(points, lengths, along, out, goal, longest) { return () }
+  // An even arc toward `out` to begin with, so the answer depends on the goal and not on how the chain came here.
+  var done: f64 = 0.0
+  i = 1
+  loop {
+    if i == count { break }
+    done = done + array.get(lengths, i - 1)
+    let t: f64 = done / total
+    let bulge: f64 = fl.sqrt(total * total - goal * goal) * 0.5 * fl.sin(space.pi() * t) + total * 1.0e-6
+    array.set(points, i, space.plus(start, space.plus(space.times(along, goal * t), space.times(out, bulge))))
+    i = i + 1
+  }
+  array.set(points, count, end)
+  var round: u64 = 0
+  loop {
+    if round == 200 { break }
+    array.set(points, count, end)
+    i = count
+    loop {
+      if i == 1 { break }
+      i = i - 1
+      let next: space.Vec = array.get(points, i + 1)
+      let dir: space.Vec = space.unit_or(space.minus(array.get(points, i), next), out)
+      array.set(points, i, space.plus(next, space.times(dir, array.get(lengths, i))))
+    }
+    i = 0
+    loop {
+      if i == count { break }
+      let here: space.Vec = array.get(points, i)
+      let dir: space.Vec = space.unit_or(space.minus(array.get(points, i + 1), here), along)
+      array.set(points, i + 1, space.plus(here, space.times(dir, array.get(lengths, i))))
+      i = i + 1
+    }
+    if space.distance(array.get(points, count), end) < 1.0e-10 * total { break }
+    round = round + 1
+  }
+  ()
+}
+// The angle all bones take up round a circle of this curvature (1 / radius).
+fn round_angle(lengths: ref<array<f64>>, curve: f64) -> f64 effects {} {
+  var sum: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == array.len(lengths) { return sum }
+    sum = sum + 2.0 * fl.asin(space.clamp(array.get(lengths, i) * curve * 0.5, 0.0, 1.0))
+    i = i + 1
+  }
+  sum
+}
+fn on_circle(points: ref<array<space.Vec>>, lengths: ref<array<f64>>, along: space.Vec, out: space.Vec, goal: f64, longest: f64) -> bool effects {} {
+  var low: f64 = 0.0
+  var high: f64 = 2.0 / longest
+  var step: u64 = 0
+  if round_angle(lengths, high) < 2.0 * space.pi() and 2.0 / high * fl.sin(round_angle(lengths, high) * 0.5) > goal { return false }
+  loop {
+    if step == 100 { break }
+    let curve: f64 = (low + high) * 0.5
+    let angle: f64 = round_angle(lengths, curve)
+    if angle < 2.0 * space.pi() and 2.0 / curve * fl.sin(angle * 0.5) > goal { low = curve } else { high = curve }
+    step = step + 1
+  }
+  let start: space.Vec = array.get(points, 0)
+  // The first bone leaves the line by half the whole angle, less half its own.
+  var heading: f64 = round_angle(lengths, low) * 0.5
+  var i: u64 = 0
+  loop {
+    if i == array.len(lengths) { break }
+    let half: f64 = fl.asin(space.clamp(array.get(lengths, i) * low * 0.5, 0.0, 1.0))
+    let way: space.Vec = space.plus(space.times(along, fl.cos(heading - half)), space.times(out, fl.sin(heading - half)))
+    array.set(points, i + 1, space.plus(array.get(points, i), space.times(way, array.get(lengths, i))))
+    heading = heading - 2.0 * half
+    i = i + 1
+  }
+  space.distance(array.get(points, i), space.plus(start, space.times(along, goal))) < 1.0e-9 * goal + 1.0e-12
+}
+// Joint by joint toward the target with the limits kept, for what the limits took away. Keeps the best it finds.
+fn improve(s: ref<skeleton.Skeleton>, p: ref<pose.Pose>, root: space.Place, places: ref<array<space.Place>>, chain: ref<array<u64>>, target: space.Vec, tip: space.Vec) -> f64 effects {alloc} {
+  let count: u64 = array.len(chain)
+  let end: u64 = array.get(chain, count - 1)
+  var miss: f64 = space.distance(space.point(array.get(places, end), tip), target)
+  let start: space.Vec = array.get(places, array.get(chain, 0)).at
+  let q: space.Quat = space.rotation(unscaled(root))
+  var i: u64 = 0
+  let small: f64 = 1.0e-7 + 1.0e-9 * space.distance(start, target)
+  if miss <= small or not any_limited(s, chain) { return miss }
+  var best: pose.Pose = pose.copy(p)
+  var round: u64 = 0
+  var slow: u64 = 0
+  loop {
+    if round == 200 or miss <= small or slow == 12 { break }
+    i = count
+    loop {
+      if i == 0 { break }
+      i = i - 1
+      let slot: u64 = array.get(chain, i)
+      let here: space.Vec = array.get(places, slot).at
+      let have: space.Vec = space.minus(space.point(array.get(places, end), tip), here)
+      let want: space.Vec = space.minus(target, here)
+      if space.length(have) > 1.0e-9 and space.length(want) > 1.0e-9 {
+        let more: space.Quat = skeleton.from_to(space.unit_or(have, want), space.unit_or(want, have))
+        let now: space.Quat = space.then_by(pose.turn_above(s, p, slot, q), pose.turn_of(p, slot))
+        turn_to(s, p, root, places, slot, space.then_by(more, now))
+      }
+    }
+    // Distance along the line to the target too: folding or opening the middle joints by their hinges.
+    i = 1
+    loop {
+      if i >= count { break }
+      fold(s, p, root, places, array.get(chain, i), end, tip, target)
+      i = i + 1
+    }
+    let got: f64 = space.distance(space.point(array.get(places, end), tip), target)
+    if got < miss * 0.999 { slow = 0 } else { slow = slow + 1 }
+    if got < miss {
+      miss = got
+      best = pose.copy(p)
+    }
+    round = round + 1
+  }
+  let _ = ref.swap(p, best)
+  var again: array<space.Place> = pose.places(s, p, root)
+  let _ = ref.swap(places, again)
+  miss
+}
+// Try a hinge a little both ways and keep what brings the tip nearer; steps halve.
+fn fold(s: ref<skeleton.Skeleton>, p: ref<pose.Pose>, root: space.Place, places: ref<array<space.Place>>, slot: u64, end: u64, tip: space.Vec, target: space.Vec) -> unit effects {alloc} {
+  let axis: space.Vec = array.borrow(struct.borrow(s, field=bones), slot).hinge
+  if space.length(axis) < 0.5 { return () }
+  // The angle that puts the tip at the target's distance from the first joint is found by trying: the distance from
+  // the target falls and then rises as the hinge opens.
+  var step: f64 = 8.0
+  loop {
+    if step < 0.0001 { break }
+    let held: space.Quat = pose.turn_of(p, slot)
+    let now: f64 = space.distance(space.point(array.get(places, end), tip), target)
+    pose.turn_more(s, p, slot, axis, step)
+    pose.place_again(s, p, root, slot, places)
+    if space.distance(space.point(array.get(places, end), tip), target) < now { continue }
+    pose.set_turn(p, slot, held)
+    pose.turn_more(s, p, slot, axis, -step)
+    pose.place_again(s, p, root, slot, places)
+    if space.distance(space.point(array.get(places, end), tip), target) < now { continue }
+    pose.set_turn(p, slot, held)
+    pose.place_again(s, p, root, slot, places)
+    step = step * 0.25
+  }
+  ()
+}
+
+// ---------------------------------------------------------------- looking
+// Point a bone's own axis `aim` at a world point, `up` (own axis, zero for none) staying as near to the world's up as
+// that allows.
+pub fn look(s: ref<skeleton.Skeleton>, p: ref<pose.Pose>, root: space.Place, slot: u64, target: space.Vec, aim: space.Vec, up: space.Vec, amount: f64) -> unit effects {alloc} {
+  var places: array<space.Place> = pose.places(s, p, root)
+  let here: space.Vec = array.get(places, slot).at
+  let way: space.Vec = space.minus(target, here)
+  if amount <= 0.0 or not (space.length(way) > 1.0e-6) or not (space.length(aim) > 1.0e-9) { return () }
+  let along: space.Vec = space.unit_or(way, space.vec(0.0, 0.0, 1.0))
+  let now: space.Quat = world_turn(s, p, root, slot)
+  var next: space.Quat = space.then_by(skeleton.from_to(space.unit_or(space.turned(now, aim), along), along), now)
+  let have: space.Vec = space.turned(next, up)
+  let head: space.Vec = space.vec(0.0, 1.0, 0.0)
+  let a: space.Vec = space.minus(have, space.times(along, space.dot(have, along)))
+  let b: space.Vec = space.minus(head, space.times(along, space.dot(head, along)))
+  // Looking straight up or down there is no upright; its pull fades out toward there.
+  let sure: f64 = space.smooth(space.length(b) / 0.2)
+  if space.length(a) > 1.0e-6 and sure > 0.0 {
+    let angle: f64 = fl.atan2(space.dot(space.cross(a, b), along), space.dot(a, b))
+    next = space.then_by(space.about(along, angle * sure), next)
+  }
+  pose.set_turn_in_world(s, p, slot, space.rotation(unscaled(root)), space.slerp(space.quat_unit(now), space.quat_unit(next), amount))
+}
+
+// ---------------------------------------------------------------- paths
+// A smooth line through points (after Catmull and Rom 1974), walked at an even speed.
+pub type Spot = struct { at: space.Vec, way: space.Vec }
+fn path_point(points: ref<array<space.Vec>>, closed: bool, i: i64) -> space.Vec effects {} {
+  let count: i64 = cast.wrap(array.len(points))
+  if closed { return array.get(points, cast.wrap(rem.floor(i, count))) }
+  if i < 0 { return space.minus(space.times(array.get(points, 0), 2.0), array.get(points, 1)) }
+  if i >= count {
+    let last: u64 = array.len(points) - 1
+    return space.minus(space.times(array.get(points, last), 2.0), array.get(points, last - 1))
+  }
+  array.get(points, cast.wrap(i))
+}
+fn on_curve(points: ref<array<space.Vec>>, closed: bool, piece: u64, t: f64) -> space.Vec effects {} {
+  let i: i64 = cast.wrap(piece)
+  let a: space.Vec = path_point(points, closed, i - 1)
+  let b: space.Vec = path_point(points, closed, i)
+  let c: space.Vec = path_point(points, closed, i + 1)
+  let d: space.Vec = path_point(points, closed, i + 2)
+  // Knots as far apart as the square roots of the distances (Barry and Goldman 1988, centripetal): no loops, no swinging back.
+  let first: f64 = knot(a, b)
+  let mid: f64 = knot(b, c)
+  let last: f64 = knot(c, d)
+  let leaving: space.Vec = tangent(a, b, c, first, mid, mid)
+  let arriving: space.Vec = tangent(b, c, d, mid, last, mid)
+  let t2: f64 = t * t
+  let t3: f64 = t2 * t
+  space.plus(space.plus(space.times(b, 2.0 * t3 - 3.0 * t2 + 1.0), space.times(leaving, t3 - 2.0 * t2 + t)), space.plus(space.times(c, 3.0 * t2 - 2.0 * t3), space.times(arriving, t3 - t2)))
+}
+fn knot(a: space.Vec, b: space.Vec) -> f64 effects {} {
+  let d: f64 = fl.sqrt(space.distance(a, b))
+  if d > 1.0e-6 { d } else { 1.0e-6 }
+}
+fn tangent(a: space.Vec, b: space.Vec, c: space.Vec, before: f64, after: f64, over: f64) -> space.Vec effects {} {
+  let x: space.Vec = space.times(space.minus(b, a), 1.0 / before)
+  let y: space.Vec = space.times(space.minus(c, a), 1.0 / (before + after))
+  let z: space.Vec = space.times(space.minus(c, b), 1.0 / after)
+  space.times(space.plus(space.minus(x, y), z), over)
+}
+// Where one is at `done` (0 start, 1 end) of a path, and which way it goes there.
+pub fn on_path(points: ref<array<space.Vec>>, closed: bool, done: f64) -> Spot effects {alloc} {
+  let count: u64 = array.len(points)
+  if count == 0 { return Spot {at: space.zero(), way: space.zero()} }
+  if count == 1 { return Spot {at: array.get(points, 0), way: space.zero()} }
+  let pieces: u64 = if closed { count } else { count - 1 }
+  let fine: u64 = 32
+  var sums: array<f64> = [0.0]
+  var before: space.Vec = on_curve(points, closed, 0, 0.0)
+  var total: f64 = 0.0
+  var i: u64 = 1
+  loop {
+    if i > pieces * fine { break }
+    let part: f64 = cast.float((i - 1) % fine + 1)
+    let here: space.Vec = on_curve(points, closed, (i - 1) / fine, part / 32.0)
+    total = total + space.distance(before, here)
+    array.push(sums, total)
+    before = here
+    i = i + 1
+  }
+  let want: f64 = space.clamp(done, 0.0, 1.0) * total
+  i = 0
+  loop {
+    if i + 2 >= array.len(sums) or array.get(sums, i + 1) >= want { break }
+    i = i + 1
+  }
+  let low: f64 = array.get(sums, i)
+  let high: f64 = array.get(sums, i + 1)
+  let inner: f64 = if high > low { (want - low) / (high - low) } else { 0.0 }
+  let base: f64 = cast.float(i % fine)
+  let t: f64 = (base + inner) / 32.0
+  let at: space.Vec = on_curve(points, closed, i / fine, t)
+  let a: space.Vec = on_curve(points, closed, i / fine, t - 0.001)
+  let b: space.Vec = on_curve(points, closed, i / fine, t + 0.001)
+  Spot {at: at, way: space.unit_or(space.minus(b, a), space.zero())}
+}
+
+// ---------------------------------------------------------------- rules
+pub const REACH: u64 = 0      // the chain of `chain` bones that ends with `bone` brings its point `tip` to the target
+pub const LOOK: u64 = 1       // the bone's own axis `aim` points at the target, its axis `up` upward
+pub const COPY: u64 = 2       // the bone takes place, turn or scale of the target bone, moved and turned by at and turn
+pub const FENCE: u64 = 3      // the bone's origin stays between `low` and `high` in the world
+pub const LEASH: u64 = 4      // the bone's origin stays between low.x and high.x metres from the target
+pub const RIDE: u64 = 5       // the bone hangs on one parent after another, as `switches` say
+pub const PATH: u64 = 6       // the bone's origin follows `points`; with aim its own axis goes along
+pub const FLOOR: u64 = 7      // the `points` of the bone (its own axes) stay at or above low.y; a chain above it folds
+pub const KINDS: u64 = 8
+pub fn kind_name(kind: u64) -> str effects {} {
+  if kind == 0 { return "reach" }
+  if kind == 1 { return "look" }
+  if kind == 2 { return "copy" }
+  if kind == 3 { return "fence" }
+  if kind == 4 { return "leash" }
+  if kind == 5 { return "ride" }
+  if kind == 6 { return "path" }
+  "floor"
+}
+// From `time` on the bone hangs on `parent` (a bone id, 0 the world) at `at` and `turn`; it changes over in `over` seconds.
+pub type Switch = struct { time: f64, over: f64, parent: u64, at: space.Vec, turn: space.Quat }
+// bone, target and pole_bone are ids; 0 is none. The target point is `at`, in the target bone's axes or in the world.
+// pole: a direction in the world, or in the pole bone's axes. keep_turn: the last bone of a reach, or the bone of a
+// floor, keeps the turn in the world it had. start and seconds: when a path is gone along; seconds 0: at its start.
+pub type Rule = struct { id: u64, name: string, kind: u64, on: bool, amount: f64, bone: u64, target: u64, at: space.Vec, turn: space.Quat,
+  chain: u64, tip: space.Vec, pole: space.Vec, pole_bone: u64, keep_turn: bool, aim: space.Vec, up: space.Vec,
+  place: bool, turns: bool, scale: bool, low: space.Vec, high: space.Vec, switches: array<Switch>, points: array<space.Vec>, closed: bool,
+  start: f64, seconds: f64 }
+pub fn rule(kind: u64, bone: u64) -> Rule effects {alloc} {
+  Rule {id: 0, name: string.copy(kind_name(kind)), kind: kind, on: true, amount: 1.0, bone: bone, target: 0, at: space.zero(), turn: space.still(),
+    chain: 2, tip: space.zero(), pole: space.zero(), pole_bone: 0, keep_turn: false, aim: space.zero(), up: space.zero(),
+    place: false, turns: true, scale: false, low: space.zero(), high: space.zero(), switches: array.new(), points: array.new(), closed: false,
+    start: 0.0, seconds: 0.0}
+}
+pub fn copy_rule(r: ref<Rule>) -> Rule effects {alloc} {
+  Rule {id: r.id, name: string.copy(str.view(struct.borrow(r, field=name))), kind: r.kind, on: r.on, amount: r.amount, bone: r.bone, target: r.target, at: r.at, turn: r.turn,
+    chain: r.chain, tip: r.tip, pole: r.pole, pole_bone: r.pole_bone, keep_turn: r.keep_turn, aim: r.aim, up: r.up,
+    place: r.place, turns: r.turns, scale: r.scale, low: r.low, high: r.high, switches: array.copy(array.view(struct.borrow(r, field=switches))),
+    points: array.copy(array.view(struct.borrow(r, field=points))), closed: r.closed, start: r.start, seconds: r.seconds}
+}
+// What is wrong with a rule; empty when nothing is.
+pub fn rule_problem(s: ref<skeleton.Skeleton>, r: ref<Rule>) -> str effects {alloc} {
+  if (r.kind >= KINDS) { return "is of no known kind" }
+  let slot: u64 = match skeleton.slot_of(s, r.bone) { some(value) => value, none => { return "moves a bone that does not exist" }, }
+  if r.target != 0 and not option.is_some(skeleton.slot_of(s, r.target)) { return "follows a bone that does not exist" }
+  if r.pole_bone != 0 and not option.is_some(skeleton.slot_of(s, r.pole_bone)) { return "takes its pole from a bone that does not exist" }
+  if not (r.amount >= 0.0 and r.amount <= 1.0) { return "needs an amount from 0 to 1" }
+  if not space.finite(r.at) or not space.finite(r.tip) or not space.finite(r.pole) or not space.finite(r.aim) or not space.finite(r.up) or not space.finite(r.low) or not space.finite(r.high) { return "has a place that is not a number" }
+  if not (fl.abs(space.quat_length(r.turn) - 1.0) < 0.001) { return "has a turn that is not a rotation" }
+  if not fl.is_finite(r.start) or not (r.seconds >= 0.0 and r.seconds < 1.0e9) { return "has times that make no sense" }
+  if r.chain == 0 or r.chain > 256 { return "needs a chain of 1 to 256 bones" }
+  if r.kind == 2 and r.target == 0 { return "copies nothing: it needs a target bone" }
+  if r.kind == 1 and not (space.length(r.aim) > 1.0e-6) { return "needs an axis to look along" }
+  if r.kind == 3 and (r.low.x > r.high.x or r.low.y > r.high.y or r.low.z > r.high.z) { return "has a fence with its ends the wrong way round" }
+  if r.kind == 4 and not (r.low.x >= 0.0 and r.high.x >= r.low.x) { return "has a leash with its ends the wrong way round" }
+  if (r.kind == 2 or r.kind == 4) and r.target != 0 and skeleton.is_under(s, option.unwrap(skeleton.slot_of(s, r.target)), slot) { return "follows itself" }
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(r, field=points)) { break }
+    if not space.finite(array.get(struct.borrow(r, field=points), i)) { return "has a point that is not a number" }
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(r, field=switches)) { break }
+    let k: Switch = array.get(struct.borrow(r, field=switches), i)
+    if not fl.is_finite(k.time) or not (k.over >= 0.0) or not space.finite(k.at) or not (fl.abs(space.quat_length(k.turn) - 1.0) < 0.001) { return "changes its parent at a time or place that makes no sense" }
+    if i > 0 and array.get(struct.borrow(r, field=switches), i - 1).time > k.time { return "has its changes of parent out of order" }
+    if k.parent != 0 {
+      match skeleton.slot_of(s, k.parent) {
+        some(value) => { if skeleton.is_under(s, value, slot) { return "would hang on itself" } },
+        none => { return "hangs on a bone that does not exist" },
+      }
+    }
+    i = i + 1
+  }
+  ""
+}
+// The topmost bone a rule moves.
+fn top_of(s: ref<skeleton.Skeleton>, r: ref<Rule>) -> u64 effects {} {
+  var slot: u64 = match skeleton.slot_of(s, r.bone) { some(value) => value, none => { return skeleton.NONE }, }
+  if r.kind != 0 and r.kind != 7 { return slot }
+  // A floor moves the bones above its bone.
+  var left: u64 = if r.kind == 0 { r.chain - 1 } else { r.chain }
+  loop {
+    let above: u64 = array.borrow(struct.borrow(s, field=bones), slot).parent
+    if left == 0 or (above == skeleton.NONE) { break }
+    slot = above
+    left = left - 1
+  }
+  slot
+}
+fn reads(s: ref<skeleton.Skeleton>, r: ref<Rule>, moved: u64) -> bool effects {} {
+  if depends(s, r.target, moved) or depends(s, r.pole_bone, moved) { return true }
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(r, field=switches)) { return false }
+    if depends(s, array.get(struct.borrow(r, field=switches), i).parent, moved) { return true }
+    i = i + 1
+  }
+  false
+}
+fn depends(s: ref<skeleton.Skeleton>, id: u64, moved: u64) -> bool effects {} {
+  if id == 0 { return false }
+  match skeleton.slot_of(s, id) { some(slot) => skeleton.is_under(s, slot, moved), none => false, }
+}
+// The order rules are worked in: one that moves a bone comes before those that read it or move something that hangs
+// on it; otherwise as they are listed. circle: some of them wait for each other, and those went as listed.
+pub type Order = struct { list: array<u64>, circle: bool }
+pub fn in_order(s: ref<skeleton.Skeleton>, rules: ref<array<Rule>>) -> Order effects {alloc} {
+  let count: u64 = array.len(rules)
+  var tops: array<u64> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == count { break }
+    array.push(tops, top_of(s, array.borrow(rules, i)))
+    i = i + 1
+  }
+  var done: array<bool> = array.repeat(false, count)
+  var out: Order = Order {list: array.new(), circle: false}
+  loop {
+    if array.len(struct.borrow(out, field=list)) == count { break }
+    var pick: option<u64> = option.none()
+    var waiting: option<u64> = option.none()
+    i = 0
+    loop {
+      if i == count { break }
+      if not array.get(done, i) {
+        if not option.is_some(waiting) { waiting = option.some(i) }
+        var free: bool = true
+        var j: u64 = 0
+        loop {
+          if j == count { break }
+          if j != i and not array.get(done, j) and (array.get(tops, j) != skeleton.NONE) {
+            let top: u64 = array.get(tops, j)
+            let mine: u64 = array.get(tops, i)
+            if reads(s, array.borrow(rules, i), top) or ((mine != skeleton.NONE) and mine != top and skeleton.is_under(s, mine, top)) { free = false }
+          }
+          j = j + 1
+        }
+        if free {
+          pick = option.some(i)
+          break
+        }
+      }
+      i = i + 1
+    }
+    let next: u64 = match pick { some(value) => value, none => {
+      out.circle = true
+      option.unwrap(waiting) }, }
+    array.set(done, next, true)
+    array.push(struct.borrow(out, field=list), next)
+  }
+  out
+}
+
+fn target_point(s: ref<skeleton.Skeleton>, places: ref<array<space.Place>>, id: u64, at: space.Vec) -> space.Vec effects {} {
+  if id == 0 { return at }
+  match skeleton.slot_of(s, id) { some(slot) => space.point(array.get(places, slot), at), none => at, }
+}
+// Where a riding bone is at a time: on its parent now, coming from the one before.
+fn riding(s: ref<skeleton.Skeleton>, p: ref<pose.Pose>, root: space.Place, places: ref<array<space.Place>>, r: ref<Rule>, which: u64) -> space.Place effects {} {
+  let k: Switch = array.get(struct.borrow(r, field=switches), which)
+  let here: space.Place = space.place(k.turn, k.at)
+  if k.parent == 0 { return here }
+  match skeleton.slot_of(s, k.parent) {
+    some(slot) => space.place(space.then_by(world_turn(s, p, root, slot), k.turn), space.point(array.get(places, slot), k.at)),
+    none => here,
+  }
+}
+// Work one rule. The answer is how far a reach falls short, in metres; 0 for the others.
+pub fn apply(s: ref<skeleton.Skeleton>, p: ref<pose.Pose>, root: space.Place, r: ref<Rule>, time: f64) -> f64 effects {alloc} {
+  if not r.on or r.amount <= 0.0 { return 0.0 }
+  let slot: u64 = match skeleton.slot_of(s, r.bone) { some(value) => value, none => { return 0.0 }, }
+  var places: array<space.Place> = pose.places(s, p, root)
+  let q: space.Quat = space.rotation(unscaled(root))
+  let here: space.Vec = array.get(places, slot).at
+  if r.kind == 0 {
+    let held: space.Quat = world_turn(s, p, root, slot)
+    let goal: space.Vec = target_point(s, places, r.target, r.at)
+    var pole: space.Vec = r.pole
+    if r.pole_bone != 0 { match skeleton.slot_of(s, r.pole_bone) { some(other) => { pole = space.turned(world_turn(s, p, root, other), r.pole) }, none => {}, } }
+    if r.keep_turn and array.borrow(struct.borrow(s, field=bones), slot).parent != skeleton.NONE and r.chain > 1 {
+      // The bones above bring its origin to where, with its turn kept, its point arrives.
+      let above: u64 = array.borrow(struct.borrow(s, field=bones), slot).parent
+      let tip: space.Vec = space.minus(space.point(array.get(places, slot), r.tip), here)
+      let miss: f64 = reach(s, p, root, top_of(s, r), above, space.minus(goal, tip), Reach {tip: pose.at_of(p, slot), pole: pole, amount: r.amount})
+      pose.set_turn_in_world(s, p, slot, q, held)
+      return miss
+    }
+    return reach(s, p, root, top_of(s, r), slot, goal, Reach {tip: r.tip, pole: pole, amount: r.amount})
+  }
+  if r.kind == 1 {
+    look(s, p, root, slot, target_point(s, places, r.target, r.at), r.aim, r.up, r.amount)
+    return 0.0
+  }
+  if r.kind == 2 {
+    let other: u64 = match skeleton.slot_of(s, r.target) { some(value) => value, none => { return 0.0 }, }
+    let there: space.Quat = space.quat_unit(space.then_by(world_turn(s, p, root, other), r.turn))
+    if r.scale {
+      let a: space.Vec = pose.scale_of(p, slot)
+      pose.set_scale(p, slot, space.between(a, pose.scale_of(p, other), r.amount))
+    }
+    if r.turns { pose.set_turn_in_world(s, p, slot, q, space.slerp(space.quat_unit(world_turn(s, p, root, slot)), there, r.amount)) }
+    if r.place { let _ = put_at(s, p, root, places, slot, space.between(here, space.point(array.get(places, other), r.at), r.amount)) }
+    return 0.0
+  }
+  if r.kind == 3 {
+    let to: space.Vec = space.vec(space.clamp(here.x, r.low.x, r.high.x), space.clamp(here.y, r.low.y, r.high.y), space.clamp(here.z, r.low.z, r.high.z))
+    if space.distance(to, here) > 0.0 { let _ = put_at(s, p, root, places, slot, space.between(here, to, r.amount)) }
+    return 0.0
+  }
+  if r.kind == 4 {
+    let post: space.Vec = target_point(s, places, r.target, r.at)
+    let far: f64 = space.distance(here, post)
+    let want: f64 = space.clamp(far, r.low.x, r.high.x)
+    if want != far { let _ = put_at(s, p, root, places, slot, space.between(here, space.plus(post, space.times(space.unit_or(space.minus(here, post), space.vec(0.0, 1.0, 0.0)), want)), r.amount)) }
+    return 0.0
+  }
+  if r.kind == 5 {
+    let count: u64 = array.len(struct.borrow(r, field=switches))
+    var which: u64 = 0
+    loop {
+      if which == count or array.get(struct.borrow(r, field=switches), which).time > time { break }
+      which = which + 1
+    }
+    if which == 0 { return 0.0 }
+    let k: Switch = array.get(struct.borrow(r, field=switches), which - 1)
+    let now: space.Place = riding(s, p, root, places, r, which - 1)
+    let own_turn: space.Quat = space.quat_unit(world_turn(s, p, root, slot))
+    var part: f64 = if k.over > 0.0 { space.smooth((time - k.time) / k.over) } else { 1.0 }
+    var at: space.Vec = now.at
+    var turn: space.Quat = space.rotation(now)
+    if part < 1.0 {
+      let old: space.Place = if which >= 2 { riding(s, p, root, places, r, which - 2) } else { space.place(own_turn, here) }
+      at = space.between(old.at, at, part)
+      turn = space.slerp(space.rotation(old), turn, part)
+    }
+    pose.set_turn_in_world(s, p, slot, q, space.slerp(own_turn, turn, r.amount))
+    let _ = put_at(s, p, root, places, slot, space.between(here, at, r.amount))
+    return 0.0
+  }
+  if r.kind == 6 {
+    if array.len(struct.borrow(r, field=points)) == 0 { return 0.0 }
+    let done: f64 = if r.seconds > 0.0 { (time - r.start) / r.seconds } else if time >= r.start { 1.0 } else { 0.0 }
+    let spot: Spot = on_path(struct.borrow(r, field=points), r.closed, done)
+    if space.length(r.aim) > 1.0e-6 and space.length(spot.way) > 0.5 { look(s, p, root, slot, space.plus(here, spot.way), r.aim, r.up, r.amount) }
+    let _ = put_at(s, p, root, places, slot, space.between(here, spot.at, r.amount))
+    return 0.0
+  }
+  // The floor: lift the bone until its lowest point is on it.
+  let held: space.Quat = world_turn(s, p, root, slot)
+  var lowest: f64 = here.y
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(r, field=points)) { break }
+    let y: f64 = space.point(array.get(places, slot), array.get(struct.borrow(r, field=points), i)).y
+    if i == 0 or y < lowest { lowest = y }
+    i = i + 1
+  }
+  if lowest >= r.low.y { return 0.0 }
+  let goal: space.Vec = space.vec(here.x, here.y + (r.low.y - lowest) * r.amount, here.z)
+  let above: u64 = array.borrow(struct.borrow(s, field=bones), slot).parent
+  if (above == skeleton.NONE) {
+    let _ = put_at(s, p, root, places, slot, goal)
+    return 0.0
+  }
+  let miss: f64 = reach(s, p, root, top_of(s, r), above, goal, Reach {tip: pose.at_of(p, slot), pole: r.pole, amount: 1.0})
+  if r.keep_turn { pose.set_turn_in_world(s, p, slot, q, held) }
+  miss
+}
+// All rules, in their order. The answer is the largest distance a reach falls short.
+pub fn follow(s: ref<skeleton.Skeleton>, p: ref<pose.Pose>, root: space.Place, rules: ref<array<Rule>>, time: f64) -> f64 effects {alloc} {
+  if array.len(rules) == 0 { return 0.0 }
+  var order: Order = in_order(s, rules)
+  var most: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(order, field=list)) { break }
+    let miss: f64 = apply(s, p, root, array.borrow(rules, array.get(struct.borrow(order, field=list), i)), time)
+    if miss > most { most = miss }
+    i = i + 1
+  }
+  most
+}
+// Let a riding bone change to another parent at a time without a jump: it stays where the pose has it.
+pub fn ride_on(s: ref<skeleton.Skeleton>, p: ref<pose.Pose>, root: space.Place, r: ref<Rule>, time: f64, over: f64, parent: u64) -> bool effects {alloc} {
+  let slot: u64 = match skeleton.slot_of(s, r.bone) { some(value) => value, none => { return false }, }
+  var places: array<space.Place> = pose.places(s, p, root)
+  let here: space.Vec = array.get(places, slot).at
+  let turn: space.Quat = space.quat_unit(world_turn(s, p, root, slot))
+  var made: Switch = Switch {time: time, over: over, parent: parent, at: here, turn: turn}
+  if parent != 0 {
+    let on: u64 = match skeleton.slot_of(s, parent) { some(value) => value, none => { return false }, }
+    if skeleton.is_under(s, on, slot) { return false }
+    let undo: space.Place = match space.inverse(array.get(places, on)) { some(m) => m, none => { return false }, }
+    made.at = space.point(undo, here)
+    made.turn = space.quat_unit(space.then_by(space.back(world_turn(s, p, root, on)), turn))
+  }
+  var list: array<Switch> = array.new()
+  var placed: bool = false
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(r, field=switches)) { break }
+    let k: Switch = array.get(struct.borrow(r, field=switches), i)
+    if not placed and k.time >= time {
+      array.push(list, made)
+      placed = true
+    }
+    if k.time != time { array.push(list, k) }
+    i = i + 1
+  }
+  if not placed { array.push(list, made) }
+  let _ = struct.replace(r, list, field=switches)
+  true
+}

@@ -1,0 +1,1471 @@
+// Walls at any angle and round ones: from rooms drawn by their corners (and rectangles beside them) to the lines walls stand on, their
+// faces, and the clear floor between them. In millimetres of the plan. Every wall ends in the middle of the corner it comes to, and
+// neighbours meet there on one line: nothing lies on anything and nothing is left open. A round wall is a row of straight pieces whose
+// ends lie on the circle, never farther than 2.5 millimetres from it.
+module toolkit.scene3d.buildings.bent
+import "area.ai" as area
+import "sweep.ai" as sweep
+import std.float as fl
+import std.text as text
+
+pub const OUT: i64 = -1
+const SAG: f64 = 2.5
+const NEAR: f64 = 1.5
+pub type Point = sweep.Point
+
+// A wall, or the edge of a floor in the open (rail), between the same two rooms from one corner to the next; it begins at its west or
+// north end. left, right: the rooms beside it, going along. path: where it stands, points on it; at: how far each is along. round,
+// far: as of a corner, more than 0 when it bends to the left. edge_left, edge_right: at which corner of that room's outline it begins
+// to run, or -1. n0, n1: the corners it joins. half_left, half_right: from the path to its faces.
+pub type Line = struct { storey: u64, left: i64, right: i64, rail: bool, x0: i64, z0: i64, x1: i64, z1: i64, round: i64, far: bool, edge_left: i64, edge_right: i64,
+  path: array<Point>, at: array<f64>, long: f64, n0: u64, n1: u64, half_left: f64, half_right: f64 }
+// The two faces of a wall between the walls it meets, both in the direction of its path.
+pub type Faces = struct { left: array<Point>, right: array<Point> }
+// of: which line each wall of the shell is. gone: not standing. clear: the floor of each room as rectangles that lie inside it, with two
+// empty ones that hold its true bounds; size: how large it is, square millimetres;
+// floors: it itself.
+pub type Bent = struct { lines: array<Line>, of: array<u64>, gone: array<bool>, faces: array<Faces>, clear: array<array<area.Rect>>, size: array<f64>, floors: array<array<sweep.Piece>> }
+pub fn nothing() -> Bent effects {alloc} { Bent {lines: array.new(), of: array.new(), gone: array.new(), faces: array.new(), clear: array.new(), size: array.new(), floors: array.new()} }
+pub fn is_free(p: ref<area.Plan>) -> bool effects {} { array.len(p.outlines) > 0 }
+
+fn real(v: i64) -> f64 effects {} { cast.float(v) }
+fn number(i: u64) -> i64 effects {} { cast.wrap(i) }
+fn nth(i: i64) -> u64 effects {} { cast.wrap(i) }
+fn same(a: str, b: str) -> bool effects {} { str.eq(a, b) }
+pub fn join(a: str, b: str, c: str, d: str) -> string effects {alloc} { text.concat(text.concat(text.concat(a, b), c), d) }
+pub fn outline_of(p: ref<area.Plan>, room: str) -> option<u64> effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(p.outlines) { return option.none() }
+    if same(str.view(struct.borrow(array.borrow(p.outlines, i), field=room)), room) { return option.some(i) }
+    i += 1
+  }
+  option.none()
+}
+pub fn indoor(p: ref<area.Plan>, room: i64) -> bool effects {} {
+  if (room == OUT) { return false }
+  let use: str = str.view(struct.borrow(array.borrow(p.rooms, nth(room)), field=use))
+  not (same(use, "balcony") or same(use, "terrace"))
+}
+
+// ---------------------------------------------------------------- round walls
+// The circle a wall from a to b lies on. out: from its middle to the farthest place of the wall; way: from a toward b; half: half of the
+// angle it takes.
+type Circle = struct { x: f64, z: f64, r: f64, out_x: f64, out_z: f64, way_x: f64, way_z: f64, half: f64 }
+fn circle(x0: f64, z0: f64, x1: f64, z1: f64, round: i64, far: bool) -> Circle effects {} {
+  let c: f64 = fl.hypot(x1 - x0, z1 - z0)
+  let dx: f64 = (x1 - x0) / c
+  let dz: f64 = (z1 - z0) / c
+  let given: f64 = fl.abs(real(round))
+  let r: f64 = if given < c * 0.5 { c * 0.5 } else { given }
+  let sign: f64 = if round > 0 { 1.0 } else { -1.0 }
+  let ox: f64 = dz * sign
+  let oz: f64 = -dx * sign
+  let h: f64 = fl.sqrt(positive(r * r - c * c * 0.25)) * (if far { 1.0 } else { -1.0 })
+  let small: f64 = fl.atan2(c * 0.5, fl.abs(h))
+  Circle {x: (x0 + x1) * 0.5 + ox * h, z: (z0 + z1) * 0.5 + oz * h, r: r, out_x: ox, out_z: oz, way_x: dx, way_z: dz, half: if far { 3.141592653589793 - small } else { small }}
+}
+fn positive(v: f64) -> f64 effects {} { if v > 0.0 { v } else { 0.0 } }
+fn on_circle(c: Circle, angle: f64) -> Point effects {} {
+  let a: f64 = fl.cos(angle) * c.r
+  let b: f64 = fl.sin(angle) * c.r
+  sweep.point(c.x + c.out_x * a + c.way_x * b, c.z + c.out_z * a + c.way_z * b)
+}
+// Points on a wall from a to b, both ends included. The same ones in both directions, so that rooms on both sides agree.
+pub fn path_of(x0: i64, z0: i64, x1: i64, z1: i64, round: i64, far: bool) -> array<Point> effects {alloc} {
+  if round == 0 { return [sweep.point(real(x0), real(z0)), sweep.point(real(x1), real(z1))] }
+  if x0 > x1 or (x0 == x1 and z0 > z1) {
+    var back: array<Point> = path_of(x1, z1, x0, z0, -round, far)
+    return turned(back)
+  }
+  let c: Circle = circle(real(x0), real(z0), real(x1), real(z1), round, far)
+  let most: f64 = 2.0 * fl.acos(1.0 - SAG / c.r)
+  let step: f64 = if most > 0.2 { 0.2 } else { most }
+  let halves: u64 = cast.sat(fl.ceil(c.half / step - 1.0e-9))
+  let n: u64 = 2 * (if halves < 1 { 1 } else { halves })
+  var out: array<Point> = [sweep.point(real(x0), real(z0))]
+  var i: u64 = 1
+  loop {
+    if i == n { break }
+    array.push(out, on_circle(c, c.half * (2.0 * cast.float(i) / cast.float(n) - 1.0)))
+    i += 1
+  }
+  array.push(out, sweep.point(real(x1), real(z1)))
+  out
+}
+pub fn turned(list: ref<array<Point>>) -> array<Point> effects {alloc} {
+  var out: array<Point> = array.new()
+  var i: u64 = array.len(list)
+  loop {
+    if i == 0 { return out }
+    i -= 1
+    array.push(out, array.get(list, i))
+  }
+  out
+}
+// Twice the area inside; more than 0 when it goes round clockwise on a map.
+pub fn turning(ring: ref<array<Point>>) -> f64 effects {} {
+  var out: f64 = 0.0
+  let n: u64 = array.len(ring)
+  if n == 0 { return 0.0 }
+  let o: Point = array.get(ring, 0)
+  var i: u64 = 0
+  loop {
+    if i == n { return out }
+    let a: Point = array.get(ring, i)
+    let b: Point = array.get(ring, (i + 1) % n)
+    out += (a.x - o.x) * (b.z - o.z) - (b.x - o.x) * (a.z - o.z)
+    i += 1
+  }
+  out
+}
+
+// ---------------------------------------------------------------- the sides of the rooms
+// One side of a room, going round it clockwise on the map: the room is to the right. round: more than 0 bends to the left, away from it.
+pub type Way = struct { room: i64, edge: i64, x0: i64, z0: i64, x1: i64, z1: i64, round: i64, far: bool }
+fn back(w: Way) -> Way effects {} { Way {room: w.room, edge: w.edge, x0: w.x1, z0: w.z1, x1: w.x0, z1: w.z0, round: -w.round, far: w.far} }
+pub fn way_path(w: Way) -> array<Point> effects {alloc} { path_of(w.x0, w.z0, w.x1, w.z1, w.round, w.far) }
+pub fn ways_round(corners: ref<array<area.Corner>>, room: i64) -> array<Way> effects {alloc} {
+  let n: u64 = array.len(corners)
+  var plain: array<Point> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == n { break }
+    array.push(plain, sweep.point(real(array.get(corners, i).x), real(array.get(corners, i).z)))
+    i += 1
+  }
+  let clockwise: bool = turning(plain) >= 0.0
+  // round is said for a room whose corners alone make its shape; see also reshape.set_round.
+  var out: array<Way> = array.new()
+  var ring: array<Point> = array.new()
+  i = 0
+  loop {
+    if i == n { break }
+    let a: area.Corner = array.get(corners, i)
+    let b: area.Corner = array.get(corners, (i + 1) % n)
+    let w: Way = Way {room: room, edge: number(i), x0: a.x, z0: a.z, x1: b.x, z1: b.z, round: if clockwise { a.round } else { -a.round }, far: a.far}
+    array.push(out, w)
+    var path: array<Point> = way_path(w)
+    var k: u64 = 0
+    loop {
+      if k + 1 == array.len(path) { break }
+      array.push(ring, array.get(path, k))
+      k += 1
+    }
+    i += 1
+  }
+  if turning(ring) >= 0.0 { return out }
+  // The round walls turn it inside out, as a tower does whose corners all lie at the house.
+  var other: array<Way> = array.new()
+  i = n
+  loop {
+    if i == 0 { return other }
+    i -= 1
+    array.push(other, back(array.get(out, i)))
+  }
+  other
+}
+pub fn ways_of(p: ref<area.Plan>, room: u64) -> array<Way> effects {alloc} {
+  let r: ref<area.Room> = array.borrow(p.rooms, room)
+  match outline_of(p, str.view(r.key)) { some(at) => { return ways_round(struct.borrow(array.borrow(p.outlines, at), field=corners), number(room)) }, none => {}, }
+  var out: array<Way> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(r.rects) { return out }
+    let a: area.Rect = array.get(r.rects, i)
+    let me: i64 = number(room)
+    array.push(out, Way {room: me, edge: -1, x0: a.x0, z0: a.z0, x1: a.x1, z1: a.z0, round: 0, far: false})
+    array.push(out, Way {room: me, edge: -1, x0: a.x1, z0: a.z0, x1: a.x1, z1: a.z1, round: 0, far: false})
+    array.push(out, Way {room: me, edge: -1, x0: a.x1, z0: a.z1, x1: a.x0, z1: a.z1, round: 0, far: false})
+    array.push(out, Way {room: me, edge: -1, x0: a.x0, z0: a.z1, x1: a.x0, z1: a.z0, round: 0, far: false})
+    i += 1
+  }
+  out
+}
+// How far along a wall a place lies that is on it, between its ends; none for one beside it.
+pub fn on_way(w: Way, x: i64, z: i64) -> option<f64> effects {} {
+  let x0: f64 = real(w.x0)
+  let z0: f64 = real(w.z0)
+  let x1: f64 = real(w.x1)
+  let z1: f64 = real(w.z1)
+  let px: f64 = real(x)
+  let pz: f64 = real(z)
+  if fl.hypot(px - x0, pz - z0) <= NEAR or fl.hypot(px - x1, pz - z1) <= NEAR { return option.none() }
+  if w.round == 0 {
+    let long: f64 = fl.hypot(x1 - x0, z1 - z0)
+    if long < 1.0 { return option.none() }
+    let along: f64 = ((px - x0) * (x1 - x0) + (pz - z0) * (z1 - z0)) / long
+    let off: f64 = ((px - x0) * (z1 - z0) - (pz - z0) * (x1 - x0)) / long
+    let straight: bool = w.x0 == w.x1 or w.z0 == w.z1
+    if along <= 0.0 or along >= long or fl.abs(off) > (if straight { 0.1 } else { NEAR }) { return option.none() }
+    return option.some(along)
+  }
+  let c: Circle = circle(x0, z0, x1, z1, w.round, w.far)
+  if fl.abs(fl.hypot(px - c.x, pz - c.z) - c.r) > NEAR { return option.none() }
+  let angle: f64 = fl.atan2((px - c.x) * c.way_x + (pz - c.z) * c.way_z, (px - c.x) * c.out_x + (pz - c.z) * c.out_z)
+  if angle <= -c.half or angle >= c.half { return option.none() }
+  option.some((angle + c.half) * c.r)
+}
+// The part of a wall between two places on it. All of the way it came from is `whole` long.
+pub fn part_of(w: Way, x0: i64, z0: i64, x1: i64, z1: i64, long: f64) -> Way effects {} {
+  let r: f64 = fl.abs(real(w.round))
+  Way {room: w.room, edge: w.edge, x0: x0, z0: z0, x1: x1, z1: z1, round: w.round, far: w.round != 0 and long > r * 3.141592653589793}
+}
+pub fn long_of(w: Way) -> f64 effects {} {
+  if w.round == 0 { return fl.hypot(real(w.x1 - w.x0), real(w.z1 - w.z0)) }
+  let c: Circle = circle(real(w.x0), real(w.z0), real(w.x1), real(w.z1), w.round, w.far)
+  2.0 * c.half * c.r
+}
+type Stop = struct { x: i64, z: i64, at: f64 }
+// Cut wherever a corner of any room lies on them.
+pub fn divided(ways: ref<array<Way>>) -> array<Way> effects {alloc} {
+  var out: array<Way> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(ways) { return out }
+    let w: Way = array.get(ways, i)
+    var stops: array<Stop> = array.new()
+    var k: u64 = 0
+    loop {
+      if k == array.len(ways) { break }
+      let o: Way = array.get(ways, k)
+      k += 1
+      match on_way(w, o.x0, o.z0) { some(at) => {
+        var known: bool = false
+        var n: u64 = 0
+        loop {
+          if n == array.len(stops) { break }
+          if fl.abs(array.get(stops, n).at - at) <= NEAR { known = true }
+          n += 1
+        }
+        if not known {
+          array.push(stops, Stop {x: o.x0, z: o.z0, at: at})
+          n = array.len(stops) - 1
+          loop {
+            if n == 0 { break }
+            if array.get(stops, n - 1).at <= array.get(stops, n).at { break }
+            array.swap(stops, n, n - 1)
+            n -= 1
+          }
+        } }, none => {}, }
+    }
+    if array.len(stops) == 0 { array.push(out, w) } else {
+      let long: f64 = long_of(w)
+      var from: Stop = Stop {x: w.x0, z: w.z0, at: 0.0}
+      k = 0
+      loop {
+        if k > array.len(stops) { break }
+        let to: Stop = if k == array.len(stops) { Stop {x: w.x1, z: w.z1, at: long} } else { array.get(stops, k) }
+        array.push(out, part_of(w, from.x, from.z, to.x, to.z, to.at - from.at))
+        from = to
+        k += 1
+      }
+    }
+    i += 1
+  }
+  out
+}
+pub fn opposite(a: Way, b: Way) -> bool effects {} { a.x0 == b.x1 and a.z0 == b.z1 and a.x1 == b.x0 and a.z1 == b.z0 and a.round == -b.round and a.far == b.far }
+fn measured(path: ref<array<Point>>) -> array<f64> effects {alloc} {
+  var out: array<f64> = [0.0]
+  var i: u64 = 1
+  loop {
+    if i >= array.len(path) { return out }
+    let a: Point = array.get(path, i - 1)
+    let b: Point = array.get(path, i)
+    array.push(out, array.get(out, i - 1) + fl.hypot(b.x - a.x, b.z - a.z))
+    i += 1
+  }
+  out
+}
+fn larger(v: i64) -> i64 effects {} { if v < 0 { -v } else { v } }
+pub fn line_from(given: Way, other: i64, other_edge: i64, storey: u64) -> Line effects {alloc} {
+  let dx: i64 = given.x1 - given.x0
+  let dz: i64 = given.z1 - given.z0
+  let forward: bool = if larger(dx) >= larger(dz) { dx > 0 } else { dz > 0 }
+  let w: Way = if forward { given } else { back(given) }
+  let path: array<Point> = way_path(w)
+  var held: array<Point> = path
+  let at: array<f64> = measured(held)
+  let long: f64 = array.get(at, array.len(at) - 1)
+  Line {storey: storey, left: if forward { other } else { w.room }, right: if forward { w.room } else { other }, rail: false, x0: w.x0, z0: w.z0, x1: w.x1, z1: w.z1, round: w.round, far: w.far,
+    edge_left: if forward { other_edge } else { w.edge }, edge_right: if forward { w.edge } else { other_edge }, path: held, at: at, long: long, n0: 0, n1: 0, half_left: 0.0, half_right: 0.0}
+}
+// All walls and open edges of a storey. Rooms lie beside each other and not on each other: see `overlaps`.
+fn lines_on(p: ref<area.Plan>, storey: u64) -> array<Line> effects {alloc} {
+  var ways: array<Way> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(p.rooms) { break }
+    if array.borrow(p.rooms, i).storey == storey {
+      var mine: array<Way> = ways_of(p, i)
+      var k: u64 = 0
+      loop {
+        if k == array.len(mine) { break }
+        array.push(ways, array.get(mine, k))
+        k += 1
+      }
+    }
+    i += 1
+  }
+  ways = divided(ways)
+  var used: array<bool> = array.repeat(false, array.len(ways))
+  var out: array<Line> = array.new()
+  i = 0
+  loop {
+    if i == array.len(ways) { break }
+    let a: Way = array.get(ways, i)
+    var k: u64 = i + 1
+    var other: i64 = OUT
+    var edge: i64 = -1
+    loop {
+      if k >= array.len(ways) or array.get(used, i) { break }
+      if not array.get(used, k) and opposite(a, array.get(ways, k)) {
+        other = array.get(ways, k).room
+        edge = array.get(ways, k).edge
+        array.set(used, k, true)
+        break
+      }
+      k += 1
+    }
+    // Two parts of one room: no wall between them.
+    if not array.get(used, i) and other != a.room { array.push(out, line_from(a, other, edge, storey)) }
+    i += 1
+  }
+  joined(out)
+}
+// Two pieces of one straight wall between the same rooms, with nothing else at the place where they meet, are one.
+fn joined(list: ref<array<Line>>) -> array<Line> effects {alloc} {
+  var again: bool = true
+  loop {
+    if not again { break }
+    again = false
+    var i: u64 = 0
+    loop {
+      if i >= array.len(list) { break }
+      var k: u64 = 0
+      loop {
+        if k >= array.len(list) { break }
+        if k != i and runs_on(list, i, k) {
+          let a: ref<Line> = array.borrow(list, i)
+          let b: ref<Line> = array.borrow(list, k)
+          let one: Line = line_from(Way {room: a.right, edge: a.edge_right, x0: a.x0, z0: a.z0, x1: b.x1, z1: b.z1, round: 0, far: false}, a.left, a.edge_left, a.storey)
+          array.set(list, i, one)
+          let last: u64 = array.len(list) - 1
+          array.swap(list, k, last)
+          let _ = array.pop(list)
+          again = true
+          break
+        }
+        k += 1
+      }
+      if again { break }
+      i += 1
+    }
+  }
+  var out: array<Line> = array.new()
+  loop { match array.pop(list) { some(one) => { array.push(out, one) }, none => { break }, } }
+  var i: u64 = 0
+  loop {
+    if i >= array.len(out) / 2 { return out }
+    array.swap(out, i, array.len(out) - 1 - i)
+    i += 1
+  }
+  out
+}
+fn runs_on(list: ref<array<Line>>, i: u64, k: u64) -> bool effects {} {
+  let a: ref<Line> = array.borrow(list, i)
+  let b: ref<Line> = array.borrow(list, k)
+  if a.round != 0 or b.round != 0 or a.x1 != b.x0 or a.z1 != b.z0 or a.left != b.left or a.right != b.right or a.edge_left != b.edge_left or a.edge_right != b.edge_right { return false }
+  if not option.is_some(on_way(Way {room: 0, edge: 0, x0: a.x0, z0: a.z0, x1: b.x1, z1: b.z1, round: 0, far: false}, a.x1, a.z1)) { return false }
+  var n: u64 = 0
+  loop {
+    if n == array.len(list) { return true }
+    let o: ref<Line> = array.borrow(list, n)
+    if n != i and n != k and ((o.x0 == a.x1 and o.z0 == a.z1) or (o.x1 == a.x1 and o.z1 == a.z1)) { return false }
+    n += 1
+  }
+  true
+}
+// Every wall and open edge of a plan, with the corners they join numbered. Nobody has said yet how thick they are.
+pub fn lines(p: ref<area.Plan>) -> array<Line> effects {alloc} {
+  var out: array<Line> = array.new()
+  var s: u64 = 0
+  loop {
+    if s == array.len(p.storeys) { break }
+    var here: array<Line> = lines_on(p, s)
+    var some_here: array<Line> = array.new()
+    loop { match array.pop(here) { some(one) => { array.push(some_here, one) }, none => { break }, } }
+    loop { match array.pop(some_here) { some(one) => { array.push(out, one) }, none => { break }, } }
+    s += 1
+  }
+  var next: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i == array.len(out) { return out }
+    let storey: u64 = array.borrow(out, i).storey
+    let rail: bool = not indoor(p, array.borrow(out, i).left) and not indoor(p, array.borrow(out, i).right)
+    var n0: u64 = next
+    var n1: u64 = next + 1
+    var k: u64 = 0
+    loop {
+      if k == i { break }
+      let o: ref<Line> = array.borrow(out, k)
+      let me: ref<Line> = array.borrow(out, i)
+      if o.storey == storey {
+        if o.x0 == me.x0 and o.z0 == me.z0 { n0 = o.n0 }
+        if o.x1 == me.x0 and o.z1 == me.z0 { n0 = o.n1 }
+        if o.x0 == me.x1 and o.z0 == me.z1 { n1 = o.n0 }
+        if o.x1 == me.x1 and o.z1 == me.z1 { n1 = o.n1 }
+      }
+      k += 1
+    }
+    next += 2
+    let me: ref<Line> = array.borrow(out, i)
+    me.n0 = n0
+    me.n1 = n1
+    me.rail = rail
+    i += 1
+  }
+  out
+}
+
+// ---------------------------------------------------------------- faces
+// One end of a wall as seen from the corner it comes to: which way it goes from there.
+type End = struct { line: u64, last: bool, x: f64, z: f64, angle: f64 }
+fn end_of(list: ref<array<Line>>, i: u64, last: bool) -> End effects {} {
+  let w: ref<Line> = array.borrow(list, i)
+  let n: u64 = array.len(w.path)
+  let a: Point = if last { array.get(w.path, n - 1) } else { array.get(w.path, 0) }
+  let b: Point = if last { array.get(w.path, n - 2) } else { array.get(w.path, 1) }
+  let long: f64 = fl.hypot(b.x - a.x, b.z - a.z)
+  End {line: i, last: last, x: (b.x - a.x) / long, z: (b.z - a.z) / long, angle: fl.atan2(b.z - a.z, b.x - a.x)}
+}
+// The ends at each corner, turning clockwise on the map.
+fn ends_at(list: ref<array<Line>>) -> array<array<End>> effects {alloc} {
+  var out: array<array<End>> = array.new()
+  var most: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { break }
+    let w: ref<Line> = array.borrow(list, i)
+    if w.n0 >= most { most = w.n0 + 1 }
+    if w.n1 >= most { most = w.n1 + 1 }
+    i += 1
+  }
+  loop {
+    if array.len(out) == most { break }
+    array.push(out, array.new())
+  }
+  i = 0
+  loop {
+    if i == array.len(list) * 2 { return out }
+    let last: bool = i % 2 == 1
+    let e: End = end_of(list, i / 2, last)
+    let at: u64 = if last { array.borrow(list, i / 2).n1 } else { array.borrow(list, i / 2).n0 }
+    let here: ref<array<End>> = array.borrow(out, at)
+    array.push(here, e)
+    var k: u64 = array.len(here) - 1
+    loop {
+      if k == 0 { break }
+      if array.get(here, k - 1).angle <= array.get(here, k).angle { break }
+      array.swap(here, k, k - 1)
+      k -= 1
+    }
+    i += 1
+  }
+  out
+}
+// A path moved to its right by so much, less than 0 to its left.
+fn moved(path: ref<array<Point>>, by: f64) -> array<Point> effects {alloc} {
+  var out: array<Point> = array.new()
+  let n: u64 = array.len(path)
+  var i: u64 = 0
+  loop {
+    if i == n { return out }
+    let here: Point = array.get(path, i)
+    let a: Point = if i == 0 { here } else { array.get(path, i - 1) }
+    let b: Point = if i + 1 == n { here } else { array.get(path, i + 1) }
+    let la: f64 = fl.hypot(here.x - a.x, here.z - a.z)
+    let lb: f64 = fl.hypot(b.x - here.x, b.z - here.z)
+    var nx: f64 = 0.0
+    var nz: f64 = 0.0
+    if i > 0 {
+      nx = -(here.z - a.z) / la
+      nz = (here.x - a.x) / la
+    }
+    if i + 1 < n {
+      let mx: f64 = -(b.z - here.z) / lb
+      let mz: f64 = (b.x - here.x) / lb
+      if i == 0 {
+        nx = mx
+        nz = mz
+      } else {
+        let k: f64 = 1.0 / (1.0 + nx * mx + nz * mz)
+        nx = (nx + mx) * k
+        nz = (nz + mz) * k
+      }
+    }
+    array.push(out, sweep.point(here.x + nx * by, here.z + nz * by))
+    i += 1
+  }
+  out
+}
+// Where a face begins at a corner: the points it starts with, and how many points of the moved path they stand for.
+type Head = struct { points: array<Point>, drop: u64 }
+type Heads = struct { a: Head, b: Head }
+type Offsets = struct { left: array<f64>, right: array<f64> }
+fn out_side(list: ref<array<Line>>, how: ref<Offsets>, e: End, right: bool) -> array<Point> effects {alloc} {
+  // Going out from the corner; right: the side to the right of who goes that way.
+  let w: ref<Line> = array.borrow(list, e.line)
+  let to_right: bool = right != e.last
+  var side: array<Point> = moved(w.path, if to_right { array.get(how.right, e.line) } else { -array.get(how.left, e.line) })
+  if e.last { turned(side) } else { side }
+}
+fn offset_of(how: ref<Offsets>, e: End, right: bool) -> f64 effects {} { if right != e.last { array.get(how.right, e.line) } else { array.get(how.left, e.line) } }
+// How two walls meet in the space from a, turning clockwise, to b. None: they never do, as they are too short.
+fn meeting(list: ref<array<Line>>, how: ref<Offsets>, a: End, b: End, alone: bool, o: Point) -> option<Heads> effects {alloc} {
+  let pi: f64 = 3.141592653589793
+  let f: f64 = offset_of(how, a, true)
+  let g: f64 = offset_of(how, b, false)
+  let ax: f64 = o.x - a.z * f
+  let az: f64 = o.z + a.x * f
+  let bx: f64 = o.x + b.z * g
+  let bz: f64 = o.z - b.x * g
+  if alone { return option.some(Heads {a: Head {points: [sweep.point(ax, az)], drop: 1}, b: Head {points: [sweep.point(bx, bz)], drop: 1}}) }
+  var angle: f64 = b.angle - a.angle
+  if angle <= 0.0 { angle += 2.0 * pi }
+  let half: f64 = angle * 0.5
+  let mx: f64 = fl.cos(a.angle + half)
+  let mz: f64 = fl.sin(a.angle + half)
+  if fl.abs(angle - pi) < 0.35 {
+    // Nearly straight on: each ends on the line between them, one step apart when one is thicker.
+    let p: f64 = f / fl.sin(half)
+    let q: f64 = g / fl.sin(half)
+    return option.some(Heads {a: Head {points: [sweep.point(o.x + mx * p, o.z + mz * p)], drop: 1}, b: Head {points: [sweep.point(o.x + mx * q, o.z + mz * q)], drop: 1}})
+  }
+  let s: f64 = fl.sin(angle)
+  let c: f64 = fl.cos(angle)
+  let t: f64 = (g + f * c) / s
+  let u: f64 = (f + g * c) / s
+  if angle > pi {
+    let most: f64 = if f > g { f } else { g }
+    if t < -4.0 * most or u < -4.0 * most {
+      // A sharp corner is cut off outside.
+      let k: f64 = most
+      let p: Point = sweep.point(ax - a.x * k, az - a.z * k)
+      let q: Point = sweep.point(bx - b.x * k, bz - b.z * k)
+      let m: Point = sweep.point((p.x + q.x) * 0.5, (p.z + q.z) * 0.5)
+      return option.some(Heads {a: Head {points: [m, p], drop: 1}, b: Head {points: [m, q], drop: 1}})
+    }
+    let at: Point = sweep.point(ax + a.x * t, az + a.z * t)
+    return option.some(Heads {a: Head {points: [at], drop: 1}, b: Head {points: [at], drop: 1}})
+  }
+  // The first place where the two faces cross, over as many pieces of round walls as it takes.
+  var pa: array<Point> = out_side(list, how, a, true)
+  var pb: array<Point> = out_side(list, how, b, false)
+  var sum: u64 = 0
+  loop {
+    if sum + 2 > array.len(pa) + array.len(pb) { return option.none() }
+    var i: u64 = 0
+    loop {
+      if i > sum { break }
+      let k: u64 = sum - i
+      if i + 1 < array.len(pa) and k + 1 < array.len(pb) {
+        match crossing(array.get(pa, i), array.get(pa, i + 1), array.get(pb, k), array.get(pb, k + 1), i == 0, k == 0) { some(at) => {
+          return option.some(Heads {a: Head {points: [at], drop: i + 1}, b: Head {points: [at], drop: k + 1}}) }, none => {}, }
+      }
+      i += 1
+    }
+    sum += 1
+  }
+  option.none()
+}
+// first: a line that may begin before its beginning.
+fn crossing(a: Point, b: Point, c: Point, d: Point, first: bool, second: bool) -> option<Point> effects {} {
+  let ux: f64 = b.x - a.x
+  let uz: f64 = b.z - a.z
+  let vx: f64 = d.x - c.x
+  let vz: f64 = d.z - c.z
+  let det: f64 = ux * vz - uz * vx
+  if fl.abs(det) < 1.0e-6 { return option.none() }
+  let t: f64 = ((c.x - a.x) * vz - (c.z - a.z) * vx) / det
+  let s: f64 = ((c.x - a.x) * uz - (c.z - a.z) * ux) / det
+  let e: f64 = 1.0e-7
+  if t > 1.0 + e or s > 1.0 + e or (t < -e and not first) or (s < -e and not second) { return option.none() }
+  option.some(sweep.point(a.x + ux * t, a.z + uz * t))
+}
+// The faces of all walls that stand (or, with rails, of those too), each moved out of the wall by `inside` where a room lies and by
+// `outside` where the open air does. Refused where a wall is too short for how thick its neighbours are.
+pub fn faces(p: ref<area.Plan>, b: ref<Bent>, rails: bool, inside: f64, outside: f64) -> result<array<Faces>, string> effects {alloc} {
+  let list: ref<array<Line>> = struct.borrow(b, field=lines)
+  let many: u64 = array.len(list)
+  var how: Offsets = Offsets {left: array.new(), right: array.new()}
+  var heads: array<Head> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == many { break }
+    let w: ref<Line> = array.borrow(list, i)
+    let rail: f64 = if w.rail { 0.0 } else { 1.0 }
+    array.push(how.left, w.half_left + rail * (if indoor(p, w.left) { inside } else { outside }))
+    array.push(how.right, w.half_right + rail * (if indoor(p, w.right) { inside } else { outside }))
+    var k: u64 = 0
+    loop {
+      if k == 4 { break }
+      array.push(heads, Head {points: array.new(), drop: 1})
+      k += 1
+    }
+    i += 1
+  }
+  var corners: array<array<End>> = ends_at(list)
+  i = 0
+  loop {
+    if i == array.len(corners) { break }
+    var here: array<End> = array.new()
+    let all: ref<array<End>> = array.borrow(corners, i)
+    var k: u64 = 0
+    loop {
+      if k == array.len(all) { break }
+      let e: End = array.get(all, k)
+      if stands(b, e.line, rails) { array.push(here, e) }
+      k += 1
+    }
+    k = 0
+    loop {
+      if k == array.len(here) { break }
+      let a: End = array.get(here, k)
+      let c: End = array.get(here, (k + 1) % array.len(here))
+      let w: ref<Line> = array.borrow(list, a.line)
+      let o: Point = if a.last { array.get(w.path, array.len(w.path) - 1) } else { array.get(w.path, 0) }
+      match meeting(list, how, a, c, array.len(here) == 1, o) {
+        none => { return result.err(too_short(p, list, a.line)) },
+        some(made) => {
+          var both: Heads = made
+          let first: Head = struct.replace(both, Head {points: array.new(), drop: 1}, field=a)
+          let second: Head = struct.replace(both, Head {points: array.new(), drop: 1}, field=b)
+          array.set(heads, head_slot(a, true), first)
+          array.set(heads, head_slot(c, false), second) },
+      }
+      k += 1
+    }
+    i += 1
+  }
+  var out: array<Faces> = array.new()
+  i = 0
+  loop {
+    if i == many { return result.ok(out) }
+    let w: ref<Line> = array.borrow(list, i)
+    if not stands(b, i, rails) { array.push(out, Faces {left: array.new(), right: array.new()}) } else {
+      let left: array<Point> = match composed(w, -array.get(how.left, i), array.borrow(heads, i * 4), array.borrow(heads, i * 4 + 2)) { some(v) => v, none => { return result.err(too_short(p, list, i)) }, }
+      let right: array<Point> = match composed(w, array.get(how.right, i), array.borrow(heads, i * 4 + 1), array.borrow(heads, i * 4 + 3)) { some(v) => v, none => { return result.err(too_short(p, list, i)) }, }
+      array.push(out, Faces {left: left, right: right})
+    }
+    i += 1
+  }
+  result.ok(out)
+}
+fn stands(b: ref<Bent>, line: u64, rails: bool) -> bool effects {} {
+  if line < array.len(b.gone) { if array.get(b.gone, line) { return false } }
+  rails or not array.borrow(b.lines, line).rail
+}
+// Of the wall's own left and right face, at its first and its last end.
+fn head_slot(e: End, out_right: bool) -> u64 effects {} { e.line * 4 + (if out_right != e.last { 1 } else { 0 }) + (if e.last { 2 } else { 0 }) }
+fn composed(w: ref<Line>, by: f64, first: ref<Head>, last: ref<Head>) -> option<array<Point>> effects {alloc} {
+  var side: array<Point> = moved(w.path, by)
+  let n: u64 = array.len(side)
+  if first.drop + last.drop > n { return option.none() }
+  var out: array<Point> = array.copy(array.view(first.points))
+  var i: u64 = first.drop
+  loop {
+    if i + last.drop >= n { break }
+    array.push(out, array.get(side, i))
+    i += 1
+  }
+  var end: array<Point> = turned(last.points)
+  if first.drop + last.drop == n {
+    // Both on one straight piece: the last lies behind the first.
+    let a: Point = array.get(out, array.len(out) - 1)
+    let b: Point = array.get(end, 0)
+    let c: Point = array.get(w.path, first.drop - 1)
+    let d: Point = array.get(w.path, first.drop)
+    if (b.x - a.x) * (d.x - c.x) + (b.z - a.z) * (d.z - c.z) < 5.0 * fl.hypot(d.x - c.x, d.z - c.z) { return option.none() }
+  }
+  i = 0
+  loop {
+    if i == array.len(end) { return option.some(out) }
+    array.push(out, array.get(end, i))
+    i += 1
+  }
+  option.none()
+}
+fn too_short(p: ref<area.Plan>, list: ref<array<Line>>, i: u64) -> string effects {alloc} {
+  let w: ref<Line> = array.borrow(list, i)
+  let mine: i64 = if (w.right == OUT) { w.left } else { w.right }
+  let edge: i64 = if (w.right == OUT) { w.edge_left } else { w.edge_right }
+  let name: str = str.view(struct.borrow(array.borrow(p.rooms, nth(mine)), field=name))
+  let which: string = if edge < 0 { string.copy("a wall") } else { text.concat("wall ", string.from_int(nth(edge) + 1)) }
+  text.concat(join(name, ": ", which, " is too short, or its corner too sharp, for how thick the walls are"), "; move a corner")
+}
+
+// ---------------------------------------------------------------- places on a wall
+pub fn place(w: ref<Line>, s: f64) -> Point effects {} {
+  let n: u64 = array.len(w.path)
+  var i: u64 = 1
+  loop {
+    if i + 1 >= n { break }
+    if array.get(w.at, i) >= s { break }
+    i += 1
+  }
+  let a: Point = array.get(w.path, i - 1)
+  let b: Point = array.get(w.path, i)
+  let from: f64 = array.get(w.at, i - 1)
+  let k: f64 = (s - from) / (array.get(w.at, i) - from)
+  sweep.point(a.x + (b.x - a.x) * k, a.z + (b.z - a.z) * k)
+}
+// How far along the wall the place on it is that is nearest, and how far away that lies.
+pub type Nearest = struct { along: f64, away: f64 }
+pub fn nearest(w: ref<Line>, x: f64, z: f64) -> Nearest effects {} {
+  var out: Nearest = Nearest {along: 0.0, away: 1.0e18}
+  var i: u64 = 1
+  loop {
+    if i == array.len(w.path) { return out }
+    let a: Point = array.get(w.path, i - 1)
+    let b: Point = array.get(w.path, i)
+    let long: f64 = array.get(w.at, i) - array.get(w.at, i - 1)
+    var t: f64 = ((x - a.x) * (b.x - a.x) + (z - a.z) * (b.z - a.z)) / long
+    t = if t < 0.0 { 0.0 } else if t > long { long } else { t }
+    let away: f64 = fl.hypot(a.x + (b.x - a.x) * t / long - x, a.z + (b.z - a.z) * t / long - z)
+    if away < out.away { out = Nearest {along: array.get(w.at, i - 1) + t, away: away} }
+    i += 1
+  }
+  out
+}
+pub fn straight(w: ref<Line>) -> bool effects {} { w.round == 0 }
+// Along x or along z, as all walls of rectangles are.
+pub fn square(w: ref<Line>) -> bool effects {} { w.round == 0 and (w.x0 == w.x1 or w.z0 == w.z1) }
+// The part of a wall that is clear of the walls it meets, on both its faces: from and to along it.
+pub type Reach = struct { from: f64, to: f64 }
+pub fn reach(w: ref<Line>, f: ref<Faces>) -> Reach effects {} {
+  let l0: Point = array.get(f.left, 0)
+  let r0: Point = array.get(f.right, 0)
+  let l1: Point = array.get(f.left, array.len(f.left) - 1)
+  let r1: Point = array.get(f.right, array.len(f.right) - 1)
+  let from: f64 = high(nearest(w, l0.x, l0.z).along, nearest(w, r0.x, r0.z).along)
+  let to: f64 = low(nearest(w, l1.x, l1.z).along, nearest(w, r1.x, r1.z).along)
+  Reach {from: from, to: to}
+}
+// The ground a wall stands on, as boxes: one for a wall along x or z, a row of small ones for others.
+pub fn boxes(w: ref<Line>, f: ref<Faces>) -> array<area.Rect> effects {alloc} {
+  var out: array<area.Rect> = array.new()
+  let n: u64 = if square(w) { 1 } else { cast.sat(fl.ceil(w.long / 150.0)) }
+  var i: u64 = 0
+  loop {
+    if i == n { return out }
+    let a: f64 = w.long * cast.float(i) / cast.float(n)
+    let b: f64 = w.long * cast.float(i + 1) / cast.float(n)
+    var ring: array<Point> = slice(w, f, if i == 0 { option.none() } else { option.some(across(w, a)) }, if i + 1 == n { option.none() } else { option.some(across(w, b)) })
+    var x0: f64 = 1.0e18
+    var z0: f64 = 1.0e18
+    var x1: f64 = -1.0e18
+    var z1: f64 = -1.0e18
+    var k: u64 = 0
+    loop {
+      if k == array.len(ring) { break }
+      let v: Point = array.get(ring, k)
+      x0 = low(x0, v.x)
+      x1 = high(x1, v.x)
+      z0 = low(z0, v.z)
+      z1 = high(z1, v.z)
+      k += 1
+    }
+    if array.len(ring) > 2 { array.push(out, area.rect(whole(x0), whole(z0), whole(x1), whole(z1))) }
+    i += 1
+  }
+  out
+}
+// A cut straight through a wall: through x, z, and going on along the wall means the way of dx, dz.
+pub type Cut = struct { x: f64, z: f64, dx: f64, dz: f64 }
+pub fn across(w: ref<Line>, s: f64) -> Cut effects {} {
+  let o: Point = place(w, s)
+  let a: Point = place(w, high(s - 1.0, 0.0))
+  let b: Point = place(w, low(s + 1.0, w.long))
+  let long: f64 = fl.hypot(b.x - a.x, b.z - a.z)
+  Cut {x: o.x, z: o.z, dx: (b.x - a.x) / long, dz: (b.z - a.z) / long}
+}
+type Met = struct { at: Point, next: u64 }
+// Where a cut goes through a face: the place nearest to the cut's own, as a round wall may be met twice. next: the first point behind it.
+fn met(side: ref<array<Point>>, c: Cut) -> Met effects {} {
+  let n: u64 = array.len(side)
+  var out: Met = Met {at: array.get(side, 0), next: 1}
+  var least: f64 = 1.0e18
+  var i: u64 = 1
+  loop {
+    if i == n { break }
+    let a: Point = array.get(side, i - 1)
+    let b: Point = array.get(side, i)
+    let fa: f64 = (a.x - c.x) * c.dx + (a.z - c.z) * c.dz
+    let fb: f64 = (b.x - c.x) * c.dx + (b.z - c.z) * c.dz
+    if fa <= 1.0e-6 and fb >= -1.0e-6 and fb - fa > 1.0e-9 {
+      let k: f64 = low(high(-fa / (fb - fa), 0.0), 1.0)
+      let x: f64 = a.x + (b.x - a.x) * k
+      let z: f64 = a.z + (b.z - a.z) * k
+      let away: f64 = fl.hypot(x - c.x, z - c.z)
+      if away < least {
+        least = away
+        out = Met {at: sweep.point(x, z), next: i}
+      }
+    }
+    i += 1
+  }
+  if least < 1.0e17 { return out }
+  // Beyond one of its ends: the nearer one, as a round wall may come back on itself.
+  let a: Point = array.get(side, 0)
+  let b: Point = array.get(side, n - 1)
+  if fl.hypot(a.x - c.x, a.z - c.z) < fl.hypot(b.x - c.x, b.z - c.z) { Met {at: a, next: 1} } else { Met {at: b, next: n} }
+}
+// The piece of a face between two cuts, or from or to its end.
+pub fn stretch(side: ref<array<Point>>, from: option<Cut>, to: option<Cut>) -> array<Point> effects {alloc} {
+  var out: array<Point> = array.new()
+  var i: u64 = 0
+  match from { some(c) => {
+    let m: Met = met(side, c)
+    array.push(out, m.at)
+    i = m.next }, none => {}, }
+  var last: u64 = array.len(side)
+  var end: option<Point> = option.none()
+  match to { some(c) => {
+    let m: Met = met(side, c)
+    end = option.some(m.at)
+    last = m.next }, none => {}, }
+  loop {
+    if i >= last { break }
+    array.push(out, array.get(side, i))
+    i += 1
+  }
+  match end { some(v) => { array.push(out, v) }, none => {}, }
+  out
+}
+// The outline of a piece of wall between two cuts. At the ends of the wall it comes to a point in the middle of the corner.
+pub fn slice(w: ref<Line>, f: ref<Faces>, from: option<Cut>, to: option<Cut>) -> array<Point> effects {alloc} {
+  var middle: array<Point> = array.new()
+  match to { some(_) => {}, none => { array.push(middle, array.get(w.path, array.len(w.path) - 1)) }, }
+  var out: array<Point> = strip(f.left, f.right, from, to, middle)
+  match from { some(_) => {}, none => { array.push(out, array.get(w.path, 0)) }, }
+  tidy(out)
+}
+// Between two lines that run beside each other; between: what comes at their far end.
+fn strip(a: ref<array<Point>>, b: ref<array<Point>>, from: option<Cut>, to: option<Cut>, between: ref<array<Point>>) -> array<Point> effects {alloc} {
+  var out: array<Point> = stretch(a, from, to)
+  var i: u64 = 0
+  loop {
+    if i == array.len(between) { break }
+    array.push(out, array.get(between, i))
+    i += 1
+  }
+  var other: array<Point> = turned(stretch(b, from, to))
+  i = 0
+  loop {
+    if i == array.len(other) { return out }
+    array.push(out, array.get(other, i))
+    i += 1
+  }
+  out
+}
+pub fn ribbon(a: ref<array<Point>>, b: ref<array<Point>>, from: option<Cut>, to: option<Cut>) -> array<Point> effects {alloc} {
+  var none_: array<Point> = array.new()
+  tidy(strip(a, b, from, to, none_))
+}
+// Without points that are there twice, lie on a straight line between their neighbours, or are the tip of a line that goes back on itself.
+pub fn tidy(ring: ref<array<Point>>) -> array<Point> effects {alloc} {
+  var out: array<Point> = array.copy(array.view(ring))
+  var i: u64 = 0
+  loop {
+    let n: u64 = array.len(out)
+    if n < 3 or i >= n { return out }
+    let a: Point = array.get(out, (i + n - 1) % n)
+    let b: Point = array.get(out, i)
+    let c: Point = array.get(out, (i + 1) % n)
+    let long: f64 = fl.hypot(c.x - a.x, c.z - a.z)
+    let off: f64 = fl.abs((b.x - a.x) * (c.z - a.z) - (b.z - a.z) * (c.x - a.x))
+    if fl.hypot(b.x - a.x, b.z - a.z) < 0.01 or long < 0.01 or off < 0.01 * long {
+      var k: u64 = i
+      loop {
+        if k + 1 >= n { break }
+        array.swap(out, k, k + 1)
+        k += 1
+      }
+      let _ = array.pop(out)
+      i = 0
+    } else { i += 1 }
+  }
+  out
+}
+// A hole for a flat door or window in a wall that may be round: the middle of what is wall all through it, the way straight through to
+// the left of the wall, how thick it is there, and how wide a hole could be there at most.
+pub type Frame = struct { x: f64, z: f64, nx: f64, nz: f64, deep: f64, most: i64 }
+pub fn frame(w: ref<Line>, f: ref<Faces>, s0: f64, s1: f64, wide: f64) -> Frame effects {alloc} {
+  let c: Cut = jamb(w, s0, s1, 0.0)
+  let a: Cut = jamb(w, s0, s1, -wide * 0.5)
+  let b: Cut = jamb(w, s0, s1, wide * 0.5)
+  let nx: f64 = c.dz
+  let nz: f64 = -c.dx
+  let left: Reach = depths(stretch(f.left, option.some(a), option.some(b)), c, nx, nz)
+  let right: Reach = depths(stretch(f.right, option.some(a), option.some(b)), c, nx, nz)
+  let mid: f64 = (left.from + right.to) * 0.5
+  let r: f64 = fl.abs(real(w.round))
+  // How much of its thickness a round wall may lose.
+  let lost: f64 = (w.half_left + w.half_right) * 0.45
+  Frame {x: c.x + nx * mid, z: c.z + nz * mid, nx: nx, nz: nz, deep: left.from - right.to, most: 10 * down(fl.sqrt(positive(2.0 * r * lost - lost * lost)) * 0.2)}
+}
+fn depths(list: array<Point> own, c: Cut, nx: f64, nz: f64) -> Reach effects {} {
+  var out: Reach = Reach {from: 1.0e18, to: -1.0e18}
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { return out }
+    let v: Point = array.get(list, i)
+    let d: f64 = (v.x - c.x) * nx + (v.z - c.z) * nz
+    out.from = low(out.from, d)
+    out.to = high(out.to, d)
+    i += 1
+  }
+  out
+}
+// The cut at one side of a hole from s0 to s1, `aside` from its middle: both sides of a hole are parallel, also in a round wall.
+pub fn jamb(w: ref<Line>, s0: f64, s1: f64, aside: f64) -> Cut effects {} {
+  let a: Point = place(w, s0)
+  let b: Point = place(w, s1)
+  let long: f64 = fl.hypot(b.x - a.x, b.z - a.z)
+  let dx: f64 = (b.x - a.x) / long
+  let dz: f64 = (b.z - a.z) / long
+  Cut {x: (a.x + b.x) * 0.5 + dx * aside, z: (a.z + b.z) * 0.5 + dz * aside, dx: dx, dz: dz}
+}
+// From end to end, as one step of length 1; its left is (z, -x).
+pub fn way(w: ref<Line>) -> Point effects {} {
+  let x: f64 = real(w.x1 - w.x0)
+  let z: f64 = real(w.z1 - w.z0)
+  let long: f64 = fl.hypot(x, z)
+  sweep.point(x / long, z / long)
+}
+// The words by which an opening may say which wall of a room it is in: sides of the compass, and its number on the room's outline.
+pub fn words(w: ref<Line>, room: i64) -> string effects {alloc} {
+  let d: Point = way(w)
+  // Out of the room.
+  let sign: f64 = if w.right == room { 1.0 } else { -1.0 }
+  let x: f64 = d.z * sign
+  let z: f64 = -d.x * sign
+  var out: string = string.new()
+  let edge: i64 = if w.right == room { w.edge_right } else { w.edge_left }
+  if edge >= 0 { out = text.concat("wall", string.from_int(nth(edge) + 1)) }
+  let upright: str = if z < 0.0 { "north" } else { "south" }
+  let across: str = if x < 0.0 { "west" } else { "east" }
+  // Up to 40 degrees off it still looks that way; a diagonal has its own word from 15 degrees on.
+  if fl.abs(z) > 0.766 { out = join(str.view(out), "|", upright, "") }
+  if fl.abs(x) > 0.766 { out = join(str.view(out), "|", across, "") }
+  if fl.abs(x) > 0.2588 and fl.abs(z) > 0.2588 { out = text.concat(join(str.view(out), "|", upright, "-"), across) }
+  out
+}
+// The same for a side of a room.
+pub fn way_words(w: Way) -> string effects {alloc} {
+  let one: Line = line_from(w, OUT, -1, 0)
+  var held: Line = one
+  words(held, w.room)
+}
+fn room_slot(p: ref<area.Plan>, key: str) -> option<u64> effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(p.rooms) { return option.none() }
+    if same(str.view(struct.borrow(array.borrow(p.rooms, i), field=key)), key) { return option.some(i) }
+    i += 1
+  }
+  option.none()
+}
+// Whether a wall is one an opening may mean: between its two rooms, or its room and the open air, on the side it says.
+pub fn suits(p: ref<area.Plan>, w: ref<Line>, o: ref<area.Opening>, any_side: bool) -> bool effects {alloc} {
+  let a: i64 = match room_slot(p, str.view(o.a)) { some(v) => number(v), none => { return false }, }
+  if w.rail or w.storey != array.borrow(p.rooms, nth(a)).storey or (w.left != a and w.right != a) { return false }
+  let other: i64 = if w.left == a { w.right } else { w.left }
+  let beside: bool = match room_slot(p, str.view(o.b)) { some(b) => other == number(b), none => not indoor(p, other), }
+  if not beside { return false }
+  any_side or str.len(o.side) == 0 or text.contains(join("|", str.view(words(w, a)), "|", ""), str.view(join("|", str.view(o.side), "|", "")))
+}
+// The longest of them, as in walls.wall_of.
+pub fn line_for(p: ref<area.Plan>, list: ref<array<Line>>, o: ref<area.Opening>) -> option<u64> effects {alloc} {
+  var best: option<u64> = option.none()
+  var much: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { return best }
+    let w: ref<Line> = array.borrow(list, i)
+    if suits(p, w, o, false) and w.long > much + 1.0 {
+      much = w.long
+      best = option.some(i)
+    }
+    i += 1
+  }
+  best
+}
+// For the name of a wall: where it looks, seen from a room.
+pub fn looks(w: ref<Line>, room: i64) -> string effects {alloc} {
+  let all: string = words(w, room)
+  var list: array<string> = text.split(str.view(all), "|")
+  if array.len(list) == 0 { return string.new() }
+  string.copy(str.view(array.borrow(list, array.len(list) - 1)))
+}
+
+// ---------------------------------------------------------------- floors
+// The sides of a room, to the middle of its walls.
+pub fn room_sides(b: ref<Bent>, room: i64, sides: ref<array<sweep.Side>>, of: u64) -> unit effects {alloc} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(b.lines) { return () }
+    let w: ref<Line> = array.borrow(b.lines, i)
+    if w.left == room or w.right == room { along(sides, w.path, of) }
+    i += 1
+  }
+}
+fn along(sides: ref<array<sweep.Side>>, path: ref<array<Point>>, of: u64) -> unit effects {alloc} {
+  var k: u64 = 1
+  loop {
+    if k >= array.len(path) { return () }
+    sweep.put_side(sides, array.get(path, k - 1), array.get(path, k), of)
+    k += 1
+  }
+}
+// The outer half of a standing outer wall, from the middle of the wall to its outer face; empty for others.
+pub fn outer_half(p: ref<area.Plan>, b: ref<Bent>, made: ref<array<Faces>>, i: u64) -> array<Point> effects {alloc} { half_ring(p, array.borrow(b.lines, i), array.get(b.gone, i), array.borrow(made, i)) }
+fn own_half(p: ref<area.Plan>, b: ref<Bent>, i: u64) -> array<Point> effects {alloc} { half_ring(p, array.borrow(b.lines, i), array.get(b.gone, i), array.borrow(b.faces, i)) }
+fn half_ring(p: ref<area.Plan>, w: ref<Line>, gone: bool, f: ref<Faces>) -> array<Point> effects {alloc} {
+  if w.rail or gone or (indoor(p, w.left) and indoor(p, w.right)) { return array.new() }
+  var out: array<Point> = array.copy(array.view(w.path))
+  var other: array<Point> = turned(if indoor(p, w.left) { struct.borrow(f, field=right) } else { struct.borrow(f, field=left) })
+  var k: u64 = 0
+  loop {
+    if k == array.len(other) { return out }
+    array.push(out, array.get(other, k))
+    k += 1
+  }
+  out
+}
+// Everything a storey covers, its outer walls included: the rooms as one area, outer halves as another. open: floors in the open too.
+pub fn storey_sides(p: ref<area.Plan>, b: ref<Bent>, storey: u64, open: bool, sides: ref<array<sweep.Side>>, rooms: u64, halves: u64) -> unit effects {alloc} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(p.rooms) { break }
+    if array.borrow(p.rooms, i).storey == storey and (open or indoor(p, number(i))) { room_sides(b, number(i), sides, rooms) }
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == array.len(b.lines) { return () }
+    if array.borrow(b.lines, i).storey == storey {
+      var ring: array<Point> = own_half(p, b, i)
+      sweep.add_ring(sides, ring, halves)
+    }
+    i += 1
+  }
+}
+fn clear_sides(b: ref<Bent>, corners: ref<array<array<End>>>, room: i64, sides: ref<array<sweep.Side>>) -> unit effects {alloc} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(b.lines) { break }
+    let w: ref<Line> = array.borrow(b.lines, i)
+    if stands(b, i, false) {
+      if w.left == room { along(sides, struct.borrow(array.borrow(b.faces, i), field=left), 1) }
+      if w.right == room { along(sides, struct.borrow(array.borrow(b.faces, i), field=right), 1) }
+    } else if w.left == room or w.right == room { along(sides, w.path, 1) }
+    i += 1
+  }
+  // Round each corner from the face of one wall to that of the next.
+  i = 0
+  loop {
+    if i == array.len(corners) { return () }
+    let here: ref<array<End>> = array.borrow(corners, i)
+    var k: u64 = 0
+    loop {
+      if k == array.len(here) { break }
+      let a: End = array.get(here, k)
+      let c: End = array.get(here, (k + 1) % array.len(here))
+      k += 1
+      if beside(b, a) != room { continue }
+      let from: Point = begins(b, a, true)
+      let to: Point = begins(b, c, false)
+      let o: Point = foot_of(b, a)
+      sweep.put_side(sides, from, o, 1)
+      sweep.put_side(sides, o, to, 1)
+    }
+    i += 1
+  }
+}
+// The room to the right of who goes out along a wall.
+fn beside(b: ref<Bent>, e: End) -> i64 effects {} { if e.last { array.borrow(b.lines, e.line).left } else { array.borrow(b.lines, e.line).right } }
+fn foot_of(b: ref<Bent>, e: End) -> Point effects {} {
+  let w: ref<Line> = array.borrow(b.lines, e.line)
+  if e.last { array.get(w.path, array.len(w.path) - 1) } else { array.get(w.path, 0) }
+}
+fn begins(b: ref<Bent>, e: End, out_right: bool) -> Point effects {} {
+  if not stands(b, e.line, false) { return foot_of(b, e) }
+  let f: ref<Faces> = array.borrow(b.faces, e.line)
+  let side: ref<array<Point>> = if out_right != e.last { struct.borrow(f, field=right) } else { struct.borrow(f, field=left) }
+  if e.last { array.get(side, array.len(side) - 1) } else { array.get(side, 0) }
+}
+pub fn clear_pieces(b: ref<Bent>, room: i64) -> array<sweep.Piece> effects {alloc} {
+  var sides: array<sweep.Side> = array.new()
+  var corners: array<array<End>> = ends_at(b.lines)
+  clear_sides(b, corners, room, sides)
+  sweep.pieces(sides, 1, 0)
+}
+// Works the clear floor of every room out; faces first.
+pub fn clear_all(p: ref<area.Plan>, b: ref<Bent>) -> unit effects {alloc} {
+  var corners: array<array<End>> = ends_at(b.lines)
+  var i: u64 = 0
+  loop {
+    if i == array.len(p.rooms) { return () }
+    var sides: array<sweep.Side> = array.new()
+    clear_sides(b, corners, number(i), sides)
+    var list: array<sweep.Piece> = sweep.pieces(sides, 1, 0)
+    array.push(struct.borrow(b, field=size), sweep.size_of(list))
+    var rects: array<area.Rect> = within(list)
+    let box: area.Rect = bounds(list)
+    array.push(rects, area.rect(box.x0, box.z0, box.x0, box.z0))
+    array.push(rects, area.rect(box.x1, box.z1, box.x1, box.z1))
+    array.push(struct.borrow(b, field=clear), rects)
+    array.push(struct.borrow(b, field=floors), list)
+    i += 1
+  }
+}
+// Whether a place is on such a floor.
+pub fn on_floor(list: ref<array<sweep.Piece>>, x: f64, z: f64) -> bool effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { return false }
+    let p: sweep.Piece = array.get(list, i)
+    if z >= p.z0 and z <= p.z1 and x >= strip_x(p, z, false) and x <= strip_x(p, z, true) { return true }
+    i += 1
+  }
+  false
+}
+fn whole(v: f64) -> i64 effects {} { cast.sat(fl.round(v)) }
+fn up(v: f64) -> i64 effects {} { cast.sat(fl.ceil(v - 0.02)) }
+fn down(v: f64) -> i64 effects {} { cast.sat(fl.floor(v + 0.02)) }
+fn low(a: f64, b: f64) -> f64 effects {} { if a < b { a } else { b } }
+fn high(a: f64, b: f64) -> f64 effects {} { if a > b { a } else { b } }
+pub fn bounds(list: ref<array<sweep.Piece>>) -> area.Rect effects {} {
+  if array.len(list) == 0 { return area.rect(0, 0, 0, 0) }
+  var x0: f64 = 1.0e18
+  var z0: f64 = 1.0e18
+  var x1: f64 = -1.0e18
+  var z1: f64 = -1.0e18
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { return area.rect(whole(x0), whole(z0), whole(x1), whole(z1)) }
+    let p: sweep.Piece = array.get(list, i)
+    x0 = low(x0, low(p.west0, p.west1))
+    x1 = high(x1, high(p.east0, p.east1))
+    z0 = low(z0, p.z0)
+    z1 = high(z1, p.z1)
+    i += 1
+  }
+  area.rect(0, 0, 0, 0)
+}
+fn strip_x(p: sweep.Piece, z: f64, east: bool) -> f64 effects {} {
+  let k: f64 = if z <= p.z0 { 0.0 } else if z >= p.z1 { 1.0 } else { (z - p.z0) / (p.z1 - p.z0) }
+  if east { p.east0 + (p.east1 - p.east0) * k } else { p.west0 + (p.west1 - p.west0) * k }
+}
+// Pieces as rectangles in rows at most 100 millimetres deep where sides slant: inside them, or (outer) round them.
+fn rows(list: ref<array<sweep.Piece>>, outer: bool) -> array<area.Rect> effects {alloc} {
+  var out: array<area.Rect> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { return area.tidy(out) }
+    let p: sweep.Piece = array.get(list, i)
+    i += 1
+    let z0: i64 = whole(p.z0)
+    let z1: i64 = whole(p.z1)
+    let upright: bool = fl.abs(p.west0 - p.west1) < 0.02 and fl.abs(p.east0 - p.east1) < 0.02
+    let n: i64 = if upright { 1 } else { (z1 - z0 + 99) / 100 }
+    var k: i64 = 0
+    loop {
+      if k >= n { break }
+      let a: i64 = z0 + (z1 - z0) * k / n
+      let b: i64 = z0 + (z1 - z0) * (k + 1) / n
+      k += 1
+      let west_a: f64 = strip_x(p, real(a), false)
+      let west_b: f64 = strip_x(p, real(b), false)
+      let east_a: f64 = strip_x(p, real(a), true)
+      let east_b: f64 = strip_x(p, real(b), true)
+      let r: area.Rect = if outer { area.rect(down(low(west_a, west_b)), a, up(high(east_a, east_b)), b) } else { area.rect(up(high(west_a, west_b)), a, down(low(east_a, east_b)), b) }
+      if area.is_some(r) { array.push(out, r) }
+    }
+  }
+  out
+}
+pub fn within(list: ref<array<sweep.Piece>>) -> array<area.Rect> effects {alloc} { rows(list, false) }
+pub fn cover(list: ref<array<sweep.Piece>>) -> array<area.Rect> effects {alloc} {
+  var all: array<area.Rect> = rows(list, true)
+  var out: array<area.Rect> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(all) { return area.tidy(out) }
+    area.add_to(out, array.get(all, i))
+    i += 1
+  }
+  out
+}
+// Every rectangle that fits into an area given as rows and cannot be made wider or deeper; they lie on each other. For whoever asks
+// whether something has room, which no single row can say.
+pub fn roomy(list: ref<array<area.Rect>>) -> array<area.Rect> effects {alloc} {
+  var out: array<area.Rect> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { return out }
+    var one: area.Rect = array.get(list, i)
+    i += 1
+    if not area.is_some(one) { continue }
+    // As wide as this row, up and down as far as the others reach across it.
+    var again: bool = true
+    loop {
+      if not again { break }
+      again = false
+      var k: u64 = 0
+      loop {
+        if k == array.len(list) { break }
+        let r: area.Rect = array.get(list, k)
+        if area.is_some(r) and r.x0 <= one.x0 and r.x1 >= one.x1 {
+          if r.z1 >= one.z0 and r.z0 < one.z0 {
+            one.z0 = r.z0
+            again = true
+          }
+          if r.z0 <= one.z1 and r.z1 > one.z1 {
+            one.z1 = r.z1
+            again = true
+          }
+        }
+        k += 1
+      }
+    }
+    var known: bool = false
+    var k: u64 = 0
+    loop {
+      if k == array.len(out) { break }
+      let r: area.Rect = array.get(out, k)
+      if r.x0 == one.x0 and r.x1 == one.x1 and r.z0 == one.z0 and r.z1 == one.z1 { known = true }
+      k += 1
+    }
+    if not known { array.push(out, one) }
+  }
+  out
+}
+// The largest of them: for a name on a map.
+pub fn largest(list: ref<array<area.Rect>>) -> area.Rect effects {alloc} {
+  var all: array<area.Rect> = roomy(list)
+  var best: area.Rect = area.rect(0, 0, 0, 0)
+  var i: u64 = 0
+  loop {
+    if i == array.len(all) { return best }
+    if area.metres(array.get(all, i)) > area.metres(best) { best = array.get(all, i) }
+    i += 1
+  }
+  best
+}
+
+// ---------------------------------------------------------------- does it make sense
+fn said(v: i64) -> string effects {alloc} {
+  let size: i64 = larger(v)
+  let tail: string = text.pad_decimal(nth(size % 1000), 3)
+  join(if v < 0 { "-" } else { "" }, string.from_int(nth(size / 1000)), ".", tail)
+}
+// What is wrong with one outline, by itself.
+pub fn problem(p: ref<area.Plan>, at: u64) -> result<unit, string> effects {alloc} {
+  let o: ref<area.Outline> = array.borrow(p.outlines, at)
+  let name: str = str.view(o.room)
+  let n: u64 = array.len(o.corners)
+  if n < 3 { return result.err(text.concat(name, " needs three corners or more")) }
+  if n > 400 { return result.err(text.concat(name, " has more than 400 corners")) }
+  var known: bool = false
+  var i: u64 = 0
+  loop {
+    if i == array.len(p.rooms) { break }
+    let r: ref<area.Room> = array.borrow(p.rooms, i)
+    if same(str.view(r.key), name) {
+      known = true
+      if array.len(r.rects) != 1 { return result.err(text.concat(name, " is drawn by its corners and by rectangles at once")) }
+    }
+    i += 1
+  }
+  if not known { return result.err(join("there are corners for a room \"", name, "\" that is not there", "")) }
+  i = 0
+  loop {
+    if i == at { break }
+    if same(str.view(struct.borrow(array.borrow(p.outlines, i), field=room)), name) { return result.err(text.concat(name, " has its corners twice")) }
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == n { break }
+    let a: area.Corner = array.get(o.corners, i)
+    let b: area.Corner = array.get(o.corners, (i + 1) % n)
+    if larger(a.x) > 500000 or larger(a.z) > 500000 { return result.err(text.concat(name, " is more than 500 metres away")) }
+    let wall: string = join(name, ": wall ", string.from_int(i + 1), "")
+    let c: f64 = fl.hypot(real(b.x - a.x), real(b.z - a.z))
+    if c < 100.0 { return result.err(text.concat(str.view(wall), " is shorter than 0.1 metres")) }
+    if larger(a.round) > 5000000 { return result.err(text.concat(str.view(wall), " is as good as straight; say round 0")) }
+    if a.round != 0 and (real(larger(a.round)) < c * 0.5 - 1.0 or larger(a.round) < 400) {
+      let least: i64 = cast.sat(fl.ceil(c * 0.5))
+      return result.err(join(str.view(wall), " needs a radius of at least ", str.view(said(if least < 400 { 400 } else { least })), " metres"))
+    }
+    i += 1
+  }
+  crosses_itself(o)
+}
+fn crosses_itself(o: ref<area.Outline>) -> result<unit, string> effects {alloc} {
+  var ways: array<Way> = ways_round(o.corners, 0)
+  let n: u64 = array.len(ways)
+  var i: u64 = 0
+  loop {
+    if i == n { return result.ok(()) }
+    var a: array<Point> = way_path(array.get(ways, i))
+    var k: u64 = i + 1
+    loop {
+      if k >= n { break }
+      var b: array<Point> = way_path(array.get(ways, k))
+      let beside: bool = k == i + 1 or (i == 0 and k + 1 == n)
+      if path_meets(a, b, beside) { return result.err(join(str.view(o.room), ": walls ", string.from_int(nth(array.get(ways, i).edge) + 1), join(" and ", string.from_int(nth(array.get(ways, k).edge) + 1), " cross or touch each other", ""))) }
+      k += 1
+    }
+    i += 1
+  }
+  result.ok(())
+}
+fn path_meets(a: ref<array<Point>>, b: ref<array<Point>>, beside: bool) -> bool effects {} {
+  var i: u64 = 1
+  loop {
+    if i == array.len(a) { return false }
+    var k: u64 = 1
+    loop {
+      if k == array.len(b) { break }
+      let a0: Point = array.get(a, i - 1)
+      let a1: Point = array.get(a, i)
+      let b0: Point = array.get(b, k - 1)
+      let b1: Point = array.get(b, k)
+      k += 1
+      let joins: bool = (a1.x == b0.x and a1.z == b0.z) or (b1.x == a0.x and b1.z == a0.z)
+      if beside and joins {
+        // Back along itself.
+        let ux: f64 = a1.x - a0.x
+        let uz: f64 = a1.z - a0.z
+        let vx: f64 = b1.x - b0.x
+        let vz: f64 = b1.z - b0.z
+        let big: f64 = fl.hypot(ux, uz) * fl.hypot(vx, vz)
+        if (ux * vx + uz * vz) / big < -0.94 { return true }
+        continue
+      }
+      match crossing(a0, a1, b0, b1, false, false) { some(_) => { return true }, none => {}, }
+      // Or lie on each other.
+      if touches(a0, a1, b0) or touches(a0, a1, b1) or touches(b0, b1, a0) or touches(b0, b1, a1) { return true }
+    }
+    i += 1
+  }
+  false
+}
+fn touches(a: Point, b: Point, v: Point) -> bool effects {} {
+  let long: f64 = fl.hypot(b.x - a.x, b.z - a.z)
+  let t: f64 = ((v.x - a.x) * (b.x - a.x) + (v.z - a.z) * (b.z - a.z)) / long
+  let off: f64 = ((v.x - a.x) * (b.z - a.z) - (v.z - a.z) * (b.x - a.x)) / long
+  t > -1.0 and t < long + 1.0 and fl.abs(off) < 1.0
+}
+fn rect_meets(a: area.Rect, b: area.Rect) -> bool effects {} { area.meets(a, b) }
+// Rooms that lie on each other, when one of them is drawn by its corners; plan.problem looks at rectangles.
+pub fn overlaps(p: ref<area.Plan>) -> result<unit, string> effects {alloc} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(p.rooms) { return result.ok(()) }
+    let a: ref<area.Room> = array.borrow(p.rooms, i)
+    let free: bool = option.is_some(outline_of(p, str.view(a.key)))
+    var k: u64 = 0
+    loop {
+      if k == i { break }
+      let b: ref<area.Room> = array.borrow(p.rooms, k)
+      if a.storey == b.storey and rect_meets(area.bounds(a.rects), area.bounds(b.rects)) and (free or option.is_some(outline_of(p, str.view(b.key)))) {
+        var sides: array<sweep.Side> = array.new()
+        put_ways(sides, p, i, 1)
+        put_ways(sides, p, k, 2)
+        var both: array<sweep.Piece> = sweep.doubled(sides)
+        if thick_enough(both) { return result.err(join(str.view(a.key), " lies on ", str.view(b.key), "")) }
+      }
+      k += 1
+    }
+    i += 1
+  }
+  result.ok(())
+}
+fn put_ways(sides: ref<array<sweep.Side>>, p: ref<area.Plan>, room: u64, of: u64) -> unit effects {alloc} {
+  var ways: array<Way> = ways_of(p, room)
+  var i: u64 = 0
+  loop {
+    if i == array.len(ways) { return () }
+    var path: array<Point> = way_path(array.get(ways, i))
+    along(sides, path, of)
+    i += 1
+  }
+}
+// More than the few millimetres by which a corner may stand beside a slanting wall.
+fn thick_enough(list: ref<array<sweep.Piece>>) -> bool effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { return false }
+    let p: sweep.Piece = array.get(list, i)
+    // Across the piece, not along x: a thin one beside a slanting wall is wide along x only because it slants.
+    let deep: f64 = p.z1 - p.z0
+    let wide: f64 = (p.east0 - p.west0 + p.east1 - p.west1) * 0.5
+    let steep: f64 = low(fl.abs(p.west1 - p.west0), fl.abs(p.east1 - p.east0))
+    if deep > 6.0 and wide * deep / fl.hypot(steep, deep) > 6.0 { return true }
+    i += 1
+  }
+  false
+}
+// Whether a rectangle lies wholly in a room.
+pub fn holds(p: ref<area.Plan>, room: u64, r: area.Rect) -> bool effects {alloc} {
+  var sides: array<sweep.Side> = array.new()
+  put_ways(sides, p, room, 1)
+  sweep.add_box(sides, real(r.x0), real(r.z0), real(r.x1), real(r.z1), 2)
+  sweep.size_of(sweep.pieces(sides, 2, 1)) < 3000.0
+}
+// Every room drawn by its corners gets the box round it as its rectangle.
+pub fn settle(p: ref<area.Plan>) -> unit effects {alloc} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(p.outlines) { return () }
+    var x0: f64 = 1.0e18
+    var z0: f64 = 1.0e18
+    var x1: f64 = -1.0e18
+    var z1: f64 = -1.0e18
+    var ways: array<Way> = ways_round(struct.borrow(array.borrow(p.outlines, i), field=corners), 0)
+    var k: u64 = 0
+    loop {
+      if k == array.len(ways) { break }
+      let w: Way = array.get(ways, k)
+      k += 1
+      if w.x0 == w.x1 and w.z0 == w.z1 { continue }
+      var path: array<Point> = way_path(w)
+      var n: u64 = 0
+      loop {
+        if n == array.len(path) { break }
+        let v: Point = array.get(path, n)
+        x0 = low(x0, v.x)
+        x1 = high(x1, v.x)
+        z0 = low(z0, v.z)
+        z1 = high(z1, v.z)
+        n += 1
+      }
+    }
+    let room: string = string.copy(str.view(struct.borrow(array.borrow(p.outlines, i), field=room)))
+    k = 0
+    loop {
+      if k == array.len(p.rooms) { break }
+      let r: ref<area.Room> = array.borrow(p.rooms, k)
+      if same(str.view(r.key), str.view(room)) { r.rects = [area.rect(whole(x0), whole(z0), whole(x1), whole(z1))] }
+      k += 1
+    }
+    i += 1
+  }
+}

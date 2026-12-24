@@ -1,0 +1,685 @@
+// Smoke, fire and wind on a grid, worked out on the graphics card.
+//
+//   var air: gas.Air = try gas.open(context, gas.Settings {nx: 64, ny: 96, nz: 64, cell: 0.03, x: -1.0, y: 0.0, z: -1.0})
+//   gas.from(air, gas.ball(0.0, 0.2, 0.0, 0.15))         // where it comes from; change its numbers first if wanted
+//   try gas.go(context, air, 1.0 / 24.0)                 // one kept frame on, in as many steps as the speeds ask for
+//   let cloud: shared.Volume = try gas.cloud(context, air)
+//
+// Metres, seconds, kelvin above the air around; Y is up. The same settings on the same card give the same bits. What is drawn later
+// comes from a file, not from solving again (README.md).
+module toolkit.scene3d.fluids.gas
+import "gas_air_kernels.ai" as ks
+import "../sim/shared.ai" as shared
+import std.float as fl
+import std.gpu as agpu
+
+// x, y, z: the low corner. open: the sides that let air through (gas_air_kernels.Grid); 63 all, 59 all but the floor. lift: 9.81 / 295,
+// what one kelvin does to air at 22 degrees. weight: metres per second and second for a density of 1 per metre. swirl: 0 to 1.
+// rounds: how often the pressure is gone over in a step. reach: how many cells the fastest air may go in one step. keep: how
+// much of the last step's pressure is carried along (gas_air_kernels.settle), 0 to 1.
+pub type Settings = struct { nx: u32, ny: u32, nz: u32, cell: f64, x: f64 = 0.0, y: f64 = 0.0, z: f64 = 0.0, open: u32 = 59, wind_x: f64 = 0.0, wind_y: f64 = 0.0, wind_z: f64 = 0.0,
+  lift: f64 = 0.033254, weight: f64 = 0.02, swirl: f64 = 0.25, rounds: u32 = 4, reach: f64 = 3.0, keep: f64 = 0.95,
+  fast: f64 = 6.0, lights: f64 = 200.0, warms: f64 = 1500.0, soots: f64 = 4.0, swells: f64 = 1.5, cools: f64 = 0.4, glows: f64 = 900.0, fades: f64 = 0.05 }
+// to: from metres in the world to the source's own space, 3 rows of 4 (gas_air_kernels.Source).
+pub type Source = struct { kind: u32, to: array<f64>, density: f64 = 6.0, heat: f64 = 60.0, fuel: f64 = 0.0, rate: f64 = 20.0, blows: bool = false, push_x: f64 = 0.0, push_y: f64 = 0.0, push_z: f64 = 0.0,
+  uneven: f64 = 0.3, seed: u32 = 1, start: f64 = 0.0, stop: f64 = 1.0e9 }
+
+// The lists on the card, by their place in `lists`.
+const SPEED: u64 = 0
+const STUFF: u64 = 1
+const A: u64 = 2
+const B: u64 = 3
+const C: u64 = 4
+const WALLS: u64 = 5
+const MOVING: u64 = 6
+const SWELL: u64 = 7
+const NUMBERS: u64 = 8
+const LEAN: u64 = 9
+const HOW_MANY: u64 = 10
+// Not in `lists`: what the finest grid's pressure is asked for.
+const WANTED: u64 = 100
+
+pub type Air = struct { set: Settings, kernels: GpuModule, stream: GpuStream, lists: array<GpuMemory>, grids: array<ks.Grid>, joints: array<GpuMemory>, wanted: array<GpuMemory>, press: array<GpuMemory>,
+  left: array<GpuMemory>, sources: array<Source>, places: u64, time: f64, steps: u64, last: f64 }
+
+fn wrong(words: str) -> string effects {alloc} {
+  var out: string = string.copy("smoke and fire: ")
+  string.append(out, words)
+  out
+}
+fn checked<T>(what: str, outcome: result<T, gpu.error> own) -> result<T, string> effects {alloc} {
+  match outcome {
+    ok(value) => result.ok(value),
+    err(problem) => {
+      var out: string = wrong(what)
+      string.append(out, ": ")
+      string.append(out, problem.message)
+      result.err(out)
+    },
+  }
+}
+fn long(x: u32) -> u64 effects {} { cast.wrap(x) }
+fn short(x: u64) -> u32 effects {} { cast.wrap(x) }
+fn narrow(x: f64) -> f32 effects {} { cast.float(x) }
+fn raw_f32(values: view<f32>) -> option<view<byte>> from values effects {} { view.cast(values) }
+fn raw_u32(values: view<u32>) -> option<view<byte>> from values effects {} { view.cast(values) }
+fn device(context: ref<GpuContext>, size: u64) -> result<GpuMemory, string> effects {alloc, gpu} { checked("not enough GPU memory", gpu.alloc(context, if size < 64 { 64 } else { size })) }
+fn within(x: f64, low: f64, high: f64) -> bool effects {} { fl.is_finite(x) and x >= low and x <= high }
+
+fn problem_of(s: ref<Settings>) -> result<unit, string> effects {alloc} {
+  if s.nx < 4 or s.ny < 4 or s.nz < 4 or s.nx > 1024 or s.ny > 1024 or s.nz > 1024 { return result.err(wrong("a grid needs 4 to 1024 cells along each side")) }
+  if long(s.nx + 1) * long(s.ny + 1) * long(s.nz + 1) > 134217728 { return result.err(wrong("the grid has more than 134217728 cells")) }
+  if not within(s.cell, 0.0001, 1000.0) { return result.err(wrong("the cells' side must be 0.0001 to 1000 metres")) }
+  if not (within(s.x, -1.0e6, 1.0e6) and within(s.y, -1.0e6, 1.0e6) and within(s.z, -1.0e6, 1.0e6)) { return result.err(wrong("the grid stands nowhere")) }
+  if s.open > 63 { return result.err(wrong("open sides go from 0 to 63")) }
+  if not (within(s.wind_x, -200.0, 200.0) and within(s.wind_y, -200.0, 200.0) and within(s.wind_z, -200.0, 200.0)) { return result.err(wrong("the wind must be at most 200 metres per second")) }
+  if not (within(s.lift, -10.0, 10.0) and within(s.weight, -100.0, 100.0) and within(s.swirl, 0.0, 10.0)) { return result.err(wrong("lift, weight or swirl is out of range")) }
+  if s.rounds == 0 or s.rounds > 100 or not within(s.reach, 0.1, 50.0) or not within(s.keep, 0.0, 1.0) { return result.err(wrong("rounds must be 1 to 100, reach 0.1 to 50 and keep 0 to 1")) }
+  if not (within(s.fast, 0.0, 10000.0) and within(s.lights, -300.0, 20000.0) and within(s.warms, 0.0, 20000.0) and within(s.soots, 0.0, 10000.0) and within(s.swells, 0.0, 1000.0) and
+      within(s.cools, 0.0, 10000.0) and within(s.glows, 0.0, 1.0e6) and within(s.fades, 0.0, 10000.0)) { return result.err(wrong("a number about burning is out of range")) }
+  result.ok(())
+}
+
+pub fn open(context: ref<GpuContext>, s: Settings) -> result<Air, string> effects {alloc, gpu} {
+  var set: Settings = s
+  try problem_of(set)
+  let kernels: GpuModule = try checked("compiling the kernels", agpu.compile(context, kernel.unit(ks.carry(contract=true), ks.carry_mend(contract=true), ks.tally(contract=true), ks.even(contract=true), ks.carry_speed(contract=true),
+    ks.mend_speed(contract=true), ks.push(contract=true), ks.give(contract=true), ks.burn(contract=true), ks.turning(contract=true), ks.whirl(contract=true), ks.join_cells(contract=true),
+    ks.join_sums(contract=true), ks.join_coarse(contract=true), ks.walls_speed(contract=true), ks.pile(contract=true), ks.relax(contract=true), ks.rest(contract=true),
+    ks.gather(contract=true), ks.spread(contract=true), ks.settle(contract=true), ks.sums(contract=true)), "air_scene3d_gas"))
+  let stream: GpuStream = try checked("a queue", agpu.compute_stream(context))
+  let first: ks.Grid = ks.Grid {nx: s.nx, ny: s.ny, nz: s.nz, open: s.open, cell: narrow(s.cell), dt: 0.0, wind_x: narrow(s.wind_x), wind_y: narrow(s.wind_y), wind_z: narrow(s.wind_z)}
+  let places: u64 = places_of(first)
+  var air: Air = Air {set: s, kernels: kernels, stream: stream, lists: array.new(), grids: array.new(), joints: array.new(), wanted: array.new(), press: array.new(), left: array.new(),
+    sources: array.new(), places: places, time: 0.0, steps: 0, last: 0.0}
+  var i: u64 = 0
+  loop {
+    if i == HOW_MANY { break }
+    let size: u64 = if i == WALLS or i == SWELL { places * 4 } else if i == NUMBERS { (places / 256 + 1) * 96 } else { places * 16 }
+    array.push(struct.borrow(air, field=lists), try cleared(context, struct.borrow(air, field=stream), size))
+    i = i + 1
+  }
+  // Half as many cells each time, until a side has few.
+  var g: ks.Grid = first
+  loop {
+    let n: u64 = places_of(g)
+    array.push(struct.borrow(air, field=grids), g)
+    array.push(struct.borrow(air, field=joints), try cleared(context, struct.borrow(air, field=stream), n * 16))
+    array.push(struct.borrow(air, field=wanted), try cleared(context, struct.borrow(air, field=stream), n * 4))
+    array.push(struct.borrow(air, field=press), try cleared(context, struct.borrow(air, field=stream), n * 4))
+    array.push(struct.borrow(air, field=left), try cleared(context, struct.borrow(air, field=stream), n * 4))
+    if g.nx <= 2 and g.ny <= 2 and g.nz <= 2 { break }
+    g.nx = (g.nx + 1) / 2
+    g.ny = (g.ny + 1) / 2
+    g.nz = (g.nz + 1) / 2
+  }
+  // The air outside is the air inside, to begin with.
+  if s.wind_x != 0.0 or s.wind_y != 0.0 or s.wind_z != 0.0 {
+    var speeds: array<f32> = array.new()
+    array.reserve(speeds, places * 4)
+    i = 0
+    loop {
+      if i == places { break }
+      array.push(speeds, first.wind_x)
+      array.push(speeds, first.wind_y)
+      array.push(speeds, first.wind_z)
+      array.push(speeds, 0.0)
+      i = i + 1
+    }
+    let _ = try set_speeds(context, air, array.view(speeds))
+  }
+  try join(context, air)
+  result.ok(air)
+}
+fn places_of(g: ks.Grid) -> u64 effects {} { long(g.nx + 1) * long(g.ny + 1) * long(g.nz + 1) }
+fn cleared(context: ref<GpuContext>, stream: ref<GpuStream>, size: u64) -> result<GpuMemory, string> effects {alloc, gpu} {
+  var made: GpuMemory = try device(context, size)
+  try checked("clearing", gpu.fill(stream, made, 0, size / 4, 0.0, dtype=f32))
+  result.ok(made)
+}
+fn send(context: ref<GpuContext>, stream: ref<GpuStream>, to: ref<GpuMemory>, data: view<byte>) -> result<unit, string> effects {alloc, gpu} {
+  var staging: GpuHostMemory = try checked("staging memory", agpu.pinned_bytes(context, data))
+  try checked("sending", gpu.copy_h2d_async(stream, to, 0, staging, 0, view.len(data)))
+  try checked("sending", agpu.sync_stream(stream))
+  checked("staging memory", agpu.close_pinned(staging))
+}
+fn fetch(context: ref<GpuContext>, stream: ref<GpuStream>, from: ref<GpuMemory>, count: u64) -> result<array<f32>, string> effects {alloc, gpu} {
+  var back: GpuHostMemory = try checked("staging memory", agpu.pinned_empty_f32(context, count))
+  try checked("fetching", gpu.copy_d2h_async(stream, back, 0, from, 0, count * 4))
+  try checked("fetching", agpu.sync_stream(stream))
+  let out: array<f32> = try checked("fetching", agpu.read_pinned_f32(back, count))
+  try checked("staging memory", agpu.close_pinned(back))
+  result.ok(out)
+}
+fn put(a: ref<GpuArgs>, list: ref<array<GpuMemory>>, i: u64) -> result<unit, string> effects {alloc, gpu} { checked("kernel arguments", agpu.push_memory(a, array.borrow(list, i))) }
+fn say<T>(a: ref<GpuArgs>, value: T) -> result<unit, string> effects {alloc, gpu} { checked("kernel arguments", agpu.push_value(a, value)) }
+fn begin(context: ref<GpuContext>) -> result<GpuArgs, string> effects {alloc, gpu} { checked("kernel arguments", agpu.arguments(context)) }
+fn run(air: ref<Air>, a: GpuArgs own, entry: str, count: u64) -> result<unit, string> effects {alloc, gpu} {
+  let groups: u32 = cast.wrap((count + 255) / 256)
+  checked(entry, gpu.launch(struct.borrow(air, field=kernels), struct.borrow(air, field=stream), a, entry, groups, 1, 1, 256, 1, 1, 0))
+}
+fn grid(air: ref<Air>, i: u64) -> ks.Grid effects {} { array.get(struct.borrow(air, field=grids), i) }
+fn swap(air: ref<Air>, i: u64, j: u64) -> unit effects {} { array.swap(struct.borrow(air, field=lists), i, j) }
+
+// ---- What is in the way -----------------------------------------------------------------------------------------------------
+
+fn join(context: ref<GpuContext>, air: ref<Air>) -> result<unit, string> effects {alloc, gpu} {
+  var a: GpuArgs = try begin(context)
+  try say(a, grid(air, 0))
+  try put(a, struct.borrow(air, field=lists), WALLS)
+  try put(a, struct.borrow(air, field=joints), 0)
+  try run(air, a, kernel.entry(ks.join_cells, contract=true), air.places)
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(air, field=grids)) { break }
+    let n: u64 = places_of(grid(air, i))
+    if i > 0 {
+      var c: GpuArgs = try begin(context)
+      let step: u32 = 1 << short(i - 1)
+      try say(c, grid(air, 0))
+      try say(c, step)
+      try say(c, grid(air, i - 1))
+      try say(c, grid(air, i))
+      try put(c, struct.borrow(air, field=joints), i - 1)
+      try put(c, struct.borrow(air, field=joints), i)
+      let _ = try run(air, c, kernel.entry(ks.join_coarse, contract=true), n)
+    }
+    var s: GpuArgs = try begin(context)
+    try say(s, grid(air, i))
+    try put(s, struct.borrow(air, field=joints), i)
+    try run(air, s, kernel.entry(ks.join_sums, contract=true), n)
+    i = i + 1
+  }
+  result.ok(())
+}
+/// How many numbers a list has: (nx + 1) * (ny + 1) * (nz + 1), x fastest; the last of each row belongs to no cell.
+pub fn places(air: ref<Air>) -> u64 effects {} { air.places }
+/// Which cells something fills (1, else 0), one number for every place, and how fast it moves there: 4 numbers each, the last unused; an
+/// empty list for things that stand still.
+pub fn set_walls(context: ref<GpuContext>, air: ref<Air>, walls: view<u32>, moving: view<f32>) -> result<unit, string> effects {alloc, gpu} {
+  if view.len(walls) != air.places or (view.len(moving) != 0 and view.len(moving) != air.places * 4) { return result.err(wrong("walls need one number for every place, and their speeds four")) }
+  match raw_u32(walls) { some(data) => { let _ = try send(context, struct.borrow(air, field=stream), array.borrow(struct.borrow(air, field=lists), WALLS), data) }, none => {}, }
+  if view.len(moving) == 0 { let _ = try checked("clearing", gpu.fill(struct.borrow(air, field=stream), array.borrow(struct.borrow(air, field=lists), MOVING), 0, air.places * 4, 0.0, dtype=f32)) } else {
+    match raw_f32(moving) { some(data) => { let _ = try send(context, struct.borrow(air, field=stream), array.borrow(struct.borrow(air, field=lists), MOVING), data) }, none => {}, }
+  }
+  join(context, air)
+}
+pub fn set_speeds(context: ref<GpuContext>, air: ref<Air>, speeds: view<f32>) -> result<unit, string> effects {alloc, gpu} {
+  if view.len(speeds) != air.places * 4 { return result.err(wrong("speeds need four numbers for every place")) }
+  match raw_f32(speeds) { some(data) => send(context, struct.borrow(air, field=stream), array.borrow(struct.borrow(air, field=lists), SPEED), data), none => result.ok(()), }
+}
+/// What is in the cells: density, heat, fuel and an unused number for every place.
+pub fn set_stuff(context: ref<GpuContext>, air: ref<Air>, stuff: view<f32>) -> result<unit, string> effects {alloc, gpu} {
+  if view.len(stuff) != air.places * 4 { return result.err(wrong("stuff needs four numbers for every place")) }
+  match raw_f32(stuff) { some(data) => send(context, struct.borrow(air, field=stream), array.borrow(struct.borrow(air, field=lists), STUFF), data), none => result.ok(()), }
+}
+pub fn speeds(context: ref<GpuContext>, air: ref<Air>) -> result<array<f32>, string> effects {alloc, gpu} {
+  fetch(context, struct.borrow(air, field=stream), array.borrow(struct.borrow(air, field=lists), SPEED), air.places * 4)
+}
+pub fn stuff(context: ref<GpuContext>, air: ref<Air>) -> result<array<f32>, string> effects {alloc, gpu} {
+  fetch(context, struct.borrow(air, field=stream), array.borrow(struct.borrow(air, field=lists), STUFF), air.places * 4)
+}
+
+// ---- Sources ----------------------------------------------------------------------------------------------------------------
+
+pub fn box(x: f64, y: f64, z: f64, half_x: f64, half_y: f64, half_z: f64) -> Source effects {alloc} { shape(0, x, y, z, half_x, half_y, half_z) }
+pub fn ball(x: f64, y: f64, z: f64, radius: f64) -> Source effects {alloc} { shape(1, x, y, z, radius, radius, radius) }
+pub fn disc(x: f64, y: f64, z: f64, radius: f64, half_high: f64) -> Source effects {alloc} { shape(2, x, y, z, radius, half_high, radius) }
+fn shape(kind: u32, x: f64, y: f64, z: f64, a: f64, b: f64, c: f64) -> Source effects {alloc} {
+  Source {kind: kind, to: [1.0 / a, 0.0, 0.0, -x / a, 0.0, 1.0 / b, 0.0, -y / b, 0.0, 0.0, 1.0 / c, -z / c]}
+}
+pub fn from(air: ref<Air>, given: Source own) -> result<unit, string> effects {alloc} {
+  var s: Source = given
+  if s.kind > 2 or array.len(struct.borrow(s, field=to)) != 12 { return result.err(wrong("a source is a box, a ball or a cylinder with a place")) }
+  var i: u64 = 0
+  loop {
+    if i == 12 { break }
+    if not fl.is_finite(array.get(struct.borrow(s, field=to), i)) { return result.err(wrong("a source stands nowhere or has no size")) }
+    i = i + 1
+  }
+  if not (within(s.density, 0.0, 100000.0) and within(s.heat, 0.0, 20000.0) and within(s.fuel, 0.0, 1000.0) and within(s.rate, 0.0, 1.0e6) and within(s.uneven, 0.0, 1.0)) {
+    return result.err(wrong("what a source gives is out of range"))
+  }
+  if not (within(s.push_x, -500.0, 500.0) and within(s.push_y, -500.0, 500.0) and within(s.push_z, -500.0, 500.0)) { return result.err(wrong("a source blows at most 500 metres per second")) }
+  array.push(struct.borrow(air, field=sources), s)
+  result.ok(())
+}
+fn give_all(context: ref<GpuContext>, air: ref<Air>, g: ks.Grid) -> result<unit, string> effects {alloc, gpu} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(air, field=sources)) { break }
+    let s: ref<Source> = array.borrow(struct.borrow(air, field=sources), i)
+    i = i + 1
+    if air.time < s.start or air.time >= s.stop { continue }
+    var rows: array<f32> = array.new()
+    let to: ref<array<f64>> = struct.borrow(s, field=to)
+    var r: u64 = 0
+    loop {
+      if r == 3 { break }
+      let a: f64 = array.get(to, r * 4)
+      let b: f64 = array.get(to, r * 4 + 1)
+      let c: f64 = array.get(to, r * 4 + 2)
+      array.push(rows, narrow(a))
+      array.push(rows, narrow(b))
+      array.push(rows, narrow(c))
+      array.push(rows, narrow(array.get(to, r * 4 + 3) + a * air.set.x + b * air.set.y + c * air.set.z))
+      r = r + 1
+    }
+    var there: GpuMemory = try device(context, 64)
+    match raw_f32(array.view(rows)) { some(data) => { let _ = try send(context, struct.borrow(air, field=stream), there, data) }, none => {}, }
+    var a: GpuArgs = try begin(context)
+    try say(a, g)
+    // The lumps change about ten times a second.
+    let beat: u32 = cast.sat(air.time * 10.0)
+    try say(a, ks.Source {kind: s.kind, blows: if s.blows { 1 } else { 0 }, seed: s.seed * 7919 + beat, uneven: narrow(s.uneven), density: narrow(s.density), heat: narrow(s.heat), fuel: narrow(s.fuel),
+        rate: narrow(s.rate), push_x: narrow(s.push_x), push_y: narrow(s.push_y), push_z: narrow(s.push_z)})
+    try checked("kernel arguments", agpu.push_memory(a, there))
+    try put(a, struct.borrow(air, field=lists), WALLS)
+    try put(a, struct.borrow(air, field=lists), STUFF)
+    try put(a, struct.borrow(air, field=lists), SPEED)
+    try run(air, a, kernel.entry(ks.give, contract=true), air.places)
+    let _ = try checked("a source", agpu.sync_stream(struct.borrow(air, field=stream)))
+  }
+  result.ok(())
+}
+
+/// Nothing comes out of anything any more, until the next `from`.
+pub fn no_sources(air: ref<Air>) -> unit effects {alloc} { air.sources = array.new() }
+/// All that the next steps depend on, but for walls and sources: speeds, what is in the air, and the last pressure. With `time` and `last` it
+/// goes on as if it had never stopped.
+pub fn state(context: ref<GpuContext>, air: ref<Air>) -> result<array<f32>, string> effects {alloc, gpu} {
+  var out: array<f32> = try speeds(context, air)
+  let more: array<f32> = try stuff(context, air)
+  let press: array<f32> = try fetch(context, struct.borrow(air, field=stream), array.borrow(struct.borrow(air, field=press), 0), air.places)
+  array.reserve(out, array.len(more) + array.len(press))
+  var i: u64 = 0
+  loop {
+    if i == array.len(more) { break }
+    array.push(out, array.get(more, i))
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == array.len(press) { break }
+    array.push(out, array.get(press, i))
+    i = i + 1
+  }
+  result.ok(out)
+}
+pub fn set_state(context: ref<GpuContext>, air: ref<Air>, values: view<f32>, time: f64, last: f64, steps: u64) -> result<unit, string> effects {alloc, gpu} {
+  if view.len(values) != air.places * 9 { return result.err(wrong("this state belongs to another grid")) }
+  try set_speeds(context, air, view.slice(values, 0, air.places * 4))
+  try set_stuff(context, air, view.slice(values, air.places * 4, air.places * 8))
+  match raw_f32(view.slice(values, air.places * 8, air.places * 9)) {
+    some(data) => { let _ = try send(context, struct.borrow(air, field=stream), array.borrow(struct.borrow(air, field=press), 0), data) },
+    none => {},
+  }
+  air.time = time
+  air.last = last
+  air.steps = steps
+  result.ok(())
+}
+
+// ---- Steps ------------------------------------------------------------------------------------------------------------------
+
+// The mending's limit makes smoke at the rim of a cloud and takes it from its middle; that is evened out over the whole grid.
+fn balance(context: ref<GpuContext>, air: ref<Air>) -> result<unit, string> effects {alloc, gpu} {
+  let parts: u64 = (air.places + 255) / 256
+  var a: GpuArgs = try begin(context)
+  try say(a, short(air.places))
+  try put(a, struct.borrow(air, field=lists), A)
+  try put(a, struct.borrow(air, field=lists), LEAN)
+  try put(a, struct.borrow(air, field=lists), C)
+  try put(a, struct.borrow(air, field=lists), NUMBERS)
+  try run(air, a, kernel.entry(ks.tally, contract=true), parts)
+  let raw: bytes = try numbers(context, air, parts * 96)
+  var sums: array<f64> = array.repeat(0.0, 12)
+  match raw_f64(bytes.view(raw)) {
+    some(values) => {
+      var i: u64 = 0
+      loop {
+        if i == parts * 12 { break }
+        array.set(sums, i % 12, array.get(sums, i % 12) + view.get(values, i))
+        i = i + 1
+      }
+    },
+    none => { return result.err(wrong("numbers came back misplaced")) },
+  }
+  let s: ks.Shares = ks.Shares {up_x: stays(sums, 0), up_y: stays(sums, 1), up_z: stays(sums, 2), up_w: stays(sums, 3), down_x: stays(sums, 4), down_y: stays(sums, 5), down_z: stays(sums, 6), down_w: stays(sums, 7)}
+  var b: GpuArgs = try begin(context)
+  try say(b, short(air.places))
+  try say(b, s)
+  try put(b, struct.borrow(air, field=lists), A)
+  try put(b, struct.borrow(air, field=lists), C)
+  run(air, b, kernel.entry(ks.even, contract=true), air.places)
+}
+// i: 0 to 3 for the share of what was put on that stays, 4 to 7 for what was taken off.
+fn stays(sums: ref<array<f64>>, i: u64) -> f32 effects {} {
+  let more: f64 = array.get(sums, i % 4)
+  let less: f64 = array.get(sums, i % 4 + 4)
+  let wants: f64 = array.get(sums, i % 4 + 8)
+  let much: bool = more - less > wants
+  // Too much was put on, or too much taken off: that side gives way, never past nothing.
+  var out: f64 = 1.0
+  if i < 4 and much and more > 0.0 { out = (wants + less) / more }
+  if i >= 4 and not much and less > 0.0 { out = (more - wants) / less }
+  narrow(if out > 0.0 { if out < 1.0 { out } else { 1.0 } } else { 0.0 })
+}
+fn numbers(context: ref<GpuContext>, air: ref<Air>, size: u64) -> result<bytes, string> effects {alloc, gpu} {
+  var back: GpuHostMemory = try checked("staging memory", agpu.pinned_empty_bytes(context, size))
+  try checked("fetching", gpu.copy_d2h_async(struct.borrow(air, field=stream), back, 0, array.borrow(struct.borrow(air, field=lists), NUMBERS), 0, size))
+  try checked("fetching", agpu.sync_stream(struct.borrow(air, field=stream)))
+  let raw: bytes = try checked("fetching", agpu.read_pinned_bytes(back, 0, size))
+  try checked("staging memory", agpu.close_pinned(back))
+  result.ok(raw)
+}
+fn carry_all(context: ref<GpuContext>, air: ref<Air>, g: ks.Grid, share: f64) -> result<unit, string> effects {alloc, gpu} {
+  let one: f32 = 1.0
+  let back: f32 = -1.0
+  // What is in the air: there into A, back into B, the mended into C, which is the new one.
+  var a: GpuArgs = try begin(context)
+  try say(a, g)
+  try say(a, one)
+  try put(a, struct.borrow(air, field=lists), WALLS)
+  try put(a, struct.borrow(air, field=lists), SPEED)
+  try put(a, struct.borrow(air, field=lists), STUFF)
+  try put(a, struct.borrow(air, field=lists), A)
+  try run(air, a, kernel.entry(ks.carry, contract=true), air.places)
+  var b: GpuArgs = try begin(context)
+  try say(b, g)
+  try say(b, back)
+  try put(b, struct.borrow(air, field=lists), WALLS)
+  try put(b, struct.borrow(air, field=lists), SPEED)
+  try put(b, struct.borrow(air, field=lists), A)
+  try put(b, struct.borrow(air, field=lists), B)
+  try run(air, b, kernel.entry(ks.carry, contract=true), air.places)
+  var c: GpuArgs = try begin(context)
+  try say(c, g)
+  try put(c, struct.borrow(air, field=lists), WALLS)
+  try put(c, struct.borrow(air, field=lists), SPEED)
+  try put(c, struct.borrow(air, field=lists), STUFF)
+  try put(c, struct.borrow(air, field=lists), B)
+  try put(c, struct.borrow(air, field=lists), LEAN)
+  try put(c, struct.borrow(air, field=lists), C)
+  try run(air, c, kernel.entry(ks.carry_mend, contract=true), air.places)
+  try balance(context, air)
+  swap(air, STUFF, C)
+  // The speeds the same way, less the pressure they have just been set right by.
+  try settle(context, air, share, LEAN)
+  var d: GpuArgs = try begin(context)
+  try say(d, g)
+  try say(d, one)
+  try put(d, struct.borrow(air, field=lists), SPEED)
+  try put(d, struct.borrow(air, field=lists), LEAN)
+  try put(d, struct.borrow(air, field=lists), A)
+  try run(air, d, kernel.entry(ks.carry_speed, contract=true), air.places)
+  var e: GpuArgs = try begin(context)
+  try say(e, g)
+  try say(e, back)
+  try put(e, struct.borrow(air, field=lists), SPEED)
+  try put(e, struct.borrow(air, field=lists), A)
+  try put(e, struct.borrow(air, field=lists), B)
+  try run(air, e, kernel.entry(ks.carry_speed, contract=true), air.places)
+  var f: GpuArgs = try begin(context)
+  try say(f, g)
+  try put(f, struct.borrow(air, field=lists), SPEED)
+  try put(f, struct.borrow(air, field=lists), LEAN)
+  try put(f, struct.borrow(air, field=lists), B)
+  try put(f, struct.borrow(air, field=lists), C)
+  try run(air, f, kernel.entry(ks.mend_speed, contract=true), air.places)
+  swap(air, SPEED, C)
+  result.ok(())
+}
+fn relax(context: ref<GpuContext>, air: ref<Air>, i: u64, colour: u32) -> result<unit, string> effects {alloc, gpu} {
+  var a: GpuArgs = try begin(context)
+  try say(a, grid(air, i))
+  try say(a, colour)
+  try put(a, struct.borrow(air, field=joints), i)
+  try put(a, struct.borrow(air, field=wanted), i)
+  try put(a, struct.borrow(air, field=press), i)
+  run(air, a, kernel.entry(ks.relax, contract=true), places_of(grid(air, i)))
+}
+fn rest(context: ref<GpuContext>, air: ref<Air>, i: u64) -> result<unit, string> effects {alloc, gpu} {
+  var a: GpuArgs = try begin(context)
+  try say(a, grid(air, i))
+  try put(a, struct.borrow(air, field=joints), i)
+  try put(a, struct.borrow(air, field=wanted), i)
+  try put(a, struct.borrow(air, field=press), i)
+  try put(a, struct.borrow(air, field=left), i)
+  run(air, a, kernel.entry(ks.rest, contract=true), places_of(grid(air, i)))
+}
+fn round(context: ref<GpuContext>, air: ref<Air>) -> result<unit, string> effects {alloc, gpu} {
+  let last: u64 = array.len(struct.borrow(air, field=grids)) - 1
+  var i: u64 = 0
+  loop {
+    if i == last { break }
+    try relax(context, air, i, 0)
+    try relax(context, air, i, 1)
+    try relax(context, air, i, 0)
+    try relax(context, air, i, 1)
+    try rest(context, air, i)
+    var a: GpuArgs = try begin(context)
+    try say(a, grid(air, i))
+    try say(a, grid(air, i + 1))
+    try put(a, struct.borrow(air, field=left), i)
+    try put(a, struct.borrow(air, field=wanted), i + 1)
+    try put(a, struct.borrow(air, field=press), i + 1)
+    try run(air, a, kernel.entry(ks.gather, contract=true), places_of(grid(air, i + 1)))
+    i = i + 1
+  }
+  var n: u64 = 0
+  loop {
+    if n == 8 { break }
+    try relax(context, air, last, 0)
+    try relax(context, air, last, 1)
+    n = n + 1
+  }
+  loop {
+    if i == 0 { break }
+    i = i - 1
+    var a: GpuArgs = try begin(context)
+    let step: u32 = 1 << short(i)
+    try say(a, grid(air, 0))
+    try say(a, step)
+    try say(a, grid(air, i))
+    try say(a, grid(air, i + 1))
+    try put(a, struct.borrow(air, field=press), i + 1)
+    try put(a, struct.borrow(air, field=joints), i + 1)
+    try put(a, struct.borrow(air, field=joints), i)
+    try put(a, struct.borrow(air, field=press), i)
+    try run(air, a, kernel.entry(ks.spread, contract=true), places_of(grid(air, i)))
+    try relax(context, air, i, 1)
+    try relax(context, air, i, 0)
+    try relax(context, air, i, 1)
+    let _ = try relax(context, air, i, 0)
+  }
+  result.ok(())
+}
+fn walls_speed(context: ref<GpuContext>, air: ref<Air>) -> result<unit, string> effects {alloc, gpu} {
+  var a: GpuArgs = try begin(context)
+  try say(a, grid(air, 0))
+  try put(a, struct.borrow(air, field=joints), 0)
+  try put(a, struct.borrow(air, field=lists), WALLS)
+  try put(a, struct.borrow(air, field=lists), MOVING)
+  try put(a, struct.borrow(air, field=lists), SPEED)
+  run(air, a, kernel.entry(ks.walls_speed, contract=true), air.places)
+}
+fn pile(context: ref<GpuContext>, air: ref<Air>) -> result<unit, string> effects {alloc, gpu} {
+  var a: GpuArgs = try begin(context)
+  try say(a, grid(air, 0))
+  try put(a, struct.borrow(air, field=joints), 0)
+  try put(a, struct.borrow(air, field=lists), SPEED)
+  try put(a, struct.borrow(air, field=lists), SWELL)
+  try put(a, struct.borrow(air, field=wanted), 0)
+  run(air, a, kernel.entry(ks.pile, contract=true), air.places)
+}
+/// Set the speeds right: nothing piles up and nothing goes through what is in the way. `step` does it.
+pub fn even_out(context: ref<GpuContext>, air: ref<Air>) -> result<unit, string> effects {alloc, gpu} {
+  try walls_speed(context, air)
+  try pile(context, air)
+  var i: u32 = 0
+  loop {
+    if i == air.set.rounds { break }
+    try round(context, air)
+    i = i + 1
+  }
+  // In place: every thread reads and writes its own place alone.
+  settle(context, air, 1.0, SPEED)
+}
+fn settle(context: ref<GpuContext>, air: ref<Air>, share: f64, to: u64) -> result<unit, string> effects {alloc, gpu} {
+  var a: GpuArgs = try begin(context)
+  try say(a, grid(air, 0))
+  try say(a, narrow(share))
+  try put(a, struct.borrow(air, field=joints), 0)
+  try put(a, struct.borrow(air, field=press), 0)
+  try put(a, struct.borrow(air, field=lists), SPEED)
+  try put(a, struct.borrow(air, field=lists), to)
+  run(air, a, kernel.entry(ks.settle, contract=true), air.places)
+}
+/// One step of dt seconds, whatever the speeds are.
+pub fn step(context: ref<GpuContext>, air: ref<Air>, dt: f64) -> result<unit, string> effects {alloc, gpu} {
+  if not (within(dt, 0.0, 10.0) and dt > 0.0) { return result.err(wrong("a step must be above 0 and at most 10 seconds")) }
+  var g: ks.Grid = grid(air, 0)
+  g.dt = narrow(dt)
+  try carry_all(context, air, g, if air.last > 0.0 { air.set.keep * (if dt < air.last { dt / air.last } else { 1.0 }) } else { 0.0 })
+  try give_all(context, air, g)
+  let s: Settings = air.set
+  var b: GpuArgs = try begin(context)
+  try say(b, g)
+  try say(b, ks.Burn {fast: narrow(s.fast), lights: narrow(s.lights), warms: narrow(s.warms), soots: narrow(s.soots), swells: narrow(s.swells), cools: narrow(s.cools), glows: narrow(s.glows), fades: narrow(s.fades)})
+  try put(b, struct.borrow(air, field=lists), WALLS)
+  try put(b, struct.borrow(air, field=lists), STUFF)
+  try put(b, struct.borrow(air, field=lists), SWELL)
+  try run(air, b, kernel.entry(ks.burn, contract=true), air.places)
+  var p: GpuArgs = try begin(context)
+  try say(p, g)
+  try say(p, narrow(s.lift))
+  try say(p, narrow(s.weight))
+  try put(p, struct.borrow(air, field=lists), STUFF)
+  try put(p, struct.borrow(air, field=lists), SPEED)
+  try run(air, p, kernel.entry(ks.push, contract=true), air.places)
+  if s.swirl > 0.0 {
+    var t: GpuArgs = try begin(context)
+    try say(t, g)
+    try put(t, struct.borrow(air, field=lists), SPEED)
+    try put(t, struct.borrow(air, field=lists), A)
+    try run(air, t, kernel.entry(ks.turning, contract=true), air.places)
+    var w: GpuArgs = try begin(context)
+    try say(w, g)
+    try say(w, narrow(s.swirl))
+    try put(w, struct.borrow(air, field=lists), A)
+    try put(w, struct.borrow(air, field=lists), STUFF)
+    try put(w, struct.borrow(air, field=lists), SPEED)
+    let _ = try run(air, w, kernel.entry(ks.whirl, contract=true), air.places)
+  }
+  try even_out(context, air)
+  air.time = air.time + dt
+  air.steps = air.steps + 1
+  air.last = dt
+  result.ok(())
+}
+/// The greatest speed along any axis. Refuses when a speed is no number.
+pub fn fastest(context: ref<GpuContext>, air: ref<Air>) -> result<f64, string> effects {alloc, gpu} {
+  var most: f64 = 0.0
+  var i: u32 = 0
+  loop {
+    if i == 3 { break }
+    let a: Totals = try totals(context, air, SPEED, 4, i)
+    if a.most > most { most = a.most }
+    i = i + 1
+  }
+  result.ok(most)
+}
+/// On by dt seconds, in as many equal steps as the fastest air asks for.
+pub fn go(context: ref<GpuContext>, air: ref<Air>, dt: f64) -> result<u64, string> effects {alloc, gpu} {
+  if not (within(dt, 0.0, 10.0) and dt > 0.0) { return result.err(wrong("a frame must last above 0 and at most 10 seconds")) }
+  var gone: f64 = 0.0
+  var made: u64 = 0
+  loop {
+    let fast: f64 = try fastest(context, air)
+    let left: f64 = dt - gone
+    let most: f64 = if fast > 0.0 { air.set.reach * air.set.cell / fast } else { left }
+    let parts: f64 = fl.ceil(left / most)
+    if parts <= 1.0 or made == 63 {
+      try step(context, air, left)
+      return result.ok(made + 1)
+    }
+    try step(context, air, left / parts)
+    gone = gone + left / parts
+    made = made + 1
+    if made > 64 { break }
+  }
+  result.ok(made)
+}
+
+// ---- What came of it --------------------------------------------------------------------------------------------------------
+
+pub type Totals = struct { sum: f64, most: f64 }
+fn raw_f64(values: view<byte>) -> option<view<f64>> from values effects {} { view.cast(values) }
+fn totals(context: ref<GpuContext>, air: ref<Air>, which: u64, stride: u32, offset: u32) -> result<Totals, string> effects {alloc, gpu} {
+  let parts: u64 = (air.places + 255) / 256
+  var a: GpuArgs = try begin(context)
+  try say(a, short(air.places))
+  try say(a, stride)
+  try say(a, offset)
+  if which == WANTED { let _ = try put(a, struct.borrow(air, field=wanted), 0) } else { let _ = try put(a, struct.borrow(air, field=lists), which) }
+  try put(a, struct.borrow(air, field=lists), NUMBERS)
+  try run(air, a, kernel.entry(ks.sums, contract=true), parts)
+  let raw: bytes = try numbers(context, air, parts * 16)
+  var out: Totals = Totals {sum: 0.0, most: 0.0}
+  match raw_f64(bytes.view(raw)) {
+    some(values) => {
+      var i: u64 = 0
+      loop {
+        if i == parts { break }
+        let most: f64 = view.get(values, i * 2 + 1)
+        if not fl.is_finite(most) { return result.err(wrong("the air went wild: a value is no number")) }
+        out.sum = out.sum + view.get(values, i * 2)
+        if most > out.most { out.most = most }
+        i = i + 1
+      }
+    },
+    none => { return result.err(wrong("numbers came back misplaced")) },
+  }
+  result.ok(out)
+}
+/// Sum over the cells and greatest value of what is in them: 0 density, 1 heat, 2 fuel.
+pub fn amount(context: ref<GpuContext>, air: ref<Air>, what: u32) -> result<Totals, string> effects {alloc, gpu} {
+  if what > 2 { return result.err(wrong("there is density 0, heat 1 and fuel 2")) }
+  totals(context, air, STUFF, 4, what)
+}
+/// How much more air flows into any cell than out, or the other way round, in cells per second: 0 when all is right.
+pub fn uneven(context: ref<GpuContext>, air: ref<Air>) -> result<Totals, string> effects {alloc, gpu} {
+  try pile(context, air)
+  totals(context, air, WANTED, 1, 0)
+}
+/// As the renderers take it (sim/shared.ai).
+pub fn cloud(context: ref<GpuContext>, air: ref<Air>) -> result<shared.Volume, string> effects {alloc, gpu} {
+  let all: array<f32> = try stuff(context, air)
+  let s: Settings = air.set
+  var density: array<f32> = array.new()
+  var heat: array<f32> = array.new()
+  array.reserve(density, long(s.nx) * long(s.ny) * long(s.nz))
+  array.reserve(heat, long(s.nx) * long(s.ny) * long(s.nz))
+  var hot: bool = false
+  var n: u64 = 0
+  let row: u64 = long(s.nx) + 1
+  let sheet: u64 = row * (long(s.ny) + 1)
+  loop {
+    if n == air.places { break }
+    if n % row < long(s.nx) and n / row % (long(s.ny) + 1) < long(s.ny) and n / sheet < long(s.nz) {
+      let dense: f32 = array.get(all, n * 4)
+      array.push(density, if dense > 0.0 { dense } else { 0.0 })
+      let warm: f32 = array.get(all, n * 4 + 1)
+      if warm > 505.0 { hot = true }
+      array.push(heat, warm)
+    }
+    n = n + 1
+  }
+  if not hot { heat = array.new() }
+  result.ok(shared.Volume {nx: s.nx, ny: s.ny, nz: s.nz, cell: narrow(s.cell), x: narrow(s.x), y: narrow(s.y), z: narrow(s.z), density: density, heat: heat, key: 0, version: 0})
+}
+pub fn close(given: Air own) -> result<unit, string> effects {alloc, gpu} {
+  var air: Air = given
+  checked("closing", agpu.sync_stream(struct.borrow(air, field=stream)))
+}

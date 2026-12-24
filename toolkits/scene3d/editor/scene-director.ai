@@ -1,0 +1,145 @@
+// The scene editor as a program of its own.
+//
+//   scene-director [SCENE.json] [--packages DIR] [--profile NAME-OR-FILE]
+//
+// It knows nothing about who started it. "Send shots" writes packages (see SHOT_PACKAGE.md) under DIR.
+module toolkit.scene3d.editor.scene_director
+import "apart.ai" as apart
+import "document.ai" as document
+import "edits.ai" as edits
+import "emblem.ai" as emblem
+import "keep.ai" as keep
+import "../rig/crowd.ai" as crowd
+import "jobs.ai" as jobs
+import "moving.ai" as moving
+import "work.ai" as work
+import "stage.ai" as stage
+import "startlog.ai" as startlog
+import "warm.ai" as warm
+import "window.ai" as window
+import std.path as path
+import std.shell as shell
+import std.tasks as tasks
+import std.text as text
+import std.widgets as w
+
+// Preparing takes a few seconds; after so long the window stops waiting for it.
+const SLOW_NS: u64 = 60000000000
+fn complain(words: str) -> i32 effects {io.write} {
+  io.ewrite(words)
+  io.ewrite("\n")
+  2
+}
+pub fn main(args: view<str>) -> i32 effects {alloc, env, ffi, fs.meta, fs.read, fs.write, gpu, io.write, process, sync, thread, time, ui} {
+  match apart.asked(args) { some(folder) => { return jobs.serve(str.view(folder)) }, none => {}, }
+  var scene_file: string = string.new()
+  var packages: string = string.new()
+  var wanted: string = string.new()
+  // --follow: the scene is being built by another program, and is watched here (live.ai).
+  var follows: bool = false
+  var i: u64 = 1
+  loop {
+    if i >= view.len(args) { break }
+    let word: str = view.get(args, i)
+    if str.eq(word, "--packages") or str.eq(word, "--profile") {
+      if i + 1 >= view.len(args) { return complain("Something is missing after the last word. Use: scene-director [SCENE.json] [--packages DIR] [--profile NAME]") }
+      if str.eq(word, "--packages") { packages = string.copy(view.get(args, i + 1)) } else { wanted = string.copy(view.get(args, i + 1)) }
+      i = i + 1
+    } else if str.eq(word, "--follow") { follows = true } else if str.starts_with(word, "--") { return complain(text.concat("Unknown option: ", word)) } else { scene_file = string.copy(word) }
+    i = i + 1
+  }
+  let root: string = keep.home()
+  var log: startlog.Log = startlog.joined(str.view(root))
+  startlog.note(log, "the program runs")
+  var sh: shell.Shell = match shell.open(emblem.NAME, 1500, 900, path.join(root, "window.txt")) {
+    ok(value) => value,
+    err(problem) => { return complain(text.concat("The window cannot be opened: ", problem)) },
+  }
+  startlog.note(log, "the window is there")
+  window.greet(sh, str.view(root))
+  startlog.note(log, "the greeting is shown")
+  var held: stage.Stage = stage.open()
+  startlog.note(log, if stage.ready(held) { "the graphics card is ready" } else { "without the graphics card" })
+  stage.keep_people(held, str.view(crowd.usual_folder()))
+  var editor: window.Editor = window.open(sh, held, edits.starter(), root, packages, wanted)
+  if str.len(scene_file) > 0 { let _ = window.open_file(editor, scene_file) } else { window.first_page(editor) }
+  if follows { struct.set(struct.borrow(struct.borrow(editor, field=a), field=s), true, field=follows)
+    struct.set(struct.borrow(struct.borrow(editor, field=a), field=live), true, field=at_once) }
+  startlog.note(log, "the editor stands")
+  var drawn: bool = false
+  task.scope {
+  // The slow first times happen beside the window (warm.ai), and begin only when its first picture is there: until then nothing but the window
+  // uses the card and the folder of compiled kernels. Closing the window early takes it away at once; the program ends when the rest of that
+  // work has.
+  let began: u64 = time.monotonic_ns()
+  var beside: array<task<bool>> = array.new()
+  let with_card: bool = stage.ready(struct.borrow(struct.borrow(editor, field=a), field=stage))
+  window.preparing(editor, with_card)
+  // Falling things, cloth and hair are worked out in pieces, one task after the other.
+  var pieces: array<task<moving.Done>> = array.new()
+  // Work of the pages (work.ai), up to work.MOST at a time.
+  var helpers: array<task<work.Answer>> = array.new()
+  loop {
+    if window.finished(editor) { break }
+    if array.len(beside) > 0 and option.is_some(tasks.ready_now(beside)) {
+      let good: bool = match array.pop(beside) { some(job) => task.join(job), none => false, }
+      window.preparing(editor, false)
+      startlog.note(log, if good { "the realistic renderer and the video encoder are ready" } else { "getting ready beside the window did not work; the window does it when it needs it" })
+    }
+    if array.len(beside) > 0 and time.monotonic_ns() - began > SLOW_NS { window.slow_start(editor) }
+    let round_began: u64 = time.monotonic_ns()
+    window.tick(editor, round_began)
+    let ticked: u64 = time.monotonic_ns() - round_began
+    if array.len(pieces) > 0 and option.is_some(tasks.ready_now(pieces)) {
+      match array.pop(pieces) { some(job) => { window.piece_done(editor, task.join(job)) }, none => {}, }
+    }
+    loop {
+      match tasks.ready_now(helpers) { some(done) => { window.work_done(editor, tasks.join_index(helpers, done)) }, none => { break }, }
+    }
+    loop {
+      match window.next_order(editor) { some(order) => { array.push(helpers, task.spawn(order, fn=jobs.run)) }, none => { break }, }
+    }
+    if array.len(pieces) == 0 {
+      match window.next_piece(editor) { some(piece) => { array.push(pieces, task.spawn(piece, fn=moving.work)) }, none => {}, }
+    }
+    let _ = window.draw_now(editor)
+    startlog.round(log, ticked, editor.build_ns, editor.view_ns, time.monotonic_ns() - round_began, str.view(window.doing(editor)))
+    if not drawn {
+      drawn = true
+      startlog.note(log, "the first picture is drawn")
+      if with_card { array.push(beside, task.spawn(string.copy(str.view(root)), fn=warm.beside)) }
+    }
+    // Everything that is waiting is taken in before the next picture, so a slow picture never makes the
+    // pointer lag behind.
+    var patience: u64 = window.patience(editor)
+    var taken: u64 = 0
+    loop {
+      let signal: shell.Signal = window.wait(editor, patience)
+      let more: bool = match signal {
+        Idle => false,
+        Closing => {
+          window.wants_to_close(editor)
+          false },
+        Handled => {
+          window.interrupted(editor)
+          true },
+        Command(_) => true,
+        Event(input) => {
+          window.input(editor, input)
+          true },
+      }
+      taken = taken + 1
+      if not more or taken == 400 { break }
+      patience = 0
+    }
+  }
+  startlog.note(log, "the window is being closed")
+  moving.leave(struct.borrow(struct.borrow(struct.borrow(editor, field=a), field=stage), field=sim))
+  apart.end(struct.borrow(struct.borrow(editor, field=a), field=board), str.view(root))
+  window.close(editor)
+  match array.pop(beside) { some(job) => { let _ = task.join(job) }, none => {}, }
+  match array.pop(pieces) { some(job) => { moving.drop_answer(task.join(job)) }, none => {}, }
+  let _ = tasks.reclaim(helpers)
+  }
+  0
+}

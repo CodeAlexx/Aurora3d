@@ -1,0 +1,692 @@
+// Many copies over an area: a forest, a meadow, stones on a beach.
+//
+// A scatter is kept as a "group" in the scene with a note "nature.scatter"; never as thousands of objects. Where a copy stands
+// follows from the seed and the place alone, not from an order, so an edit changes only what it touches: a path or a house takes
+// away the copies under it and moves no other; a larger area adds copies outside; more density adds copies between.
+//
+// Settings (x and z are the group's own):
+//   kind      what grows: "oak" or several with their shares, "spruce:3,birch:1" (nature/kinds.ai)
+//   box       X0,Z0,X1,Z1 or circle X,Z,RADIUS or inside X,Z;X,Z;... (three corners or more): where
+//   density   copies for each square metre; spacing: metres between any two, at least. With spacing alone: as many as fit
+//   seed      another number, another forest
+//   scale     SMALLEST,LARGEST: 0.8,1.2 unless said
+//   high      metres high instead of the kind's usual; age: 0 to 1
+//   steep     degrees: nothing grows where the ground is steeper
+//   low, top  metres: nothing below or above these heights
+//   beside    metres kept free beside roads and paths (0.4 unless said; -1: grows on them too)
+//   keep      X,Z,RADIUS;...: round places kept free
+//   clear     ID,MARGIN;...: things kept free, with so many metres round them
+//   on        the id of a thing to grow on instead of the ground, any surface of it
+//   lean      0: upright, 1: straight out of the surface
+//   drawn     metres from the camera beyond which it is left out, thinning before that; 0: never. For grass about 70 unless said
+module toolkit.scene3d.nature.scatter
+import "../frame.ai" as frame
+import "../scene.ai" as scene
+import "../space.ai" as space
+import "chance.ai" as chance
+import "ground.ai" as ground
+import "kinds.ai" as kinds
+import "words.ai" as words
+import std.float as fl
+import std.text as text
+
+pub const NOTE: str = "nature.scatter"
+pub const MOST_CELLS: f64 = 6000000.0
+pub const MOST_COPIES: u64 = 2000000
+fn names() -> str effects {} { "kind|box|circle|inside|density|spacing|seed|scale|high|age|steep|low|top|beside|keep|clear|on|lean|drawn" }
+
+pub type Rules = struct { kinds: array<string>, shares: array<f64>, shape: u64, area: array<f64>, density: f64, spacing: f64, seed: u64, small: f64, large: f64,
+  high: f64, age: f64, steep: f64, low: f64, top: f64, beside: f64, keep: array<f64>, clear: array<f64>, on: u64, lean: f64, drawn: f64 }
+// One copy, in the scene. turn: radians about its own upright. out: the way it grows. kind: which of the rules' kinds.
+// luck: a number of its own from 0 to 1, for thinning and colour. variant: which of a few grown forms.
+pub type Copy = struct { at: space.Vec, out: space.Vec, turn: f64, size: f64, kind: u64, luck: f64, variant: u64 }
+
+fn f(i: u64) -> f64 effects {} { cast.float(i) }
+pub fn is_scatter(world: ref<scene.Scene>, slot: u64) -> bool effects {alloc} {
+  let e: ref<scene.Object> = array.borrow(world.objects, slot)
+  if e.hidden or not str.eq(str.view(e.kind), "group") { return false }
+  let id: u64 = e.id
+  str.len(str.view(scene.note(world, id, NOTE))) > 0
+}
+pub fn read(line: str) -> result<Rules, string> effects {alloc} {
+  var w: words.Words = try words.read(line)
+  try words.only(w, names())
+  var r: Rules = Rules {kinds: array.new(), shares: array.new(), shape: 0, area: array.new(), density: try words.number(w, "density", 0.0, 0.0, 200.0), spacing: try words.number(w, "spacing", 0.0, 0.0, 1000.0),
+    seed: try words.whole(w, "seed", 1), small: 0.8, large: 1.2, high: try words.number(w, "high", 0.0, 0.0, 200.0), age: try words.number(w, "age", 1.0, 0.0, 1.0), steep: try words.number(w, "steep", 36.0, 0.0, 90.0),
+    low: try words.number(w, "low", -100000.0, -100000.0, 100000.0), top: try words.number(w, "top", 100000.0, -100000.0, 100000.0), beside: try words.number(w, "beside", 0.4, -1.0, 1000.0),
+    keep: try words.numbers(w, "keep", 3), clear: try words.numbers(w, "clear", 2), on: try words.whole(w, "on", 0), lean: try words.number(w, "lean", -1.0, 0.0, 1.0), drawn: try words.number(w, "drawn", -1.0, 0.0, 100000.0)}
+  var list: array<string> = text.split(str.view(words.word(w, "kind", "")), ",")
+  var family: string = string.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { break }
+    var pair: array<string> = text.split(str.view(array.borrow(list, i)), ":")
+    let name: string = string.copy(str.view(array.borrow(pair, 0)))
+    var k: kinds.Kind = match kinds.find(str.view(name)) { some(found) => found, none => { return result.err(text.concat("kind: nothing grows by the name ", str.view(name))) }, }
+    if i == 0 { family = string.copy(str.view(k.family)) }
+    var share: f64 = 1.0
+    if array.len(pair) > 1 { match text.parse_f64(str.view(array.borrow(pair, 1))) { some(v) => { share = v }, none => { share = 0.0 }, } }
+    if array.len(pair) > 2 or not (share > 0.0 and share < 1000000.0) { return result.err(text.concat("kind: expected NAME or NAME:SHARE, got ", str.view(array.borrow(list, i)))) }
+    array.push(r.kinds, name)
+    array.push(r.shares, share)
+    i += 1
+  }
+  var scale: array<f64> = try words.numbers(w, "scale", 2)
+  if array.len(scale) > 0 {
+    r.small = array.get(scale, 0)
+    r.large = array.get(scale, 1)
+    if not (r.small >= 0.05 and r.large <= 20.0 and r.small <= r.large) { return result.err(string.copy("scale: expected SMALLEST,LARGEST from 0.05 to 20")) }
+  }
+  let said: u64 = (if words.has(w, "box") { 1 } else { 0 }) + (if words.has(w, "circle") { 1 } else { 0 }) + (if words.has(w, "inside") { 1 } else { 0 })
+  if (r.on == 0 and said != 1) or said > 1 { return result.err(string.copy("expected one of box, circle and inside")) }
+  if words.has(w, "box") {
+    r.shape = 1
+    r.area = try words.numbers(w, "box", 4)
+    if array.len(r.area) != 4 { return result.err(string.copy("box: expected X0,Z0,X1,Z1")) }
+    if not (array.get(r.area, 0) < array.get(r.area, 2) and array.get(r.area, 1) < array.get(r.area, 3)) { return result.err(string.copy("box: expected X0 below X1 and Z0 below Z1")) }
+  }
+  if words.has(w, "circle") {
+    r.shape = 2
+    r.area = try words.numbers(w, "circle", 3)
+    if array.len(r.area) != 3 { return result.err(string.copy("circle: expected X,Z,RADIUS")) }
+    if not (array.get(r.area, 2) > 0.0) { return result.err(string.copy("circle: expected a radius above 0")) }
+  }
+  if words.has(w, "inside") {
+    r.shape = 3
+    r.area = try words.numbers(w, "inside", 2)
+    if array.len(r.area) < 6 { return result.err(string.copy("inside: expected at least three corners")) }
+  }
+  if r.density == 0.0 and r.spacing == 0.0 { return result.err(string.copy("expected a density or a spacing")) }
+  if r.spacing > 0.0 and r.spacing < 0.02 { return result.err(string.copy("spacing: expected 0 or at least 0.02 metres")) }
+  if r.spacing > 0.0 and r.density > packed(r.spacing) {
+    var problem: string = string.copy("density: with that spacing at most ")
+    string.append(problem, str.view(string.from_float(packed(r.spacing))))
+    string.append(problem, " fit on a square metre")
+    return result.err(problem)
+  }
+  let low: bool = str.eq(str.view(family), "grass") or str.eq(str.view(family), "stone")
+  if r.lean < 0.0 { r.lean = if low or r.on != 0 { 1.0 } else { 0.0 } }
+  if r.drawn < 0.0 { r.drawn = if str.eq(str.view(family), "grass") { 70.0 } else if str.eq(str.view(family), "flower") { 60.0 } else { 0.0 } }
+  result.ok(r)
+}
+// How many fit on a square metre with a spacing, as they are laid here (measured: 0.53 to 0.56 of one over the square).
+pub fn packed(spacing: f64) -> f64 effects {} { 0.52 / (spacing * spacing) }
+
+// About how many copies these rules ask for, before paths, slopes and what is kept free take some away. On a thing (on=) it is not known: 0.
+pub fn expected(r: ref<Rules>) -> f64 effects {} {
+  let each: f64 = if r.density > 0.0 { r.density } else if r.spacing > 0.0 { packed(r.spacing) } else { 0.0 }
+  if r.shape == 1 { return each * (array.get(r.area, 2) - array.get(r.area, 0)) * (array.get(r.area, 3) - array.get(r.area, 1)) }
+  if r.shape == 2 { return each * space.pi() * array.get(r.area, 2) * array.get(r.area, 2) }
+  var twice: f64 = 0.0
+  let n: u64 = array.len(r.area) / 2
+  var i: u64 = 0
+  loop {
+    if i == n { return each * fl.abs(twice) * 0.5 }
+    let j: u64 = (i + 1) % n
+    twice += array.get(r.area, i * 2) * array.get(r.area, j * 2 + 1) - array.get(r.area, j * 2) * array.get(r.area, i * 2 + 1)
+    i += 1
+  }
+  0.0
+}
+type Box = struct { x0: f64, z0: f64, x1: f64, z1: f64 }
+fn bounds(r: ref<Rules>) -> Box effects {} {
+  if r.shape == 1 { return Box {x0: array.get(r.area, 0), z0: array.get(r.area, 1), x1: array.get(r.area, 2), z1: array.get(r.area, 3)} }
+  if r.shape == 2 { return Box {x0: array.get(r.area, 0) - array.get(r.area, 2), z0: array.get(r.area, 1) - array.get(r.area, 2), x1: array.get(r.area, 0) + array.get(r.area, 2), z1: array.get(r.area, 1) + array.get(r.area, 2)} }
+  var b: Box = Box {x0: 1.0e9, z0: 1.0e9, x1: -1.0e9, z1: -1.0e9}
+  var i: u64 = 0
+  loop {
+    if i + 1 >= array.len(r.area) { return b }
+    let x: f64 = array.get(r.area, i)
+    let z: f64 = array.get(r.area, i + 1)
+    b = Box {x0: if x < b.x0 { x } else { b.x0 }, z0: if z < b.z0 { z } else { b.z0 }, x1: if x > b.x1 { x } else { b.x1 }, z1: if z > b.z1 { z } else { b.z1 }}
+    i += 2
+  }
+  b
+}
+pub fn within(r: ref<Rules>, x: f64, z: f64) -> bool effects {} {
+  if r.shape == 1 { return x >= array.get(r.area, 0) and z >= array.get(r.area, 1) and x < array.get(r.area, 2) and z < array.get(r.area, 3) }
+  if r.shape == 2 { return fl.hypot(x - array.get(r.area, 0), z - array.get(r.area, 1)) < array.get(r.area, 2) }
+  // Crossings of a line to the right.
+  let n: u64 = array.len(r.area) / 2
+  var inside: bool = false
+  var i: u64 = 0
+  loop {
+    if i == n { return inside }
+    let j: u64 = (i + 1) % n
+    let ax: f64 = array.get(r.area, i * 2)
+    let az: f64 = array.get(r.area, i * 2 + 1)
+    let bx: f64 = array.get(r.area, j * 2)
+    let bz: f64 = array.get(r.area, j * 2 + 1)
+    if (az > z) != (bz > z) { if x < ax + (z - az) / (bz - az) * (bx - ax) { inside = not inside } }
+    i += 1
+  }
+  inside
+}
+
+// ---------------------------------------------------------------- where, on the flat
+// x and z of every copy and a number of its own, before the ground is asked: all that stands inside the area.
+pub type Seeds = struct { xs: array<f64>, zs: array<f64>, ids: array<u64> }
+fn no_seeds() -> Seeds effects {alloc} { Seeds {xs: array.new(), zs: array.new(), ids: array.new()} }
+pub fn seeds(r: ref<Rules>) -> result<Seeds, string> effects {alloc} { if r.spacing > 0.0 { spaced(r) } else { loose(r) } }
+fn too_many() -> string effects {alloc} { string.copy("too large for its density or spacing: divide it, or let fewer grow") }
+// Without a spacing: copy n of a square metre stands where it stands however many there are.
+fn loose(r: ref<Rules>) -> result<Seeds, string> effects {alloc} {
+  let b: Box = bounds(r)
+  let x0: f64 = fl.floor(b.x0)
+  let z0: f64 = fl.floor(b.z0)
+  let wide: f64 = fl.ceil(b.x1) - x0
+  let deep: f64 = fl.ceil(b.z1) - z0
+  if wide * deep > MOST_CELLS or wide * deep * r.density > f(MOST_COPIES) { return result.err(too_many()) }
+  let across: u64 = cast.sat(wide)
+  let along: u64 = cast.sat(deep)
+  let i0: i64 = cast.sat(x0)
+  let j0: i64 = cast.sat(z0)
+  let whole: u64 = cast.sat(fl.floor(r.density))
+  let rest: f64 = r.density - f(whole)
+  var out: Seeds = no_seeds()
+  var j: u64 = 0
+  loop {
+    if j == along { break }
+    var i: u64 = 0
+    loop {
+      if i == across { break }
+      let at_i: i64 = i0 + cast.sat(i)
+      let at_j: i64 = j0 + cast.sat(j)
+      let cell: u64 = chance.cell(r.seed, at_i, at_j)
+      var n: u64 = 0
+      loop {
+        if n > whole { break }
+        let id: u64 = chance.mix(cell, n)
+        // The copy in excess of a whole number is there by its own luck, which does not change either.
+        if n < whole or chance.of(id, 3) < rest {
+          let x: f64 = cast.float(at_i) + chance.of(id, 1)
+          let z: f64 = cast.float(at_j) + chance.of(id, 2)
+          if within(r, x, z) {
+            array.push(out.xs, x)
+            array.push(out.zs, z)
+            array.push(out.ids, id)
+          }
+        }
+        n += 1
+      }
+      i += 1
+    }
+    j += 1
+  }
+  result.ok(out)
+}
+// With a spacing: one candidate in every cell. Those that come first among all near enough to disturb them stay, and take away their
+// neighbours; seven times. Whether a place is taken so depends on its surroundings alone. (Dart throwing by rank, after Bridson 2007
+// and Matern 1960.)
+fn spaced(r: ref<Rules>) -> result<Seeds, string> effects {alloc} {
+  let c: f64 = r.spacing * 0.55
+  let b: Box = bounds(r)
+  let edge: f64 = 16.0
+  let x0: f64 = fl.floor(b.x0 / c) - edge
+  let z0: f64 = fl.floor(b.z0 / c) - edge
+  let wide: f64 = fl.ceil(b.x1 / c) + edge - x0
+  let deep: f64 = fl.ceil(b.z1 / c) + edge - z0
+  if wide * deep > MOST_CELLS { return result.err(too_many()) }
+  let across: u64 = cast.sat(wide)
+  let along: u64 = cast.sat(deep)
+  let i0: i64 = cast.sat(x0)
+  let j0: i64 = cast.sat(z0)
+  let all: u64 = across * along
+  var xs: array<f64> = array.new()
+  var zs: array<f64> = array.new()
+  var ids: array<u64> = array.new()
+  array.reserve(xs, all)
+  array.reserve(zs, all)
+  array.reserve(ids, all)
+  var i: u64 = 0
+  loop {
+    if i == all { break }
+    let at_i: i64 = i0 + cast.sat(i % across)
+    let at_j: i64 = j0 + cast.sat(i / across)
+    let id: u64 = chance.cell(r.seed, at_i, at_j)
+    let gx: f64 = cast.float(at_i)
+    let gz: f64 = cast.float(at_j)
+    array.push(xs, (gx + chance.of(id, 1)) * c)
+    array.push(zs, (gz + chance.of(id, 2)) * c)
+    array.push(ids, id)
+    i += 1
+  }
+  // 0 open, 1 stays, 2 gone.
+  let open: u8 = 0
+  var state: array<u8> = array.repeat(open, all)
+  let square: f64 = r.spacing * r.spacing
+  var round: u64 = 0
+  loop {
+    if round == 7 { break }
+    var next: array<u8> = array.copy(array.view(state))
+    var j: u64 = 2
+    loop {
+      if j + 2 >= along { break }
+      i = 2
+      loop {
+        if i + 2 >= across { break }
+        let at: u64 = j * across + i
+        if array.get(state, at) == 0 {
+          let x: f64 = array.get(xs, at)
+          let z: f64 = array.get(zs, at)
+          let rank: u64 = array.get(ids, at)
+          var first: bool = true
+          var gone: bool = false
+          var k: u64 = 0
+          loop {
+            if k == 25 { break }
+            let other: u64 = (j + k / 5 - 2) * across + i + k % 5 - 2
+            let is: u8 = array.get(state, other)
+            if other != at and is != 2 {
+              let dx: f64 = array.get(xs, other) - x
+              let dz: f64 = array.get(zs, other) - z
+              if dx * dx + dz * dz < square { if is == 1 { gone = true } else if array.get(ids, other) > rank { first = false } }
+            }
+            k += 1
+          }
+          if gone { array.set(next, at, 2) } else if first { array.set(next, at, 1) }
+        }
+        i += 1
+      }
+      j += 1
+    }
+    state = next
+    round += 1
+  }
+  let share: f64 = if r.density > 0.0 { r.density / packed(r.spacing) } else { 1.0 }
+  var out: Seeds = no_seeds()
+  i = 0
+  loop {
+    if i == all { break }
+    if array.get(state, i) == 1 and chance.of(array.get(ids, i), 3) < share {
+      let x: f64 = array.get(xs, i)
+      let z: f64 = array.get(zs, i)
+      if within(r, x, z) {
+        array.push(out.xs, x)
+        array.push(out.zs, z)
+        array.push(out.ids, array.get(ids, i))
+      }
+    }
+    i += 1
+  }
+  if array.len(out.ids) > MOST_COPIES { return result.err(too_many()) }
+  result.ok(out)
+}
+
+// ---------------------------------------------------------------- where, on the ground
+// A thing that is kept free: seen from above, its box and the margin.
+type Free = struct { back: space.Place, half_x: f64, half_z: f64, margin: f64, x: f64, z: f64, reach: f64 }
+fn frees(world: ref<scene.Scene>, r: ref<Rules>) -> array<Free> effects {alloc} {
+  var out: array<Free> = array.new()
+  var i: u64 = 0
+  loop {
+    if i + 1 >= array.len(r.clear) { return out }
+    let id: u64 = cast.sat(array.get(r.clear, i))
+    let margin: f64 = array.get(r.clear, i + 1)
+    match scene.slot_of(world, scene.OBJECTS, id) {
+      some(slot) => { add_free(out, world, slot, margin) },
+      none => {},
+    }
+    i += 2
+  }
+  out
+}
+// The thing itself and all that is in it.
+fn add_free(out: ref<array<Free>>, world: ref<scene.Scene>, thing: u64, margin: f64) -> unit effects {alloc} {
+  let id: u64 = scene.id_at(world, scene.OBJECTS, thing)
+  var i: u64 = 0
+  loop {
+    if i == array.len(world.objects) { return () }
+    let e: ref<scene.Object> = array.borrow(world.objects, i)
+    let half: space.Vec = space.times(e.size, 0.5)
+    if (scene.is_shape(str.view(e.kind)) or (i == thing and half.x > 0.0)) and (i == thing or scene.is_within(world, i, id)) {
+      let place: space.Place = ground.resting(world, i)
+      match space.inverse(place) { some(back) => { array.push(out, Free {back: back, half_x: half.x, half_z: half.z, margin: margin, x: place.at.x, z: place.at.z, reach: space.length(half) + margin}) }, none => {}, }
+    }
+    i += 1
+  }
+  ()
+}
+fn is_free(list: ref<array<Free>>, x: f64, y: f64, z: f64) -> bool effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { return true }
+    let one: ref<Free> = array.borrow(list, i)
+    if fl.hypot(x - one.x, z - one.z) < one.reach {
+      let p: space.Vec = space.point(one.back, space.vec(x, y, z))
+      let dx: f64 = fl.abs(p.x) - one.half_x
+      let dz: f64 = fl.abs(p.z) - one.half_z
+      if fl.hypot(if dx > 0.0 { dx } else { 0.0 }, if dz > 0.0 { dz } else { 0.0 }) < one.margin or (dx < 0.0 and dz < 0.0) { return false }
+    }
+    i += 1
+  }
+  true
+}
+fn pick(r: ref<Rules>, luck: f64) -> u64 effects {} {
+  var all: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == array.len(r.shares) { break }
+    all += array.get(r.shares, i)
+    i += 1
+  }
+  var at: f64 = luck * all
+  i = 0
+  loop {
+    if i + 1 >= array.len(r.shares) { return i }
+    at -= array.get(r.shares, i)
+    if at < 0.0 { return i }
+    i += 1
+  }
+  0
+}
+pub const VARIANTS: u64 = 4
+fn copy_at(r: ref<Rules>, id: u64, at: space.Vec, out: space.Vec) -> Copy effects {} {
+  Copy {at: at, out: space.unit_or(space.between(space.vec(0.0, 1.0, 0.0), out, r.lean), space.vec(0.0, 1.0, 0.0)), turn: 6.283185307179586 * chance.of(id, 4), size: chance.between(id, 5, r.small, r.large),
+    kind: pick(r, chance.of(id, 6)), luck: chance.of(id, 7), variant: chance.mix(id, 8) % VARIANTS}
+}
+// All copies of a scatter as they stand in the scene, on the ground of the scene, or on the group's own level where there is none.
+pub fn copies(world: ref<scene.Scene>, slot: u64, r: ref<Rules>, lands: ref<array<ground.Standing>>) -> result<array<Copy>, string> effects {alloc} {
+  var p: Placing = try place_all(world, slot, r)
+  let _ = place_on(p, r, lands, 1000000000)
+  result.ok(struct.replace(p, array.new(), field=out))
+}
+// The same in slices: begun, and gone on with until it says true; then `out` is whole.
+// sown: the seeds are there; the first slice makes them.
+pub type Placing = struct { sown: bool, seeds: Seeds, place: space.Place, clear: array<Free>, at: u64, out: array<Copy> }
+pub fn place_all(world: ref<scene.Scene>, slot: u64, r: ref<Rules>) -> result<Placing, string> effects {alloc} {
+  result.ok(Placing {sown: true, seeds: try seeds(r), place: ground.resting(world, slot), clear: frees(world, r), at: 0, out: array.new()})
+}
+pub fn place_later(world: ref<scene.Scene>, slot: u64, r: ref<Rules>) -> Placing effects {alloc} {
+  Placing {sown: false, seeds: Seeds {xs: array.new(), zs: array.new(), ids: array.new()}, place: ground.resting(world, slot), clear: frees(world, r), at: 0, out: array.new()}
+}
+pub fn place_on(w: ref<Placing>, r: ref<Rules>, lands: ref<array<ground.Standing>>, many: u64) -> bool effects {alloc} {
+  if not w.sown {
+    w.sown = true
+    // More than can stand there: none do; `check` and the page say why.
+    match seeds(r) { ok(found) => { w.seeds = found }, err(_) => {}, }
+    return false
+  }
+  let least_up: f64 = fl.cos(space.radians(r.steep))
+  let end: u64 = w.at + many
+  loop {
+    if w.at == array.len(w.seeds.ids) { return true }
+    if w.at == end { return false }
+    let x: f64 = array.get(w.seeds.xs, w.at)
+    let z: f64 = array.get(w.seeds.zs, w.at)
+    let id: u64 = array.get(w.seeds.ids, w.at)
+    w.at += 1
+    if kept(r, x, z) { continue }
+    var at: space.Vec = space.point(w.place, space.vec(x, 0.0, z))
+    if not is_free(struct.borrow(w, field=clear), at.x, at.y, at.z) { continue }
+    var up: space.Vec = space.vec(0.0, 1.0, 0.0)
+    match under(lands, at.x, at.z) {
+      some(which) => {
+        let land: ref<ground.Standing> = array.borrow(lands, which)
+        let p: space.Vec = space.point(land.back, at)
+        let g: ref<ground.Ground> = struct.borrow(land, field=made)
+        if r.beside >= 0.0 { if ground.on_road(g, p.x, p.z, r.beside) { continue } }
+        let y: f64 = ground.height(g, p.x, p.z)
+        if y < r.low or y > r.top { continue }
+        // The ground is asked about the slope only where it is needed: it costs four heights.
+        let n: space.Vec = ground.normal(g, p.x, p.z, 0.4)
+        if n.y < least_up { continue }
+        at = space.vec(at.x, y + land.place.at.y, at.z)
+        up = space.along(land.place, n) },
+      none => { if at.y < r.low or at.y > r.top { continue } },
+    }
+    array.push(w.out, copy_at(r, id, at, up))
+  }
+  true
+}
+fn kept(r: ref<Rules>, x: f64, z: f64) -> bool effects {} {
+  var i: u64 = 0
+  loop {
+    if i + 2 >= array.len(r.keep) { return false }
+    if fl.hypot(x - array.get(r.keep, i), z - array.get(r.keep, i + 1)) < array.get(r.keep, i + 2) { return true }
+    i += 3
+  }
+  false
+}
+fn under(lands: ref<array<ground.Standing>>, x: f64, z: f64) -> option<u64> effects {} {
+  var best: option<u64> = option.none()
+  var i: u64 = 0
+  loop {
+    if i == array.len(lands) { return best }
+    let one: ref<ground.Standing> = array.borrow(lands, i)
+    let p: space.Vec = space.point(one.back, space.vec(x, 0.0, z))
+    if fl.abs(p.x) <= one.made.wide * 0.5 and fl.abs(p.z) <= one.made.deep * 0.5 { best = option.some(i) }
+    i += 1
+  }
+  best
+}
+
+// ---------------------------------------------------------------- on any surface
+// Copies on the faces of a mesh, in the mesh's own space; place: where the mesh stands, for slopes and heights. Faces keep their
+// copies when others are added after them.
+pub fn on_mesh(m: ref<frame.Mesh>, place: space.Place, r: ref<Rules>) -> result<array<Copy>, string> effects {alloc} {
+  let least_up: f64 = fl.cos(space.radians(r.steep))
+  let dense: f64 = if r.spacing > 0.0 { 2.2 / (r.spacing * r.spacing) } else { r.density }
+  let share: f64 = if r.spacing > 0.0 and r.density > 0.0 { r.density / packed(r.spacing) } else { 1.0 }
+  var out: array<Copy> = array.new()
+  var ranks: array<u64> = array.new()
+  var i: u64 = 0
+  loop {
+    if i + 2 >= array.len(m.indices) { break }
+    let a: space.Vec = corner(m, array.get(m.indices, i))
+    let b: space.Vec = corner(m, array.get(m.indices, i + 1))
+    let c: space.Vec = corner(m, array.get(m.indices, i + 2))
+    let face: u64 = chance.mix(r.seed, i / 3)
+    i += 3
+    let cross: space.Vec = space.cross(space.along(place, space.minus(b, a)), space.along(place, space.minus(c, a)))
+    let area: f64 = space.length(cross) * 0.5
+    let n: space.Vec = space.unit_or(cross, space.vec(0.0, 1.0, 0.0))
+    if n.y < least_up or not (area > 0.0) { continue }
+    let many: f64 = area * dense
+    if many + f(array.len(out)) > f(MOST_COPIES) { return result.err(too_many()) }
+    let whole: u64 = cast.sat(fl.floor(many))
+    var k: u64 = 0
+    loop {
+      if k > whole { break }
+      let id: u64 = chance.mix(face, k)
+      k += 1
+      if k > whole and chance.of(id, 3) >= many - f(whole) { continue }
+      let s: f64 = fl.sqrt(chance.of(id, 1))
+      let t: f64 = chance.of(id, 2)
+      let p: space.Vec = space.plus(space.plus(space.times(a, 1.0 - s), space.times(b, s * (1.0 - t))), space.times(c, s * t))
+      let there: space.Vec = space.point(place, p)
+      if there.y < r.low or there.y > r.top { continue }
+      array.push(out, copy_at(r, id, there, n))
+      array.push(ranks, id)
+    }
+  }
+  if r.spacing > 0.0 { return result.ok(apart(out, ranks, r.spacing, share)) }
+  result.ok(out)
+}
+fn corner(m: ref<frame.Mesh>, i: u32) -> space.Vec effects {} {
+  let at: u64 = cast.wrap(i)
+  space.vec(cast.float(array.get(m.positions, at * 3)), cast.float(array.get(m.positions, at * 3 + 1)), cast.float(array.get(m.positions, at * 3 + 2)))
+}
+// Those that come first keep the others at a distance, with a table of cells so that only neighbours are asked.
+fn apart(all: ref<array<Copy>>, ranks: ref<array<u64>>, spacing: f64, share: f64) -> array<Copy> effects {alloc} {
+  let n: u64 = array.len(all)
+  var size: u64 = 64
+  loop {
+    if size >= n * 2 { break }
+    size *= 2
+  }
+  let nothing: u64 = 0xFFFFFFFFFFFFFFFF
+  var heads: array<u64> = array.repeat(nothing, size)
+  var links: array<u64> = array.repeat(nothing, n)
+  var i: u64 = 0
+  loop {
+    if i == n { break }
+    let at: u64 = box_of(array.get(all, i).at, spacing, 0, size)
+    array.set(links, i, array.get(heads, at))
+    array.set(heads, at, i)
+    i += 1
+  }
+  let open: u8 = 0
+  var state: array<u8> = array.repeat(open, n)
+  var round: u64 = 0
+  loop {
+    if round == 4 { break }
+    var following: array<u8> = array.copy(array.view(state))
+    i = 0
+    loop {
+      if i == n { break }
+      if array.get(state, i) == 0 {
+        let here: space.Vec = array.get(all, i).at
+        var first: bool = true
+        var gone: bool = false
+        var k: u64 = 0
+        loop {
+          if k == 27 { break }
+          var j: u64 = array.get(heads, box_of(here, spacing, k + 1, size))
+          loop {
+            if j == nothing { break }
+            if j != i and array.get(state, j) != 2 {
+              if space.distance(array.get(all, j).at, here) < spacing { if array.get(state, j) == 1 { gone = true } else if array.get(ranks, j) > array.get(ranks, i) { first = false } }
+            }
+            j = array.get(links, j)
+          }
+          k += 1
+        }
+        if gone { array.set(following, i, 2) } else if first { array.set(following, i, 1) }
+      }
+      i += 1
+    }
+    state = following
+    round += 1
+  }
+  var out: array<Copy> = array.new()
+  i = 0
+  loop {
+    if i == n { return out }
+    if array.get(state, i) == 1 and chance.of(array.get(ranks, i), 9) < share { array.push(out, array.get(all, i)) }
+    i += 1
+  }
+  out
+}
+// The table entry of the cell a place is in (which 0), or of one of the 27 cells round it (1 to 27).
+fn box_of(p: space.Vec, cell: f64, which: u64, size: u64) -> u64 effects {} {
+  let k: u64 = if which == 0 { 13 } else { which - 1 }
+  let x: i64 = cast.sat(fl.floor(p.x / cell) + f(k % 3) - 1.0)
+  let y: i64 = cast.sat(fl.floor(p.y / cell) + f(k / 3 % 3) - 1.0)
+  let z: i64 = cast.sat(fl.floor(p.z / cell) + f(k / 9) - 1.0)
+  chance.mix(chance.cell(11, x, y), cast.bits(z)) % size
+}
+
+// ---------------------------------------------------------------- for those who walk
+// Is something of a scatter in the way of a body `wide` metres across at this place? Trunks, bushes and stones are; grass, ferns and
+// flowers are not. owners: the scatter each belongs to; feet, tops: from which height to which it stands. Made once with `obstacles`, asked as often as wanted.
+pub type Obstacles = struct { xs: array<f64>, zs: array<f64>, halves: array<f64>, owners: array<u64>, feet: array<f64>, tops: array<f64>, cell: f64, heads: array<u64>, links: array<u64> }
+pub fn obstacles(world: ref<scene.Scene>) -> Obstacles effects {alloc} {
+  let nothing: u64 = 0xFFFFFFFFFFFFFFFF
+  var out: Obstacles = Obstacles {xs: array.new(), zs: array.new(), halves: array.new(), owners: array.new(), feet: array.new(), tops: array.new(), cell: 4.0, heads: array.repeat(nothing, 4096), links: array.new()}
+  var lands: array<ground.Standing> = array.new()
+  var asked: bool = false
+  var i: u64 = 0
+  loop {
+    if i == array.len(world.objects) { return out }
+    if is_scatter(world, i) {
+      if not asked { lands = ground.grounds(world) }
+      asked = true
+      match read(str.view(scene.note(world, scene.id_at(world, scene.OBJECTS, i), NOTE))) {
+        ok(found) => {
+          var r: Rules = found
+          var feet: array<f64> = array.new()
+          var highs: array<f64> = array.new()
+          var any: bool = false
+          var k: u64 = 0
+          loop {
+            if k == array.len(r.kinds) { break }
+            let foot: f64 = foot_of(str.view(array.borrow(r.kinds, k)), r)
+            array.push(feet, foot)
+            array.push(highs, match kinds.find(str.view(array.borrow(r.kinds, k))) { some(one) => if r.high > 0.0 { r.high } else { kinds.height_at(one, r.age) }, none => 0.0, })
+            if foot > 0.0 { any = true }
+            k += 1
+          }
+          if any and r.on == 0 {
+            match copies(world, i, r, lands) { ok(list) => { stand_in_way(out, list, feet, highs, scene.id_at(world, scene.OBJECTS, i)) }, err(_) => {}, }
+          } },
+        err(_) => {},
+      }
+    }
+    i += 1
+  }
+  out
+}
+fn foot_of(name: str, r: ref<Rules>) -> f64 effects {alloc} {
+  match kinds.find(name) {
+    some(k) => {
+      if str.eq(str.view(k.family), "grass") or str.eq(str.view(k.family), "flower") or str.eq(str.view(k.family), "fern") { return 0.0 }
+      let high: f64 = if r.high > 0.0 { r.high } else { kinds.height_at(k, r.age) }
+      kinds.foot_at(k, high, kinds.wide_at(k, high, r.age)) },
+    none => 0.0,
+  }
+}
+fn stand_in_way(out: ref<Obstacles>, list: ref<array<Copy>>, feet: ref<array<f64>>, highs: ref<array<f64>>, owner: u64) -> unit effects {alloc} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { return () }
+    let c: Copy = array.get(list, i)
+    let half: f64 = array.get(feet, c.kind) * c.size * 0.5
+    if half > 0.0 {
+      if half * 2.0 > out.cell { half_too_wide(out, half) }
+      let at: u64 = way_cell(c.at.x, c.at.z, out.cell)
+      array.push(out.xs, c.at.x)
+      array.push(out.zs, c.at.z)
+      array.push(out.halves, half)
+      array.push(out.owners, owner)
+      array.push(out.feet, c.at.y)
+      array.push(out.tops, c.at.y + array.get(highs, c.kind) * c.size)
+      array.push(out.links, array.get(out.heads, at))
+      array.set(out.heads, at, array.len(out.xs) - 1)
+    }
+    i += 1
+  }
+  ()
+}
+fn half_too_wide(out: ref<Obstacles>, half: f64) -> unit effects {alloc} {
+  // Larger cells, filled again.
+  out.cell = half * 2.5
+  let nothing: u64 = 0xFFFFFFFFFFFFFFFF
+  var i: u64 = 0
+  loop {
+    if i == array.len(out.heads) { break }
+    array.set(out.heads, i, nothing)
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == array.len(out.xs) { return () }
+    let at: u64 = way_cell(array.get(out.xs, i), array.get(out.zs, i), out.cell)
+    array.set(out.links, i, array.get(out.heads, at))
+    array.set(out.heads, at, i)
+    i += 1
+  }
+  ()
+}
+fn way_cell(x: f64, z: f64, cell: f64) -> u64 effects {} {
+  let i: i64 = cast.sat(fl.floor(x / cell))
+  let j: i64 = cast.sat(fl.floor(z / cell))
+  chance.cell(5, i, j) % 4096
+}
+pub fn blocked(o: ref<Obstacles>, x: f64, z: f64, wide: f64) -> bool effects {} {
+  let nothing: u64 = 0xFFFFFFFFFFFFFFFF
+  let rings: f64 = fl.ceil((wide * 0.5 + o.cell * 0.5) / o.cell)
+  let side: u64 = cast.sat(rings * 2.0 + 1.0)
+  var k: u64 = 0
+  loop {
+    if k == side * side { return false }
+    var i: u64 = array.get(o.heads, way_cell(x + (f(k % side) - rings) * o.cell, z + (f(k / side) - rings) * o.cell, o.cell))
+    loop {
+      if i == nothing { break }
+      if fl.hypot(array.get(o.xs, i) - x, array.get(o.zs, i) - z) < array.get(o.halves, i) + wide * 0.5 { return true }
+      i = array.get(o.links, i)
+    }
+    k += 1
+  }
+  false
+}

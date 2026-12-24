@@ -1,0 +1,776 @@
+// Bevels: a chosen edge becomes a slanted or rounded strip, a chosen corner a facet or a rounded cap. Where several such
+// edges meet, the strips end in a patch between them; three at the corner of a box give a piece of a ball.
+//
+// The faces round a vertex are taken in turn, each reached across the edge that leads out of the one before: clockwise seen
+// from outside. A spoke is an edge at the vertex; corner k lies between spoke k and spoke k + 1. All new points are
+// first worked out for a width of 1, which tells how wide the bevel can be before any side of a face would turn over.
+module toolkit.scene3d.model.bevel
+import "../space.ai" as space
+import "body.ai" as body
+import "choose.ai" as choose
+import "grow.ai" as grow
+import std.float as fl
+
+// away: from the vertex `from_vert`, for a width of 1.
+type Point = struct { from_vert: u32, away: space.Vec }
+// first, last: the points that take the place of a face's corner, NONE for the vertex itself; arc: the row of `rows` between them.
+// ends: for the two ends of each edge, the point there. strips: for the two ends of each bevelled edge, its row.
+type Work = struct { points: array<Point>, first: array<u32>, last: array<u32>, arc: array<u32>, ends: array<u32>, strips: array<u32>,
+  rows: array<u32>, base: u64, steps: u64, width: f64 }
+// The faces round a vertex in one stretch.
+type Fan = struct { corners: array<u32>, spokes: array<u32>, closed: bool }
+
+fn corners_at(b: ref<body.Body>, l: ref<body.Links>, v: u64, out: ref<array<u32>>) -> unit effects {alloc} {
+  body.shorten(out, 0)
+  var i: u64 = 0
+  loop {
+    if i == body.edges_at(l, v) { break }
+    let e: u64 = body.edge_at(l, v, i)
+    var j: u64 = 0
+    loop {
+      if j == body.uses(l, e) { break }
+      let c: u64 = body.use_at(l, e, j)
+      if body.vert_of(b, c) == v { array.push(out, body.slim(c)) }
+      j += 1
+    }
+    i += 1
+  }
+}
+fn into(b: ref<body.Body>, l: ref<body.Links>, c: u64) -> u64 effects {} { body.before(array.get(b.faces, body.face_at(l, c)), c) }
+fn fan_from(b: ref<body.Body>, l: ref<body.Links>, start: u64) -> Fan effects {alloc} {
+  // Back to the beginning of an open fan.
+  var c: u64 = start
+  var closed: bool = false
+  loop {
+    match body.across(b, l, into(b, l, c)) { some(before) => { c = before }, none => { break }, }
+    if c == start {
+      closed = true
+      break
+    }
+  }
+  var out: Fan = Fan {corners: array.new(), spokes: array.new(), closed: closed}
+  let first: u64 = c
+  array.push(out.spokes, body.slim(body.edge_of(b, into(b, l, c))))
+  loop {
+    array.push(out.corners, body.slim(c))
+    array.push(out.spokes, body.slim(body.edge_of(b, c)))
+    match body.across(b, l, c) {
+      some(over) => { c = body.after(array.get(b.faces, body.face_at(l, over)), over) },
+      none => { break },
+    }
+    if c == first { break }
+  }
+  out
+}
+fn spoke_way(b: ref<body.Body>, v: u64, e: u64) -> space.Vec effects {} {
+  body.direction(space.minus(body.where(b, body.other_end(array.get(b.edges, e), v)), body.where(b, v)), space.zero())
+}
+fn add_point(w: ref<Work>, v: u64, away: space.Vec) -> u32 effects {alloc} {
+  array.push(w.points, Point {from_vert: body.slim(v), away: away})
+  body.slim(array.len(w.points) - 1)
+}
+fn set_end(b: ref<body.Body>, w: ref<Work>, e: u64, v: u64, point: u32) -> unit effects {} {
+  array.set(w.ends, e * 2 + (if body.wide(array.get(b.edges, e).a) == v { 0 } else { 1 }), point)
+}
+fn end_of(b: ref<body.Body>, w: ref<Work>, e: u64, v: u64) -> u32 effects {} {
+  array.get(w.ends, e * 2 + (if body.wide(array.get(b.edges, e).a) == v { 0 } else { 1 }))
+}
+// How far along a spoke a point lies that is 1 away from the line of a bevelled edge.
+fn reach(edge: space.Vec, spoke: space.Vec) -> f64 effects {} { 1.0 / body.greater(space.length(space.cross(edge, spoke)), 0.2) }
+
+// ---------------------------------------------------------------- where the new points are
+fn plan_edges(b: ref<body.Body>, w: ref<Work>, fan: ref<Fan>, on: ref<array<bool>>, v: u64) -> unit effects {alloc} {
+  let n: u64 = array.len(fan.corners)
+  let spokes: u64 = if fan.closed { n } else { n + 1 }
+  // Points on the spokes beside a bevelled one; a spoke between two gets the middle of what both ask for.
+  var i: u64 = 0
+  loop {
+    if i == spokes { break }
+    let e: u64 = body.at32(fan.spokes, i)
+    if not array.get(on, e) {
+      let way: space.Vec = spoke_way(b, v, e)
+      var sum: f64 = 0.0
+      var many: f64 = 0.0
+      var side: u64 = 0
+      loop {
+        if side == 2 { break }
+        let there: bool = fan.closed or (if side == 0 { i > 0 } else { i + 1 < spokes })
+        if there {
+          let d: u64 = body.at32(fan.spokes, if side == 0 { (i + spokes - 1) % spokes } else { (i + 1) % spokes })
+          if array.get(on, d) {
+            sum += reach(spoke_way(b, v, d), way)
+            many += 1.0
+          }
+        }
+        side += 1
+      }
+      if many > 0.0 { set_end(b, w, e, v, add_point(w, v, space.times(way, sum / many))) }
+    }
+    i += 1
+  }
+  // Corners between two bevelled edges: 1 away from both, in the face.
+  i = 0
+  loop {
+    if i == n { break }
+    let c: u64 = body.at32(fan.corners, i)
+    let p: u64 = body.at32(fan.spokes, i)
+    let q: u64 = body.at32(fan.spokes, i + 1)
+    if array.get(on, p) and array.get(on, q) {
+      let wp: space.Vec = spoke_way(b, v, p)
+      let wq: space.Vec = spoke_way(b, v, q)
+      // Into the face: square to each edge, on the side of the other. Straight on, both say the same.
+      let normal: space.Vec = corner_normal(b, c, wp, wq)
+      var f: grow.Fit = grow.fit()
+      f = grow.ask(f, normal, 0.0)
+      f = grow.ask(f, space.cross(wp, normal), 1.0)
+      f = grow.ask(f, space.cross(wq, normal), -1.0)
+      let point: u32 = add_point(w, v, grow.held_in(grow.answer(f), 8.0))
+      array.set(w.first, c, point)
+      array.set(w.last, c, point)
+    } else {
+      let a: u32 = if array.get(on, p) { body.NONE } else { end_of(b, w, p, v) }
+      let d: u32 = if array.get(on, q) { body.NONE } else { end_of(b, w, q, v) }
+      array.set(w.first, c, if array.get(on, p) { d } else { a })
+      array.set(w.last, c, if array.get(on, q) { a } else { d })
+    }
+    i += 1
+  }
+}
+// The normal of a face at one corner; for a face bent there, of the corner itself.
+fn corner_normal(b: ref<body.Body>, c: u64, arriving: space.Vec, leaving: space.Vec) -> space.Vec effects {} {
+  let n: space.Vec = space.cross(leaving, arriving)
+  if space.length(n) > 0.001 { return body.direction(if face_side(b, c, n) { n } else { space.times(n, -1.0) }, n) }
+  body.direction(near_normal(b, c), space.vec(0.0, 1.0, 0.0))
+}
+fn near_normal(b: ref<body.Body>, c: u64) -> space.Vec effects {} { body.face_area(b, face_with(b, c)) }
+fn face_with(b: ref<body.Body>, c: u64) -> u64 effects {} {
+  // Faces lie in the order of their corners.
+  var low: u64 = 0
+  var high: u64 = body.face_count(b)
+  loop {
+    if high - low < 2 { break }
+    let middle: u64 = (low + high) / 2
+    if body.first(b, middle) <= c { low = middle } else { high = middle }
+  }
+  low
+}
+fn face_side(b: ref<body.Body>, c: u64, n: space.Vec) -> bool effects {} { space.dot(near_normal(b, c), n) >= 0.0 }
+
+fn plan_corner(b: ref<body.Body>, w: ref<Work>, fan: ref<Fan>, v: u64) -> unit effects {alloc} {
+  let n: u64 = array.len(fan.corners)
+  let spokes: u64 = if fan.closed { n } else { n + 1 }
+  var i: u64 = 0
+  loop {
+    if i == spokes { break }
+    let e: u64 = body.at32(fan.spokes, i)
+    set_end(b, w, e, v, add_point(w, v, spoke_way(b, v, e)))
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == n { break }
+    let c: u64 = body.at32(fan.corners, i)
+    array.set(w.first, c, end_of(b, w, body.at32(fan.spokes, i), v))
+    array.set(w.last, c, end_of(b, w, body.at32(fan.spokes, i + 1), v))
+    i += 1
+  }
+}
+fn away(w: ref<Work>, point: u32) -> space.Vec effects {} { if (point == body.NONE) { space.zero() } else { array.get(w.points, body.wide(point)).away } }
+// The width at which the first side of a face would have no length left.
+fn widest(b: ref<body.Body>, w: ref<Work>) -> f64 effects {} {
+  var most: f64 = 1.0e300
+  var i: u64 = 0
+  loop {
+    if i == body.face_count(b) { break }
+    let face: body.Face = array.get(b.faces, i)
+    var c: u64 = body.wide(face.first)
+    let stop: u64 = c + body.wide(face.count)
+    loop {
+      if c == stop { break }
+      let d: u64 = body.after(face, c)
+      let p: u32 = array.get(w.last, c)
+      let q: u32 = array.get(w.first, d)
+      if p != body.NONE or (q != body.NONE) {
+        let along: space.Vec = space.minus(body.point_of(b, d), body.point_of(b, c))
+        let size: f64 = space.length(along)
+        let less: f64 = space.dot(space.minus(away(w, p), away(w, q)), body.direction(along, space.zero()))
+        if less > 0.000000001 { most = body.lesser(most, size / less) }
+      }
+      c += 1
+    }
+    i += 1
+  }
+  most
+}
+fn spot(w: ref<Work>, point: u32) -> u64 effects {} { w.base + body.wide(point) }
+
+// ---------------------------------------------------------------- rounded rows
+// `steps` + 1 vertices from p to q, rounded toward the point m that both would meet in: part of a circle when m is as far from
+// one as from the other. The two ends are the vertices given. Returns where the row begins in w.rows.
+fn row(b: ref<body.Body>, w: ref<Work>, p: u64, m: space.Vec, q: u64) -> u32 effects {alloc} {
+  let start: u64 = array.len(w.rows)
+  let from_here: space.Vec = body.where(b, p)
+  let to: space.Vec = body.where(b, q)
+  let open: f64 = fl.acos(space.clamp(space.dot(body.direction(space.minus(from_here, m), space.zero()), body.direction(space.minus(to, m), space.zero())), -1.0, 1.0))
+  let turn: f64 = space.pi() - open
+  var i: u64 = 0
+  loop {
+    if i > w.steps { break }
+    if i == 0 or p == q { array.push(w.rows, body.slim(p)) } else if i == w.steps { array.push(w.rows, body.slim(q)) } else {
+      let t: f64 = body.count_f(i) / body.count_f(w.steps)
+      var at: space.Vec = space.between(from_here, to, t)
+      if turn > 0.0001 and open > 0.0001 {
+        // A circle's arc as a weighted mean of its ends and the point where its end lines meet.
+        let s: f64 = fl.sin(turn * t * 0.5)
+        let r: f64 = fl.sin(turn * (1.0 - t) * 0.5)
+        let k: f64 = 2.0 * fl.cos(turn * 0.5) * s * r
+        at = space.times(space.plus(space.plus(space.times(from_here, r * r), space.times(m, k)), space.times(to, s * s)), 1.0 / (r * r + k + s * s))
+      }
+      array.push(w.rows, body.slim(body.add_vert(b, at)))
+    }
+    i += 1
+  }
+  body.slim(start)
+}
+fn row_back(w: ref<Work>, start: u32) -> u32 effects {alloc} {
+  let made: u64 = array.len(w.rows)
+  var i: u64 = w.steps + 1
+  loop {
+    if i == 0 { break }
+    i -= 1
+    array.push(w.rows, array.get(w.rows, body.wide(start) + i))
+  }
+  body.slim(made)
+}
+fn in_row(w: ref<Work>, start: u32, i: u64) -> u64 effects {} { body.at32(w.rows, body.wide(start) + i) }
+
+// ---------------------------------------------------------------- what stands at the vertex
+// Rows for the bevelled spokes of a fan, and the patch between them. A row goes from the side of the corner before the spoke
+// to the side of the corner after it.
+fn finish_edges(b: ref<body.Body>, w: ref<Work>, fan: ref<Fan>, on: ref<array<bool>>, v: u64, place: space.Vec, like: u32) -> unit effects {alloc} {
+  let n: u64 = array.len(fan.corners)
+  let spokes: u64 = if fan.closed { n } else { n + 1 }
+  var list: array<u32> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == spokes { break }
+    if array.get(on, body.at32(fan.spokes, i)) { array.push(list, body.slim(i)) }
+    i += 1
+  }
+  let k: u64 = array.len(list)
+  var starts: array<u32> = array.new()
+  // Two spokes with nothing between but one point on either side share one row.
+  let pair: bool = k == 2 and fan.closed and side_point(w, fan, body.at32(list, 0), true) == side_point(w, fan, body.at32(list, 1), false) and
+    side_point(w, fan, body.at32(list, 1), true) == side_point(w, fan, body.at32(list, 0), false)
+  i = 0
+  loop {
+    if i == k { break }
+    let s: u64 = body.at32(list, i)
+    let e: u64 = body.at32(fan.spokes, s)
+    let p: u64 = spot(w, side_point(w, fan, s, false))
+    let q: u64 = spot(w, side_point(w, fan, s, true))
+    var start: u32 = 0
+    if pair and i == 1 { start = row_back(w, array.get(starts, 0)) } else {
+      var m: space.Vec = place
+      if k > 2 {
+        // On the edge's own line, beside the middle of the row.
+        let way: space.Vec = body.direction(space.minus(other_place(b, e, v), place), space.zero())
+        let middle: space.Vec = space.between(body.where(b, p), body.where(b, q), 0.5)
+        m = space.plus(place, space.times(way, space.dot(space.minus(middle, place), way)))
+      }
+      start = row(b, w, p, m, q)
+    }
+    array.push(starts, start)
+    array.set(w.strips, e * 2 + (if body.wide(array.get(b.edges, e).a) == v { 0 } else { 1 }), start)
+    i += 1
+  }
+  if pair { return () }
+  if k == 1 and fan.closed and n == 3 {
+    // The strip ends in the one face across; its outline takes the row in.
+    let c: u64 = body.at32(fan.corners, (body.at32(list, 0) + 1) % 3)
+    array.set(w.arc, c, row_back(w, array.get(starts, 0)))
+    return ()
+  }
+  // The outline of the patch, clockwise as the fan goes.
+  var rim: array<u32> = array.new()
+  var plain: bool = k > 2 and fan.closed
+  i = 0
+  loop {
+    if i == k { break }
+    var j: u64 = 0
+    loop {
+      if j > w.steps { break }
+      add_once(rim, body.slim(in_row(w, array.get(starts, i), j)))
+      j += 1
+    }
+    let s: u64 = body.at32(list, i)
+    let last: bool = i + 1 == k
+    let t: u64 = if last { body.at32(list, 0) + (if fan.closed { spokes } else { spokes * 4 }) } else { body.at32(list, i + 1) }
+    let gap: u64 = t - s - 1
+    if not last or fan.closed {
+      if gap >= 2 { plain = false }
+      if gap >= 3 { add_once(rim, body.slim(v)) }
+    } else {
+      // At a border: the vertex is still there when a face on either side of the bevel does not touch it.
+      let before: u64 = body.at32(list, 0)
+      if before >= 2 or spokes - 1 - s >= 2 { add_once(rim, body.slim(v)) }
+    }
+    i += 1
+  }
+  if array.len(rim) > 1 {
+    if array.get(rim, 0) == array.get(rim, array.len(rim) - 1) { let _ = array.pop(rim) }
+  }
+  if k == 1 and not fan.closed and not contains(rim, body.slim(v)) { return () }
+  if plain and w.steps > 1 and array.len(rim) == k * w.steps { patch(b, rim, k, w.steps, like | body.SMOOTH) } else { cap(b, rim, like) }
+}
+fn other_place(b: ref<body.Body>, e: u64, v: u64) -> space.Vec effects {} { body.where(b, body.other_end(array.get(b.edges, e), v)) }
+fn contains(list: ref<array<u32>>, x: u32) -> bool effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { break }
+    if array.get(list, i) == x { return true }
+    i += 1
+  }
+  false
+}
+fn add_once(list: ref<array<u32>>, x: u32) -> unit effects {alloc} {
+  if array.len(list) > 0 {
+    if array.get(list, array.len(list) - 1) == x { return () }
+  }
+  array.push(list, x)
+}
+// The point beside a bevelled spoke, in the corner after it or before it.
+fn side_point(w: ref<Work>, fan: ref<Fan>, s: u64, after: bool) -> u32 effects {} {
+  let n: u64 = array.len(fan.corners)
+  if after { array.get(w.first, body.at32(fan.corners, s % n)) } else { array.get(w.last, body.at32(fan.corners, (s + n - 1) % n)) }
+}
+fn finish_corner(b: ref<body.Body>, w: ref<Work>, fan: ref<Fan>, place: space.Vec, like: u32) -> unit effects {alloc} {
+  let n: u64 = array.len(fan.corners)
+  var rim: array<u32> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == n { break }
+    let c: u64 = body.at32(fan.corners, i)
+    let start: u32 = row(b, w, spot(w, array.get(w.first, c)), place, spot(w, array.get(w.last, c)))
+    array.set(w.arc, c, start)
+    var j: u64 = 0
+    loop {
+      if j > w.steps { break }
+      add_once(rim, body.slim(in_row(w, start, j)))
+      j += 1
+    }
+    i += 1
+  }
+  if fan.closed { let _ = array.pop(rim) }
+  if fan.closed and n > 2 and w.steps > 1 { patch(b, rim, n, w.steps, like | body.SMOOTH) } else { cap(b, rim, like) }
+}
+// A face on an outline given clockwise. Where the outline comes by the old vertex more than once, as it does when edges that stay
+// lie between bevelled ones on several sides, every part between two visits is a face of its own.
+fn cap(b: ref<body.Body>, rim: ref<array<u32>>, like: u32) -> unit effects {alloc} {
+  var held: array<u32> = array.new()
+  var i: u64 = array.len(rim)
+  loop {
+    if i == 0 { break }
+    i -= 1
+    let v: u32 = array.get(rim, i)
+    var before: u64 = 0
+    loop {
+      if before == array.len(held) { break }
+      if array.get(held, before) == v { break }
+      before += 1
+    }
+    if before == array.len(held) { array.push(held, v) } else {
+      add_part(b, held, before, like)
+      body.shorten(held, before + 1)
+    }
+  }
+  add_part(b, held, 0, like)
+}
+fn add_part(b: ref<body.Body>, held: ref<array<u32>>, start: u64, like: u32) -> unit effects {alloc} {
+  var r: body.Ring = body.ring()
+  var i: u64 = start
+  loop {
+    if i == array.len(held) { break }
+    body.put_bare(r, body.at32(held, i))
+    i += 1
+  }
+  let _ = body.add_face(b, r, 0, like)
+}
+// A rounded patch with `sides` sides of `steps` rows each: rings of faces inward, each with two fewer to a side, down to one point or one
+// face in the middle.
+fn patch(b: ref<body.Body>, rim: ref<array<u32>>, sides: u64, steps: u64, marks: u32) -> unit effects {alloc} {
+  let first_new: u64 = body.vert_count(b)
+  let first_face: u64 = body.face_count(b)
+  var middle: space.Vec = space.zero()
+  var i: u64 = 0
+  loop {
+    if i == array.len(rim) { break }
+    middle = space.plus(middle, space.times(body.where(b, body.at32(rim, i)), 1.0 / body.count_f(array.len(rim))))
+    i += 1
+  }
+  var outer: array<u32> = array.copy(array.view(rim))
+  var s: u64 = steps
+  var r: body.Ring = body.ring()
+  loop {
+    if s <= 1 { break }
+    let inner_side: u64 = s - 2
+    var inner: array<u32> = array.new()
+    i = 0
+    loop {
+      if i == (if inner_side == 0 { 1 } else { sides * inner_side }) { break }
+      // Part of the way in; smoothing below puts them right.
+      let from_here: space.Vec = if inner_side == 0 { middle } else { body.where(b, body.at32(outer, i / inner_side * s + i % inner_side + 1)) }
+      array.push(inner, body.slim(body.add_vert(b, space.between(from_here, middle, 2.0 / body.count_f(s + 1)))))
+      i += 1
+    }
+    i = 0
+    loop {
+      if i == sides { break }
+      let before: u64 = (i + sides - 1) % sides
+      // The outline is clockwise, so each face goes against it.
+      body.clear(r)
+      body.put_bare(r, body.at32(outer, i * s))
+      body.put_bare(r, body.at32(outer, before * s + s - 1))
+      body.put_bare(r, if inner_side == 0 { body.at32(inner, 0) } else { body.at32(inner, i * inner_side) })
+      body.put_bare(r, body.at32(outer, i * s + 1))
+      let _ = body.add_face(b, r, 0, marks)
+      var p: u64 = 1
+      loop {
+        if p + 1 >= s { break }
+        body.clear(r)
+        body.put_bare(r, body.at32(outer, i * s + p + 1))
+        body.put_bare(r, body.at32(outer, i * s + p))
+        body.put_bare(r, body.at32(inner, i * inner_side + p - 1))
+        body.put_bare(r, body.at32(inner, (i * inner_side + p) % (sides * inner_side)))
+        let _ = body.add_face(b, r, 0, marks)
+        p += 1
+      }
+      i += 1
+    }
+    outer = inner
+    s = inner_side
+  }
+  if s == 1 { cap(b, outer, marks) }
+  round_off(b, rim, first_new, first_face)
+}
+// Settle the new vertices evenly between their neighbours, and onto a ball when the rim lies on one.
+fn round_off(b: ref<body.Body>, rim: ref<array<u32>>, first_new: u64, first_face: u64) -> unit effects {alloc} {
+  let many: u64 = body.vert_count(b) - first_new
+  if many == 0 { return () }
+  // The sides of the new faces: pairs of vertices, each inner one met twice.
+  var pairs: array<u64> = array.new()
+  var f: u64 = first_face
+  loop {
+    if f == body.face_count(b) { break }
+    let face: body.Face = array.get(b.faces, f)
+    var c: u64 = body.wide(face.first)
+    let stop: u64 = c + body.wide(face.count)
+    loop {
+      if c == stop { break }
+      array.push(pairs, (body.vert_of(b, c) << 32) | body.vert_of(b, body.after(face, c)))
+      c += 1
+    }
+    f += 1
+  }
+  let ball: Ball = ball_through(b, rim)
+  var round: u64 = 0
+  loop {
+    if round == 200 { break }
+    var sum: array<space.Vec> = array.repeat(space.zero(), many)
+    var count: array<u32> = array.repeat(0, many)
+    var i: u64 = 0
+    loop {
+      if i == array.len(pairs) { break }
+      let p: u64 = array.get(pairs, i) >> 32
+      let q: u64 = array.get(pairs, i) & 4294967295
+      if p >= first_new {
+        array.set(sum, p - first_new, space.plus(array.get(sum, p - first_new), body.where(b, q)))
+        array.set(count, p - first_new, array.get(count, p - first_new) + 1)
+      }
+      if q >= first_new {
+        array.set(sum, q - first_new, space.plus(array.get(sum, q - first_new), body.where(b, p)))
+        array.set(count, q - first_new, array.get(count, q - first_new) + 1)
+      }
+      i += 1
+    }
+    var most: f64 = 0.0
+    i = 0
+    loop {
+      if i == many { break }
+      var to: space.Vec = space.times(array.get(sum, i), 1.0 / body.count_f(body.at32(count, i)))
+      if ball.size > 0.0 {
+        let d: space.Vec = space.minus(to, ball.middle)
+        if space.length(d) > ball.size * 0.01 { to = space.plus(ball.middle, space.times(d, ball.size / space.length(d))) }
+      }
+      most = body.greater(most, space.distance(to, body.where(b, first_new + i)))
+      array.set(b.at, first_new + i, to)
+      i += 1
+    }
+    if most < space.distance(body.where(b, body.at32(rim, 0)), body.where(b, body.at32(rim, 1))) * 0.00001 { break }
+    round += 1
+  }
+}
+type Ball = struct { middle: space.Vec, size: f64 }
+// The ball whose surface comes nearest to all points of a rim; size 0 when they are not on one.
+fn ball_through(b: ref<body.Body>, rim: ref<array<u32>>) -> Ball effects {} {
+  let n: u64 = array.len(rim)
+  let none: Ball = Ball {middle: space.zero(), size: 0.0}
+  var mean: space.Vec = space.zero()
+  var i: u64 = 0
+  loop {
+    if i == n { break }
+    mean = space.plus(mean, space.times(body.where(b, body.at32(rim, i)), 1.0 / body.count_f(n)))
+    i += 1
+  }
+  // |p - c|^2 = r^2 for all p, less its mean over them: 2 (p - mean) . c = |p|^2 - mean of |p|^2, with p counted from the mean.
+  var square: f64 = 0.0
+  i = 0
+  loop {
+    if i == n { break }
+    let p: space.Vec = space.minus(body.where(b, body.at32(rim, i)), mean)
+    square += space.dot(p, p) / body.count_f(n)
+    i += 1
+  }
+  if not (square > 0.0) { return none }
+  var f: grow.Fit = grow.fit()
+  i = 0
+  loop {
+    if i == n { break }
+    let p: space.Vec = space.minus(body.where(b, body.at32(rim, i)), mean)
+    f = grow.ask(f, p, (space.dot(p, p) - square) * 0.5)
+    i += 1
+  }
+  let c: space.Vec = grow.answer(f)
+  let r: f64 = fl.sqrt(square + space.dot(c, c))
+  i = 0
+  loop {
+    if i == n { break }
+    let p: space.Vec = space.minus(body.where(b, body.at32(rim, i)), mean)
+    if fl.abs(space.distance(p, c) - r) > r * 0.02 { return none }
+    i += 1
+  }
+  Ball {middle: space.plus(mean, c), size: r}
+}
+
+// ---------------------------------------------------------------- the whole
+// Bevel the chosen edges: `width` metres back from each on both its faces, in `steps` rows (1: a flat slant). fit: when that is wider than
+// the body allows, as wide as it does; otherwise that is refused. The new faces are chosen.
+pub fn edges(b: ref<body.Body>, width: f64, steps: u64, fit: bool) -> result<unit, string> effects {alloc} {
+  var on: array<bool> = choose.touched_edges(b)
+  bevel(b, on, false, width, steps, fit)
+}
+// Bevel the chosen corners: `width` metres back along every edge there.
+pub fn corners(b: ref<body.Body>, width: f64, steps: u64, fit: bool) -> result<unit, string> effects {alloc} {
+  var on: array<bool> = choose.touched_verts(b)
+  bevel(b, on, true, width, steps, fit)
+}
+// The same for edges or corners given by flags; what a modifier uses.
+pub fn bevel(b: ref<body.Body>, on: ref<array<bool>>, at_corners: bool, width: f64, steps: u64, fit: bool) -> result<unit, string> effects {alloc} {
+  if not (width > 0.0) or not fl.is_finite(width) { return result.err("a bevel is wider than 0 metres") }
+  if steps == 0 or steps > 64 { return result.err("a bevel has from 1 to 64 rows") }
+  var l: body.Links = body.links(b)
+  let verts: u64 = body.vert_count(b)
+  let edge_total: u64 = body.edge_count(b)
+  let corner_total: u64 = body.corner_count(b)
+  var touched: array<bool> = array.repeat(false, verts)
+  var any: bool = false
+  var i: u64 = 0
+  loop {
+    if i == array.len(on) { break }
+    if array.get(on, i) {
+      any = true
+      if at_corners { array.set(touched, i, true) } else {
+        if body.uses(l, i) == 0 or not option.is_some(body.across(b, l, body.use_at(l, i, 0))) {
+          return result.err("only edges between two faces that agree on what is outside can be bevelled")
+        }
+        array.set(touched, body.wide(array.get(b.edges, i).a), true)
+        array.set(touched, body.wide(array.get(b.edges, i).b), true)
+      }
+    }
+    i += 1
+  }
+  if not any { return result.err(if at_corners { "no vertex is chosen" } else { "no edge is chosen" }) }
+  var w: Work = Work {points: array.new(), first: array.repeat(body.NONE, corner_total), last: array.repeat(body.NONE, corner_total), arc: array.repeat(body.NONE, corner_total),
+    ends: array.repeat(body.NONE, edge_total * 2), strips: array.repeat(body.NONE, edge_total * 2), rows: array.new(), base: verts, steps: steps, width: width}
+  // The stretches of faces round every vertex concerned, and their points.
+  var fans: array<Fan> = array.new()
+  var fan_vert: array<u32> = array.new()
+  var here: array<u32> = array.new()
+  var seen: array<bool> = array.repeat(false, corner_total)
+  i = 0
+  loop {
+    if i == verts { break }
+    if array.get(touched, i) {
+      corners_at(b, l, i, here)
+      var j: u64 = 0
+      loop {
+        if j == array.len(here) { break }
+        let c: u64 = body.at32(here, j)
+        if not array.get(seen, c) {
+          var fan: Fan = fan_from(b, l, c)
+          var concerned: bool = at_corners
+          var k: u64 = 0
+          loop {
+            if k == array.len(fan.corners) { break }
+            array.set(seen, body.at32(fan.corners, k), true)
+            if not at_corners {
+              if array.get(on, body.at32(fan.spokes, k)) { concerned = true }
+            }
+            k += 1
+          }
+          if concerned {
+            k = 0
+            loop {
+              if k == array.len(fan.spokes) { break }
+              if body.uses(l, body.at32(fan.spokes, k)) > 2 { return result.err("more than two faces share an edge here; a bevel needs a plain surface") }
+              k += 1
+            }
+            if at_corners { plan_corner(b, w, fan, i) } else { plan_edges(b, w, fan, on, i) }
+            array.push(fans, fan)
+            array.push(fan_vert, body.slim(i))
+          }
+        }
+        j += 1
+      }
+    }
+    i += 1
+  }
+  let most: f64 = widest(b, w)
+  if width >= most * 0.999999 {
+    if not fit {
+      var words: string = string.copy("a bevel this wide would use up a side of a face; it must be less than ")
+      string.append(words, body.told(most))
+      return result.err(words)
+    }
+    w.width = most * 0.999
+  }
+  // From here on nothing can go wrong.
+  let faces: u64 = body.face_count(b)
+  var hints: array<body.Hint> = body.no_hints()
+  i = 0
+  loop {
+    if i == array.len(w.points) { break }
+    let p: Point = array.get(w.points, i)
+    let _ = body.add_vert(b, space.plus(body.where(b, body.wide(p.from_vert)), space.times(p.away, w.width)))
+    i += 1
+  }
+  body.choose_nothing(b)
+  i = 0
+  loop {
+    if i == array.len(fans) { break }
+    let v: u64 = body.at32(fan_vert, i)
+    let fan: ref<Fan> = array.borrow(fans, i)
+    let like: u32 = (array.get(b.faces, body.face_at(l, body.at32(fan.corners, 0))).marks & body.SMOOTH) | body.CHOSEN
+    let place: space.Vec = body.where(b, v)
+    if at_corners { finish_corner(b, w, fan, place, like) } else { finish_edges(b, w, fan, on, v, place, like) }
+    i += 1
+  }
+  var r: body.Ring = body.ring()
+  // A strip for every bevelled edge.
+  i = 0
+  loop {
+    if at_corners or i == edge_total { break }
+    if array.get(on, i) {
+      let e: body.Edge = array.get(b.edges, i)
+      let one: u64 = body.use_at(l, i, 0)
+      let c: u64 = if body.vert_of(b, one) == body.wide(e.a) { one } else { body.use_at(l, i, 1) }
+      let d: u64 = if c == one { body.use_at(l, i, 1) } else { one }
+      let left: body.Face = array.get(b.faces, body.face_at(l, c))
+      let right: body.Face = array.get(b.faces, body.face_at(l, d))
+      let start: u32 = array.get(w.strips, i * 2)
+      let stop: u32 = array.get(w.strips, i * 2 + 1)
+      let marks: u32 = body.CHOSEN | (if steps > 1 { body.SMOOTH } else { left.marks & right.marks & body.SMOOTH })
+      var k: u64 = 0
+      loop {
+        if k == steps { break }
+        let t: f64 = body.count_f(k) / body.count_f(steps)
+        let u: f64 = body.count_f(k + 1) / body.count_f(steps)
+        body.clear(r)
+        // c runs a to b on the left face, d runs b to a on the right one.
+        add_corner(r, b, in_row(w, stop, steps - k), body.after(left, c), d, t)
+        add_corner(r, b, in_row(w, start, k), c, body.after(right, d), t)
+        add_corner(r, b, in_row(w, start, k + 1), c, body.after(right, d), u)
+        add_corner(r, b, in_row(w, stop, steps - k - 1), body.after(left, c), d, u)
+        if array.len(r.v) > 1 {
+          if array.get(r.v, 0) == array.get(r.v, array.len(r.v) - 1) {
+            let _ = array.pop(r.v)
+            let _ = array.pop(r.uvs)
+            let _ = array.pop(r.inks)
+          }
+        }
+        let _ = body.add_face(b, r, 0, marks)
+        k += 1
+      }
+    }
+    i += 1
+  }
+  // The faces that were there, with their new corners.
+  i = 0
+  loop {
+    if i == faces { break }
+    let face: body.Face = array.get(b.faces, i)
+    var c: u64 = body.wide(face.first)
+    let stop: u64 = c + body.wide(face.count)
+    var changed: bool = false
+    loop {
+      if c == stop { break }
+      if (array.get(w.first, c) != body.NONE or array.get(w.last, c) != body.NONE) { changed = true }
+      c += 1
+    }
+    if changed {
+      body.clear(r)
+      c = body.wide(face.first)
+      loop {
+        if c == stop { break }
+        let p: u32 = array.get(w.first, c)
+        let q: u32 = array.get(w.last, c)
+        put_point(r, b, w, face, c, p)
+        let arc: u32 = array.get(w.arc, c)
+        if (arc != body.NONE) {
+          var k: u64 = 1
+          loop {
+            if k >= steps { break }
+            let v: u64 = in_row(w, arc, k)
+            body.put(r, v, grow.uv_beside(b, face, c, space.minus(body.where(b, v), body.point_of(b, c))), array.get(b.inks, c))
+            k += 1
+          }
+        }
+        if q != p { put_point(r, b, w, face, c, q) }
+        c += 1
+      }
+      let _ = body.add_face(b, r, face.id, face.marks)
+      body.kill_face(b, i)
+    }
+    i += 1
+  }
+  // Sharp and creased edges keep that along what is left of them.
+  i = 0
+  loop {
+    if i == edge_total { break }
+    let e: body.Edge = array.get(b.edges, i)
+    let bevelled: bool = not at_corners and array.get(on, i)
+    if (e.marks & body.SHARP != 0 or e.crease > 0.0) and not bevelled {
+      let p: u32 = array.get(w.ends, i * 2)
+      let q: u32 = array.get(w.ends, i * 2 + 1)
+      if p != body.NONE or (q != body.NONE) {
+        array.push(hints, body.hint(if (p == body.NONE) { body.wide(e.a) } else { spot(w, p) }, if (q == body.NONE) { body.wide(e.b) } else { spot(w, q) }, e.marks & body.SHARP, e.crease))
+      }
+    }
+    i += 1
+  }
+  body.knit(b, hints)
+  result.ok(())
+}
+fn add_corner(r: ref<body.Ring>, b: ref<body.Body>, v: u64, c: u64, d: u64, t: f64) -> unit effects {alloc} {
+  let n: u64 = array.len(r.v)
+  if n > 0 {
+    if body.at32(r.v, n - 1) == v { return () }
+  }
+  body.put_between(r, b, v, c, d, t)
+}
+fn put_point(r: ref<body.Ring>, b: ref<body.Body>, w: ref<Work>, face: body.Face, c: u64, point: u32) -> unit effects {alloc} {
+  if (point == body.NONE) { body.put_like(r, b, body.vert_of(b, c), c) } else {
+    let v: u64 = spot(w, point)
+    body.put(r, v, grow.uv_beside(b, face, c, space.minus(body.where(b, v), body.point_of(b, c))), array.get(b.inks, c))
+  }
+}

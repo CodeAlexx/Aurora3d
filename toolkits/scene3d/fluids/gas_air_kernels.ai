@@ -1,0 +1,1271 @@
+// Air that moves, with smoke, heat and fuel in it, on a grid of cubic cells, and from "Water" on the water. gas.ai says in which order these run.
+//
+// Speeds stand on the faces between cells (Harlow and Welch 1965): number (i, j, k) holds the speed along x on the low x side of
+// cell (i, j, k), along y on its low y side, along z on its low z side. So every list has one more place than there are cells along
+// each axis, (nx + 1) * (ny + 1) * (nz + 1), x fastest. In the lists of cells the extra places stay empty.
+//
+//   carry    what moves with the air is looked up where it came from (Stam, "Stable fluids", 1999), there and back again
+//            to take off most of the blur (Dupont and Liu, "Back and forth error compensation and correction", 2003)
+//   press    the pressure that keeps air from piling up, on coarser and coarser grids (multigrid). How well two cells are
+//            joined is a number for every face, so things in the way are felt on the coarse grids too.
+//
+// No sum depends on the order threads run in: the same card gives the same bits.
+module toolkit.scene3d.fluids.gas_air_kernels
+
+// Cells along x, y and z; the side of one; the time step. open: which sides of the grid let air through, bits 0 to 5: low x, high x,
+// low y, high y, low z, high z. wind: the air outside.
+pub type Grid = struct { nx: u32, ny: u32, nz: u32, open: u32, cell: f32, dt: f32, wind_x: f32, wind_y: f32, wind_z: f32 }
+
+device fn at(g: Grid, i: i32, j: i32, k: i32) -> u64 effects {gpu} { u64(u32(i)) + u64(g.nx + 1) * (u64(u32(j)) + u64(g.ny + 1) * u64(u32(k))) }
+device fn held(x: i32, low: i32, high: i32) -> i32 effects {gpu} { select(x < low, low, select(x > high, high, x)) }
+device fn between(x: f32, low: f32, high: f32) -> f32 effects {gpu} { fmin(fmax(x, low), high) }
+device fn is_open(g: Grid, side: u32) -> bool effects {gpu} { ((g.open >> side) & 1) != 0 }
+device fn part(a: f32x4, axis: u32) -> f32 effects {gpu} { select(axis == 0, a.x, select(axis == 1, a.y, a.z)) }
+
+// One of the three speeds at a place in cells, the low corner of the grid being 0.
+device fn one_speed(g: Grid, speed: cptr<f32x4>, x: f32, y: f32, z: f32, axis: u32) -> f32 effects {gpu} {
+  let sx: f32 = between(x - select(axis == 0, 0.0, 0.5), 0.0, f32(g.nx) - select(axis == 0, 0.0, 1.0))
+  let sy: f32 = between(y - select(axis == 1, 0.0, 0.5), 0.0, f32(g.ny) - select(axis == 1, 0.0, 1.0))
+  let sz: f32 = between(z - select(axis == 2, 0.0, 0.5), 0.0, f32(g.nz) - select(axis == 2, 0.0, 1.0))
+  let hx: i32 = i32(g.nx) - select(axis == 0, i32(0), i32(1))
+  let hy: i32 = i32(g.ny) - select(axis == 1, i32(0), i32(1))
+  let hz: i32 = i32(g.nz) - select(axis == 2, i32(0), i32(1))
+  let i: i32 = i32(floor(sx))
+  let j: i32 = i32(floor(sy))
+  let k: i32 = i32(floor(sz))
+  let fx: f32 = sx - f32(i)
+  let fy: f32 = sy - f32(j)
+  let fz: f32 = sz - f32(k)
+  var sum: f32 = 0.0
+  comptime for c in range(0, 8) {
+    let w: f32 = select((c & 1) != 0, fx, 1.0 - fx) * select((c & 2) != 0, fy, 1.0 - fy) * select((c & 4) != 0, fz, 1.0 - fz)
+    sum += w * part(speed[at(g, held(i + i32(c & 1), 0, hx), held(j + i32((c >> 1) & 1), 0, hy), held(k + i32((c >> 2) & 1), 0, hz))], axis)
+  }
+  sum
+}
+device fn speed_at(g: Grid, speed: cptr<f32x4>, x: f32, y: f32, z: f32) -> f32x4 effects {gpu} {
+  f32x4(one_speed(g, speed, x, y, z, 0), one_speed(g, speed, x, y, z, 1), one_speed(g, speed, x, y, z, 2), 0.0)
+}
+// Where what is at (x, y, z) now was a step ago (way 1) or will be after one (way -1): the middle way of two (second order).
+device fn back(g: Grid, speed: cptr<f32x4>, x: f32, y: f32, z: f32, way: f32) -> f32x4 effects {gpu} {
+  let s: f32 = way * g.dt / g.cell
+  let a: f32x4 = speed_at(g, speed, x, y, z)
+  let b: f32x4 = speed_at(g, speed, x - 0.5 * s * a.x, y - 0.5 * s * a.y, z - 0.5 * s * a.z)
+  f32x4(x - s * b.x, y - s * b.y, z - s * b.z, 0.0)
+}
+// Beyond a side that lets air through?
+device fn outside(g: Grid, p: f32x4) -> bool effects {gpu} {
+  (p.x < 0.0 and is_open(g, 0)) or (p.x > f32(g.nx) and is_open(g, 1)) or (p.y < 0.0 and is_open(g, 2)) or (p.y > f32(g.ny) and is_open(g, 3)) or
+    (p.z < 0.0 and is_open(g, 4)) or (p.z > f32(g.nz) and is_open(g, 5))
+}
+// What the cells hold at a place: density, heat, fuel, and nothing yet. Beyond an open side there is none; what fills a cell, and a closed
+// side, have no say, or smoke along a wall would be lost into it. what 1 or 2: the least or most of the eight cells around.
+device fn held_at(g: Grid, walls: cptr<u32>, stuff: cptr<f32x4>, x: f32, y: f32, z: f32, what: u32) -> f32x4 effects {gpu} {
+  let sx: f32 = between(x - 0.5, -1.0, f32(g.nx))
+  let sy: f32 = between(y - 0.5, -1.0, f32(g.ny))
+  let sz: f32 = between(z - 0.5, -1.0, f32(g.nz))
+  let i: i32 = i32(floor(sx))
+  let j: i32 = i32(floor(sy))
+  let k: i32 = i32(floor(sz))
+  let fx: f32 = sx - f32(i)
+  let fy: f32 = sy - f32(j)
+  let fz: f32 = sz - f32(k)
+  var all: f32 = 0.0
+  var sum: f32x4 = f32x4(0.0, 0.0, 0.0, 0.0)
+  var low: f32x4 = f32x4(1.0e30, 1.0e30, 1.0e30, 1.0e30)
+  var high: f32x4 = f32x4(-1.0e30, -1.0e30, -1.0e30, -1.0e30)
+  comptime for c in range(0, 8) {
+    let px: i32 = i + i32(c & 1)
+    let py: i32 = j + i32((c >> 1) & 1)
+    let pz: i32 = k + i32((c >> 2) & 1)
+    let w: f32 = select((c & 1) != 0, fx, 1.0 - fx) * select((c & 2) != 0, fy, 1.0 - fy) * select((c & 4) != 0, fz, 1.0 - fz)
+    let shut: bool = (px < 0 and not is_open(g, 0)) or (px >= i32(g.nx) and not is_open(g, 1)) or (py < 0 and not is_open(g, 2)) or (py >= i32(g.ny) and not is_open(g, 3)) or
+      (pz < 0 and not is_open(g, 4)) or (pz >= i32(g.nz) and not is_open(g, 5))
+    var a: f32x4 = f32x4(0.0, 0.0, 0.0, 0.0)
+    var counts: bool = not shut
+    if px >= 0 and py >= 0 and pz >= 0 and px < i32(g.nx) and py < i32(g.ny) and pz < i32(g.nz) {
+      let n: u64 = at(g, px, py, pz)
+      if walls[n] == 0 { a = stuff[n] } else { counts = false }
+    }
+    if counts {
+      all += w
+      sum = f32x4(sum.x + w * a.x, sum.y + w * a.y, sum.z + w * a.z, sum.w + w * a.w)
+      low = f32x4(fmin(low.x, a.x), fmin(low.y, a.y), fmin(low.z, a.z), fmin(low.w, a.w))
+      high = f32x4(fmax(high.x, a.x), fmax(high.y, a.y), fmax(high.z, a.z), fmax(high.w, a.w))
+    }
+  }
+  if not (all > 0.0) { return f32x4(0.0, 0.0, 0.0, 0.0) }
+  if what == 1 { return low }
+  if what == 2 { return high }
+  f32x4(sum.x / all, sum.y / all, sum.z / all, sum.w / all)
+}
+
+// ---- Carrying ---------------------------------------------------------------------------------------------------------------
+// One thread for every place of the lists; those beyond the cells write nothing.
+
+// way 1: to where the air came from; way -1: back again, for `carry_mend`.
+pub kernel fn carry(g: Grid, way: f32, walls: cptr<u32>, speed: cptr<f32x4>, stuff: cptr<f32x4>, out: ptr<f32x4>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  let i: u32 = me % (g.nx + 1)
+  let j: u32 = me / (g.nx + 1) % (g.ny + 1)
+  let k: u32 = me / (g.nx + 1) / (g.ny + 1)
+  if k >= g.nz or j >= g.ny or i >= g.nx {
+    if k <= g.nz { out[me] = f32x4(0.0, 0.0, 0.0, 0.0) }
+    return
+  }
+  let p: f32x4 = back(g, speed, f32(i) + 0.5, f32(j) + 0.5, f32(k) + 0.5, way)
+  out[me] = held_at(g, walls, stuff, p.x, p.y, p.z, 0)
+}
+// What was carried, a, mended with what came back, b; but as it was where that would go beyond what was around.
+device fn mended(a: f32, b: f32, low: f32, high: f32) -> f32 effects {gpu} {
+  let c: f32 = 1.5 * a - 0.5 * b
+  select(c < low or c > high, a, c)
+}
+// again: carried there and back. Half of what got lost on the two ways is put back where it came from, before it is carried for good; never
+// beyond what was around. free: without that limit, which alone makes smoke out of nothing at the rim of a cloud, half as much again on a long way; `tally` and
+// `even` take that off.
+pub kernel fn carry_mend(g: Grid, walls: cptr<u32>, speed: cptr<f32x4>, stuff: cptr<f32x4>, again: cptr<f32x4>, free: ptr<f32x4>, out: ptr<f32x4>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  let i: u32 = me % (g.nx + 1)
+  let j: u32 = me / (g.nx + 1) % (g.ny + 1)
+  let k: u32 = me / (g.nx + 1) / (g.ny + 1)
+  if k >= g.nz or j >= g.ny or i >= g.nx {
+    // The list held something else before.
+    if k <= g.nz {
+      out[me] = f32x4(0.0, 0.0, 0.0, 0.0)
+      free[me] = f32x4(0.0, 0.0, 0.0, 0.0)
+    }
+    return
+  }
+  let p: f32x4 = back(g, speed, f32(i) + 0.5, f32(j) + 0.5, f32(k) + 0.5, 1.0)
+  let low: f32x4 = held_at(g, walls, stuff, p.x, p.y, p.z, 1)
+  let high: f32x4 = held_at(g, walls, stuff, p.x, p.y, p.z, 2)
+  let a: f32x4 = held_at(g, walls, stuff, p.x, p.y, p.z, 0)
+  let b: f32x4 = held_at(g, walls, again, p.x, p.y, p.z, 0)
+  free[me] = f32x4(1.5 * a.x - 0.5 * b.x, 1.5 * a.y - 0.5 * b.y, 1.5 * a.z - 0.5 * b.z, 1.5 * a.w - 0.5 * b.w)
+  out[me] = f32x4(between(1.5 * a.x - 0.5 * b.x, low.x, high.x), between(1.5 * a.y - 0.5 * b.y, low.y, high.y),
+    between(1.5 * a.z - 0.5 * b.z, low.z, high.z), between(1.5 * a.w - 0.5 * b.w, low.w, high.w))
+}
+// What the mending put on and took off, and what it would have without its limit, for density, heat, fuel and the fourth, 256 places at a time.
+// there: carried once, mend: mended.
+pub kernel fn tally(count: u32, there: cptr<f32x4>, free: cptr<f32x4>, mend: cptr<f32x4>, out: ptr<f64>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  if u64(me) * 256 >= u64(count) { return }
+  local more: [4]f64
+  local less: [4]f64
+  local wants: [4]f64
+  comptime for c in range(0, 4) {
+    more[c] = 0.0
+    less[c] = 0.0
+    wants[c] = 0.0
+  }
+  var n: u64 = u64(me) * 256
+  loop {
+    if n >= u64(count) or n >= u64(me) * 256 + 256 { break }
+    let a: f32x4 = there[n]
+    let b: f32x4 = mend[n]
+    local d: [4]f64
+    d[0] = f64(b.x) - f64(a.x)
+    d[1] = f64(b.y) - f64(a.y)
+    d[2] = f64(b.z) - f64(a.z)
+    d[3] = f64(b.w) - f64(a.w)
+    let q: f32x4 = free[n]
+    wants[0] += f64(q.x) - f64(a.x)
+    wants[1] += f64(q.y) - f64(a.y)
+    wants[2] += f64(q.z) - f64(a.z)
+    wants[3] += f64(q.w) - f64(a.w)
+    comptime for c in range(0, 4) { if d[c] > 0.0 { more[c] += d[c] } else { less[c] -= d[c] } }
+    n += 1
+  }
+  comptime for c in range(0, 4) {
+    out[u64(me) * 12 + u64(c)] = more[c]
+    out[u64(me) * 12 + 4 + u64(c)] = less[c]
+    out[u64(me) * 12 + 8 + u64(c)] = wants[c]
+  }
+}
+// Of what was put on, up_ of it stays, and of what was taken off, down_: so that both together come to what the unlimited mending did. Each cell stays within its limits.
+pub type Shares = struct { up_x: f32, up_y: f32, up_z: f32, up_w: f32, down_x: f32, down_y: f32, down_z: f32, down_w: f32 }
+device fn shared_out(a: f32, b: f32, up: f32, down: f32) -> f32 effects {gpu} { a + (b - a) * select(b > a, up, down) }
+pub kernel fn even(count: u32, s: Shares, there: cptr<f32x4>, mend: ptr<f32x4>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  if me >= count { return }
+  let a: f32x4 = there[me]
+  let b: f32x4 = mend[me]
+  mend[me] = f32x4(shared_out(a.x, b.x, s.up_x, s.down_x), shared_out(a.y, b.y, s.up_y, s.down_y), shared_out(a.z, b.z, s.up_z, s.down_z), shared_out(a.w, b.w, s.up_w, s.down_w))
+}
+// The speeds themselves, each from its own face.
+pub kernel fn carry_speed(g: Grid, way: f32, speed: cptr<f32x4>, what: cptr<f32x4>, out: ptr<f32x4>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  let i: u32 = me % (g.nx + 1)
+  let j: u32 = me / (g.nx + 1) % (g.ny + 1)
+  let k: u32 = me / (g.nx + 1) / (g.ny + 1)
+  if k > g.nz { return }
+  local got: [3]f32
+  comptime for axis in range(0, 3) {
+    let p: f32x4 = back(g, speed, f32(i) + select(axis == 0, 0.0, 0.5), f32(j) + select(axis == 1, 0.0, 0.5), f32(k) + select(axis == 2, 0.0, 0.5), way)
+    got[axis] = select(outside(g, p), select(axis == 0, g.wind_x, select(axis == 1, g.wind_y, g.wind_z)), one_speed(g, what, p.x, p.y, p.z, u32(axis)))
+  }
+  out[me] = f32x4(got[0], got[1], got[2], 0.0)
+}
+pub kernel fn mend_speed(g: Grid, speed: cptr<f32x4>, what: cptr<f32x4>, again: cptr<f32x4>, out: ptr<f32x4>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  let i: u32 = me % (g.nx + 1)
+  let j: u32 = me / (g.nx + 1) % (g.ny + 1)
+  let k: u32 = me / (g.nx + 1) / (g.ny + 1)
+  if k > g.nz { return }
+  local got: [3]f32
+  comptime for axis in range(0, 3) {
+    let p: f32x4 = back(g, speed, f32(i) + select(axis == 0, 0.0, 0.5), f32(j) + select(axis == 1, 0.0, 0.5), f32(k) + select(axis == 2, 0.0, 0.5), 1.0)
+    // The eight faces around where it came from.
+    let bx: i32 = i32(floor(p.x - select(axis == 0, 0.0, 0.5)))
+    let by: i32 = i32(floor(p.y - select(axis == 1, 0.0, 0.5)))
+    let bz: i32 = i32(floor(p.z - select(axis == 2, 0.0, 0.5)))
+    let hx: i32 = i32(g.nx) - select(axis == 0, i32(0), i32(1))
+    let hy: i32 = i32(g.ny) - select(axis == 1, i32(0), i32(1))
+    let hz: i32 = i32(g.nz) - select(axis == 2, i32(0), i32(1))
+    var low: f32 = 1.0e30
+    var high: f32 = -1.0e30
+    comptime for c in range(0, 8) {
+      let a: f32 = part(what[at(g, held(bx + i32(c & 1), 0, hx), held(by + i32((c >> 1) & 1), 0, hy), held(bz + i32((c >> 2) & 1), 0, hz))], u32(axis))
+      low = fmin(low, a)
+      high = fmax(high, a)
+    }
+    let one: f32 = one_speed(g, what, p.x, p.y, p.z, u32(axis))
+    got[axis] = select(outside(g, p), select(axis == 0, g.wind_x, select(axis == 1, g.wind_y, g.wind_z)), mended(one, one_speed(g, again, p.x, p.y, p.z, u32(axis)), low, high))
+  }
+  out[me] = f32x4(got[0], got[1], got[2], 0.0)
+}
+
+// ---- Pushing ----------------------------------------------------------------------------------------------------------------
+
+// lift: metres per second and second upward for every kelvin above the air around; weight: the same downward for a density of 1.
+// Both act on the y faces between two cells.
+pub kernel fn push(g: Grid, lift: f32, weight: f32, stuff: cptr<f32x4>, speed: ptr<f32x4>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  let i: u32 = me % (g.nx + 1)
+  let j: u32 = me / (g.nx + 1) % (g.ny + 1)
+  let k: u32 = me / (g.nx + 1) / (g.ny + 1)
+  if k >= g.nz or j > g.ny or i >= g.nx { return }
+  var density: f32 = 0.0
+  var heat: f32 = 0.0
+  if j < g.ny {
+    let a: f32x4 = stuff[me]
+    density += 0.5 * a.x
+    heat += 0.5 * a.y
+  }
+  if j > 0 {
+    let a: f32x4 = stuff[me - (g.nx + 1)]
+    density += 0.5 * a.x
+    heat += 0.5 * a.y
+  }
+  let had: f32x4 = speed[me]
+  speed[me] = f32x4(had.x, had.y + g.dt * (lift * heat - weight * density), had.z, 0.0)
+}
+
+// Where smoke, heat and fuel come from. to: 3 f32x4, a row-major 3x4 matrix from metres in the grid to the source's own space, in which a
+// box (kind 0), a ball (1) or an upright cylinder (2) reaches from -1 to 1. density, heat, fuel: what the air there is brought to, at
+// `rate` per second; push: the speed it is given there, when `blows` is 1.
+pub type Source = struct { kind: u32, blows: u32, seed: u32, uneven: f32, density: f32, heat: f32, fuel: f32, rate: f32, push_x: f32, push_y: f32, push_z: f32 }
+
+device fn inside(s: Source, to: cptr<f32x4>, x: f32, y: f32, z: f32) -> bool effects {gpu} {
+  let a: f32 = to[0].x * x + to[0].y * y + to[0].z * z + to[0].w
+  let b: f32 = to[1].x * x + to[1].y * y + to[1].z * z + to[1].w
+  let c: f32 = to[2].x * x + to[2].y * y + to[2].z * z + to[2].w
+  if s.kind == 1 { return a * a + b * b + c * c <= 1.0 }
+  if s.kind == 2 { return a * a + c * c <= 1.0 and fabs(b) <= 1.0 }
+  fabs(a) <= 1.0 and fabs(b) <= 1.0 and fabs(c) <= 1.0
+}
+device fn stirred(x: u32) -> u32 effects {gpu} {
+  var h: u32 = x
+  h = h ^ (h >> 16)
+  h = h * 2246822507
+  h = h ^ (h >> 13)
+  h = h * 3266489909
+  h ^ (h >> 16)
+}
+// uneven 0 to 1: how much the amount differs from place to place, in lumps of four cells; seed: which lumps.
+pub kernel fn give(g: Grid, s: Source, to: cptr<f32x4>, walls: cptr<u32>, stuff: ptr<f32x4>, speed: ptr<f32x4>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  let i: u32 = me % (g.nx + 1)
+  let j: u32 = me / (g.nx + 1) % (g.ny + 1)
+  let k: u32 = me / (g.nx + 1) / (g.ny + 1)
+  if k > g.nz { return }
+  let x: f32 = f32(i) * g.cell
+  let y: f32 = f32(j) * g.cell
+  let z: f32 = f32(k) * g.cell
+  let half: f32 = 0.5 * g.cell
+  if i < g.nx and j < g.ny and k < g.nz { if walls[me] == 0 {
+    // How much of the cell lies in it, from eight places.
+    var share: f32 = 0.0
+    comptime for c in range(0, 8) {
+      if inside(s, to, x + half * (0.5 + f32(c & 1)), y + half * (0.5 + f32((c >> 1) & 1)), z + half * (0.5 + f32((c >> 2) & 1))) { share += 0.125 }
+    }
+    if share > 0.0 {
+      let lump: u32 = stirred(s.seed ^ stirred(i / 4 ^ stirred(j / 4 ^ stirred(k / 4 + 77))))
+      let much: f32 = share * (1.0 - s.uneven * f32(lump >> 8) / 16777216.0)
+      let t: f32 = (1.0 - exp(-s.rate * g.dt))
+      let a: f32x4 = stuff[me]
+      stuff[me] = f32x4(a.x + t * fmax(s.density * much - a.x, 0.0), a.y + t * fmax(s.heat * much - a.y, 0.0), a.z + t * fmax(s.fuel * much - a.z, 0.0), a.w)
+    }
+  } }
+  if s.blows != 0 {
+    let had: f32x4 = speed[me]
+    speed[me] = f32x4(select(inside(s, to, x, y + half, z + half), s.push_x, had.x), select(inside(s, to, x + half, y, z + half), s.push_y, had.y),
+      select(inside(s, to, x + half, y + half, z), s.push_z, had.z), 0.0)
+  }
+}
+// fast: the share of the fuel that burns in a second where it is at least `lights` kelvin hot. For one unit of it, warms: kelvin, soots:
+// density, swells: how much larger the air gets. cools: the share of heat lost in a second; glows: kelvin a second lost to
+// shining at 1000 kelvin, growing with the fourth power; fades: the share of smoke lost in a second.
+pub type Burn = struct { fast: f32, lights: f32, warms: f32, soots: f32, swells: f32, cools: f32, glows: f32, fades: f32 }
+pub kernel fn burn(g: Grid, b: Burn, walls: cptr<u32>, stuff: ptr<f32x4>, swell: ptr<f32>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  let i: u32 = me % (g.nx + 1)
+  let j: u32 = me / (g.nx + 1) % (g.ny + 1)
+  let k: u32 = me / (g.nx + 1) / (g.ny + 1)
+  if k >= g.nz or j >= g.ny or i >= g.nx { return }
+  if walls[me] != 0 {
+    stuff[me] = f32x4(0.0, 0.0, 0.0, 0.0)
+    swell[me] = 0.0
+    return
+  }
+  let a: f32x4 = stuff[me]
+  let gone: f32 = select(a.y >= b.lights, a.z * (1.0 - exp(-b.fast * g.dt)), 0.0)
+  var heat: f32 = (a.y + gone * b.warms) * exp(-b.cools * g.dt)
+  // dT/dt = -glows (T / 1000)^4, solved exactly: it can never fall below nothing.
+  if heat > 0.0 {
+    let t: f32 = heat / 1000.0
+    heat = heat / cbrt(1.0 + 3.0 * b.glows * 0.001 * g.dt * t * t * t)
+  }
+  stuff[me] = f32x4((a.x + gone * b.soots) * exp(-b.fades * g.dt), heat, a.z - gone, a.w)
+  swell[me] = gone * b.swells / g.dt
+}
+// How the air turns in the middle of every cell, and in w how fast.
+pub kernel fn turning(g: Grid, speed: cptr<f32x4>, out: ptr<f32x4>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  let i: u32 = me % (g.nx + 1)
+  let j: u32 = me / (g.nx + 1) % (g.ny + 1)
+  let k: u32 = me / (g.nx + 1) / (g.ny + 1)
+  if k >= g.nz or j >= g.ny or i >= g.nx { return }
+  let x: f32 = f32(i) + 0.5
+  let y: f32 = f32(j) + 0.5
+  let z: f32 = f32(k) + 0.5
+  let by: f32 = 0.5 / g.cell
+  let ax: f32x4 = speed_at(g, speed, x - 1.0, y, z)
+  let bx: f32x4 = speed_at(g, speed, x + 1.0, y, z)
+  let ay: f32x4 = speed_at(g, speed, x, y - 1.0, z)
+  let by_: f32x4 = speed_at(g, speed, x, y + 1.0, z)
+  let az: f32x4 = speed_at(g, speed, x, y, z - 1.0)
+  let bz: f32x4 = speed_at(g, speed, x, y, z + 1.0)
+  let cx: f32 = by * (by_.z - ay.z - bz.y + az.y)
+  let cy: f32 = by * (bz.x - az.x - bx.z + ax.z)
+  let cz: f32 = by * (bx.y - ax.y - by_.x + ay.x)
+  out[me] = f32x4(cx, cy, cz, sqrt(cx * cx + cy * cy + cz * cz))
+}
+// Small whirls, which the grid would smear away, are kept turning (Fedkiw and others, "Visual simulation of smoke", 2001), only where there
+// is smoke or heat. strength: 0 for none, about 0.3 for lively smoke.
+pub kernel fn whirl(g: Grid, strength: f32, turns: cptr<f32x4>, stuff: cptr<f32x4>, speed: ptr<f32x4>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  let i: i32 = i32(me % (g.nx + 1))
+  let j: i32 = i32(me / (g.nx + 1) % (g.ny + 1))
+  let k: i32 = i32(me / (g.nx + 1) / (g.ny + 1))
+  if k >= i32(g.nz) or j >= i32(g.ny) or i >= i32(g.nx) { return }
+  if i == 0 or j == 0 or k == 0 { return }
+  local f: [3]f32
+  comptime for axis in range(0, 3) {
+    f[axis] = 0.0
+    // The cells on both sides of the face, half of each one's push.
+    comptime for side in range(0, 2) {
+      let ci: i32 = i - select(axis == 0, i32(side), i32(0))
+      let cj: i32 = j - select(axis == 1, i32(side), i32(0))
+      let ck: i32 = k - select(axis == 2, i32(side), i32(0))
+      let here: u64 = at(g, ci, cj, ck)
+      let s: f32x4 = stuff[here]
+      if s.x > 0.0001 or s.y > 0.01 or s.z > 0.0001 {
+        let nx: f32 = turns[at(g, held(ci + 1, 0, i32(g.nx) - 1), cj, ck)].w - turns[at(g, held(ci - 1, 0, i32(g.nx) - 1), cj, ck)].w
+        let ny: f32 = turns[at(g, ci, held(cj + 1, 0, i32(g.ny) - 1), ck)].w - turns[at(g, ci, held(cj - 1, 0, i32(g.ny) - 1), ck)].w
+        let nz: f32 = turns[at(g, ci, cj, held(ck + 1, 0, i32(g.nz) - 1))].w - turns[at(g, ci, cj, held(ck - 1, 0, i32(g.nz) - 1))].w
+        let size: f32 = sqrt(nx * nx + ny * ny + nz * nz)
+        if size > 0.00001 {
+          let t: f32x4 = turns[here]
+          let much: f32 = 0.5 * strength * g.cell * g.dt / size
+          f[axis] += much * select(axis == 0, ny * t.z - nz * t.y, select(axis == 1, nz * t.x - nx * t.z, nx * t.y - ny * t.x))
+        }
+      }
+    }
+  }
+  let had: f32x4 = speed[me]
+  speed[me] = f32x4(had.x + f[0], had.y + f[1], had.z + f[2], 0.0)
+}
+
+// ---- Pressure ---------------------------------------------------------------------------------------------------------------
+// joints: how well a cell is joined to its neighbour on the low x, y and z side (0: not, a wall; 1: fully, on the finest grid), and in
+// w the sum of all six, which is what the cell's own pressure counts. Beyond an open side the pressure is 0.
+
+// walls: 1 for a cell that something fills.
+pub kernel fn join_cells(g: Grid, walls: cptr<u32>, joints: ptr<f32x4>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  let i: i32 = i32(me % (g.nx + 1))
+  let j: i32 = i32(me / (g.nx + 1) % (g.ny + 1))
+  let k: i32 = i32(me / (g.nx + 1) / (g.ny + 1))
+  if k > i32(g.nz) { return }
+  local size: [3]i32
+  size[0] = i32(g.nx)
+  size[1] = i32(g.ny)
+  size[2] = i32(g.nz)
+  local here: [3]i32
+  here[0] = i
+  here[1] = j
+  here[2] = k
+  local got: [3]f32
+  comptime for axis in range(0, 3) {
+    // The other two axes must be on cells for this to be a face of anything.
+    let o1: u32 = (u32(axis) + 1) % 3
+    let o2: u32 = (u32(axis) + 2) % 3
+    var a: f32 = 0.0
+    if here[o1] < size[o1] and here[o2] < size[o2] {
+      a = 1.0
+      if here[axis] < size[axis] { if walls[me] != 0 { a = 0.0 } } else { if not is_open(g, u32(axis) * 2 + 1) { a = 0.0 } }
+      if here[axis] > 0 {
+        if walls[at(g, i - select(axis == 0, i32(1), i32(0)), j - select(axis == 1, i32(1), i32(0)), k - select(axis == 2, i32(1), i32(0)))] != 0 { a = 0.0 }
+      } else { if not is_open(g, u32(axis) * 2) { a = 0.0 } }
+    }
+    got[axis] = a
+  }
+  joints[me] = f32x4(got[0], got[1], got[2], 0.0)
+}
+// The sums, once the joints of a grid are all there.
+pub kernel fn join_sums(g: Grid, joints: ptr<f32x4>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  let i: u32 = me % (g.nx + 1)
+  let j: u32 = me / (g.nx + 1) % (g.ny + 1)
+  let k: u32 = me / (g.nx + 1) / (g.ny + 1)
+  if k >= g.nz or j >= g.ny or i >= g.nx { return }
+  let a: f32x4 = joints[me]
+  let row: u32 = g.nx + 1
+  joints[me].w = a.x + a.y + a.z + joints[me + 1].x + joints[me + row].y + joints[me + row * (g.ny + 1)].z
+}
+// Where the middle of coarse cell i lies, in cells of the finest grid, of which there are `whole`; a coarse cell is `step` of them wide, the
+// last one less where they do not come out even. One before the first and one after the last: where the pressure outside is 0.
+device fn middle(i: i32, step: u32, whole: u32) -> f32 effects {gpu} {
+  if i < 0 { return -0.5 }
+  let low: u32 = u32(i) * step
+  if low >= whole { return f32(whole) + 0.5 }
+  let high: u32 = select(low + step > whole, whole, low + step)
+  0.5 * (f32(low) + f32(high))
+}
+device fn apart(i: u32, step: u32, whole: u32) -> f32 effects {gpu} { middle(i32(i), step, whole) - middle(i32(i) - 1, step, whole) }
+// The joints of a grid half as fine: the four faces side by side added up, by how far the middles of the cells are apart. fine, coarse: the
+// two grids; first: the finest; step: how many of its cells one of `fine` is wide.
+pub kernel fn join_coarse(first: Grid, step: u32, fine: Grid, coarse: Grid, from: cptr<f32x4>, joints: ptr<f32x4>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  let i: u32 = me % (coarse.nx + 1)
+  let j: u32 = me / (coarse.nx + 1) % (coarse.ny + 1)
+  let k: u32 = me / (coarse.nx + 1) / (coarse.ny + 1)
+  if k > coarse.nz { return }
+  // The far side of an odd grid is the far side of the coarse one too.
+  let fi: u32 = select(i * 2 > fine.nx, fine.nx, i * 2)
+  let fj: u32 = select(j * 2 > fine.ny, fine.ny, j * 2)
+  let fk: u32 = select(k * 2 > fine.nz, fine.nz, k * 2)
+  var x: f32 = 0.0
+  var y: f32 = 0.0
+  var z: f32 = 0.0
+  comptime for c in range(0, 4) {
+    let a: u32 = u32(c & 1)
+    let b: u32 = u32((c >> 1) & 1)
+    if j < coarse.ny and k < coarse.nz and j * 2 + a < fine.ny and k * 2 + b < fine.nz { x += from[at(fine, i32(fi), i32(j * 2 + a), i32(k * 2 + b))].x }
+    if i < coarse.nx and k < coarse.nz and i * 2 + a < fine.nx and k * 2 + b < fine.nz { y += from[at(fine, i32(i * 2 + a), i32(fj), i32(k * 2 + b))].y }
+    if i < coarse.nx and j < coarse.ny and i * 2 + a < fine.nx and j * 2 + b < fine.ny { z += from[at(fine, i32(i * 2 + a), i32(j * 2 + b), i32(fk))].z }
+  }
+  joints[me] = f32x4(x * apart(fi, step, first.nx) / apart(i, step * 2, first.nx), y * apart(fj, step, first.ny) / apart(j, step * 2, first.ny),
+    z * apart(fk, step, first.nz) / apart(k, step * 2, first.nz), 0.0)
+}
+
+// Speeds on faces nothing passes are those of what stands there; the air that flows in from outside is the wind.
+// moving: how fast what fills a cell moves.
+pub kernel fn walls_speed(g: Grid, joints: cptr<f32x4>, walls: cptr<u32>, moving: cptr<f32x4>, speed: ptr<f32x4>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  let i: i32 = i32(me % (g.nx + 1))
+  let j: i32 = i32(me / (g.nx + 1) % (g.ny + 1))
+  let k: i32 = i32(me / (g.nx + 1) / (g.ny + 1))
+  if k > i32(g.nz) { return }
+  let a: f32x4 = joints[me]
+  let had: f32x4 = speed[me]
+  local got: [3]f32
+  comptime for axis in range(0, 3) {
+    var s: f32 = part(had, u32(axis))
+    if part(a, u32(axis)) == 0.0 {
+      s = 0.0
+      let inside: bool = i < i32(g.nx) and j < i32(g.ny) and k < i32(g.nz)
+      var full: bool = false
+      if inside { if walls[me] != 0 {
+        s = part(moving[me], u32(axis))
+        full = true
+      } }
+      let li: i32 = i - select(axis == 0, i32(1), i32(0))
+      let lj: i32 = j - select(axis == 1, i32(1), i32(0))
+      let lk: i32 = k - select(axis == 2, i32(1), i32(0))
+      if li >= 0 and lj >= 0 and lk >= 0 and li < i32(g.nx) and lj < i32(g.ny) and lk < i32(g.nz) {
+        let low: u64 = at(g, li, lj, lk)
+        if walls[low] != 0 {
+          let other: f32 = part(moving[low], u32(axis))
+          s = select(full, 0.5 * (s + other), other)
+        }
+      }
+    }
+    got[axis] = s
+  }
+  speed[me] = f32x4(got[0], got[1], got[2], 0.0)
+}
+// What the pressure has to undo: how much more flows into a cell than out, in cells per second. swell: how much a cell should give off.
+pub kernel fn pile(g: Grid, joints: cptr<f32x4>, speed: cptr<f32x4>, swell: cptr<f32>, wanted: ptr<f32>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  let i: u32 = me % (g.nx + 1)
+  let j: u32 = me / (g.nx + 1) % (g.ny + 1)
+  let k: u32 = me / (g.nx + 1) / (g.ny + 1)
+  if k > g.nz { return }
+  if k == g.nz or j == g.ny or i == g.nx or joints[me].w == 0.0 {
+    wanted[me] = 0.0
+    return
+  }
+  let row: u32 = g.nx + 1
+  let a: f32x4 = speed[me]
+  wanted[me] = (a.x - speed[me + 1].x + a.y - speed[me + row].y + a.z - speed[me + row * (g.ny + 1)].z) / g.cell + swell[me]
+}
+// What the six neighbours of a cell add up to, each by how well it is joined.
+device fn around(g: Grid, joints: cptr<f32x4>, press: cptr<f32>, me: u32, i: u32, j: u32, k: u32) -> f32 effects {gpu} {
+  let row: u32 = g.nx + 1
+  let sheet: u32 = row * (g.ny + 1)
+  let a: f32x4 = joints[me]
+  var sum: f32 = 0.0
+  if i > 0 { sum += a.x * press[me - 1] }
+  if j > 0 { sum += a.y * press[me - row] }
+  if k > 0 { sum += a.z * press[me - sheet] }
+  if i + 1 < g.nx { sum += joints[me + 1].x * press[me + 1] }
+  if j + 1 < g.ny { sum += joints[me + row].y * press[me + row] }
+  if k + 1 < g.nz { sum += joints[me + sheet].z * press[me + sheet] }
+  sum
+}
+// Every second cell made to fit its neighbours, as on a chessboard; colour 0 or 1.
+pub kernel fn relax(g: Grid, colour: u32, joints: cptr<f32x4>, wanted: cptr<f32>, press: ptr<f32>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  let i: u32 = me % (g.nx + 1)
+  let j: u32 = me / (g.nx + 1) % (g.ny + 1)
+  let k: u32 = me / (g.nx + 1) / (g.ny + 1)
+  if k >= g.nz or j >= g.ny or i >= g.nx { return }
+  if ((i + j + k) & 1) != colour { return }
+  let all: f32 = joints[me].w
+  if all == 0.0 { return }
+  press[me] = (wanted[me] + around(g, joints, press, me, i, j, k)) / all
+}
+// What is still missing.
+pub kernel fn rest(g: Grid, joints: cptr<f32x4>, wanted: cptr<f32>, press: cptr<f32>, left: ptr<f32>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  let i: u32 = me % (g.nx + 1)
+  let j: u32 = me / (g.nx + 1) % (g.ny + 1)
+  let k: u32 = me / (g.nx + 1) / (g.ny + 1)
+  if k > g.nz { return }
+  if k == g.nz or j == g.ny or i == g.nx or joints[me].w == 0.0 {
+    left[me] = 0.0
+    return
+  }
+  left[me] = wanted[me] + around(g, joints, press, me, i, j, k) - joints[me].w * press[me]
+}
+// The rest of eight cells is what their one coarse cell is asked for, and its pressure begins at nothing.
+pub kernel fn gather(fine: Grid, coarse: Grid, left: cptr<f32>, wanted: ptr<f32>, press: ptr<f32>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  let i: u32 = me % (coarse.nx + 1)
+  let j: u32 = me / (coarse.nx + 1) % (coarse.ny + 1)
+  let k: u32 = me / (coarse.nx + 1) / (coarse.ny + 1)
+  if k > coarse.nz { return }
+  var sum: f32 = 0.0
+  if i < coarse.nx and j < coarse.ny and k < coarse.nz {
+    comptime for c in range(0, 8) {
+      let a: u32 = i * 2 + u32(c & 1)
+      let b: u32 = j * 2 + u32((c >> 1) & 1)
+      let d: u32 = k * 2 + u32((c >> 2) & 1)
+      if a < fine.nx and b < fine.ny and d < fine.nz { sum += left[at(fine, i32(a), i32(b), i32(d))] }
+    }
+  }
+  wanted[me] = sum
+  press[me] = 0.0
+}
+// And what it found goes back to the fine cells, evenly between the middles of the coarse ones. Beyond an open side it is 0; what fills a
+// coarse cell, or a closed side, has no say.
+pub kernel fn spread(first: Grid, step: u32, fine: Grid, coarse: Grid, from: cptr<f32>, coarser: cptr<f32x4>, joints: cptr<f32x4>, press: ptr<f32>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  let i: u32 = me % (fine.nx + 1)
+  let j: u32 = me / (fine.nx + 1) % (fine.ny + 1)
+  let k: u32 = me / (fine.nx + 1) / (fine.ny + 1)
+  if k >= fine.nz or j >= fine.ny or i >= fine.nx { return }
+  if joints[me].w == 0.0 { return }
+  // On which side of its coarse cell's middle it lies, and how far on the way to the next.
+  let mx: f32 = middle(i32(i), step, first.nx)
+  let my: f32 = middle(i32(j), step, first.ny)
+  let mz: f32 = middle(i32(k), step, first.nz)
+  let cx: f32 = middle(i32(i / 2), step * 2, first.nx)
+  let cy: f32 = middle(i32(j / 2), step * 2, first.ny)
+  let cz: f32 = middle(i32(k / 2), step * 2, first.nz)
+  let sx: i32 = select(mx > cx, i32(1), i32(-1))
+  let sy: i32 = select(my > cy, i32(1), i32(-1))
+  let sz: i32 = select(mz > cz, i32(1), i32(-1))
+  let wx: f32 = (mx - cx) / (middle(i32(i / 2) + sx, step * 2, first.nx) - cx)
+  let wy: f32 = (my - cy) / (middle(i32(j / 2) + sy, step * 2, first.ny) - cy)
+  let wz: f32 = (mz - cz) / (middle(i32(k / 2) + sz, step * 2, first.nz) - cz)
+  var sum: f32 = 0.0
+  var all: f32 = 0.0
+  comptime for c in range(0, 8) {
+    let x: i32 = i32(i / 2) + select((c & 1) != 0, sx, i32(0))
+    let y: i32 = i32(j / 2) + select((c & 2) != 0, sy, i32(0))
+    let z: i32 = i32(k / 2) + select((c & 4) != 0, sz, i32(0))
+    let w: f32 = select((c & 1) != 0, wx, 1.0 - wx) * select((c & 2) != 0, wy, 1.0 - wy) * select((c & 4) != 0, wz, 1.0 - wz)
+    if x >= 0 and y >= 0 and z >= 0 and x < i32(coarse.nx) and y < i32(coarse.ny) and z < i32(coarse.nz) {
+      let n: u64 = at(coarse, x, y, z)
+      if coarser[n].w > 0.0 {
+        sum += w * from[n]
+        all += w
+      }
+    } else {
+      if (x < 0 and is_open(fine, 0)) or (x >= i32(coarse.nx) and is_open(fine, 1)) or (y < 0 and is_open(fine, 2)) or (y >= i32(coarse.ny) and is_open(fine, 3)) or
+        (z < 0 and is_open(fine, 4)) or (z >= i32(coarse.nz) and is_open(fine, 5)) { all += w }
+    }
+  }
+  if all > 0.0 { press[me] += sum / all }
+}
+// out: the speeds, set right by `share` of the pressure. Asked again before the next step, with a little less than one, it is what gets
+// carried: then turning air keeps its force, which is lost when the pressure acts only after the carrying (Zehnder and others, "An
+// advection-reflection solver for detail-preserving fluid simulation", 2018, for the reason).
+pub kernel fn settle(g: Grid, share: f32, joints: cptr<f32x4>, press: cptr<f32>, speed: cptr<f32x4>, out: ptr<f32x4>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  let i: u32 = me % (g.nx + 1)
+  let j: u32 = me / (g.nx + 1) % (g.ny + 1)
+  let k: u32 = me / (g.nx + 1) / (g.ny + 1)
+  if k > g.nz { return }
+  let row: u32 = g.nx + 1
+  let sheet: u32 = row * (g.ny + 1)
+  let a: f32x4 = joints[me]
+  let had: f32x4 = speed[me]
+  let here: f32 = press[me]
+  var x: f32 = 0.0
+  var y: f32 = 0.0
+  var z: f32 = 0.0
+  if a.x > 0.0 { x = (here - select(i > 0, press[me - select(i > 0, u32(1), u32(0))], 0.0)) * g.cell * share }
+  if a.y > 0.0 { y = (here - select(j > 0, press[me - select(j > 0, row, u32(0))], 0.0)) * g.cell * share }
+  if a.z > 0.0 { z = (here - select(k > 0, press[me - select(k > 0, sheet, u32(0))], 0.0)) * g.cell * share }
+  out[me] = f32x4(had.x - x, had.y - y, had.z - z, 0.0)
+}
+
+// ---- Numbers about a list ---------------------------------------------------------------------------------------------------
+// The sum and the greatest size of `count` numbers, 256 at a time; gas.ai adds up the rest.
+pub kernel fn sums(count: u32, stride: u32, offset: u32, values: cptr<f32>, out: ptr<f64>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  if u64(me) * 256 >= u64(count) { return }
+  var sum: f64 = 0.0
+  var most: f64 = 0.0
+  var n: u64 = u64(me) * 256
+  loop {
+    if n >= u64(count) or n >= u64(me) * 256 + 256 { break }
+    let a: f64 = f64(values[n * u64(stride) + u64(offset)])
+    sum += a
+    let size: f64 = select(a < 0.0, -a, a)
+    // Once something is no number, that is what is told.
+    if isfinite(most) and not (size <= most) { most = size }
+    n += 1
+  }
+  out[u64(me) * 2] = sum
+  out[u64(me) * 2 + 1] = most
+}
+
+// ==== Water ==================================================================================================================
+// Particles carry it, a grid keeps its volume. water.ai says in which order these run. The grid, its faces and lists are those above, and
+// `pile`, `relax`, `rest`, `gather` and `sums` serve both. They stand in this file because kernels of two files cannot share the type Grid
+// (README.md).
+//
+//   particles   each is an eighth of a cell of water and carries its speed and how the speed changes around it (Jiang and others, "The
+//               affine particle-in-cell method", 2015), so that turning water goes on turning
+//   the air     has no weight: where there is no water the pressure is 0
+//   crowding    a second pressure moves particles apart where more than eight share a cell, and together where fewer do inside the water
+//               (after Kugelstadt and others, "Implicit density projection for volume conserving liquids", 2019): the volume stays
+//   pressure    conjugate gradients; each round is begun by one pass over coarser and coarser grids, whose cells are eight finer ones taken as one
+//
+// What many threads add to one place is added as whole numbers, so no sum depends on the order they run in: the same card gives the same bits.
+
+// What a weight of 1 is as a whole number: 2^32.
+device fn unit_weight() -> f32 effects {gpu} { 4294967296.0 }
+// Particles in a full cell.
+device fn full_cell() -> f32 effects {gpu} { 8.0 }
+
+device fn is_wall(g: Grid, walls: cptr<u32>, i: i32, j: i32, k: i32) -> bool effects {gpu} {
+  if i < 0 { return not is_open(g, 0) }
+  if i >= i32(g.nx) { return not is_open(g, 1) }
+  if j < 0 { return not is_open(g, 2) }
+  if j >= i32(g.ny) { return not is_open(g, 3) }
+  if k < 0 { return not is_open(g, 4) }
+  if k >= i32(g.nz) { return not is_open(g, 5) }
+  walls[at(g, i, j, k)] != 0
+}
+device fn is_wet(g: Grid, wet: cptr<u32>, i: i32, j: i32, k: i32) -> bool effects {gpu} {
+  if i < 0 or j < 0 or k < 0 or i >= i32(g.nx) or j >= i32(g.ny) or k >= i32(g.nz) { return false }
+  wet[at(g, i, j, k)] != 0
+}
+
+// ---- From particles to the grid ---------------------------------------------------------------------------------------------
+// place: where a particle is, in cells; w 1, or 0 for one that has left. move: three for each, one for each axis: how the speed along it
+// changes in a cell along x, y and z, and in w the speed.
+
+// sums: six for every place: the weight on its three faces, then weight times speed.
+pub kernel fn water_give(g: Grid, count: u32, place: cptr<f32x4>, move: cptr<f32x4>, sums: ptr<i64>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  if me >= count { return }
+  let p: f32x4 = place[me]
+  if p.w == 0.0 { return }
+  comptime for axis in range(0, 3) {
+    let m: f32x4 = move[u64(me) * 3 + u64(axis)]
+    let sx: f32 = p.x - select(axis == 0, 0.0, 0.5)
+    let sy: f32 = p.y - select(axis == 1, 0.0, 0.5)
+    let sz: f32 = p.z - select(axis == 2, 0.0, 0.5)
+    let i: i32 = i32(floor(sx))
+    let j: i32 = i32(floor(sy))
+    let k: i32 = i32(floor(sz))
+    let fx: f32 = sx - f32(i)
+    let fy: f32 = sy - f32(j)
+    let fz: f32 = sz - f32(k)
+    comptime for c in range(0, 8) {
+      let a: i32 = i + i32(c & 1)
+      let b: i32 = j + i32((c >> 1) & 1)
+      let d: i32 = k + i32((c >> 2) & 1)
+      if a >= 0 and b >= 0 and d >= 0 and a <= i32(g.nx) and b <= i32(g.ny) and d <= i32(g.nz) {
+        let w: f32 = select((c & 1) != 0, fx, 1.0 - fx) * select((c & 2) != 0, fy, 1.0 - fy) * select((c & 4) != 0, fz, 1.0 - fz)
+        let v: f32 = m.w + m.x * (f32(a) - sx) + m.y * (f32(b) - sy) + m.z * (f32(d) - sz)
+        let n: u64 = at(g, a, b, d) * 6 + u64(axis)
+        atomic_add(sums[n], i64(w * unit_weight()))
+        atomic_add(sums[n + 3], i64(w * v * unit_weight()))
+      }
+    }
+  }
+}
+// Which cells hold water.
+pub kernel fn water_wet(g: Grid, count: u32, place: cptr<f32x4>, walls: cptr<u32>, wet: ptr<u32>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  if me >= count { return }
+  let p: f32x4 = place[me]
+  if p.w == 0.0 { return }
+  let n: u64 = at(g, held(i32(floor(p.x)), 0, i32(g.nx) - 1), held(i32(floor(p.y)), 0, i32(g.ny) - 1), held(i32(floor(p.z)), 0, i32(g.nz) - 1))
+  if walls[n] == 0 { atomic_or(wet[n], u32(1)) }
+}
+// The speeds on the faces that touch water, with what gravity adds; on walls, the wall's. known: bits 1, 2 and 4 for the axes whose speed counts.
+pub kernel fn water_faces(g: Grid, pull: f32, walls: cptr<u32>, moving: cptr<f32x4>, wet: cptr<u32>, sums: cptr<i64>, speed: ptr<f32x4>, known: ptr<u32>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  let i: i32 = i32(me % (g.nx + 1))
+  let j: i32 = i32(me / (g.nx + 1) % (g.ny + 1))
+  let k: i32 = i32(me / (g.nx + 1) / (g.ny + 1))
+  if k > i32(g.nz) { return }
+  local got: [3]f32
+  var bits: u32 = 0
+  comptime for axis in range(0, 3) {
+    var s: f32 = 0.0
+    let li: i32 = i - select(axis == 0, i32(1), i32(0))
+    let lj: i32 = j - select(axis == 1, i32(1), i32(0))
+    let lk: i32 = k - select(axis == 2, i32(1), i32(0))
+    let here: bool = is_wet(g, wet, i, j, k)
+    let low: bool = is_wet(g, wet, li, lj, lk)
+    if here or low {
+      bits = bits | (u32(1) << u32(axis))
+      let shut: bool = not here and is_wall(g, walls, i, j, k)
+      let shut_low: bool = not low and is_wall(g, walls, li, lj, lk)
+      if shut {
+        if i < i32(g.nx) and j < i32(g.ny) and k < i32(g.nz) { s = part(moving[me], u32(axis)) }
+      }
+      if shut_low {
+        if li >= 0 and lj >= 0 and lk >= 0 { s = part(moving[at(g, li, lj, lk)], u32(axis)) }
+      }
+      if not shut and not shut_low {
+        let n: u64 = u64(me) * 6 + u64(axis)
+        let weight: i64 = sums[n]
+        if weight > 4096 { s = f32(f64(sums[n + 3]) / f64(weight)) }
+        s += select(axis == 1, pull, 0.0)
+      }
+    }
+    got[axis] = s
+  }
+  speed[me] = f32x4(got[0], got[1], got[2], 0.0)
+  known[me] = bits
+}
+// Speeds for faces that have none, from their neighbours, one face farther each time.
+pub kernel fn water_farther(g: Grid, speed: cptr<f32x4>, known: cptr<u32>, out: ptr<f32x4>, out_known: ptr<u32>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  let i: i32 = i32(me % (g.nx + 1))
+  let j: i32 = i32(me / (g.nx + 1) % (g.ny + 1))
+  let k: i32 = i32(me / (g.nx + 1) / (g.ny + 1))
+  if k > i32(g.nz) { return }
+  let had: f32x4 = speed[me]
+  let bits: u32 = known[me]
+  var x: f32 = 0.0
+  var y: f32 = 0.0
+  var z: f32 = 0.0
+  local many: [3]u32
+  many[0] = 0
+  many[1] = 0
+  many[2] = 0
+  if bits != 7 {
+    comptime for c in range(0, 6) {
+      let a: i32 = i + select(c == 0, i32(-1), select(c == 1, i32(1), i32(0)))
+      let b: i32 = j + select(c == 2, i32(-1), select(c == 3, i32(1), i32(0)))
+      let d: i32 = k + select(c == 4, i32(-1), select(c == 5, i32(1), i32(0)))
+      if a >= 0 and b >= 0 and d >= 0 and a <= i32(g.nx) and b <= i32(g.ny) and d <= i32(g.nz) {
+        let n: u64 = at(g, a, b, d)
+        let has: u32 = known[n]
+        if has != 0 {
+          let s: f32x4 = speed[n]
+          if (has & 1) != 0 {
+            x += s.x
+            many[0] += 1
+          }
+          if (has & 2) != 0 {
+            y += s.y
+            many[1] += 1
+          }
+          if (has & 4) != 0 {
+            z += s.z
+            many[2] += 1
+          }
+        }
+      }
+    }
+  }
+  var now: u32 = bits
+  var to: f32x4 = had
+  if (bits & 1) == 0 and many[0] > 0 {
+    to.x = x / f32(many[0])
+    now = now | 1
+  }
+  if (bits & 2) == 0 and many[1] > 0 {
+    to.y = y / f32(many[1])
+    now = now | 2
+  }
+  if (bits & 4) == 0 and many[2] > 0 {
+    to.z = z / f32(many[2])
+    now = now | 4
+  }
+  out[me] = to
+  out_known[me] = now
+}
+
+// ---- Pressure ---------------------------------------------------------------------------------------------------------------
+// joints as in gas_air_kernels: how a cell of water holds together with the water on its low x, y and z side, and in w what its own pressure
+// counts: one for every side that is no wall. 0 in w: no water, no pressure.
+
+pub kernel fn water_join(g: Grid, walls: cptr<u32>, wet: cptr<u32>, joints: ptr<f32x4>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  let i: i32 = i32(me % (g.nx + 1))
+  let j: i32 = i32(me / (g.nx + 1) % (g.ny + 1))
+  let k: i32 = i32(me / (g.nx + 1) / (g.ny + 1))
+  if k > i32(g.nz) { return }
+  var out: f32x4 = f32x4(0.0, 0.0, 0.0, 0.0)
+  if is_wet(g, wet, i, j, k) {
+    out.x = select(is_wet(g, wet, i - 1, j, k), 1.0, 0.0)
+    out.y = select(is_wet(g, wet, i, j - 1, k), 1.0, 0.0)
+    out.z = select(is_wet(g, wet, i, j, k - 1), 1.0, 0.0)
+    comptime for c in range(0, 6) {
+      let a: i32 = i + select(c == 0, i32(-1), select(c == 1, i32(1), i32(0)))
+      let b: i32 = j + select(c == 2, i32(-1), select(c == 3, i32(1), i32(0)))
+      let d: i32 = k + select(c == 4, i32(-1), select(c == 5, i32(1), i32(0)))
+      if not is_wall(g, walls, a, b, d) { out.w += 1.0 }
+    }
+  }
+  joints[me] = out
+}
+// Eight cells taken as one: their joints outward added up, those among them gone. Half of that, for the middles are twice as far apart.
+pub kernel fn water_halve(fine: Grid, coarse: Grid, from: cptr<f32x4>, joints: ptr<f32x4>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  let i: u32 = me % (coarse.nx + 1)
+  let j: u32 = me / (coarse.nx + 1) % (coarse.ny + 1)
+  let k: u32 = me / (coarse.nx + 1) / (coarse.ny + 1)
+  if k > coarse.nz { return }
+  var out: f32x4 = f32x4(0.0, 0.0, 0.0, 0.0)
+  if i < coarse.nx and j < coarse.ny and k < coarse.nz {
+    comptime for c in range(0, 8) {
+      let a: u32 = i * 2 + u32(c & 1)
+      let b: u32 = j * 2 + u32((c >> 1) & 1)
+      let d: u32 = k * 2 + u32((c >> 2) & 1)
+      if a < fine.nx and b < fine.ny and d < fine.nz {
+        let s: f32x4 = from[at(fine, i32(a), i32(b), i32(d))]
+        out.w += s.w
+        if (c & 1) == 0 { out.x += s.x } else { out.w -= 2.0 * s.x }
+        if (c & 2) == 0 { out.y += s.y } else { out.w -= 2.0 * s.y }
+        if (c & 4) == 0 { out.z += s.z } else { out.w -= 2.0 * s.z }
+      }
+    }
+  }
+  joints[me] = f32x4(0.5 * out.x, 0.5 * out.y, 0.5 * out.z, 0.5 * out.w)
+}
+// What a coarse cell found, to all eight of its finer ones.
+pub kernel fn water_hand(fine: Grid, coarse: Grid, from: cptr<f32>, joints: cptr<f32x4>, press: ptr<f32>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  let i: u32 = me % (fine.nx + 1)
+  let j: u32 = me / (fine.nx + 1) % (fine.ny + 1)
+  let k: u32 = me / (fine.nx + 1) / (fine.ny + 1)
+  if k >= fine.nz or j >= fine.ny or i >= fine.nx { return }
+  if joints[me].w > 0.0 { press[me] += from[at(coarse, i32(i / 2), i32(j / 2), i32(k / 2))] }
+}
+// out: what the pressures `way` would take from every cell.
+pub kernel fn water_felt(g: Grid, joints: cptr<f32x4>, way: cptr<f32>, out: ptr<f32>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  let i: u32 = me % (g.nx + 1)
+  let j: u32 = me / (g.nx + 1) % (g.ny + 1)
+  let k: u32 = me / (g.nx + 1) / (g.ny + 1)
+  if k > g.nz { return }
+  if k == g.nz or j == g.ny or i == g.nx or joints[me].w == 0.0 {
+    out[me] = 0.0
+    return
+  }
+  out[me] = joints[me].w * way[me] - around(g, joints, way, me, i, j, k)
+}
+// to = to * keep + more * share.
+pub kernel fn water_add(count: u32, keep: f32, share: f32, more: cptr<f32>, to: ptr<f32>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  if me >= count { return }
+  to[me] = to[me] * keep + more[me] * share
+}
+// The sum of the products of two lists and the greatest size in the first, 256 at a time.
+pub kernel fn water_times(count: u32, one: cptr<f32>, two: cptr<f32>, out: ptr<f64>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  if u64(me) * 256 >= u64(count) { return }
+  var sum: f64 = 0.0
+  var most: f64 = 0.0
+  var n: u64 = u64(me) * 256
+  loop {
+    if n >= u64(count) or n >= u64(me) * 256 + 256 { break }
+    let a: f64 = f64(one[n])
+    sum += a * f64(two[n])
+    let size: f64 = select(a < 0.0, -a, a)
+    if isfinite(most) and not (size <= most) { most = size }
+    n += 1
+  }
+  out[u64(me) * 2] = sum
+  out[u64(me) * 2 + 1] = most
+}
+// The speeds on the faces of water set right by the pressure; those on walls stay. far: metres between the middles of two cells.
+pub kernel fn water_settle(g: Grid, far: f32, walls: cptr<u32>, wet: cptr<u32>, press: cptr<f32>, speed: ptr<f32x4>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  let i: i32 = i32(me % (g.nx + 1))
+  let j: i32 = i32(me / (g.nx + 1) % (g.ny + 1))
+  let k: i32 = i32(me / (g.nx + 1) / (g.ny + 1))
+  if k > i32(g.nz) { return }
+  local by: [3]f32
+  comptime for axis in range(0, 3) {
+    by[axis] = 0.0
+    let li: i32 = i - select(axis == 0, i32(1), i32(0))
+    let lj: i32 = j - select(axis == 1, i32(1), i32(0))
+    let lk: i32 = k - select(axis == 2, i32(1), i32(0))
+    let here: bool = is_wet(g, wet, i, j, k)
+    let low: bool = is_wet(g, wet, li, lj, lk)
+    if (here or low) and not is_wall(g, walls, i, j, k) and not is_wall(g, walls, li, lj, lk) {
+      var p: f32 = 0.0
+      if here { p += press[me] }
+      if low { p -= press[at(g, li, lj, lk)] }
+      by[axis] = p * far
+    }
+  }
+  let had: f32x4 = speed[me]
+  speed[me] = f32x4(had.x - by[0], had.y - by[1], had.z - by[2], 0.0)
+}
+
+// ---- The real shape of walls ------------------------------------------------------------------------------------------------
+// far: how many cells it is to the nearest wall, less than 0 in it, for the middle of every cell and of three more beyond each side, x fastest.
+// It counts when `shaped`; else walls are whole cells.
+device fn beyond() -> i32 effects {gpu} { 3 }
+device fn skin_at(g: Grid, i: i32, j: i32, k: i32) -> u64 effects {gpu} { u64(u32(i + beyond())) + u64(g.nx + 6) * (u64(u32(j + beyond())) + u64(g.ny + 6) * u64(u32(k + beyond()))) }
+device fn far_at(g: Grid, far: cptr<f32>, x: f32, y: f32, z: f32) -> f32 effects {gpu} {
+  let a: f32 = between(x - 0.5, -2.999, f32(g.nx) + 1.999)
+  let b: f32 = between(y - 0.5, -2.999, f32(g.ny) + 1.999)
+  let c: f32 = between(z - 0.5, -2.999, f32(g.nz) + 1.999)
+  let i: i32 = i32(floor(a))
+  let j: i32 = i32(floor(b))
+  let k: i32 = i32(floor(c))
+  let fx: f32 = a - f32(i)
+  let fy: f32 = b - f32(j)
+  let fz: f32 = c - f32(k)
+  var sum: f32 = 0.0
+  comptime for n in range(0, 8) {
+    let w: f32 = select((n & 1) != 0, fx, 1.0 - fx) * select((n & 2) != 0, fy, 1.0 - fy) * select((n & 4) != 0, fz, 1.0 - fz)
+    sum += w * far[skin_at(g, i + i32(n & 1), j + i32((n >> 1) & 1), k + i32((n >> 2) & 1))]
+  }
+  sum
+}
+// How much of a cell is wall.
+device fn walled(g: Grid, walls: cptr<u32>, shaped: u32, far: cptr<f32>, i: i32, j: i32, k: i32) -> f32 effects {gpu} {
+  if shaped == 0 { return select(is_wall(g, walls, i, j, k), 1.0, 0.0) }
+  between(0.5 - far[skin_at(g, held(i, -3, i32(g.nx) + 2), held(j, -3, i32(g.ny) + 2), held(k, -3, i32(g.nz) + 2))], 0.0, 1.0)
+}
+// Out of a wall the shortest way.
+device fn out_of(g: Grid, far: cptr<f32>, p: f32x4) -> f32x4 effects {gpu} {
+  var a: f32x4 = p
+  comptime for n in range(0, 2) {
+    let d: f32 = far_at(g, far, a.x, a.y, a.z)
+    if d < 0.01 {
+      let x: f32 = far_at(g, far, a.x + 0.5, a.y, a.z) - far_at(g, far, a.x - 0.5, a.y, a.z)
+      let y: f32 = far_at(g, far, a.x, a.y + 0.5, a.z) - far_at(g, far, a.x, a.y - 0.5, a.z)
+      let z: f32 = far_at(g, far, a.x, a.y, a.z + 0.5) - far_at(g, far, a.x, a.y, a.z - 0.5)
+      let long: f32 = sqrt(x * x + y * y + z * z)
+      if long > 0.1 {
+        let by: f32 = (0.01 - d) / long
+        a.x += x * by
+        a.y += y * by
+        a.z += z * by
+      }
+    }
+  }
+  a
+}
+
+// ---- Crowding ---------------------------------------------------------------------------------------------------------------
+
+pub kernel fn water_crowd(g: Grid, count: u32, place: cptr<f32x4>, sums: ptr<i64>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  if me >= count { return }
+  let p: f32x4 = place[me]
+  if p.w == 0.0 { return }
+  let i: i32 = i32(floor(p.x - 0.5))
+  let j: i32 = i32(floor(p.y - 0.5))
+  let k: i32 = i32(floor(p.z - 0.5))
+  let fx: f32 = p.x - 0.5 - f32(i)
+  let fy: f32 = p.y - 0.5 - f32(j)
+  let fz: f32 = p.z - 0.5 - f32(k)
+  comptime for c in range(0, 8) {
+    let a: i32 = i + i32(c & 1)
+    let b: i32 = j + i32((c >> 1) & 1)
+    let d: i32 = k + i32((c >> 2) & 1)
+    if a >= 0 and b >= 0 and d >= 0 and a < i32(g.nx) and b < i32(g.ny) and d < i32(g.nz) {
+      let w: f32 = select((c & 1) != 0, fx, 1.0 - fx) * select((c & 2) != 0, fy, 1.0 - fy) * select((c & 4) != 0, fz, 1.0 - fz)
+      atomic_add(sums[at(g, a, b, d)], i64(w * unit_weight()))
+    }
+  }
+}
+// How much too full each cell of water is, as a share of a full one, `share` of it asked for at once. A wall beside it counts as full of water; beside air a cell may be emptier.
+pub kernel fn water_over(g: Grid, share: f32, shaped: u32, walls: cptr<u32>, wet: cptr<u32>, sums: cptr<i64>, far: cptr<f32>, wanted: ptr<f32>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  let i: i32 = i32(me % (g.nx + 1))
+  let j: i32 = i32(me / (g.nx + 1) % (g.ny + 1))
+  let k: i32 = i32(me / (g.nx + 1) / (g.ny + 1))
+  if k > i32(g.nz) { return }
+  wanted[me] = 0.0
+  if not is_wet(g, wet, i, j, k) { return }
+  var full: f32 = f32(f64(sums[me]) / f64(unit_weight() * full_cell()))
+  var airy: bool = false
+  if shaped != 0 { full += 0.421875 * walled(g, walls, shaped, far, i, j, k) }
+  comptime for c in range(0, 27) {
+    let a: i32 = i32(c % 3) - 1
+    let b: i32 = i32((c / 3) % 3) - 1
+    let d: i32 = i32(c / 9) - 1
+    if c != 13 {
+      full += select(a == 0, 0.75, 0.125) * select(b == 0, 0.75, 0.125) * select(d == 0, 0.75, 0.125) * walled(g, walls, shaped, far, i + a, j + b, k + d)
+      if not is_wall(g, walls, i + a, j + b, k + d) {
+        if not is_wet(g, wet, i + a, j + b, k + d) { airy = true }
+      }
+    }
+  }
+  let over: f32 = full - 1.0
+  wanted[me] = share * between(over, select(airy, 0.0, -0.5), 0.5)
+}
+
+// ---- Back to the particles --------------------------------------------------------------------------------------------------
+
+device fn wall_at(g: Grid, walls: cptr<u32>, x: f32, y: f32, z: f32) -> bool effects {gpu} { is_wall(g, walls, i32(floor(x)), i32(floor(y)), i32(floor(z))) }
+// One axis of a way: as far as the wall, never into it. A way is at most a cell long.
+device fn along(from: f32, to: f32, shut: bool) -> f32 effects {gpu} {
+  if not shut { return to }
+  let low: f32 = floor(from)
+  select(to > from, fmax(from, low + 0.99), fmin(from, low + 0.01))
+}
+// Where a particle gets to that wants from p by `by`: it slides along walls. One a wall has come over goes to the nearest free place.
+device fn gone(g: Grid, walls: cptr<u32>, shaped: u32, far: cptr<f32>, p: f32x4, by: f32x4) -> f32x4 effects {gpu} {
+  var a: f32x4 = p
+  var lost: bool = wall_at(g, walls, p.x, p.y, p.z)
+  if shaped != 0 { lost = far_at(g, far, p.x, p.y, p.z) < -1.2 }
+  if lost {
+    let i: i32 = i32(floor(p.x))
+    let j: i32 = i32(floor(p.y))
+    let k: i32 = i32(floor(p.z))
+    var best: f32 = 1.0e30
+    comptime for c in range(0, 125) {
+      let u: i32 = i + i32(c % 5) - 2
+      let v: i32 = j + i32((c / 5) % 5) - 2
+      let w: i32 = k + i32(c / 25) - 2
+      if u >= 0 and v >= 0 and w >= 0 and u < i32(g.nx) and v < i32(g.ny) and w < i32(g.nz) {
+        if walls[at(g, u, v, w)] == 0 {
+          let x: f32 = between(p.x, f32(u) + 0.01, f32(u) + 0.99)
+          let y: f32 = between(p.y, f32(v) + 0.01, f32(v) + 0.99)
+          let z: f32 = between(p.z, f32(w) + 0.01, f32(w) + 0.99)
+          let away: f32 = (x - p.x) * (x - p.x) + (y - p.y) * (y - p.y) + (z - p.z) * (z - p.z)
+          if away < best {
+            best = away
+            a = f32x4(x, y, z, p.w)
+          }
+        }
+      }
+    }
+    if best > 1.0e29 { return p }
+  }
+  if shaped != 0 {
+    // In halves, so that it never gets past the middle of a wall.
+    a = out_of(g, far, a)
+    comptime for n in range(0, 2) { a = out_of(g, far, f32x4(a.x + 0.5 * between(by.x, -0.98, 0.98), a.y + 0.5 * between(by.y, -0.98, 0.98), a.z + 0.5 * between(by.z, -0.98, 0.98), a.w)) }
+    if a.x < 0.0 and not is_open(g, 0) { a.x = 0.01 }
+    if a.x >= f32(g.nx) and not is_open(g, 1) { a.x = f32(g.nx) - 0.01 }
+    if a.y < 0.0 and not is_open(g, 2) { a.y = 0.01 }
+    if a.y >= f32(g.ny) and not is_open(g, 3) { a.y = f32(g.ny) - 0.01 }
+    if a.z < 0.0 and not is_open(g, 4) { a.z = 0.01 }
+    if a.z >= f32(g.nz) and not is_open(g, 5) { a.z = f32(g.nz) - 0.01 }
+    if a.x < 0.0 or a.y < 0.0 or a.z < 0.0 or a.x >= f32(g.nx) or a.y >= f32(g.ny) or a.z >= f32(g.nz) { a.w = 0.0 }
+    return a
+  }
+  let x: f32 = a.x + between(by.x, -0.98, 0.98)
+  a.x = along(a.x, x, wall_at(g, walls, x, a.y, a.z))
+  let y: f32 = a.y + between(by.y, -0.98, 0.98)
+  a.y = along(a.y, y, wall_at(g, walls, a.x, y, a.z))
+  let z: f32 = a.z + between(by.z, -0.98, 0.98)
+  a.z = along(a.z, z, wall_at(g, walls, a.x, a.y, z))
+  if a.x < 0.0 or a.y < 0.0 or a.z < 0.0 or a.x >= f32(g.nx) or a.y >= f32(g.ny) or a.z >= f32(g.nz) { a.w = 0.0 }
+  a
+}
+// Each particle takes the speed of the water around it, and goes with it (Ralston's way of the third order), in `parts` pieces of g.dt each, none
+// longer than a cell.
+pub kernel fn water_take(g: Grid, count: u32, parts: u32, shaped: u32, walls: cptr<u32>, far: cptr<f32>, speed: cptr<f32x4>, place: ptr<f32x4>, move: ptr<f32x4>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  if me >= count { return }
+  let p: f32x4 = place[me]
+  if p.w == 0.0 { return }
+  comptime for axis in range(0, 3) {
+    let sx: f32 = p.x - select(axis == 0, 0.0, 0.5)
+    let sy: f32 = p.y - select(axis == 1, 0.0, 0.5)
+    let sz: f32 = p.z - select(axis == 2, 0.0, 0.5)
+    let i: i32 = i32(floor(sx))
+    let j: i32 = i32(floor(sy))
+    let k: i32 = i32(floor(sz))
+    let fx: f32 = sx - f32(i)
+    let fy: f32 = sy - f32(j)
+    let fz: f32 = sz - f32(k)
+    let hx: i32 = i32(g.nx) - select(axis == 0, i32(0), i32(1))
+    let hy: i32 = i32(g.ny) - select(axis == 1, i32(0), i32(1))
+    let hz: i32 = i32(g.nz) - select(axis == 2, i32(0), i32(1))
+    var m: f32x4 = f32x4(0.0, 0.0, 0.0, 0.0)
+    var least: f32 = 1.0e30
+    var most: f32 = -1.0e30
+    comptime for c in range(0, 8) {
+      let wx: f32 = select((c & 1) != 0, fx, 1.0 - fx)
+      let wy: f32 = select((c & 2) != 0, fy, 1.0 - fy)
+      let wz: f32 = select((c & 4) != 0, fz, 1.0 - fz)
+      let s: f32 = part(speed[at(g, held(i + i32(c & 1), 0, hx), held(j + i32((c >> 1) & 1), 0, hy), held(k + i32((c >> 2) & 1), 0, hz))], u32(axis))
+      least = fmin(least, s)
+      most = fmax(most, s)
+      m.w += wx * wy * wz * s
+      m.x += select((c & 1) != 0, 1.0, -1.0) * wy * wz * s
+      m.y += select((c & 2) != 0, 1.0, -1.0) * wx * wz * s
+      m.z += select((c & 4) != 0, 1.0, -1.0) * wx * wy * s
+    }
+    // What it says of the faces around it must lie between what it saw there, or a face hardly any water touches gets more speed each time.
+    var share: f32 = 1.0
+    comptime for c in range(0, 8) {
+      let more: f32 = m.x * (f32(c & 1) - fx) + m.y * (f32((c >> 1) & 1) - fy) + m.z * (f32((c >> 2) & 1) - fz)
+      if m.w + more > most { share = fmin(share, fmax(most - m.w, 0.0) / more) }
+      if m.w + more < least { share = fmin(share, fmin(least - m.w, 0.0) / more) }
+    }
+    move[u64(me) * 3 + u64(axis)] = f32x4(m.x * share, m.y * share, m.z * share, m.w)
+  }
+  let t: f32 = g.dt / g.cell
+  var q: f32x4 = p
+  var n: u32 = 0
+  loop {
+    if n == parts or q.w == 0.0 { break }
+    let a: f32x4 = speed_at(g, speed, q.x, q.y, q.z)
+    let b: f32x4 = speed_at(g, speed, q.x + 0.5 * t * a.x, q.y + 0.5 * t * a.y, q.z + 0.5 * t * a.z)
+    let c: f32x4 = speed_at(g, speed, q.x + 0.75 * t * b.x, q.y + 0.75 * t * b.y, q.z + 0.75 * t * b.z)
+    q = gone(g, walls, shaped, far, q, f32x4(t * (2.0 * a.x + 3.0 * b.x + 4.0 * c.x) / 9.0, t * (2.0 * a.y + 3.0 * b.y + 4.0 * c.y) / 9.0, t * (2.0 * a.z + 3.0 * b.z + 4.0 * c.z) / 9.0, 0.0))
+    n += 1
+  }
+  place[me] = q
+}
+// Moved only, by ways in cells that stand on the faces, at most half a cell.
+pub kernel fn water_shift(g: Grid, count: u32, shaped: u32, walls: cptr<u32>, far: cptr<f32>, ways: cptr<f32x4>, place: ptr<f32x4>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  if me >= count { return }
+  let p: f32x4 = place[me]
+  if p.w == 0.0 { return }
+  let a: f32x4 = speed_at(g, ways, p.x, p.y, p.z)
+  place[me] = gone(g, walls, shaped, far, p, f32x4(between(a.x, -0.5, 0.5), between(a.y, -0.5, 0.5), between(a.z, -0.5, 0.5), 0.0))
+}
+
+// ---- The surface of the water ------------------------------------------------------------------------------------------------
+// surface.ai says in which order these run. Its lists hold a number for the middle of every cell and of three more beyond each side, x fastest.
+
+// How much water there is around each middle, as `water_crowd`, but beyond the sides as well.
+pub kernel fn skin_crowd(g: Grid, count: u32, place: cptr<f32x4>, sums: ptr<i64>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  if me >= count { return }
+  let p: f32x4 = place[me]
+  if p.w == 0.0 { return }
+  let i: i32 = i32(floor(p.x - 0.5))
+  let j: i32 = i32(floor(p.y - 0.5))
+  let k: i32 = i32(floor(p.z - 0.5))
+  let fx: f32 = p.x - 0.5 - f32(i)
+  let fy: f32 = p.y - 0.5 - f32(j)
+  let fz: f32 = p.z - 0.5 - f32(k)
+  comptime for c in range(0, 8) {
+    let w: f32 = select((c & 1) != 0, fx, 1.0 - fx) * select((c & 2) != 0, fy, 1.0 - fy) * select((c & 4) != 0, fz, 1.0 - fz)
+    atomic_add(sums[skin_at(g, i + i32(c & 1), j + i32((c >> 1) & 1), k + i32((c >> 2) & 1))], i64(w * unit_weight()))
+  }
+}
+// full: that as a share of a full cell. free: what it could be at most, where walls take part of the room.
+pub kernel fn skin_shares(g: Grid, shaped: u32, walls: cptr<u32>, sums: cptr<i64>, far: cptr<f32>, full: ptr<f32>, free: ptr<f32>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  let i: i32 = i32(me % (g.nx + 6)) - beyond()
+  let j: i32 = i32(me / (g.nx + 6) % (g.ny + 6)) - beyond()
+  let k: i32 = i32(me / (g.nx + 6) / (g.ny + 6)) - beyond()
+  if k >= i32(g.nz) + beyond() { return }
+  full[me] = f32(f64(sums[me]) / f64(unit_weight() * full_cell()))
+  var room: f32 = 0.0
+  comptime for c in range(0, 27) {
+    let a: i32 = i32(c % 3) - 1
+    let b: i32 = i32((c / 3) % 3) - 1
+    let d: i32 = i32(c / 9) - 1
+    room += select(a == 0, 0.75, 0.125) * select(b == 0, 0.75, 0.125) * select(d == 0, 0.75, 0.125) * (1.0 - walled(g, walls, shaped, far, i + a, j + b, k + d))
+  }
+  free[me] = room
+}
+// Each number a quarter, half and quarter of its neighbours' along every axis.
+pub kernel fn skin_soften(g: Grid, from: cptr<f32>, to: ptr<f32>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  let hx: i32 = i32(g.nx) + 5
+  let hy: i32 = i32(g.ny) + 5
+  let hz: i32 = i32(g.nz) + 5
+  let i: i32 = i32(me % (g.nx + 6))
+  let j: i32 = i32(me / (g.nx + 6) % (g.ny + 6))
+  let k: i32 = i32(me / (g.nx + 6) / (g.ny + 6))
+  if k > hz { return }
+  var sum: f32 = 0.0
+  comptime for c in range(0, 27) {
+    let a: i32 = i32(c % 3) - 1
+    let b: i32 = i32((c / 3) % 3) - 1
+    let d: i32 = i32(c / 9) - 1
+    let n: u64 = skin_at(g, held(i + a, 0, hx) - beyond(), held(j + b, 0, hy) - beyond(), held(k + d, 0, hz) - beyond())
+    sum += select(a == 0, 0.5, 0.25) * select(b == 0, 0.5, 0.25) * select(d == 0, 0.5, 0.25) * from[n]
+  }
+  to[me] = sum
+}
+// Softening draws round shapes in. Twice the softened less the twice as often softened does not: twice `list` less `more`.
+pub kernel fn skin_restore(g: Grid, more: cptr<f32>, list: ptr<f32>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  if me / (g.nx + 6) / (g.ny + 6) >= g.nz + 6 { return }
+  list[me] = 2.0 * list[me] - more[me]
+}
+// About how many cells it is to the surface, less than 0 in the water. far: how many cells to the nearest wall, less than 0 in it, when `shaped`;
+// else it is taken from the cells. The water keeps `gap` cells away from walls. level: how full a cell is at the surface.
+pub kernel fn skin_field(g: Grid, shaped: u32, gap: f32, level: f32, full: cptr<f32>, free: cptr<f32>, far: cptr<f32>, out: ptr<f32>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  if me / (g.nx + 6) / (g.ny + 6) >= g.nz + 6 { return }
+  let room: f32 = free[me]
+  let wet: f32 = 2.0 * (level - select(room > 0.02, full[me] / fmax(room, 0.02), 0.0))
+  let wall: f32 = select(shaped != 0, far[me], 2.0 * (room - 0.5))
+  out[me] = fmax(wet, gap - wall)
+}

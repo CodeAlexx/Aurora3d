@@ -1,0 +1,293 @@
+// Pictures from files and back, and the small changes matching needs. PNG is read here; anything else (JPEG, WebP, HEIC ...)
+// by FFmpeg, which also turns pictures upright. A photo that says which lens it was taken with is asked (`lens_said`).
+module toolkit.scene3d.match.picture
+import "../space.ai" as space
+import "lens.ai" as lens
+import std.draw as draw
+import std.files as files
+import std.float as fl
+import std.image as image
+import std.media.ffmpeg as ffmpeg
+import std.path as paths
+import std.process as proc
+import std.text as text
+
+pub const MOST_SIDE: u64 = 12000
+
+// ---------------------------------------------------------------- the form iPhones save photos in (ISO/IEC 23008-12)
+pub fn is_heic(d: view<byte>) -> bool effects {} {
+  if number_at(d, 4, 4, false) != 1718909296 { return false }
+  // ftyp, then heic, heix, hevc, heim, heis, mif1 or msf1.
+  let kind: u64 = number_at(d, 8, 4, false)
+  kind == 1751476579 or kind == 1751476600 or kind == 1752589923 or kind == 1751476589 or kind == 1751476595 or kind == 1835623985 or kind == 1836279345
+}
+// Pixels of its largest picture, by the sizes it names; 0 when it names none.
+fn heic_pixels(d: view<byte>) -> u64 effects {} {
+  let last: u64 = if view.len(d) > 400000 { 400000 } else { view.len(d) }
+  var most: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i + 16 >= last { return most }
+    if byte_at(d, i) == 105 and byte_at(d, i + 1) == 115 and byte_at(d, i + 2) == 112 and byte_at(d, i + 3) == 101 {
+      let w: u64 = number_at(d, i + 8, 4, false)
+      let h: u64 = number_at(d, i + 12, 4, false)
+      if w < 40000 and h < 40000 and w * h > most { most = w * h }
+    }
+    i += 1
+  }
+  most
+}
+pub const HEIC_HELP: str = "This is a HEIC photo, the form iPhones save in, and FFmpeg on this computer cannot read it. Send yourself the photo by mail, which makes a JPEG of it, or set the phone to Settings, Camera, Formats, Most Compatible and take it again."
+fn suffixed(path: str, tail: str) -> bool effects {alloc} { text.ends_with(str.view(text.lower_ascii(path)), tail) }
+// `scratch`: the name of a file that may be made and taken away again.
+pub fn read(path: str, scratch: str) -> result<draw.Surface, string> effects {alloc, env, fs.meta, fs.read, fs.write, io.write, process, time} {
+  let raw: bytes = match files.read_bytes(path) { ok(value) => value, err(why) => { return result.err(text.concat("cannot read the picture: ", files.error_text(why))) }, }
+  if suffixed(path, ".png") { match image.decode_png(bytes.view(raw)) { ok(made) => { return result.ok(made) }, err(_) => {}, } }
+  // The folder for passing things may not be there yet the first time.
+  if text.contains(scratch, "/") or text.contains(scratch, "\\") { let _ = files.mkdirs(paths.dirname(scratch)) }
+  var argv: array<string> = [ffmpeg.ffmpeg_program(), "-nostdin", "-v", "error", "-y", "-i"]
+  array.push(argv, string.copy(path))
+  array.push(argv, "-frames:v")
+  array.push(argv, "1")
+  array.push(argv, "-pix_fmt")
+  array.push(argv, "rgb24")
+  array.push(argv, "-f")
+  array.push(argv, "image2")
+  array.push(argv, "-c:v")
+  array.push(argv, "png")
+  array.push(argv, string.copy(scratch))
+  let heic: bool = is_heic(bytes.view(raw))
+  match proc.output(argv, 65536, 60000) {
+    ok(done) => { if not proc.success(done.status) { let _ = files.remove(scratch)
+      return result.err(string.copy(if heic { HEIC_HELP } else if suffixed(path, ".dng") or suffixed(path, ".raw") { "This is a raw photo. Save it as a JPEG first, with the phone or the program it comes from." } else { "This picture cannot be read. A JPEG or PNG always can." })) } },
+    err(why) => { let _ = files.remove(scratch)
+      return result.err(text.concat("pictures other than PNG need FFmpeg: ", files.error_text(why))) },
+  }
+  let made: result<bytes, fs.error> = files.read_bytes(scratch)
+  let _ = files.remove(scratch)
+  match made {
+    ok(data) => match image.decode_png(bytes.view(data)) { ok(one) => {
+      // An older FFmpeg takes the first of the tiles a phone cuts its photo into for all of it.
+      if heic and across(one) * down(one) * 2 < heic_pixels(bytes.view(raw)) { result.err(string.copy(HEIC_HELP)) } else { result.ok(one) } }, err(_) => result.err("this picture cannot be read"), },
+    err(why) => result.err(files.error_text(why)),
+  }
+}
+pub fn write(s: ref<draw.Surface>, path: str) -> result<unit, string> effects {alloc, fs.read, fs.write} {
+  let data: bytes = image.encode_png(s)
+  match image.write_file(path, bytes.view(data)) { ok(_) => result.ok(()), err(why) => result.err(text.concat("cannot write the picture: ", files.error_text(why))), }
+}
+
+// ---------------------------------------------------------------- what the photo says of its lens
+fn byte_at(d: view<byte>, i: u64) -> u64 effects {} {
+  if i >= view.len(d) { return 0 }
+  let b: u8 = cast.bits(view.get(d, i))
+  cast.wrap(b)
+}
+fn number_at(d: view<byte>, i: u64, size: u64, little: bool) -> u64 effects {} {
+  var sum: u64 = 0
+  var k: u64 = 0
+  loop {
+    if k == size { break }
+    sum = sum * 256 + byte_at(d, if little { i + size - 1 - k } else { i + k })
+    k += 1
+  }
+  sum
+}
+// The focal length in millimetres of a full frame that the camera wrote into the file (Exif tag 0xA405); 0 when it says none.
+pub fn lens_said(path: str) -> f64 effects {alloc, fs.read} { said(path).mm }
+// mm: the lens, along the longer side of a full frame, 0 when the photo does not say. up: which way is up in the picture (x to the right, y up, z toward
+// who looks at it), as the phone felt it; zero when it does not say.
+pub type Said = struct { mm: f64, up: space.Vec }
+pub fn said(path: str) -> Said effects {alloc, fs.read} {
+  var out: Said = Said {mm: 0.0, up: space.zero()}
+  let raw: bytes = match files.read_bytes(path) { ok(value) => value, err(_) => { return out }, }
+  let d: view<byte> = bytes.view(raw)
+  let last: u64 = if view.len(d) > 300000 { 300000 } else { view.len(d) }
+  var i: u64 = 0
+  loop {
+    if i + 16 >= last { return out }
+    // "II*\0" or "MM\0*" begins the block.
+    let little: bool = byte_at(d, i) == 73 and byte_at(d, i + 1) == 73 and byte_at(d, i + 2) == 42 and byte_at(d, i + 3) == 0
+    let large: bool = byte_at(d, i) == 77 and byte_at(d, i + 1) == 77 and byte_at(d, i + 2) == 0 and byte_at(d, i + 3) == 42
+    if little or large {
+      let more: u64 = tag_in(d, i, i + number_at(d, i + 4, 4, little), 34665, little)
+      if more != 0 {
+        let mm: u64 = tag_in(d, i, i + more, 41989, little)
+        // Cameras state the lens by the diagonal. Phones have a sensor of 4 to 3, also when the picture is cut to 16 to 9; along its longer side that is 4
+        // percent more than on a full frame of 3 to 2.
+        if mm >= 5 and mm <= 2000 { out.mm = cast.float(mm) * (if three_to_two(d, i, i + more, little) { 1.0 } else { 1.04 }) }
+        out.up = felt(d, i, i + more, little)
+        if out.mm > 0.0 { return out }
+      }
+    }
+    i += 1
+  }
+  out
+}
+fn three_to_two(d: view<byte>, base: u64, at: u64, little: bool) -> bool effects {} {
+  let w: f64 = cast.float(tag_in(d, base, at, 40962, little))
+  let h: f64 = cast.float(tag_in(d, base, at, 40963, little))
+  if w < 1.0 or h < 1.0 { return false }
+  let k: f64 = if w > h { w / h } else { h / w }
+  k > 1.47 and k < 1.53
+}
+// Gravity as an iPhone writes it into its own part of the file: three fractions in units of g, for the phone lying on its long side, X against down, Y to
+// the left, Z away from who looks. Checked on photos whose upright edges say the same to a degree.
+fn felt(d: view<byte>, base: u64, at: u64, little: bool) -> space.Vec effects {} {
+  let note: u64 = tag_in(d, base, at, 37500, little)
+  if note == 0 { return space.zero() }
+  let own_: u64 = base + note
+  // "Apple iOS"
+  if own_ + 16 > view.len(d) or byte_at(d, own_) != 65 or byte_at(d, own_ + 1) != 112 or byte_at(d, own_ + 6) != 105 or byte_at(d, own_ + 7) != 79 or byte_at(d, own_ + 8) != 83 { return space.zero() }
+  let small: bool = byte_at(d, own_ + 12) == 73
+  let place: u64 = tag_in(d, own_, own_ + 14, 8, small)
+  if place == 0 or own_ + place + 24 > view.len(d) { return space.zero() }
+  let x: f64 = fraction(d, own_ + place, small)
+  let y: f64 = fraction(d, own_ + place + 8, small)
+  let z: f64 = fraction(d, own_ + place + 16, small)
+  let all: f64 = fl.sqrt(x * x + y * y + z * z)
+  // A phone that is shaken or thrown feels more than gravity.
+  if not (all > 0.9 and all < 1.1) { return space.zero() }
+  let right: f64 = y / all
+  let above: f64 = -x / all
+  // Which way the phone was held stands in another mark, but programs that turn a picture take that one out and leave this one. So it goes by the picture: people
+  // look at it with up at its top, and one of the four quarter turns puts it there. A phone that looks nearly straight down says nothing about that.
+  if fl.hypot(right, above) < 0.35 { return space.zero() }
+  let out: space.Vec = if fl.abs(above) >= fl.abs(right) { if above > 0.0 { space.vec(right, above, -z / all) } else { space.vec(-right, -above, -z / all) } } else if right < 0.0 { space.vec(above, -right, -z / all) } else { space.vec(-above, right, -z / all) }
+  if fl.abs(out.x) > 0.6 * out.y { space.zero() } else { out }
+}
+fn fraction(d: view<byte>, at: u64, little: bool) -> f64 effects {} {
+  let over: u64 = number_at(d, at, 4, little)
+  let under: f64 = cast.float(number_at(d, at + 4, 4, little))
+  if under < 1.0 { return 9.0 }
+  (if over >= 2147483648 { cast.float(over) - 4294967296.0 } else { cast.float(over) }) / under
+}
+fn tag_in(d: view<byte>, base: u64, at: u64, wanted: u64, little: bool) -> u64 effects {} {
+  if at + 2 > view.len(d) { return 0 }
+  let count: u64 = number_at(d, at, 2, little)
+  if count > 512 { return 0 }
+  var k: u64 = 0
+  loop {
+    if k == count { break }
+    let e: u64 = at + 2 + k * 12
+    if e + 12 > view.len(d) { break }
+    if number_at(d, e, 2, little) == wanted { return number_at(d, e + 8, if number_at(d, e + 2, 2, little) == 3 { 2 } else { 4 }, little) }
+    k += 1
+  }
+  0
+}
+
+// ---------------------------------------------------------------- changes
+pub fn across(s: ref<draw.Surface>) -> u64 effects {} { cast.wrap(s.width) }
+pub fn down(s: ref<draw.Surface>) -> u64 effects {} { cast.wrap(s.height) }
+pub type Ink = struct { r: f64, g: f64, b: f64, a: f64 }
+pub fn ink_at(s: ref<draw.Surface>, x: u64, y: u64) -> Ink effects {} {
+  let at: u64 = (y * across(s) + x) * 4
+  let r: u8 = cast.bits(array.get(s.pixels, at))
+  let g: u8 = cast.bits(array.get(s.pixels, at + 1))
+  let b: u8 = cast.bits(array.get(s.pixels, at + 2))
+  let a: u8 = cast.bits(array.get(s.pixels, at + 3))
+  Ink {r: cast.float(r), g: cast.float(g), b: cast.float(b), a: cast.float(a)}
+}
+fn byte_of(v: f64) -> byte effects {} {
+  let b: u8 = cast.sat(fl.round(v))
+  cast.bits(b)
+}
+pub fn put_ink(s: ref<draw.Surface>, x: u64, y: u64, c: Ink) -> unit effects {} {
+  let at: u64 = (y * across(s) + x) * 4
+  array.set(s.pixels, at, byte_of(c.r))
+  array.set(s.pixels, at + 1, byte_of(c.g))
+  array.set(s.pixels, at + 2, byte_of(c.b))
+  array.set(s.pixels, at + 3, byte_of(c.a))
+}
+pub fn blend(a: Ink, b: Ink, t: f64) -> Ink effects {} {
+  Ink {r: a.r + (b.r - a.r) * t, g: a.g + (b.g - a.g) * t, b: a.b + (b.b - a.b) * t, a: a.a + (b.a - a.a) * t}
+}
+// The colour at a place in pixels (the middle of the first pixel is 0.5, 0.5), between its four neighbours.
+pub fn sample(s: ref<draw.Surface>, x: f64, y: f64) -> Ink effects {} {
+  let w: u64 = across(s)
+  let h: u64 = down(s)
+  let wx: f64 = cast.float(w - 1)
+  let hy: f64 = cast.float(h - 1)
+  let px: f64 = if x < 0.5 { 0.0 } else if x - 0.5 > wx { wx } else { x - 0.5 }
+  let py: f64 = if y < 0.5 { 0.0 } else if y - 0.5 > hy { hy } else { y - 0.5 }
+  let x0: u64 = cast.sat(px)
+  let y0: u64 = cast.sat(py)
+  let x1: u64 = if x0 + 1 < w { x0 + 1 } else { x0 }
+  let y1: u64 = if y0 + 1 < h { y0 + 1 } else { y0 }
+  let fx: f64 = px - cast.float(x0)
+  let fy: f64 = py - cast.float(y0)
+  blend(blend(ink_at(s, x0, y0), ink_at(s, x1, y0), fx), blend(ink_at(s, x0, y1), ink_at(s, x1, y1), fx), fy)
+}
+// The largest size within a box, never larger than it was.
+pub fn size_within(width: u64, height: u64, side: u64) -> lens.Spot effects {} {
+  let long: u64 = if width > height { width } else { height }
+  if long <= side { return lens.spot(cast.float(width), cast.float(height)) }
+  let k: f64 = cast.float(side) / cast.float(long)
+  let w: f64 = fl.round(cast.float(width) * k)
+  let h: f64 = fl.round(cast.float(height) * k)
+  lens.spot(if w < 1.0 { 1.0 } else { w }, if h < 1.0 { 1.0 } else { h })
+}
+// The picture, smaller when its longer side has more pixels than that.
+pub fn no_larger(s: draw.Surface own, side: u64) -> draw.Surface effects {alloc} {
+  var held: draw.Surface = s
+  let size: lens.Spot = size_within(across(held), down(held), side)
+  let w: u64 = cast.sat(size.x)
+  let h: u64 = cast.sat(size.y)
+  if w == across(held) { return held }
+  sized(held, w, h)
+}
+// In another size: the mean of what each pixel covers when it gets smaller.
+pub fn sized(s: ref<draw.Surface>, width: u64, height: u64) -> draw.Surface effects {alloc} {
+  var out: draw.Surface = option.unwrap(draw.surface(cast.wrap(width), cast.wrap(height)))
+  let kx: f64 = cast.float(across(s)) / cast.float(width)
+  let ky: f64 = cast.float(down(s)) / cast.float(height)
+  let nx: u64 = if kx > 1.0 { cast.sat(fl.ceil(kx)) } else { 1 }
+  let ny: u64 = if ky > 1.0 { cast.sat(fl.ceil(ky)) } else { 1 }
+  let share: f64 = 1.0 / cast.float(nx * ny)
+  var y: u64 = 0
+  loop {
+    if y == height { break }
+    var x: u64 = 0
+    loop {
+      if x == width { break }
+      var sum: Ink = Ink {r: 0.0, g: 0.0, b: 0.0, a: 0.0}
+      var j: u64 = 0
+      loop {
+        if j == ny { break }
+        var i: u64 = 0
+        loop {
+          if i == nx { break }
+          let c: Ink = sample(s, (cast.float(x) + (cast.float(i) + 0.5) / cast.float(nx)) * kx, (cast.float(y) + (cast.float(j) + 0.5) / cast.float(ny)) * ky)
+          sum = Ink {r: sum.r + c.r * share, g: sum.g + c.g * share, b: sum.b + c.b * share, a: sum.a + c.a * share}
+          i += 1
+        }
+        j += 1
+      }
+      put_ink(out, x, y, sum)
+      x += 1
+    }
+    y += 1
+  }
+  out
+}
+// The picture a lens without bending would have taken, in the same size. What it did not see is grey, but a thin rim is filled from beside it.
+pub fn straightened(s: ref<draw.Surface>, l: lens.Lens) -> draw.Surface effects {alloc} {
+  let w: u64 = across(s)
+  let h: u64 = down(s)
+  var out: draw.Surface = option.unwrap(draw.surface(cast.wrap(w), cast.wrap(h)))
+  let mine: lens.Lens = lens.resized(l, cast.float(w), cast.float(h))
+  var y: u64 = 0
+  loop {
+    if y == h { break }
+    var x: u64 = 0
+    loop {
+      if x == w { break }
+      let p: lens.Spot = lens.bent(mine, lens.spot(cast.float(x) + 0.5, cast.float(y) + 0.5))
+      if lens.inside(mine, p, -0.012 * lens.long_side(mine)) { put_ink(out, x, y, sample(s, p.x, p.y)) } else { put_ink(out, x, y, Ink {r: 96.0, g: 96.0, b: 96.0, a: 255.0}) }
+      x += 1
+    }
+    y += 1
+  }
+  out
+}

@@ -1,0 +1,444 @@
+// The text form of USD taken apart: the settings of the stage and a flat list of prims, each with its attributes as numbers and words.
+// What is not known is stepped over, brackets and quotes in pairs. Nothing here says what an attribute means (usda_read.ai does).
+// The depth of brackets and prims never becomes a chain of calls.
+module toolkit.scene3d.formats.usda_parse
+import "../gltf/model.ai" as model
+import std.float as fl
+import std.text as text
+
+// name: "points", "xformOp:translate". numbers: all numbers of its value in their order, brackets gone; words: its strings, tokens,
+// paths and file names. times: of the samples, when it has them; numbers then holds one value after another, `each` numbers long.
+// target: where it is connected to, or what a `rel` points at. spread: its interpolation; size: how many numbers
+// belong to one point (elementSize).
+pub type Attribute = struct { name: string, kind: string, numbers: array<f64>, words: array<string>, times: array<f64>, each: u64, target: string, spread: string, size: u64 }
+// spec: def, over or class. kind: Mesh, Xform ... parent: NONE for the topmost. path: "/World/Ship". borrows: it wants something from
+// another file or place (references, payloads, variants, inherits).
+pub type Prim = struct { spec: string, kind: string, name: string, shown: string, path: string, parent: u64, attributes: array<Attribute>, borrows: bool, off: bool }
+// begins: the time code at which it starts, when it says so.
+pub type Stage = struct { prims: array<Prim>, z_up: bool, metres: f64, rate: f64, begins: option<f64>, borrows: bool }
+
+const WORD: u64 = 1
+const STRING: u64 = 2
+const ASSET: u64 = 3
+const PATH: u64 = 4
+const SIGN: u64 = 5
+const END: u64 = 6
+type Token = struct { kind: u64, from: u64, to: u64 }
+type Reader = struct { at: u64, line: u64, tokens: u64 }
+
+fn letter(data: view<byte>, i: u64) -> u8 effects {} { if i < view.len(data) { cast.bits(view.get(data, i)) } else { 0 } }
+fn is_plain(c: u8) -> bool effects {} { (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95 or c == 58 or c == 46 or c == 45 or c == 43 or c >= 128 }
+fn wrong(r: ref<Reader>, words: str) -> string effects {alloc} { text.concat(text.concat(text.concat("The file is damaged in line ", string.from_int(r.line + 1)), ": "), words) }
+// The next thing: a word or number, a string, a file in @, a path in <>, or one sign.
+fn next(data: view<byte>, r: ref<Reader>) -> result<Token, string> effects {alloc} {
+  loop {
+    let c: u8 = letter(data, r.at)
+    if r.at >= view.len(data) { return result.ok(Token {kind: END, from: r.at, to: r.at}) }
+    if c == 10 {
+      r.line = r.line + 1
+      r.at = r.at + 1
+      continue
+    }
+    if c == 32 or c == 9 or c == 13 {
+      r.at = r.at + 1
+      continue
+    }
+    if c == 35 {
+      loop {
+        if r.at >= view.len(data) or letter(data, r.at) == 10 { break }
+        r.at = r.at + 1
+      }
+      continue
+    }
+    break
+  }
+  r.tokens = r.tokens + 1
+  if r.tokens > 200000000 { return result.err(string.copy("The file is too large for this program.")) }
+  let from: u64 = r.at
+  let c: u8 = letter(data, from)
+  if c == 34 or c == 39 {
+    let long: bool = letter(data, from + 1) == c and letter(data, from + 2) == c
+    let quotes: u64 = if long { 3 } else { 1 }
+    var i: u64 = from + quotes
+    loop {
+      if i >= view.len(data) { return result.err(wrong(r, "a quote is opened and not closed")) }
+      let d: u8 = letter(data, i)
+      if d == 92 {
+        i = i + 2
+        continue
+      }
+      if d == 10 {
+        if not long { return result.err(wrong(r, "a quote is opened and not closed")) }
+        r.line = r.line + 1
+      }
+      if d == c and (not long or (letter(data, i + 1) == c and letter(data, i + 2) == c)) { break }
+      i = i + 1
+    }
+    r.at = i + quotes
+    return result.ok(Token {kind: STRING, from: from + quotes, to: i})
+  }
+  if c == 64 {
+    let long: bool = letter(data, from + 1) == 64 and letter(data, from + 2) == 64
+    let signs: u64 = if long { 3 } else { 1 }
+    var i: u64 = from + signs
+    loop {
+      if i >= view.len(data) or letter(data, i) == 10 { return result.err(wrong(r, "the name of a file does not end")) }
+      if letter(data, i) == 64 and (not long or (letter(data, i + 1) == 64 and letter(data, i + 2) == 64)) { break }
+      i = i + 1
+    }
+    r.at = i + signs
+    return result.ok(Token {kind: ASSET, from: from + signs, to: i})
+  }
+  if c == 60 {
+    var i: u64 = from + 1
+    loop {
+      if i >= view.len(data) or letter(data, i) == 10 { return result.err(wrong(r, "a path does not end")) }
+      if letter(data, i) == 62 { break }
+      i = i + 1
+    }
+    r.at = i + 1
+    return result.ok(Token {kind: PATH, from: from + 1, to: i})
+  }
+  if is_plain(c) {
+    var i: u64 = from
+    loop {
+      if i >= view.len(data) or not is_plain(letter(data, i)) { break }
+      i = i + 1
+    }
+    r.at = i
+    return result.ok(Token {kind: WORD, from: from, to: i})
+  }
+  r.at = from + 1
+  result.ok(Token {kind: SIGN, from: from, to: from + 1})
+}
+fn words_of(data: view<byte>, t: Token) -> string effects {alloc} { match str.from_bytes(view.slice(data, t.from, t.to)) { some(words) => string.copy(words), none => string.new(), } }
+fn is(data: view<byte>, t: Token, word: str) -> bool effects {} {
+  if t.to - t.from != str.len(word) or (t.kind != WORD and t.kind != SIGN) { return false }
+  var i: u64 = 0
+  loop {
+    if i == str.len(word) { return true }
+    if letter(data, t.from + i) != letter(str.bytes(word), i) { return false }
+    i = i + 1
+  }
+  true
+}
+// Everything until the bracket that was just opened is closed again.
+fn over(data: view<byte>, r: ref<Reader>) -> result<unit, string> effects {alloc} {
+  var deep: u64 = 1
+  loop {
+    let t: Token = try next(data, r)
+    if (t.kind == END) { return result.err(wrong(r, "a bracket is not closed")) }
+    if (t.kind == SIGN) {
+      let c: u8 = letter(data, t.from)
+      if c == 40 or c == 91 or c == 123 { deep = deep + 1 }
+      if c == 41 or c == 93 or c == 125 {
+        deep = deep - 1
+        if deep == 0 { return result.ok(()) }
+      }
+    }
+  }
+  result.ok(())
+}
+fn number_of(words: str) -> option<f64> effects {alloc} { match text.parse_f64(words) { some(v) => if fl.is_finite(v) { option.some(v) } else { option.none() }, none => option.none(), } }
+// A value: one thing, or a bracket with all in it. Numbers and words go to their lists.
+fn value(data: view<byte>, r: ref<Reader>, first: Token, a: ref<Attribute>) -> result<unit, string> effects {alloc} {
+  var deep: u64 = 0
+  var t: Token = first
+  loop {
+    if (t.kind == END) { return result.err(wrong(r, "a value does not end")) }
+    if (t.kind == SIGN) {
+      let c: u8 = letter(data, t.from)
+      if c == 40 or c == 91 { deep = deep + 1 } else if c == 41 or c == 93 {
+        if deep == 0 { return result.err(wrong(r, "a bracket is closed that was not opened")) }
+        deep = deep - 1
+      } else if c == 123 {
+        let _ = try over(data, r)
+      } else if c != 44 { return result.err(wrong(r, "a sign that has no place in a value")) }
+    } else if (t.kind == WORD) {
+      let w: string = words_of(data, t)
+      let c: u8 = letter(data, t.from)
+      if (c >= 48 and c <= 57) or c == 45 or c == 43 or c == 46 {
+        match number_of(str.view(w)) { some(v) => { array.push(struct.borrow(a, field=numbers), v) }, none => { return result.err(wrong(r, "a number that is none")) }, }
+      } else if str.eq(str.view(w), "true") or str.eq(str.view(w), "True") { array.push(struct.borrow(a, field=numbers), 1.0) } else if str.eq(str.view(w), "false") or str.eq(str.view(w), "False") { array.push(struct.borrow(a, field=numbers), 0.0) } else if str.eq(str.view(w), "nan") or str.eq(str.view(w), "inf") { return result.err(wrong(r, "a number that is none")) } else { array.push(struct.borrow(a, field=words), w) }
+      if (array.len(struct.borrow(a, field=numbers)) > model.MOST_NUMBERS) { return result.err(string.copy("The model is too large for this program.")) }
+    } else {
+      array.push(struct.borrow(a, field=words), words_of(data, t))
+      if (t.kind == PATH) and str.len(str.view(struct.borrow(a, field=target))) == 0 { let _ = struct.replace(a, words_of(data, t), field=target) }
+    }
+    if deep == 0 { return result.ok(()) }
+    t = try next(data, r)
+  }
+  result.ok(())
+}
+pub fn attribute(name: str, kind: str) -> Attribute effects {alloc} {
+  Attribute {name: string.copy(name), kind: string.copy(kind), numbers: array.new(), words: array.new(), times: array.new(), each: 0, target: string.new(), spread: string.new(), size: 1}
+}
+// { 0: (1, 2, 3), 12: (4, 5, 6) }
+fn samples(data: view<byte>, r: ref<Reader>, a: ref<Attribute>) -> result<unit, string> effects {alloc} {
+  loop {
+    let t: Token = try next(data, r)
+    if is(data, t, "}") { return result.ok(()) }
+    if is(data, t, ",") { continue }
+    var w: string = words_of(data, t)
+    // "12:" is one word here, for names may have a colon in them.
+    var closed: bool = false
+    if text.ends_with(str.view(w), ":") {
+      w = string.copy(str.slice(str.view(w), 0, str.len(str.view(w)) - 1))
+      closed = true
+    }
+    let time: f64 = match number_of(str.view(w)) { some(v) => v, none => { return result.err(wrong(r, "a time that is no number")) }, }
+    if not closed {
+      let colon: Token = try next(data, r)
+      if not is(data, colon, ":") { return result.err(wrong(r, "a time without a value")) }
+    }
+    let before: u64 = array.len(struct.borrow(a, field=numbers))
+    let many: u64 = array.len(struct.borrow(a, field=times))
+    let _ = try value(data, r, try next(data, r), a)
+    let long: u64 = array.len(struct.borrow(a, field=numbers)) - before
+    if many == 0 { a.each = long }
+    if long != a.each or (many > 0 and array.get(struct.borrow(a, field=times), many - 1) >= time) {
+      // A sample of another length, or out of its order: it is left out.
+      loop {
+        if array.len(struct.borrow(a, field=numbers)) == before { break }
+        let _ = array.pop(struct.borrow(a, field=numbers))
+      }
+      continue
+    }
+    array.push(struct.borrow(a, field=times), time)
+  }
+  result.ok(())
+}
+// ( interpolation = "vertex" ... ) after a value.
+fn settings(data: view<byte>, r: ref<Reader>, a: ref<Attribute>) -> result<unit, string> effects {alloc} {
+  loop {
+    let t: Token = try next(data, r)
+    if (t.kind == END) { return result.err(wrong(r, "a bracket is not closed")) }
+    if is(data, t, ")") { return result.ok(()) }
+    if (t.kind == SIGN) {
+      let c: u8 = letter(data, t.from)
+      if c == 40 or c == 91 or c == 123 { let _ = try over(data, r) }
+      continue
+    }
+    if is(data, t, "elementSize") {
+      let equals: Token = try next(data, r)
+      if is(data, equals, "=") {
+        let how: Token = try next(data, r)
+        match text.parse_u64(str.view(words_of(data, how))) { some(many) => { if many > 0 and many < 1000 { a.size = many } }, none => {}, }
+      }
+    }
+    if is(data, t, "interpolation") {
+      let equals: Token = try next(data, r)
+      if is(data, equals, "=") {
+        let how: Token = try next(data, r)
+        if (how.kind == STRING) { let _ = struct.replace(a, words_of(data, how), field=spread) }
+      }
+    }
+  }
+  result.ok(())
+}
+pub fn empty_prim(spec: str, parent: u64) -> Prim effects {alloc} {
+  Prim {spec: string.copy(spec), kind: string.new(), name: string.new(), shown: string.new(), path: string.new(), parent: parent, attributes: array.new(), borrows: false, off: false}
+}
+fn unescaped(words: str) -> string effects {alloc} { text.replace(text.replace(words, "\\\"", "\""), "\\\\", "\\") }
+// The settings of a prim, or with no prim those of the stage.
+fn about(data: view<byte>, r: ref<Reader>, s: ref<Stage>, p: option<u64>) -> result<unit, string> effects {alloc} {
+  loop {
+    let t: Token = try next(data, r)
+    if (t.kind == END) { return result.err(wrong(r, "a bracket is not closed")) }
+    if is(data, t, ")") { return result.ok(()) }
+    if (t.kind == SIGN) {
+      let c: u8 = letter(data, t.from)
+      if c == 40 or c == 91 or c == 123 { let _ = try over(data, r) }
+      continue
+    }
+    if (t.kind != WORD) { continue }
+    let w: string = words_of(data, t)
+    let name: str = str.view(w)
+    if str.eq(name, "references") or str.eq(name, "payload") or str.eq(name, "variantSets") or str.eq(name, "inherits") or str.eq(name, "specializes") or str.eq(name, "subLayers") {
+      match p { some(which) => { struct.set(array.borrow(struct.borrow(s, field=prims), which), true, field=borrows) }, none => { s.borrows = true }, }
+      continue
+    }
+    let wanted: bool = str.eq(name, "upAxis") or str.eq(name, "metersPerUnit") or str.eq(name, "timeCodesPerSecond") or str.eq(name, "startTimeCode") or str.eq(name, "active") or str.eq(name, "displayName")
+    if not wanted { continue }
+    let equals: Token = try next(data, r)
+    if not is(data, equals, "=") { continue }
+    let v: Token = try next(data, r)
+    let said: string = words_of(data, v)
+    match p {
+      none => {
+        if str.eq(name, "upAxis") { s.z_up = str.eq(str.view(said), "Z") }
+        match number_of(str.view(said)) { some(n) => {
+          if str.eq(name, "metersPerUnit") and n > 0.0 and n < 1.0e9 { s.metres = n }
+          if str.eq(name, "startTimeCode") { s.begins = option.some(n) }
+          if str.eq(name, "timeCodesPerSecond") and n > 0.0 and n < 1.0e6 { s.rate = n } }, none => {}, } },
+      some(which) => {
+        if str.eq(name, "active") and (str.eq(str.view(said), "false") or str.eq(str.view(said), "0")) { struct.set(array.borrow(struct.borrow(s, field=prims), which), true, field=off) }
+        if str.eq(name, "displayName") { let _ = struct.replace(array.borrow(struct.borrow(s, field=prims), which), unescaped(str.view(said)), field=shown) } },
+    }
+  }
+  result.ok(())
+}
+pub fn empty_stage() -> Stage effects {alloc} { Stage {prims: array.new(), z_up: false, metres: 0.01, rate: 24.0, begins: option.none(), borrows: false} }
+pub fn parse(data: view<byte>) -> result<Stage, string> effects {alloc} {
+  if not text_begins(data) { return result.err(string.copy("This is no USD file in its text form.")) }
+  var s: Stage = empty_stage()
+  var r: Reader = Reader {at: 0, line: 0, tokens: 0}
+  // The prims that are open, the innermost last.
+  var open: array<u64> = array.new()
+  var begun: bool = false
+  loop {
+    let t: Token = try next(data, r)
+    if (t.kind == END) {
+      if array.len(open) > 0 { return result.err(string.copy("The file is cut short.")) }
+      return result.ok(s)
+    }
+    if is(data, t, "(") {
+      if begun or array.len(open) > 0 { return result.err(wrong(r, "a bracket that has no place there")) }
+      let _ = try about(data, r, s, option.none())
+      begun = true
+      continue
+    }
+    if is(data, t, "}") {
+      if array.len(open) == 0 { return result.err(wrong(r, "a bracket is closed that was not opened")) }
+      let _ = array.pop(open)
+      continue
+    }
+    if (t.kind == SIGN) {
+      if is(data, t, ";") { continue }
+      return result.err(wrong(r, "a sign that has no place there"))
+    }
+    let w: string = words_of(data, t)
+    let first: str = str.view(w)
+    if str.eq(first, "def") or str.eq(first, "over") or str.eq(first, "class") {
+      let parent: u64 = if array.len(open) == 0 { model.NONE } else { array.get(open, array.len(open) - 1) }
+      if array.len(struct.borrow(s, field=prims)) >= model.MOST_ENTRIES or array.len(open) > 1000 { return result.err(string.copy("The file has more things than this program takes.")) }
+      var p: Prim = empty_prim(first, parent)
+      var name: Token = try next(data, r)
+      if (name.kind == WORD) {
+        let _ = struct.replace(p, words_of(data, name), field=kind)
+        name = try next(data, r)
+      }
+      if (name.kind != STRING) { return result.err(wrong(r, "a thing without a name")) }
+      let called: string = words_of(data, name)
+      let above: string = if (parent == model.NONE) { string.new() } else { string.copy(str.view(struct.borrow(array.borrow(struct.borrow(s, field=prims), parent), field=path))) }
+      let _ = struct.replace(p, text.concat(text.concat(str.view(above), "/"), str.view(called)), field=path)
+      let _ = struct.replace(p, called, field=name)
+      let which: u64 = array.len(struct.borrow(s, field=prims))
+      array.push(struct.borrow(s, field=prims), p)
+      var after: Token = try next(data, r)
+      if is(data, after, "(") {
+        let _ = try about(data, r, s, option.some(which))
+        after = try next(data, r)
+      }
+      if not is(data, after, "{") { return result.err(wrong(r, "a thing without its content")) }
+      array.push(open, which)
+      begun = true
+      continue
+    }
+    if array.len(open) == 0 { return result.err(wrong(r, "words outside of any thing")) }
+    let here: u64 = array.get(open, array.len(open) - 1)
+    if str.eq(first, "variantSet") {
+      // variantSet "look" = { "red" { ... } }: which one is meant is said elsewhere, so none is taken.
+      struct.set(array.borrow(struct.borrow(s, field=prims), here), true, field=borrows)
+      loop {
+        let v: Token = try next(data, r)
+        if (v.kind == END) { return result.err(string.copy("The file is cut short.")) }
+        if is(data, v, "{") {
+          let _ = try over(data, r)
+          break
+        }
+      }
+      continue
+    }
+    if str.eq(first, "reorder") {
+      let _ = try next(data, r)
+      let _ = try next(data, r)
+      var spare: Attribute = attribute("", "")
+      let _ = try value(data, r, try next(data, r), spare)
+      continue
+    }
+    // [custom] [uniform|varying] [prepend|append|delete|add] TYPE[] NAME[.connect|.timeSamples] [= VALUE] [( ... )]
+    var kind: string = string.copy(first)
+    loop {
+      let k: str = str.view(kind)
+      if not (str.eq(k, "custom") or str.eq(k, "uniform") or str.eq(k, "varying") or str.eq(k, "config") or str.eq(k, "prepend") or str.eq(k, "append") or str.eq(k, "delete") or str.eq(k, "add")) { break }
+      let more: Token = try next(data, r)
+      if (more.kind != WORD) { return result.err(wrong(r, "an attribute without a kind")) }
+      kind = words_of(data, more)
+    }
+    var named: Token = try next(data, r)
+    if is(data, named, "[") {
+      let close: Token = try next(data, r)
+      if not is(data, close, "]") { return result.err(wrong(r, "an attribute without a kind")) }
+      named = try next(data, r)
+    }
+    if (named.kind != WORD) { return result.err(wrong(r, "an attribute without a name")) }
+    let name: string = words_of(data, named)
+    var plain: string = string.copy(str.view(name))
+    let connects: bool = text.ends_with(str.view(name), ".connect")
+    let moves: bool = text.ends_with(str.view(name), ".timeSamples")
+    if connects { plain = string.copy(str.slice(str.view(name), 0, str.len(str.view(name)) - 8)) }
+    if moves { plain = string.copy(str.slice(str.view(name), 0, str.len(str.view(name)) - 12)) }
+    var a: Attribute = attribute(str.view(plain), str.view(kind))
+    let mark: u64 = r.at
+    let line: u64 = r.line
+    let sign: Token = try next(data, r)
+    if is(data, sign, "=") {
+      let v: Token = try next(data, r)
+      if moves {
+        if not is(data, v, "{") { return result.err(wrong(r, "samples without their bracket")) }
+        let _ = try samples(data, r, a)
+      } else { let _ = try value(data, r, v, a) }
+    } else {
+      r.at = mark
+      r.line = line
+    }
+    let back: u64 = r.at
+    let back_line: u64 = r.line
+    let after: Token = try next(data, r)
+    if is(data, after, "(") { let _ = try settings(data, r, a) } else {
+      r.at = back
+      r.line = back_line
+    }
+    put_in(array.borrow(struct.borrow(s, field=prims), here), a, connects)
+  }
+  result.ok(s)
+}
+fn text_begins(data: view<byte>) -> bool effects {} {
+  let head: str = "#usda"
+  var i: u64 = 0
+  loop {
+    if i == str.len(head) { return true }
+    if letter(data, i) != letter(str.bytes(head), i) { return false }
+    i = i + 1
+  }
+  true
+}
+// An attribute may be said in parts: its value, its samples, its connection.
+fn put_in(p: ref<Prim>, given: Attribute own, connects: bool) -> unit effects {alloc} {
+  var a: Attribute = given
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(p, field=attributes)) { break }
+    let old: ref<Attribute> = array.borrow(struct.borrow(p, field=attributes), i)
+    if str.eq(str.view(struct.borrow(old, field=name)), str.view(struct.borrow(a, field=name))) {
+      if connects { let _ = struct.replace(old, struct.replace(a, string.new(), field=target), field=target) } else if array.len(struct.borrow(old, field=times)) == 0 {
+        let target: string = string.copy(str.view(struct.borrow(old, field=target)))
+        if str.len(str.view(struct.borrow(a, field=target))) == 0 { let _ = struct.replace(a, target, field=target) }
+        array.set(struct.borrow(p, field=attributes), i, a)
+      }
+      return ()
+    }
+    i = i + 1
+  }
+  array.push(struct.borrow(p, field=attributes), a)
+}
+pub fn find(p: ref<Prim>, name: str) -> option<u64> effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(p, field=attributes)) { return option.none() }
+    if str.eq(str.view(struct.borrow(array.borrow(struct.borrow(p, field=attributes), i), field=name)), name) { return option.some(i) }
+    i = i + 1
+  }
+  option.none()
+}

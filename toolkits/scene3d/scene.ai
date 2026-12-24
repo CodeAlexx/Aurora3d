@@ -1,0 +1,1498 @@
+// A scene that is kept: rooms and things, people, cameras, shots, and what happens when. Everything has a
+// number (its id) that never changes and is never given out twice, so motion, shots and other things can
+// point at it. Time is one line in seconds for the whole scene; a shot is a camera and a piece of it.
+//
+// To change something, find it, borrow it and set its fields, then ask `problem` whether the scene still
+// makes sense. The add and remove calls do that themselves and leave the scene as it was when refused.
+module toolkit.scene3d.scene
+import "space.ai" as space
+import "actor.ai" as actor
+import "act.ai" as act
+import "curve.ai" as curve
+import "rig/who.ai" as who
+import "rig/muscle_names.ai" as muscle_names
+import "model/list.ai" as list_of
+import "sim/links.ai" as links
+import "effects/links.ai" as effect_links
+import std.codec as codec
+import std.float as fl
+import std.text as text
+import std.ui.animation as animation
+
+// kind: "group" and "room" only hold other things; "box", "plane", "cylinder", "sphere", "capsule" are
+// drawn. Things are drawn in grey, by how bright their colour is, so that only people have colours; with
+// colored they keep their own. checker lays a checkerboard with squares of that many metres on top of a box
+// or plane, which makes camera movement easy to see; 0 is none. `at` and `turn` are relative to the parent (0 = none). size is width, height, depth in metres;
+// round things use the width. label says what it is in a prompt ("the table"); empty says nothing. about describes the
+// real thing ("a round oak table with a worn edge"), picture is a file with a picture of it; both may be empty.
+//
+// asset makes a box an imported model: the id of the model's file (gltf/store.ai). It fills the box: `size` is how
+// large it stands there and `at` is its middle, so everything that works on a box works on it, and a program that
+// cannot show the model shows the box. Its materials' colours are multiplied by the object's; white leaves them
+// alone. as_block draws plain boxes in one flat colour instead. clip is one of the model's own movements, empty for
+// none; it begins at clip_start, runs clip_speed times as fast, and begins again at its end when clip_loop is set.
+//
+// body makes a box a shape of its own, made here out of vertices, edges and faces: the name of its file (model/store.ai), 32 letters
+// like an asset. body_low and body_high say which box of the body's own space fills this box, so moving, turning and sizing the box
+// does the same to the body. modifiers are changes worked out on top of it (model/list.ai).
+pub type Object = struct { id: u64, name: string, label: string, kind: string, parent: u64, at: space.Vec, turn: space.Quat,
+  body: string = "", modifiers: string = "", body_low: space.Vec, body_high: space.Vec,
+  asset: string = "", as_block: bool = false, clip: string = "", clip_start: f64 = 0.0, clip_speed: f64 = 1.0, clip_loop: bool = true,
+  size: space.Vec, r: u8, g: u8, b: u8, colored: bool, checker: f64, lit: bool, hidden: bool,
+  about: string, picture: string }
+// A person: one flat colour, standing height in metres, where they stand and which way they face (yaw in
+// degrees, 0 = +Z, 90 = +X) before anything moves them. seat is the seat height for the pose "sit".
+// picture is a file with a picture of the real person, or empty. style is how the figure is drawn: "Block"
+// (one plain box with arms), "Jointed blocks", "Rounded" or "Person"; see actor.part. person: what a "Person" looks like where that is
+// not to follow from label, height and colour ("hair=long; bottom=skirt"; rig/who.ai); kept, and unused, for the others.
+pub type Actor = struct { id: u64, name: string, label: string, height: f64, at: space.Vec, yaw: f64, r: u8, g: u8, b: u8,
+  pose: string, seat: f64, hidden: bool, picture: string, style: string, person: string = "" }
+// lens is millimetres (full frame, 36 mm along the longer side) or, with by_angle, the vertical angle in
+// degrees. The shake is how far a hand-held camera strays: metres and degrees, the same for the same seed.
+pub type Camera = struct { id: u64, name: string, at: space.Vec, aim: space.Vec, roll: f64, by_angle: bool, lens: f64,
+  near: f64, far: f64, shake_metres: f64, shake_degrees: f64, seed: u64 }
+// room 0 shows everything; a room's id shows that room and whatever stands in no room. hide lists more
+// things to leave out, such as the wall behind the camera. prompt is the text a person has settled on for
+// this shot; empty means none yet (prompt.ai drafts one). room_picture is a file with a realistic picture
+// of the room from this camera, or empty.
+pub type Shot = struct { id: u64, name: string, camera: u64, room: u64, start: f64, duration: f64, fps: f64, width: u64, height: u64,
+  hide: array<u64>, prompt: string, room_picture: string }
+
+// path: x, z, x, z... of the places to walk to, from wherever the person is by then. An empty path with a
+// face turns them on the spot. step 0 is a natural step for their height. pace is "" for walking, "run", or "ride": then
+// they go where the thing `on` goes, as they are by then (in a car, on a cart), and path and face stay empty. rise is how much higher the
+// ground is where the walk ends: a step down from a bus, or the top of some stairs. mood is how they walk, see act.ai.
+pub type Walk = struct { id: u64, actor: u64, start: f64, duration: f64, path: array<f64>, face: option<f64>, step: f64,
+  pace: string = "", on: u64 = 0, rise: f64 = 0.0, mood: string = "" }
+// Go into a named pose, and stay in it until the next one.
+pub type Pose = struct { id: u64, actor: u64, start: f64, duration: f64, pose: string, seat: f64 }
+// Bring a hand to a thing (target) or a place (at, when target is 0). duration is the way there; it stays
+// for `hold` and comes back over `release`; release 0 stays for good. Of a person, spot says which part, as
+// a place in person_spots: 0 the face, 1 the nearer hand and so on; the file has the word. carry: the hand takes the thing along: it goes
+// with the hand from then until the release begins, and is put down at `at`, unless that is 0 0 0: then it stays where it is
+// let go. Things that library/held.ai moves (they have a note "held") are left to it.
+pub type Reach = struct { id: u64, actor: u64, start: f64, duration: f64, hold: f64, release: f64, left: bool, target: u64, at: space.Vec,
+  spot: u64 = 0, carry: bool = false }
+pub fn person_spots() -> str effects {} { "face|hand|left hand|right hand|shoulder|back|chest|elbow" }
+pub fn spot_name(spot: u64) -> string effects {alloc} {
+  var names: array<string> = text.split(person_spots(), "|")
+  if spot < array.len(names) { string.copy(str.view(array.borrow(names, spot))) } else { string.new() }
+}
+pub fn spot_number(word: str) -> option<u64> effects {alloc} {
+  var names: array<string> = text.split(person_spots(), "|")
+  var i: u64 = 0
+  loop {
+    if i == array.len(names) { return option.none() }
+    if str.eq(str.view(array.borrow(names, i)), word) { return option.some(i) }
+    i = i + 1
+  }
+  option.none()
+}
+// Turn the head to a thing or person (target), a place (at), or straight ahead again (ahead).
+pub type Look = struct { id: u64, actor: u64, start: f64, duration: f64, target: u64, at: space.Vec, ahead: bool }
+
+// Keyframes for one value of one thing. Channels:
+//   object  position (3 numbers), rotation (quaternion x y z w); an imported model also joint:NAME (quaternion, a
+//           turn on top of how the joint rests) and shape:NAME (1, how much of one of the model's own shapes)
+//   actor   position (3), yaw (1, degrees), joint:NAME (quaternion, see actor.joint_name), tension:NAME (1, 0 to 1, see rig/muscle_names.ai)
+//   camera  position (3), aim (3), lens (1), roll (1)
+// ease is how the value moves from this key to the next: hold, linear, an easing name, or a curve with handles, see curve.ai.
+pub type Key = struct { time: f64, ease: string, value: array<f64> }
+pub type Track = struct { id: u64, target: u64, channel: string, keys: array<Key> }
+
+// A piece of text a program keeps with a thing (owner is its id; 0 is the scene itself), by name.
+pub type Note = struct { owner: u64, name: string, text: string }
+
+// Something a file said that this version does not know, kept so that saving loses nothing. owner is the id
+// of the entry it stood in (0 is the scene), place says where inside it ("" the entry itself, "keys/TIME",
+// "notes/NAME"), value is its JSON. It goes when its owner goes.
+pub type Kept = struct { owner: u64, place: string, name: string, value: string }
+
+// What a scene may hold, so that a damaged or hostile file cannot stall a program. Raise them freely.
+pub const MOST_ENTRIES: u64 = 20000
+pub const MOST_KEYS: u64 = 100000
+pub const DEEPEST: u64 = 64
+
+pub type Scene = struct { name: string, next_id: u64, back_r: u8, back_g: u8, back_b: u8, light: space.Vec, ambient: f64,
+  objects: array<Object>, actors: array<Actor>, cameras: array<Camera>, shots: array<Shot>,
+  walks: array<Walk>, poses: array<Pose>, reaches: array<Reach>, looks: array<Look>, tracks: array<Track>, notes: array<Note>, kept: array<Kept> }
+
+pub const OBJECTS: u64 = 0
+pub const ACTORS: u64 = 1
+pub const CAMERAS: u64 = 2
+pub const SHOTS: u64 = 3
+pub const WALKS: u64 = 4
+pub const POSES: u64 = 5
+pub const REACHES: u64 = 6
+pub const LOOKS: u64 = 7
+pub const TRACKS: u64 = 8
+pub const LISTS: u64 = 9
+// Which list something is in, and where.
+pub type Found = struct { list: u64, slot: u64 }
+
+pub fn create(name: str) -> Scene effects {alloc} {
+  Scene {name: string.copy(name), next_id: 1, back_r: 176, back_g: 180, back_b: 184,
+    light: space.unit_or(space.vec(0.35, 0.8, 0.5), space.vec(0.0, 1.0, 0.0)), ambient: 0.7,
+    objects: array.new(), actors: array.new(), cameras: array.new(), shots: array.new(), walks: array.new(),
+    poses: array.new(), reaches: array.new(), looks: array.new(), tracks: array.new(), notes: array.new(), kept: array.new()}
+}
+// A thing with sensible values, to be changed before it is added.
+pub fn object(name: str, kind: str, size: space.Vec, at: space.Vec) -> Object effects {alloc} {
+  Object {id: 0, name: string.copy(name), label: string.new(), kind: string.copy(kind), parent: 0, at: at, turn: space.still(),
+    size: size, body_low: space.zero(), body_high: space.zero(), r: 150, g: 150, b: 150, colored: false, checker: 0.0, lit: true, hidden: false,
+    about: string.new(), picture: string.new()}
+}
+pub type Tone = struct { r: u8, g: u8, b: u8 }
+// The colour an object is drawn in: its own, or the grey for its brightness, from 42 to 85 percent.
+pub fn drawn(entry: ref<Object>) -> Tone effects {} {
+  let mine: Tone = Tone {r: entry.r, g: entry.g, b: entry.b}
+  if entry.colored { mine } else { greyed(mine) }
+}
+pub fn greyed(tone: Tone) -> Tone effects {} {
+  let r: f64 = cast.float(tone.r)
+  let g: f64 = cast.float(tone.g)
+  let b: f64 = cast.float(tone.b)
+  let grey: u8 = cast.sat(fl.round(107.0 + 110.0 * (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0))
+  Tone {r: grey, g: grey, b: grey}
+}
+// The darker squares of a checkerboard on it.
+pub fn drawn_check(tone: Tone) -> Tone effects {} { Tone {r: tone.r / 8 * 7, g: tone.g / 8 * 7, b: tone.b / 8 * 7} }
+// How the floors that have a checkerboard are drawn, from the note "floor" on the thing itself or else on the scene. A video model
+// can take the checkerboard for real tiles, so there are weaker marks:
+//   checks  the checkerboard (also when there is no note)     soft   squares four times as large, hardly darker than the floor
+//   specks  small dark specks strewn about                    plain  nothing
+pub fn floor_style(scene: ref<Scene>, id: u64) -> string effects {alloc} {
+  let own_words: string = note(scene, id, "floor")
+  let words: string = if str.len(str.view(own_words)) > 0 { own_words } else { note(scene, 0, "floor") }
+  if is_floor_style(str.view(words)) { words } else { string.copy("checks") }
+}
+pub fn is_floor_style(word: str) -> bool effects {} { str.eq(word, "checks") or str.eq(word, "soft") or str.eq(word, "specks") or str.eq(word, "plain") }
+// What lies on top of a floor: its shape (shapes.build; empty for nothing), the size of its squares and its colour.
+pub type Marks = struct { kind: string, tile: f64, tone: Tone }
+pub fn floor_marks(scene: ref<Scene>, slot: u64, tone: Tone) -> Marks effects {alloc} {
+  let entry: ref<Object> = array.borrow(struct.borrow(scene, field=objects), slot)
+  let tile: f64 = entry.checker
+  let id: u64 = entry.id
+  if not (tile > 0.0) { return Marks {kind: string.new(), tile: 0.0, tone: tone} }
+  let style: string = floor_style(scene, id)
+  if str.eq(str.view(style), "plain") { return Marks {kind: string.new(), tile: 0.0, tone: tone} }
+  if str.eq(str.view(style), "soft") { return Marks {kind: string.copy("checks"), tile: tile * 4.0, tone: Tone {r: softer(tone.r), g: softer(tone.g), b: softer(tone.b)}} }
+  Marks {kind: style, tile: tile, tone: drawn_check(tone)}
+}
+fn softer(v: u8) -> u8 effects {} { v - v / 24 }
+pub fn person(name: str, height: f64, at: space.Vec, yaw: f64) -> Actor effects {alloc} {
+  Actor {id: 0, name: string.copy(name), label: string.new(), height: height, at: at, yaw: yaw, r: 40, g: 60, b: 150,
+    pose: string.copy("stand"), seat: 0.45, hidden: false, picture: string.new(), style: string.copy("Block")}
+}
+pub fn camera(name: str, at: space.Vec, aim: space.Vec, focal_mm: f64) -> Camera effects {alloc} {
+  Camera {id: 0, name: string.copy(name), at: at, aim: aim, roll: 0.0, by_angle: false, lens: focal_mm, near: 0.1, far: 60.0,
+    shake_metres: 0.0, shake_degrees: 0.0, seed: 1}
+}
+// A portrait shot of about five seconds, the size and length reference clips are made in.
+pub fn shot(name: str, camera_id: u64, start: f64) -> Shot effects {alloc} {
+  Shot {id: 0, name: string.copy(name), camera: camera_id, room: 0, start: start, duration: 124.0 / 24.0, fps: 24.0, width: 144,
+    height: 256, hide: array.new(), prompt: string.new(), room_picture: string.new()}
+}
+pub fn frames(shot: ref<Shot>) -> u64 effects {} {
+  let count: f64 = fl.round(shot.duration * shot.fps)
+  cast.sat(count)
+}
+pub fn shot_time(shot: ref<Shot>, number: u64) -> f64 effects {} {
+  let n: f64 = cast.float(number)
+  shot.start + n / shot.fps
+}
+
+// ---------------------------------------------------------------- finding
+pub fn list_name(list: u64) -> str effects {} {
+  if list == OBJECTS { return "objects" }
+  if list == ACTORS { return "actors" }
+  if list == CAMERAS { return "cameras" }
+  if list == SHOTS { return "shots" }
+  if list == WALKS { return "walks" }
+  if list == POSES { return "poses" }
+  if list == REACHES { return "reaches" }
+  if list == LOOKS { return "looks" }
+  "tracks"
+}
+pub fn count(scene: ref<Scene>, list: u64) -> u64 effects {} {
+  if list == OBJECTS { return array.len(struct.borrow(scene, field=objects)) }
+  if list == ACTORS { return array.len(struct.borrow(scene, field=actors)) }
+  if list == CAMERAS { return array.len(struct.borrow(scene, field=cameras)) }
+  if list == SHOTS { return array.len(struct.borrow(scene, field=shots)) }
+  if list == WALKS { return array.len(struct.borrow(scene, field=walks)) }
+  if list == POSES { return array.len(struct.borrow(scene, field=poses)) }
+  if list == REACHES { return array.len(struct.borrow(scene, field=reaches)) }
+  if list == LOOKS { return array.len(struct.borrow(scene, field=looks)) }
+  array.len(struct.borrow(scene, field=tracks))
+}
+pub fn id_at(scene: ref<Scene>, list: u64, slot: u64) -> u64 effects {} {
+  if list == OBJECTS { return struct.get(array.borrow(struct.borrow(scene, field=objects), slot), field=id) }
+  if list == ACTORS { return struct.get(array.borrow(struct.borrow(scene, field=actors), slot), field=id) }
+  if list == CAMERAS { return struct.get(array.borrow(struct.borrow(scene, field=cameras), slot), field=id) }
+  if list == SHOTS { return struct.get(array.borrow(struct.borrow(scene, field=shots), slot), field=id) }
+  if list == WALKS { return struct.get(array.borrow(struct.borrow(scene, field=walks), slot), field=id) }
+  if list == POSES { return struct.get(array.borrow(struct.borrow(scene, field=poses), slot), field=id) }
+  if list == REACHES { return struct.get(array.borrow(struct.borrow(scene, field=reaches), slot), field=id) }
+  if list == LOOKS { return struct.get(array.borrow(struct.borrow(scene, field=looks), slot), field=id) }
+  struct.get(array.borrow(struct.borrow(scene, field=tracks), slot), field=id)
+}
+fn set_id(scene: ref<Scene>, list: u64, slot: u64, id: u64) -> unit effects {} {
+  if list == OBJECTS { struct.set(array.borrow(struct.borrow(scene, field=objects), slot), id, field=id) }
+  if list == ACTORS { struct.set(array.borrow(struct.borrow(scene, field=actors), slot), id, field=id) }
+  if list == CAMERAS { struct.set(array.borrow(struct.borrow(scene, field=cameras), slot), id, field=id) }
+  if list == SHOTS { struct.set(array.borrow(struct.borrow(scene, field=shots), slot), id, field=id) }
+  if list == WALKS { struct.set(array.borrow(struct.borrow(scene, field=walks), slot), id, field=id) }
+  if list == POSES { struct.set(array.borrow(struct.borrow(scene, field=poses), slot), id, field=id) }
+  if list == REACHES { struct.set(array.borrow(struct.borrow(scene, field=reaches), slot), id, field=id) }
+  if list == LOOKS { struct.set(array.borrow(struct.borrow(scene, field=looks), slot), id, field=id) }
+  if list == TRACKS { struct.set(array.borrow(struct.borrow(scene, field=tracks), slot), id, field=id) }
+  ()
+}
+// The name of something in the first four lists; motion has no name.
+pub fn name_at(scene: ref<Scene>, list: u64, slot: u64) -> string effects {alloc} {
+  if list == OBJECTS { return string.copy(str.view(struct.borrow(array.borrow(struct.borrow(scene, field=objects), slot), field=name))) }
+  if list == ACTORS { return string.copy(str.view(struct.borrow(array.borrow(struct.borrow(scene, field=actors), slot), field=name))) }
+  if list == CAMERAS { return string.copy(str.view(struct.borrow(array.borrow(struct.borrow(scene, field=cameras), slot), field=name))) }
+  if list == SHOTS { return string.copy(str.view(struct.borrow(array.borrow(struct.borrow(scene, field=shots), slot), field=name))) }
+  string.new()
+}
+pub fn slot_of(scene: ref<Scene>, list: u64, id: u64) -> option<u64> effects {} {
+  // Ids go up along a list, whatever was taken out of it: halved until it is found. Where somebody has put a list in another order, one by one.
+  let size: u64 = count(scene, list)
+  var low: u64 = 0
+  var high: u64 = size
+  loop {
+    if low >= high { break }
+    let middle: u64 = low + (high - low) / 2
+    let there: u64 = id_at(scene, list, middle)
+    if there == id { return option.some(middle) }
+    if there < id { low = middle + 1 } else { high = middle }
+  }
+  let near: u64 = if id < size { id } else { size }
+  var slot: u64 = near
+  loop {
+    if slot == 0 { break }
+    slot = slot - 1
+    if id_at(scene, list, slot) == id { return option.some(slot) }
+  }
+  slot = near
+  var found: option<u64> = option.none()
+  loop {
+    if slot == size { break }
+    if id_at(scene, list, slot) == id {
+      found = option.some(slot)
+      break
+    }
+    slot = slot + 1
+  }
+  found
+}
+pub fn find(scene: ref<Scene>, id: u64) -> option<Found> effects {} {
+  var list: u64 = 0
+  var found: option<Found> = option.none()
+  loop {
+    if list == LISTS { break }
+    match slot_of(scene, list, id) { some(slot) => { found = option.some(Found {list: list, slot: slot})
+      break }, none => {}, }
+    list = list + 1
+  }
+  found
+}
+fn bad(path: str, expected: str, actual: str) -> codec.Error effects {alloc} { codec.error(codec.Code.Invalid, path, expected, actual) }
+// An id written as a number, or a name if only one thing has it.
+pub fn named(scene: ref<Scene>, word: str) -> result<u64, codec.Error> effects {alloc} {
+  match text.parse_u64(word) {
+    some(id) => {
+      if option.is_some(find(scene, id)) { return result.ok(id) }
+      return result.err(bad("", "an id in the scene", word)) },
+    none => {},
+  }
+  var hit: u64 = 0
+  var list: u64 = 0
+  loop {
+    if list == WALKS { break }
+    var slot: u64 = 0
+    loop {
+      if slot == count(scene, list) { break }
+      let name: string = name_at(scene, list, slot)
+      if str.eq(str.view(name), word) {
+        if hit != 0 { return result.err(bad("", "a name only one thing has (use its id)", word)) }
+        hit = id_at(scene, list, slot)
+      }
+      slot = slot + 1
+    }
+    list = list + 1
+  }
+  if hit == 0 { return result.err(bad("", "a name or id in the scene", word)) }
+  result.ok(hit)
+}
+
+// ---------------------------------------------------------------- does it make sense
+pub fn is_kind(kind: str) -> bool effects {} { is_holder(kind) or is_shape(kind) }
+pub fn is_holder(kind: str) -> bool effects {} { str.eq(kind, "group") or str.eq(kind, "room") }
+pub fn is_shape(kind: str) -> bool effects {} {
+  str.eq(kind, "box") or str.eq(kind, "plane") or str.eq(kind, "cylinder") or str.eq(kind, "sphere") or str.eq(kind, "capsule")
+}
+// The easing number of a name in std.ui.animation's order; hold is not one.
+pub fn easing(name: str) -> option<i32> effects {} {
+  var found: option<i32> = option.none()
+  if str.eq(name, "linear") { found = option.some(animation.ease_linear()) }
+  if str.eq(name, "quad_in") { found = option.some(animation.ease_quad_in()) }
+  if str.eq(name, "quad_out") { found = option.some(animation.ease_quad_out()) }
+  if str.eq(name, "quad_in_out") { found = option.some(animation.ease_quad_in_out()) }
+  if str.eq(name, "cubic_in") { found = option.some(animation.ease_cubic_in()) }
+  if str.eq(name, "cubic_out") { found = option.some(animation.ease_cubic_out()) }
+  if str.eq(name, "cubic_in_out") { found = option.some(animation.ease_cubic_in_out()) }
+  if str.eq(name, "sine_in") { found = option.some(animation.ease_sine_in()) }
+  if str.eq(name, "sine_out") { found = option.some(animation.ease_sine_out()) }
+  if str.eq(name, "sine_in_out") { found = option.some(animation.ease_sine_in_out()) }
+  if str.eq(name, "expo_in") { found = option.some(animation.ease_expo_in()) }
+  if str.eq(name, "expo_out") { found = option.some(animation.ease_expo_out()) }
+  if str.eq(name, "expo_in_out") { found = option.some(animation.ease_expo_in_out()) }
+  if str.eq(name, "back_in") { found = option.some(animation.ease_back_in()) }
+  if str.eq(name, "back_out") { found = option.some(animation.ease_back_out()) }
+  if str.eq(name, "bounce_out") { found = option.some(animation.ease_bounce_out()) }
+  if str.eq(name, "elastic_out") { found = option.some(animation.ease_elastic_out()) }
+  found
+}
+// How many numbers a channel takes on something in this list; 0 when it has no such channel.
+pub fn channel_size(list: u64, channel: str) -> u64 effects {} {
+  if list == OBJECTS {
+    if str.eq(channel, "position") { return 3 }
+    if str.eq(channel, "rotation") { return 4 }
+    if str.starts_with(channel, "joint:") and str.len(channel) > 6 { return 4 }
+    if str.starts_with(channel, "shape:") and str.len(channel) > 6 { return 1 }
+  }
+  if list == ACTORS {
+    if str.eq(channel, "position") { return 3 }
+    if str.eq(channel, "yaw") or muscle_names.is_channel(channel) { return 1 }
+    if str.starts_with(channel, "joint:") {
+      if option.is_some(actor.joint_index(str.slice(channel, 6, str.len(channel)))) { return 4 }
+    }
+  }
+  if list == CAMERAS {
+    if str.eq(channel, "position") or str.eq(channel, "aim") { return 3 }
+    if str.eq(channel, "lens") or str.eq(channel, "roll") { return 1 }
+  }
+  0
+}
+
+fn where(list: u64, slot: u64, field: str) -> string effects {alloc} {
+  var out: string = string.copy("/")
+  string.append(out, list_name(list))
+  string.append(out, "/")
+  string.append(out, string.from_int(slot))
+  if str.len(field) > 0 {
+    string.append(out, "/")
+    string.append(out, field)
+  }
+  out
+}
+fn refuse(list: u64, slot: u64, field: str, expected: str, actual: str) -> result<unit, codec.Error> effects {alloc} {
+  result.err(bad(where(list, slot, field), expected, actual))
+}
+fn want(good: bool, list: u64, slot: u64, field: str, expected: str, actual: f64) -> result<unit, codec.Error> effects {alloc} {
+  if good { return result.ok(()) }
+  refuse(list, slot, field, expected, string.from_float(actual))
+}
+fn within(value: f64, low: f64, high: f64) -> bool effects {} { fl.is_finite(value) and value >= low and value <= high }
+fn want_place(v: space.Vec, list: u64, slot: u64, field: str) -> result<unit, codec.Error> effects {alloc} {
+  if within(v.x, -10000.0, 10000.0) and within(v.y, -10000.0, 10000.0) and within(v.z, -10000.0, 10000.0) { return result.ok(()) }
+  refuse(list, slot, field, "three numbers within 10000 metres", "a number outside that")
+}
+fn want_known(scene: ref<Scene>, in_list: u64, id: u64, list: u64, slot: u64, field: str, expected: str) -> result<unit, codec.Error> effects {alloc} {
+  if option.is_some(slot_of(scene, in_list, id)) { return result.ok(()) }
+  refuse(list, slot, field, expected, string.from_int(id))
+}
+fn want_name(name: str, list: u64, slot: u64) -> result<unit, codec.Error> effects {alloc} {
+  if str.len(name) > 0 and not option.is_some(text.parse_u64(name)) { return result.ok(()) }
+  refuse(list, slot, "name", "a name that is not empty and not a number", name)
+}
+fn want_span(start: f64, duration: f64, list: u64, slot: u64) -> result<unit, codec.Error> effects {alloc} {
+  try want(within(start, 0.0, 86400.0), list, slot, "start", "seconds from 0 to 86400", start)
+  want(within(duration, 0.0, 3600.0), list, slot, "duration", "seconds from 0 to 3600", duration)
+}
+// Something to reach for or look at: a thing or a person, or 0 for a place.
+fn want_target(scene: ref<Scene>, id: u64, self: u64, list: u64, slot: u64) -> result<unit, codec.Error> effects {alloc} {
+  if id == 0 { return result.ok(()) }
+  if id == self { return refuse(list, slot, "target", "something other than the actor", string.from_int(id)) }
+  if option.is_some(slot_of(scene, ACTORS, id)) { return result.ok(()) }
+  want_known(scene, OBJECTS, id, list, slot, "target", "0 or the id of an object or actor")
+}
+// An asset's id: 32 letters 0-9 and a-f, so that it can never be a path.
+pub fn is_asset(word: str) -> bool effects {} {
+  var good: bool = str.len(word) == 32
+  var i: u64 = 0
+  loop {
+    if i == str.len(word) { break }
+    let c: u8 = cast.bits(view.get(str.bytes(word), i))
+    if not ((c >= 48 and c <= 57) or (c >= 97 and c <= 102)) { good = false }
+    i = i + 1
+  }
+  good
+}
+pub fn is_model(entry: ref<Object>) -> bool effects {} { str.len(str.view(struct.borrow(entry, field=asset))) > 0 }
+fn model_problem(scene: ref<Scene>, slot: u64) -> result<unit, codec.Error> effects {alloc} {
+  let entry: ref<Object> = array.borrow(struct.borrow(scene, field=objects), slot)
+  if not is_model(entry) { return result.ok(()) }
+  if not str.eq(str.view(struct.borrow(entry, field=kind)), "box") { return refuse(OBJECTS, slot, "kind", "box, for an imported model", str.view(struct.borrow(entry, field=kind))) }
+  if not is_asset(str.view(struct.borrow(entry, field=asset))) { return refuse(OBJECTS, slot, "asset", "32 letters 0-9 and a-f", str.view(struct.borrow(entry, field=asset))) }
+  try want(within(entry.clip_start, 0.0, 86400.0), OBJECTS, slot, "clip_start", "seconds from 0 to 86400", entry.clip_start)
+  want(within(entry.clip_speed, -100.0, 100.0), OBJECTS, slot, "clip_speed", "a number from -100 to 100", entry.clip_speed)
+}
+pub fn is_body(entry: ref<Object>) -> bool effects {} { str.len(str.view(struct.borrow(entry, field=body))) > 0 }
+fn body_problem(scene: ref<Scene>, slot: u64) -> result<unit, codec.Error> effects {alloc} {
+  let entry: ref<Object> = array.borrow(struct.borrow(scene, field=objects), slot)
+  let words: string = dup(struct.borrow(entry, field=modifiers))
+  if not is_body(entry) {
+    if str.len(str.view(words)) == 0 { return result.ok(()) }
+    return refuse(OBJECTS, slot, "modifiers", "none: only an object with a body of its own has them", words)
+  }
+  let id: u64 = entry.id
+  let low: space.Vec = entry.body_low
+  let high: space.Vec = entry.body_high
+  if is_model(entry) { return refuse(OBJECTS, slot, "body", "an imported model or a body, not both", str.view(struct.borrow(entry, field=body))) }
+  if not str.eq(str.view(struct.borrow(entry, field=kind)), "box") { return refuse(OBJECTS, slot, "kind", "box, for a body", str.view(struct.borrow(entry, field=kind))) }
+  if not is_asset(str.view(struct.borrow(entry, field=body))) { return refuse(OBJECTS, slot, "body", "32 letters 0-9 and a-f", str.view(struct.borrow(entry, field=body))) }
+  if entry.checker != 0.0 { return refuse(OBJECTS, slot, "checker", "0 for a body", string.from_float(entry.checker)) }
+  if not space.finite(low) or not space.finite(high) or not (high.x - low.x >= 0.00005 and high.y - low.y >= 0.00005 and high.z - low.z >= 0.00005) or
+    not (space.length(low) <= 2000000.0 and space.length(high) <= 2000000.0) {
+    return refuse(OBJECTS, slot, "body_high", "a box from body_low to body_high at least 0.00005 metres each way", "another")
+  }
+  match list_of.read(words) {
+    ok(value) => { var found: array<list_of.Modifier> = value
+      var i: u64 = 0
+      loop {
+        if i == array.len(found) { break }
+        let other: u64 = list_of.thing_of(array.borrow(found, i))
+        if other == id { return refuse(OBJECTS, slot, "modifiers", "an object other than itself to combine with", string.from_int(other)) }
+        if other != 0 { let _ = try want_known(scene, OBJECTS, other, OBJECTS, slot, "modifiers", "the id of an object to combine with") }
+        i = i + 1
+      } },
+    err(problem) => { return refuse(OBJECTS, slot, "modifiers", "modifiers this program knows, as text", problem) },
+  }
+  result.ok(())
+}
+// Is something outside a thing cut with it, or with anything inside it?
+pub fn combined_with(scene: ref<Scene>, id: u64) -> bool effects {alloc} {
+  var slot: u64 = 0
+  loop {
+    if slot == count(scene, OBJECTS) { break }
+    let words: string = dup(struct.borrow(array.borrow(struct.borrow(scene, field=objects), slot), field=modifiers))
+    if str.len(str.view(words)) > 0 and not is_within(scene, slot, id) {
+      match list_of.read(words) {
+        ok(value) => { var found: array<list_of.Modifier> = value
+          var i: u64 = 0
+          loop {
+            if i == array.len(found) { break }
+            match slot_of(scene, OBJECTS, list_of.thing_of(array.borrow(found, i))) { some(other) => { if is_within(scene, other, id) { return true } }, none => {}, }
+            i = i + 1
+          } },
+        err(_) => {},
+      }
+    }
+    slot = slot + 1
+  }
+  false
+}
+fn object_problem(scene: ref<Scene>, slot: u64) -> result<unit, codec.Error> effects {alloc} {
+  let entry: ref<Object> = array.borrow(struct.borrow(scene, field=objects), slot)
+  let kind: string = string.copy(str.view(struct.borrow(entry, field=kind)))
+  let name: string = string.copy(str.view(struct.borrow(entry, field=name)))
+  let at: space.Vec = entry.at
+  let turn: space.Quat = entry.turn
+  let size: space.Vec = entry.size
+  let above: u64 = entry.parent
+  try want_name(name, OBJECTS, slot)
+  if not is_kind(kind) { return refuse(OBJECTS, slot, "kind", "group|room|box|plane|cylinder|sphere|capsule", kind) }
+  try want_place(at, OBJECTS, slot, "at")
+  try want(within(space.quat_length(turn), 0.999, 1.001), OBJECTS, slot, "turn", "a quaternion of length 1", space.quat_length(turn))
+  if is_shape(kind) {
+    let flat: bool = str.eq(kind, "plane")
+    if not (within(size.x, 0.0001, 10000.0) and within(size.z, 0.0001, 10000.0) and (flat or within(size.y, 0.0001, 10000.0))) {
+      return refuse(OBJECTS, slot, "size", "width, height and depth from 0.0001 to 10000 metres", "a number outside that")
+    }
+    let round: bool = not flat and not str.eq(kind, "box")
+    if round and size.x != size.z { return refuse(OBJECTS, slot, "size", "the same width and depth for a round shape", string.from_float(size.z)) }
+    if str.eq(kind, "sphere") and size.x != size.y { return refuse(OBJECTS, slot, "size", "the same width and height for a sphere", string.from_float(size.y)) }
+    if str.eq(kind, "capsule") and size.y < size.x { return refuse(OBJECTS, slot, "size", "a capsule at least as tall as wide", string.from_float(size.y)) }
+  } else {
+    if not space.finite(size) { return refuse(OBJECTS, slot, "size", "finite numbers", "not a number") }
+  }
+  try model_problem(scene, slot)
+  try body_problem(scene, slot)
+  let checker: f64 = struct.get(array.borrow(struct.borrow(scene, field=objects), slot), field=checker)
+  try want(checker == 0.0 or within(checker, 0.02, 1000.0), OBJECTS, slot, "checker", "0, or squares from 0.02 to 1000 metres", checker)
+  if checker > 0.0 and (not (str.eq(kind, "box") or str.eq(kind, "plane")) or size.x * size.z / (checker * checker) > 40000.0) {
+    return refuse(OBJECTS, slot, "checker", "0, or a box or plane of at most 40000 squares", string.from_float(checker))
+  }
+  if above == 0 { return result.ok(()) }
+  if str.eq(kind, "room") { return refuse(OBJECTS, slot, "parent", "0: a room stands on its own", string.from_int(above)) }
+  // Up the parents; more steps than there are objects means a ring.
+  var next: u64 = above
+  var steps: u64 = 0
+  loop {
+    if next == 0 { break }
+    let held: u64 = match slot_of(scene, OBJECTS, next) { some(value) => value,
+      none => { return refuse(OBJECTS, slot, "parent", "0 or the id of an object", string.from_int(next)) }, }
+    steps = steps + 1
+    if next == struct.get(array.borrow(struct.borrow(scene, field=objects), slot), field=id) {
+      return refuse(OBJECTS, slot, "parent", "a parent that is not inside this object", string.from_int(above))
+    }
+    if steps > DEEPEST { return refuse(OBJECTS, slot, "parent", "at most 64 things inside each other, in no ring", string.from_int(above)) }
+    next = struct.get(array.borrow(struct.borrow(scene, field=objects), held), field=parent)
+  }
+  result.ok(())
+}
+fn actor_problem(scene: ref<Scene>, slot: u64) -> result<unit, codec.Error> effects {alloc} {
+  let entry: ref<Actor> = array.borrow(struct.borrow(scene, field=actors), slot)
+  try want_name(str.view(struct.borrow(entry, field=name)), ACTORS, slot)
+  try want(within(entry.height, 0.4, 3.0), ACTORS, slot, "height", "metres from 0.4 to 3", entry.height)
+  try want_place(entry.at, ACTORS, slot, "at")
+  try want(within(entry.yaw, -100000.0, 100000.0), ACTORS, slot, "yaw", "degrees", entry.yaw)
+  try want(within(entry.seat, 0.05, 1.5), ACTORS, slot, "seat", "metres from 0.05 to 1.5", entry.seat)
+  if not actor.is_pose(str.view(struct.borrow(entry, field=pose))) {
+    return refuse(ACTORS, slot, "pose", actor.pose_names(), str.view(struct.borrow(entry, field=pose)))
+  }
+  if not actor.is_style(str.view(struct.borrow(entry, field=style))) {
+    return refuse(ACTORS, slot, "style", actor.style_names(), str.view(struct.borrow(entry, field=style)))
+  }
+  match who.problem(str.view(struct.borrow(entry, field=person))) { some(words) => { return refuse(ACTORS, slot, "person", str.view(words), str.view(struct.borrow(entry, field=person))) }, none => {}, }
+  result.ok(())
+}
+fn camera_problem(scene: ref<Scene>, slot: u64) -> result<unit, codec.Error> effects {alloc} {
+  let entry: ref<Camera> = array.borrow(struct.borrow(scene, field=cameras), slot)
+  try want_name(str.view(struct.borrow(entry, field=name)), CAMERAS, slot)
+  try want_place(entry.at, CAMERAS, slot, "at")
+  try want_place(entry.aim, CAMERAS, slot, "aim")
+  try want(within(entry.roll, -360.0, 360.0), CAMERAS, slot, "roll", "degrees from -360 to 360", entry.roll)
+  if entry.by_angle {
+    let _ = try want(within(entry.lens, 1.0, 170.0), CAMERAS, slot, "lens", "degrees from 1 to 170", entry.lens)
+  } else { let _ = try want(within(entry.lens, 4.0, 1200.0), CAMERAS, slot, "lens", "millimetres from 4 to 1200", entry.lens) }
+  try want(within(entry.near, 0.001, 100.0), CAMERAS, slot, "near", "metres from 0.001 to 100", entry.near)
+  try want(within(entry.far, 0.01, 100000.0) and entry.far > entry.near, CAMERAS, slot, "far", "metres, more than near", entry.far)
+  try want(within(entry.shake_metres, 0.0, 1.0), CAMERAS, slot, "shake_metres", "metres from 0 to 1", entry.shake_metres)
+  want(within(entry.shake_degrees, 0.0, 45.0), CAMERAS, slot, "shake_degrees", "degrees from 0 to 45", entry.shake_degrees)
+}
+fn shot_problem(scene: ref<Scene>, slot: u64) -> result<unit, codec.Error> effects {alloc} {
+  let entry: ref<Shot> = array.borrow(struct.borrow(scene, field=shots), slot)
+  let camera_id: u64 = entry.camera
+  let room: u64 = entry.room
+  var hide: array<u64> = array.copy(array.view(struct.borrow(entry, field=hide)))
+  try want_name(str.view(struct.borrow(entry, field=name)), SHOTS, slot)
+  try want_span(entry.start, entry.duration, SHOTS, slot)
+  try want(within(entry.fps, 1.0, 240.0), SHOTS, slot, "fps", "frames a second from 1 to 240", entry.fps)
+  try want(frames(entry) > 0, SHOTS, slot, "duration", "at least one frame", entry.duration)
+  if entry.width < 16 or entry.width > 8192 { return refuse(SHOTS, slot, "width", "pixels from 16 to 8192", string.from_int(entry.width)) }
+  if entry.height < 16 or entry.height > 8192 { return refuse(SHOTS, slot, "height", "pixels from 16 to 8192", string.from_int(entry.height)) }
+  try want_known(scene, CAMERAS, camera_id, SHOTS, slot, "camera", "the id of a camera")
+  if room != 0 {
+    let held: u64 = match slot_of(scene, OBJECTS, room) { some(value) => value,
+      none => { return refuse(SHOTS, slot, "room", "0 or the id of a room", string.from_int(room)) }, }
+    let kind: string = string.copy(str.view(struct.borrow(array.borrow(struct.borrow(scene, field=objects), held), field=kind)))
+    if not str.eq(str.view(kind), "room") { return refuse(SHOTS, slot, "room", "0 or the id of a room", str.view(kind)) }
+  }
+  var i: u64 = 0
+  loop {
+    if i == array.len(hide) { break }
+    let id: u64 = array.get(hide, i)
+    if not option.is_some(slot_of(scene, ACTORS, id)) and not option.is_some(slot_of(scene, OBJECTS, id)) {
+      var field: string = string.copy("hide/")
+      string.append(field, string.from_int(i))
+      return refuse(SHOTS, slot, field, "the id of an object or actor", string.from_int(id))
+    }
+    i = i + 1
+  }
+  result.ok(())
+}
+fn walk_problem(scene: ref<Scene>, slot: u64) -> result<unit, codec.Error> effects {alloc} {
+  let entry: ref<Walk> = array.borrow(struct.borrow(scene, field=walks), slot)
+  let who: u64 = entry.actor
+  let start: f64 = entry.start
+  let finish: f64 = entry.start + entry.duration
+  let points: ref<array<f64>> = struct.borrow(entry, field=path)
+  let pace: string = dup(struct.borrow(entry, field=pace))
+  let on: u64 = entry.on
+  if not (str.len(pace) == 0 or str.eq(pace, "run") or str.eq(pace, "ride")) { return refuse(WALKS, slot, "pace", "nothing (walking)|run|ride", pace) }
+  let riding: bool = str.eq(str.view(pace), "ride")
+  try want_span(start, entry.duration, WALKS, slot)
+  try want(entry.duration >= 0.05, WALKS, slot, "duration", "at least 0.05 seconds", entry.duration)
+  if not act.is_mood(str.view(struct.borrow(entry, field=mood))) { return refuse(WALKS, slot, "mood", act.moods(), str.view(struct.borrow(entry, field=mood))) }
+  try want(within(entry.step, 0.0, 2.0), WALKS, slot, "step", "metres from 0 (natural) to 2", entry.step)
+  if array.len(points) % 2 != 0 { return refuse(WALKS, slot, "path", "pairs of x and z", string.from_int(array.len(points))) }
+  var i: u64 = 0
+  loop {
+    if i == array.len(points) { break }
+    if not within(array.get(points, i), -10000.0, 10000.0) { return refuse(WALKS, slot, "path", "numbers within 10000 metres", "a number outside that") }
+    i = i + 1
+  }
+  match entry.face {
+    some(value) => { let _ = try want(within(value, -100000.0, 100000.0), WALKS, slot, "face", "degrees", value) },
+    none => { if array.len(points) == 0 and not riding { return refuse(WALKS, slot, "path", "somewhere to go, or a face to turn to", "neither") } },
+  }
+  if riding and (array.len(points) > 0 or option.is_some(entry.face)) { return refuse(WALKS, slot, "path", "nothing, for a ride", "a path or a face") }
+  try want(within(entry.rise, -100.0, 100.0), WALKS, slot, "rise", "metres from -100 to 100", entry.rise)
+  if riding { let _ = try want_known(scene, OBJECTS, on, WALKS, slot, "on", "the id of the thing they ride on") } else if on != 0 { return refuse(WALKS, slot, "on", "0, unless the pace is ride", string.from_int(on)) }
+  try want_known(scene, ACTORS, who, WALKS, slot, "actor", "the id of an actor")
+  // One person, one walk at a time.
+  i = 0
+  loop {
+    if i == slot { break }
+    let other: ref<Walk> = array.borrow(struct.borrow(scene, field=walks), i)
+    if other.actor == who and other.start < finish and start < other.start + other.duration {
+      return refuse(WALKS, slot, "start", "a time when the actor is not already walking", string.from_float(start))
+    }
+    i = i + 1
+  }
+  result.ok(())
+}
+fn track_problem(scene: ref<Scene>, slot: u64) -> result<unit, codec.Error> effects {alloc} {
+  let entry: ref<Track> = array.borrow(struct.borrow(scene, field=tracks), slot)
+  let target: u64 = entry.target
+  let channel: string = string.copy(str.view(struct.borrow(entry, field=channel)))
+  let found: Found = match find(scene, target) { some(value) => value,
+    none => { return refuse(TRACKS, slot, "target", "the id of an object, actor or camera", string.from_int(target)) }, }
+  if found.list > CAMERAS { return refuse(TRACKS, slot, "target", "the id of an object, actor or camera", string.from_int(target)) }
+  var size: u64 = channel_size(found.list, str.view(channel))
+  if found.list == OBJECTS and (str.starts_with(channel, "joint:") or str.starts_with(channel, "shape:")) {
+    if not is_model(array.borrow(struct.borrow(scene, field=objects), found.slot)) { size = 0 }
+  }
+  if size == 0 {
+    let allowed: str = if found.list == OBJECTS { "position|rotation, and joint:NAME|shape:NAME on an imported model" } else if found.list == ACTORS { "position|yaw|joint:NAME|tension:all|tension:left_biceps and so on" } else { "position|aim|lens|roll" }
+    return refuse(TRACKS, slot, "channel", allowed, str.view(channel))
+  }
+  var i: u64 = 0
+  loop {
+    if i == slot { break }
+    let other: ref<Track> = array.borrow(struct.borrow(scene, field=tracks), i)
+    if other.target == target and str.eq(str.view(struct.borrow(other, field=channel)), str.view(channel)) {
+      return refuse(TRACKS, slot, "channel", "one track for each value of a thing", str.view(channel))
+    }
+    i = i + 1
+  }
+  let keys: ref<array<Key>> = struct.borrow(array.borrow(struct.borrow(scene, field=tracks), slot), field=keys)
+  if array.len(keys) == 0 { return refuse(TRACKS, slot, "keys", "at least one key", "none") }
+  if array.len(keys) > MOST_KEYS { return refuse(TRACKS, slot, "keys", "at most 100000 keys", string.from_int(array.len(keys))) }
+  var before: f64 = -1.0
+  i = 0
+  loop {
+    if i == array.len(keys) { break }
+    let key: ref<Key> = array.borrow(keys, i)
+    var field: string = string.copy("keys/")
+    string.append(field, string.from_int(i))
+    if not within(key.time, 0.0, 86400.0) or key.time <= before {
+      string.append(field, "/time")
+      return refuse(TRACKS, slot, field, "seconds, later than the key before", string.from_float(key.time))
+    }
+    before = key.time
+    let ease: str = str.view(struct.borrow(key, field=ease))
+    if curve.is_curve(ease) {
+      let wrong: str = curve.problem(ease, if size == 4 { 1 } else { size })
+      if str.len(wrong) > 0 {
+        string.append(field, "/ease")
+        return refuse(TRACKS, slot, field, text.concat("a curve that is sound; this one ", wrong), ease)
+      }
+    } else if not str.eq(ease, "hold") and not option.is_some(easing(ease)) {
+      string.append(field, "/ease")
+      return refuse(TRACKS, slot, field, "hold|linear|quad_in|quad_out|quad_in_out|cubic_...|sine_...|expo_...|back_in|back_out|bounce_out|elastic_out|curve ...", ease)
+    }
+    let value: ref<array<f64>> = struct.borrow(key, field=value)
+    string.append(field, "/value")
+    if array.len(value) != size {
+      let wanted: str = if size == 1 { "1 number" } else if size == 3 { "3 numbers" } else { "4 numbers" }
+      return refuse(TRACKS, slot, field, wanted, string.from_int(array.len(value)))
+    }
+    var sum: f64 = 0.0
+    var j: u64 = 0
+    loop {
+      if j == size { break }
+      let part: f64 = array.get(value, j)
+      if not within(part, -100000.0, 100000.0) { return refuse(TRACKS, slot, field, "numbers within 100000", "a number outside that") }
+      sum = sum + part * part
+      j = j + 1
+    }
+    if size == 4 and not within(sum, 0.998, 1.002) { return refuse(TRACKS, slot, field, "a quaternion of length 1", string.from_float(fl.sqrt(sum))) }
+    if str.starts_with(str.view(channel), "tension:") and not within(array.get(value, 0), 0.0, 1.0) { return refuse(TRACKS, slot, field, "a tension from 0 to 1", string.from_float(array.get(value, 0))) }
+    if str.eq(str.view(channel), "lens") and not within(array.get(value, 0), 1.0, 1200.0) { return refuse(TRACKS, slot, field, "a lens from 1 to 1200", string.from_float(array.get(value, 0))) }
+    i = i + 1
+  }
+  result.ok(())
+}
+// Every refusal says which thing it is about, by name and number, after the place of the field.
+fn item_problem(scene: ref<Scene>, list: u64, slot: u64) -> result<unit, codec.Error> effects {alloc} {
+  match item_check(scene, list, slot) {
+    ok(_) => result.ok(()),
+    err(failure) => {
+      var about: codec.Error = failure
+      let name: string = name_at(scene, list, slot)
+      let tail: ref<string> = struct.borrow(about, field=path)
+      string.append(tail, " (")
+      if str.len(str.view(name)) > 0 {
+        string.append(tail, name)
+        string.append(tail, ", ")
+      }
+      string.append(tail, "id ")
+      string.append(tail, string.from_int(id_at(scene, list, slot)))
+      string.append(tail, ")")
+      result.err(about) },
+  }
+}
+fn item_check(scene: ref<Scene>, list: u64, slot: u64) -> result<unit, codec.Error> effects {alloc} {
+  if list == OBJECTS { return object_problem(scene, slot) }
+  if list == ACTORS { return actor_problem(scene, slot) }
+  if list == CAMERAS { return camera_problem(scene, slot) }
+  if list == SHOTS { return shot_problem(scene, slot) }
+  if list == WALKS { return walk_problem(scene, slot) }
+  if list == POSES {
+    let entry: ref<Pose> = array.borrow(struct.borrow(scene, field=poses), slot)
+    let who: u64 = entry.actor
+    try want_span(entry.start, entry.duration, POSES, slot)
+    try want(within(entry.seat, 0.05, 1.5), POSES, slot, "seat", "metres from 0.05 to 1.5", entry.seat)
+    if not actor.is_pose(str.view(struct.borrow(entry, field=pose))) {
+      return refuse(POSES, slot, "pose", actor.pose_names(), str.view(struct.borrow(entry, field=pose)))
+    }
+    return want_known(scene, ACTORS, who, POSES, slot, "actor", "the id of an actor")
+  }
+  if list == REACHES {
+    let entry: Reach = array.get(struct.borrow(scene, field=reaches), slot)
+    try want_span(entry.start, entry.duration, REACHES, slot)
+    try want(within(entry.hold, 0.0, 3600.0), REACHES, slot, "hold", "seconds from 0 to 3600", entry.hold)
+    try want(within(entry.release, 0.0, 3600.0), REACHES, slot, "release", "seconds from 0 to 3600", entry.release)
+    try want_place(entry.at, REACHES, slot, "at")
+    if entry.spot > 7 or (entry.spot > 0 and not option.is_some(slot_of(scene, ACTORS, entry.target))) { return refuse(REACHES, slot, "spot", "a part of a person, for a reach to a person", string.from_int(entry.spot)) }
+    try want_target(scene, entry.target, entry.actor, REACHES, slot)
+    return want_known(scene, ACTORS, entry.actor, REACHES, slot, "actor", "the id of an actor")
+  }
+  if list == LOOKS {
+    let entry: Look = array.get(struct.borrow(scene, field=looks), slot)
+    try want_span(entry.start, entry.duration, LOOKS, slot)
+    try want_place(entry.at, LOOKS, slot, "at")
+    try want_target(scene, entry.target, entry.actor, LOOKS, slot)
+    return want_known(scene, ACTORS, entry.actor, LOOKS, slot, "actor", "the id of an actor")
+  }
+  track_problem(scene, slot)
+}
+// The first thing wrong with a scene, by the place it has in a scene file, or ok. A scene that passes can
+// be sampled at any time without failing.
+pub fn problem(scene: ref<Scene>) -> result<unit, codec.Error> effects {alloc} {
+  let light: space.Vec = scene.light
+  if not space.finite(light) or fl.abs(space.length(light) - 1.0) > 0.001 {
+    return result.err(bad("/light", "a direction of length 1", string.from_float(space.length(light))))
+  }
+  if not within(scene.ambient, 0.0, 1.0) { return result.err(bad("/ambient", "a number from 0 to 1", string.from_float(scene.ambient))) }
+  if scene.next_id > 4294967295 { return result.err(bad("/next_id", "at most 4294967295", string.from_int(scene.next_id))) }
+  var total: u64 = array.len(struct.borrow(scene, field=notes)) + array.len(struct.borrow(scene, field=kept))
+  var list: u64 = 0
+  loop {
+    if list == LISTS { break }
+    total = total + count(scene, list)
+    list = list + 1
+  }
+  if total > MOST_ENTRIES { return result.err(bad("", "at most 20000 things in a scene", string.from_int(total))) }
+  var ids: array<u64> = array.new()
+  list = 0
+  loop {
+    if list == LISTS { break }
+    var slot: u64 = 0
+    loop {
+      if slot == count(scene, list) { break }
+      let id: u64 = id_at(scene, list, slot)
+      if id == 0 or id >= scene.next_id { return refuse(list, slot, "id", "a number from 1 to below next_id", string.from_int(id)) }
+      var i: u64 = 0
+      loop {
+        if i == array.len(ids) { break }
+        if array.get(ids, i) == id { return refuse(list, slot, "id", "an id nothing else has", string.from_int(id)) }
+        i = i + 1
+      }
+      array.push(ids, id)
+      slot = slot + 1
+    }
+    list = list + 1
+  }
+  list = 0
+  loop {
+    if list == LISTS { break }
+    var slot: u64 = 0
+    loop {
+      if slot == count(scene, list) { break }
+      try item_problem(scene, list, slot)
+      slot = slot + 1
+    }
+    list = list + 1
+  }
+  var note_at: u64 = 0
+  loop {
+    if note_at == array.len(struct.borrow(scene, field=notes)) { break }
+    try note_problem(scene, note_at)
+    note_at = note_at + 1
+  }
+  result.ok(())
+}
+
+// ---------------------------------------------------------------- notes
+fn note_slot(scene: ref<Scene>, owner: u64, name: str) -> option<u64> effects {} {
+  let notes: ref<array<Note>> = struct.borrow(scene, field=notes)
+  var i: u64 = 0
+  var found: option<u64> = option.none()
+  loop {
+    if i == array.len(notes) { break }
+    let entry: ref<Note> = array.borrow(notes, i)
+    if entry.owner == owner and str.eq(str.view(struct.borrow(entry, field=name)), name) {
+      found = option.some(i)
+      break
+    }
+    i = i + 1
+  }
+  found
+}
+// Where a note is among the notes, for those who read it in place.
+pub fn note_place(scene: ref<Scene>, owner: u64, name: str) -> option<u64> effects {} { note_slot(scene, owner, name) }
+// The text kept under a name; empty when there is none.
+pub fn note(scene: ref<Scene>, owner: u64, name: str) -> string effects {alloc} {
+  match note_slot(scene, owner, name) {
+    some(i) => string.copy(str.view(struct.borrow(array.borrow(struct.borrow(scene, field=notes), i), field=text))),
+    none => string.new(),
+  }
+}
+// Keep a text under a name; an empty text takes the note away. Refused for an owner that is not there.
+pub fn set_note(scene: ref<Scene>, owner: u64, name: str, words: str) -> result<unit, codec.Error> effects {alloc} {
+  if owner != 0 and not option.is_some(find(scene, owner)) { return result.err(bad("", "0 or an id in the scene", string.from_int(owner))) }
+  if str.len(name) == 0 { return result.err(bad("", "a note's name", "nothing")) }
+  match note_slot(scene, owner, name) {
+    some(i) => {
+      if str.len(words) == 0 { take_out(struct.borrow(scene, field=notes), i) } else {
+        let _ = ref.swap(struct.borrow(array.borrow(struct.borrow(scene, field=notes), i), field=text), string.copy(words))
+      } },
+    none => { if str.len(words) > 0 {
+      array.push(struct.borrow(scene, field=notes), Note {owner: owner, name: string.copy(name), text: string.copy(words)}) } },
+  }
+  result.ok(())
+}
+fn note_problem(scene: ref<Scene>, i: u64) -> result<unit, codec.Error> effects {alloc} {
+  let entry: ref<Note> = array.borrow(struct.borrow(scene, field=notes), i)
+  let owner: u64 = entry.owner
+  let name: string = string.copy(str.view(struct.borrow(entry, field=name)))
+  var path: string = string.copy("/notes/")
+  string.append(path, string.from_int(i))
+  if owner != 0 and not option.is_some(find(scene, owner)) {
+    string.append(path, "/owner")
+    return result.err(bad(path, "0 or an id in the scene", string.from_int(owner)))
+  }
+  string.append(path, "/name")
+  if str.len(name) == 0 { return result.err(bad(path, "a name", "nothing")) }
+  match note_slot(scene, owner, name) { some(first) => { if first != i { return result.err(bad(path, "one note of a name for each owner", name)) } }, none => {}, }
+  result.ok(())
+}
+
+// ---------------------------------------------------------------- copies and undo
+fn dup(source: ref<string>) -> string effects {alloc} { string.copy(str.view(source)) }
+// The whole scene again, sharing nothing with the first.
+pub fn copy(scene: ref<Scene>) -> Scene effects {alloc} {
+  var out: Scene = create(str.view(struct.borrow(scene, field=name)))
+  out.next_id = scene.next_id
+  out.back_r = scene.back_r
+  out.back_g = scene.back_g
+  out.back_b = scene.back_b
+  out.light = scene.light
+  out.ambient = scene.ambient
+  var i: u64 = 0
+  loop {
+    if i == count(scene, OBJECTS) { break }
+    let e: ref<Object> = array.borrow(struct.borrow(scene, field=objects), i)
+    var made: Object = copy_object(e)
+    made.id = e.id
+    array.push(struct.borrow(out, field=objects), made)
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == count(scene, ACTORS) { break }
+    let e: ref<Actor> = array.borrow(struct.borrow(scene, field=actors), i)
+    array.push(struct.borrow(out, field=actors), Actor {id: e.id, name: dup(struct.borrow(e, field=name)), label: dup(struct.borrow(e, field=label)),
+      height: e.height, at: e.at, yaw: e.yaw, r: e.r, g: e.g, b: e.b, pose: dup(struct.borrow(e, field=pose)), seat: e.seat, hidden: e.hidden,
+      picture: dup(struct.borrow(e, field=picture)), style: dup(struct.borrow(e, field=style)), person: dup(struct.borrow(e, field=person))})
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == count(scene, CAMERAS) { break }
+    let e: ref<Camera> = array.borrow(struct.borrow(scene, field=cameras), i)
+    array.push(struct.borrow(out, field=cameras), Camera {id: e.id, name: dup(struct.borrow(e, field=name)), at: e.at, aim: e.aim, roll: e.roll,
+      by_angle: e.by_angle, lens: e.lens, near: e.near, far: e.far, shake_metres: e.shake_metres, shake_degrees: e.shake_degrees, seed: e.seed})
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == count(scene, SHOTS) { break }
+    let e: ref<Shot> = array.borrow(struct.borrow(scene, field=shots), i)
+    array.push(struct.borrow(out, field=shots), Shot {id: e.id, name: dup(struct.borrow(e, field=name)), camera: e.camera, room: e.room,
+      start: e.start, duration: e.duration, fps: e.fps, width: e.width, height: e.height, hide: array.copy(array.view(struct.borrow(e, field=hide))),
+      prompt: dup(struct.borrow(e, field=prompt)), room_picture: dup(struct.borrow(e, field=room_picture))})
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == count(scene, WALKS) { break }
+    let e: ref<Walk> = array.borrow(struct.borrow(scene, field=walks), i)
+    array.push(struct.borrow(out, field=walks), Walk {id: e.id, actor: e.actor, start: e.start, duration: e.duration,
+      path: array.copy(array.view(struct.borrow(e, field=path))), face: e.face, step: e.step, pace: dup(struct.borrow(e, field=pace)), on: e.on, rise: e.rise, mood: dup(struct.borrow(e, field=mood))})
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == count(scene, POSES) { break }
+    let e: ref<Pose> = array.borrow(struct.borrow(scene, field=poses), i)
+    array.push(struct.borrow(out, field=poses), Pose {id: e.id, actor: e.actor, start: e.start, duration: e.duration,
+      pose: dup(struct.borrow(e, field=pose)), seat: e.seat})
+    i = i + 1
+  }
+  let _ = struct.replace(out, array.copy(array.view(struct.borrow(scene, field=reaches))), field=reaches)
+  let _ = struct.replace(out, array.copy(array.view(struct.borrow(scene, field=looks))), field=looks)
+  i = 0
+  loop {
+    if i == count(scene, TRACKS) { break }
+    let e: ref<Track> = array.borrow(struct.borrow(scene, field=tracks), i)
+    var keys: array<Key> = array.new()
+    var j: u64 = 0
+    loop {
+      if j == array.len(struct.borrow(e, field=keys)) { break }
+      let key: ref<Key> = array.borrow(struct.borrow(e, field=keys), j)
+      array.push(keys, Key {time: key.time, ease: dup(struct.borrow(key, field=ease)), value: array.copy(array.view(struct.borrow(key, field=value)))})
+      j = j + 1
+    }
+    array.push(struct.borrow(out, field=tracks), Track {id: e.id, target: e.target, channel: dup(struct.borrow(e, field=channel)), keys: keys})
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(scene, field=notes)) { break }
+    let e: ref<Note> = array.borrow(struct.borrow(scene, field=notes), i)
+    array.push(struct.borrow(out, field=notes), Note {owner: e.owner, name: dup(struct.borrow(e, field=name)), text: dup(struct.borrow(e, field=text))})
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(scene, field=kept)) { break }
+    let e: ref<Kept> = array.borrow(struct.borrow(scene, field=kept), i)
+    array.push(struct.borrow(out, field=kept), Kept {owner: e.owner, place: dup(struct.borrow(e, field=place)), name: dup(struct.borrow(e, field=name)), value: dup(struct.borrow(e, field=value))})
+    i = i + 1
+  }
+  out
+}
+fn newest(a: u64, b: u64) -> u64 effects {} { if a > b { a } else { b } }
+// Whole scenes as they were before each change. Undoing never frees an id: what was added and undone keeps
+// its number, and new things get higher ones. Call `remember` before changing the scene.
+pub type History = struct { past: array<Scene>, future: array<Scene>, most: u64 }
+pub fn history(most: u64) -> History effects {alloc} { History {past: array.new(), future: array.new(), most: most} }
+pub fn remember(steps: ref<History>, scene: ref<Scene>) -> unit effects {alloc} {
+  array.push(struct.borrow(steps, field=past), copy(scene))
+  steps.future = array.new()
+  if array.len(struct.borrow(steps, field=past)) > steps.most { take_out(struct.borrow(steps, field=past), 0) }
+  ()
+}
+// Go one change back, or forward again. False when there is nothing to go to.
+pub fn undo(steps: ref<History>, scene: ref<Scene>) -> bool effects {alloc} {
+  match array.pop(struct.borrow(steps, field=past)) {
+    some(before) => {
+      let used: u64 = scene.next_id
+      array.push(struct.borrow(steps, field=future), ref.swap(scene, before))
+      scene.next_id = newest(used, scene.next_id)
+      true },
+    none => false,
+  }
+}
+pub fn redo(steps: ref<History>, scene: ref<Scene>) -> bool effects {alloc} {
+  match array.pop(struct.borrow(steps, field=future)) {
+    some(after) => {
+      let used: u64 = scene.next_id
+      array.push(struct.borrow(steps, field=past), ref.swap(scene, after))
+      scene.next_id = newest(used, scene.next_id)
+      true },
+    none => false,
+  }
+}
+
+// ---------------------------------------------------------------- adding
+// Give the newest entry of a list its id; when it does not make sense, take it out again.
+fn settle(scene: ref<Scene>, list: u64) -> result<u64, codec.Error> effects {alloc} {
+  let slot: u64 = count(scene, list) - 1
+  let id: u64 = scene.next_id
+  set_id(scene, list, slot, id)
+  scene.next_id = id + 1
+  match item_problem(scene, list, slot) {
+    ok(_) => result.ok(id),
+    err(failure) => {
+      drop_at(scene, list, slot)
+      scene.next_id = id
+      result.err(failure) },
+  }
+}
+pub fn add_object(scene: ref<Scene>, entry: Object own) -> result<u64, codec.Error> effects {alloc} {
+  array.push(struct.borrow(scene, field=objects), entry)
+  settle(scene, OBJECTS)
+}
+pub fn add_actor(scene: ref<Scene>, entry: Actor own) -> result<u64, codec.Error> effects {alloc} {
+  array.push(struct.borrow(scene, field=actors), entry)
+  settle(scene, ACTORS)
+}
+pub fn add_camera(scene: ref<Scene>, entry: Camera own) -> result<u64, codec.Error> effects {alloc} {
+  array.push(struct.borrow(scene, field=cameras), entry)
+  settle(scene, CAMERAS)
+}
+pub fn add_shot(scene: ref<Scene>, entry: Shot own) -> result<u64, codec.Error> effects {alloc} {
+  array.push(struct.borrow(scene, field=shots), entry)
+  settle(scene, SHOTS)
+}
+pub fn add_walk(scene: ref<Scene>, entry: Walk own) -> result<u64, codec.Error> effects {alloc} {
+  array.push(struct.borrow(scene, field=walks), entry)
+  settle(scene, WALKS)
+}
+pub fn add_pose(scene: ref<Scene>, entry: Pose own) -> result<u64, codec.Error> effects {alloc} {
+  array.push(struct.borrow(scene, field=poses), entry)
+  settle(scene, POSES)
+}
+pub fn add_reach(scene: ref<Scene>, entry: Reach) -> result<u64, codec.Error> effects {alloc} {
+  array.push(struct.borrow(scene, field=reaches), entry)
+  settle(scene, REACHES)
+}
+pub fn add_look(scene: ref<Scene>, entry: Look) -> result<u64, codec.Error> effects {alloc} {
+  array.push(struct.borrow(scene, field=looks), entry)
+  settle(scene, LOOKS)
+}
+// Set a keyframe: a new one, or a new value for the one already at that time. Returns the track's id.
+pub fn set_key(scene: ref<Scene>, target: u64, channel: str, time: f64, ease: str, value: array<f64> own) -> result<u64, codec.Error> effects {alloc} {
+  var fresh: Key = Key {time: time, ease: string.copy(ease), value: value}
+  var slot: u64 = 0
+  loop {
+    if slot == count(scene, TRACKS) { break }
+    let track: ref<Track> = array.borrow(struct.borrow(scene, field=tracks), slot)
+    if track.target == target and str.eq(str.view(struct.borrow(track, field=channel)), channel) { break }
+    slot = slot + 1
+  }
+  if slot == count(scene, TRACKS) {
+    var keys: array<Key> = array.new()
+    array.push(keys, fresh)
+    array.push(struct.borrow(scene, field=tracks), Track {id: 0, target: target, channel: string.copy(channel), keys: keys})
+    return settle(scene, TRACKS)
+  }
+  let id: u64 = id_at(scene, TRACKS, slot)
+  var put: Put = put_key(struct.borrow(array.borrow(struct.borrow(scene, field=tracks), slot), field=keys), fresh)
+  match item_problem(scene, TRACKS, slot) { ok(_) => result.ok(id),
+    err(failure) => {
+      let at: u64 = put.at
+      let old: option<Key> = ref.swap(struct.borrow(put, field=old), option.none())
+      let keys: ref<array<Key>> = struct.borrow(array.borrow(struct.borrow(scene, field=tracks), slot), field=keys)
+      match old { some(value) => { array.set(keys, at, value) }, none => { take_out(keys, at) }, }
+      result.err(failure) }, }
+}
+// The same shot once more, under another name, with a number of its own.
+pub fn same_shot(scene: ref<Scene>, slot: u64, name: str) -> result<u64, codec.Error> effects {alloc} {
+  let e: ref<Shot> = array.borrow(struct.borrow(scene, field=shots), slot)
+  let again: Shot = Shot {id: 0, name: string.copy(name), camera: e.camera, room: e.room, start: e.start, duration: e.duration, fps: e.fps, width: e.width, height: e.height,
+    hide: array.copy(array.view(struct.borrow(e, field=hide))), prompt: dup(struct.borrow(e, field=prompt)), room_picture: dup(struct.borrow(e, field=room_picture))}
+  add_shot(scene, again)
+}
+// Many keyframes at once, in the order of their times: like set_key for each, checked once at the end. Refused, all is as it was.
+pub fn set_keys(scene: ref<Scene>, target: u64, channel: str, fresh: array<Key> own) -> result<u64, codec.Error> effects {alloc} {
+  var new_ones: array<Key> = fresh
+  var slot: u64 = 0
+  loop {
+    if slot == count(scene, TRACKS) { return add_track(scene, target, channel, new_ones) }
+    let track: ref<Track> = array.borrow(struct.borrow(scene, field=tracks), slot)
+    if track.target == target and str.eq(str.view(struct.borrow(track, field=channel)), channel) { break }
+    slot = slot + 1
+  }
+  let id: u64 = id_at(scene, TRACKS, slot)
+  var before: array<Key> = array.new()
+  var merged: array<Key> = array.new()
+  let old: ref<array<Key>> = struct.borrow(array.borrow(struct.borrow(scene, field=tracks), slot), field=keys)
+  var i: u64 = 0
+  var j: u64 = 0
+  loop {
+    if i == array.len(old) and j == array.len(new_ones) { break }
+    var take_old: bool = j == array.len(new_ones)
+    if i < array.len(old) and j < array.len(new_ones) {
+      let a: f64 = struct.get(array.borrow(old, i), field=time)
+      let b: f64 = struct.get(array.borrow(new_ones, j), field=time)
+      take_old = a < b
+      if a == b {
+        array.push(before, copy_key(array.borrow(old, i)))
+        i = i + 1
+        continue
+      }
+    }
+    if take_old {
+      array.push(before, copy_key(array.borrow(old, i)))
+      array.push(merged, copy_key(array.borrow(old, i)))
+      i = i + 1
+    } else {
+      array.push(merged, copy_key(array.borrow(new_ones, j)))
+      j = j + 1
+    }
+  }
+  let _ = ref.swap(struct.borrow(array.borrow(struct.borrow(scene, field=tracks), slot), field=keys), merged)
+  match item_problem(scene, TRACKS, slot) { ok(_) => result.ok(id), err(failure) => {
+    let _ = ref.swap(struct.borrow(array.borrow(struct.borrow(scene, field=tracks), slot), field=keys), before)
+    result.err(failure) }, }
+}
+fn copy_key(k: ref<Key>) -> Key effects {alloc} { Key {time: k.time, ease: string.copy(str.view(struct.borrow(k, field=ease))), value: array.copy(array.view(struct.borrow(k, field=value)))} }
+// A whole track at once, for a program that has all its keys. Refused when the value has a track already.
+pub fn add_track(scene: ref<Scene>, target: u64, channel: str, keys: array<Key> own) -> result<u64, codec.Error> effects {alloc} {
+  array.push(struct.borrow(scene, field=tracks), Track {id: 0, target: target, channel: string.copy(channel), keys: keys})
+  settle(scene, TRACKS)
+}
+// Where a key went, and what it took the place of.
+type Put = struct { at: u64, old: option<Key> }
+fn put_key(keys: ref<array<Key>>, fresh: Key own) -> Put effects {alloc} {
+  let time: f64 = fresh.time
+  let size: u64 = array.len(keys)
+  var at: u64 = 0
+  loop {
+    if at == size { break }
+    let there: f64 = struct.get(array.borrow(keys, at), field=time)
+    if there == time { return Put {at: at, old: option.some(ref.swap(array.borrow(keys, at), fresh))} }
+    if there > time { break }
+    at = at + 1
+  }
+  array.push(keys, fresh)
+  var i: u64 = size
+  loop {
+    if i <= at { break }
+    array.swap(keys, i, i - 1)
+    i = i - 1
+  }
+  Put {at: at, old: option.none()}
+}
+// Take out the key at a time; a track that loses its last key goes too. False when there is none there.
+pub fn remove_key(scene: ref<Scene>, target: u64, channel: str, time: f64) -> bool effects {alloc} {
+  var slot: u64 = 0
+  loop {
+    if slot == count(scene, TRACKS) { break }
+    let track: ref<Track> = array.borrow(struct.borrow(scene, field=tracks), slot)
+    if track.target == target and str.eq(str.view(struct.borrow(track, field=channel)), channel) {
+      let keys: ref<array<Key>> = struct.borrow(track, field=keys)
+      var i: u64 = 0
+      loop {
+        if i == array.len(keys) { return false }
+        if struct.get(array.borrow(keys, i), field=time) == time { break }
+        i = i + 1
+      }
+      take_out(keys, i)
+      if array.len(keys) == 0 { drop_at(scene, TRACKS, slot) }
+      return true
+    }
+    slot = slot + 1
+  }
+  false
+}
+
+// Four walls and a floor with a light checkerboard, open at the top, in a room that holds them. Names: NAME-floor, NAME-back (at
+// -Z), NAME-front (+Z), NAME-left (-X), NAME-right (+X). The floor's top is at height 0.
+pub fn add_room(scene: ref<Scene>, name: str, size: space.Vec, at: space.Vec) -> result<u64, codec.Error> effects {alloc} {
+  if not (within(size.x, 0.5, 1000.0) and within(size.y, 0.5, 1000.0) and within(size.z, 0.5, 1000.0)) {
+    return result.err(bad("", "a room from 0.5 to 1000 metres each way", "a size outside that"))
+  }
+  let before: Scene = copy(scene)
+  match walls(scene, name, size, at) { ok(id) => result.ok(id),
+    err(failure) => { let _ = ref.swap(scene, before)
+      result.err(failure) }, }
+}
+fn walls(scene: ref<Scene>, name: str, size: space.Vec, at: space.Vec) -> result<u64, codec.Error> effects {alloc} {
+  let id: u64 = try add_object(scene, object(name, "room", size, at))
+  let thick: f64 = 0.1
+  let x: f64 = size.x * 0.5
+  let z: f64 = size.z * 0.5
+  var side: u64 = 0
+  loop {
+    if side == 5 { break }
+    let tail: str = if side == 0 { "-floor" } else if side == 1 { "-back" } else if side == 2 { "-front" } else if side == 3 { "-left" } else { "-right" }
+    let place: space.Vec = if side == 0 { space.vec(0.0, -thick * 0.5, 0.0) } else if side == 1 { space.vec(0.0, size.y * 0.5, -z - thick * 0.5) }
+      else if side == 2 { space.vec(0.0, size.y * 0.5, z + thick * 0.5) } else if side == 3 { space.vec(-x - thick * 0.5, size.y * 0.5, 0.0) }
+      else { space.vec(x + thick * 0.5, size.y * 0.5, 0.0) }
+    let block: space.Vec = if side == 0 { space.vec(size.x + 2.0 * thick, thick, size.z + 2.0 * thick) }
+      else if side < 3 { space.vec(size.x + 2.0 * thick, size.y, thick) } else { space.vec(thick, size.y, size.z) }
+    var part: Object = object(text.concat(name, tail), "box", block, place)
+    part.parent = id
+    let tone: u8 = if side == 0 { 245 } else if side < 3 { 185 } else { 155 }
+    if side == 0 {
+      // Half a metre, or in a hall as much as keeps the number of squares within what one floor may have.
+      part.checker = 0.5
+      loop {
+        if block.x * block.z / (part.checker * part.checker) <= 40000.0 { break }
+        part.checker = part.checker * 2.0
+      }
+    }
+    part.r = tone
+    part.g = tone
+    part.b = tone
+    let _ = try add_object(scene, part)
+    side = side + 1
+  }
+  result.ok(id)
+}
+
+// ---------------------------------------------------------------- taking away
+fn take_out<T>(items: ref<array<T>>, slot: u64) -> unit effects {} {
+  var i: u64 = slot
+  loop {
+    if i + 1 >= array.len(items) { break }
+    array.swap(items, i, i + 1)
+    i = i + 1
+  }
+  let _ = array.pop(items)
+  ()
+}
+fn drop_at(scene: ref<Scene>, list: u64, slot: u64) -> unit effects {} {
+  if list == OBJECTS { take_out(struct.borrow(scene, field=objects), slot) }
+  if list == ACTORS { take_out(struct.borrow(scene, field=actors), slot) }
+  if list == CAMERAS { take_out(struct.borrow(scene, field=cameras), slot) }
+  if list == SHOTS { take_out(struct.borrow(scene, field=shots), slot) }
+  if list == WALKS { take_out(struct.borrow(scene, field=walks), slot) }
+  if list == POSES { take_out(struct.borrow(scene, field=poses), slot) }
+  if list == REACHES { take_out(struct.borrow(scene, field=reaches), slot) }
+  if list == LOOKS { take_out(struct.borrow(scene, field=looks), slot) }
+  if list == TRACKS { take_out(struct.borrow(scene, field=tracks), slot) }
+  ()
+}
+// Does the entry only make sense together with `id`?
+fn leans_on(scene: ref<Scene>, list: u64, slot: u64, id: u64) -> bool effects {} {
+  if list == OBJECTS { return struct.get(array.borrow(struct.borrow(scene, field=objects), slot), field=parent) == id }
+  if list == WALKS {
+    let entry: ref<Walk> = array.borrow(struct.borrow(scene, field=walks), slot)
+    return entry.actor == id or entry.on == id
+  }
+  if list == POSES { return struct.get(array.borrow(struct.borrow(scene, field=poses), slot), field=actor) == id }
+  if list == REACHES {
+    let entry: Reach = array.get(struct.borrow(scene, field=reaches), slot)
+    return entry.actor == id or entry.target == id
+  }
+  if list == LOOKS {
+    let entry: Look = array.get(struct.borrow(scene, field=looks), slot)
+    return entry.actor == id or entry.target == id
+  }
+  if list == TRACKS { return struct.get(array.borrow(struct.borrow(scene, field=tracks), slot), field=target) == id }
+  false
+}
+// The first effect outside a thing that copies it, or something inside it, or measures from there; none when nobody does.
+pub fn effect_using(scene: ref<Scene>, id: u64) -> option<u64> effects {alloc} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(scene, field=notes)) { return option.none() }
+    let e: ref<Note> = array.borrow(struct.borrow(scene, field=notes), i)
+    i = i + 1
+    if not str.eq(str.view(struct.borrow(e, field=name)), effect_links.NOTE) { continue }
+    let owner: u64 = e.owner
+    let at: u64 = match slot_of(scene, OBJECTS, owner) { some(value) => value, none => { continue }, }
+    if is_within(scene, at, id) { continue }
+    var used: array<u64> = effect_links.uses(str.view(struct.borrow(e, field=text)))
+    var k: u64 = 0
+    loop {
+      if k == array.len(used) { break }
+      match slot_of(scene, OBJECTS, array.get(used, k)) { some(there) => { if is_within(scene, there, id) { return option.some(owner) } }, none => {}, }
+      k = k + 1
+    }
+  }
+  option.none()
+}
+// Take something out, with everything that only makes sense with it: what is inside it, its motion, its
+// notes, and the reaches and looks that aim at it. A camera or room that a shot uses and a thing another object is combined
+// with are refused; nothing changes then.
+// Returns how many entries went.
+pub fn remove(scene: ref<Scene>, id: u64) -> result<u64, codec.Error> effects {alloc} {
+  if not option.is_some(find(scene, id)) { return result.err(bad("", "an id in the scene", string.from_int(id))) }
+  var slot: u64 = 0
+  loop {
+    if slot == count(scene, SHOTS) { break }
+    let entry: ref<Shot> = array.borrow(struct.borrow(scene, field=shots), slot)
+    if entry.camera == id { return result.err(bad(where(SHOTS, slot, "camera"), "a camera no shot uses", string.from_int(id))) }
+    if entry.room == id { return result.err(bad(where(SHOTS, slot, "room"), "a room no shot uses", string.from_int(id))) }
+    slot = slot + 1
+  }
+  if combined_with(scene, id) { return result.err(bad("", "a thing no other object is combined with", string.from_int(id))) }
+  var going: array<u64> = array.new()
+  array.push(going, id)
+  var next: u64 = 0
+  loop {
+    if next == array.len(going) { break }
+    let gone: u64 = array.get(going, next)
+    let found: Found = match find(scene, gone) { some(value) => value, none => { next = next + 1
+      continue }, }
+    drop_at(scene, found.list, found.slot)
+    let notes: ref<array<Note>> = struct.borrow(scene, field=notes)
+    var note_at: u64 = 0
+    loop {
+      if note_at >= array.len(notes) { break }
+      if struct.get(array.borrow(notes, note_at), field=owner) == gone { take_out(notes, note_at) } else { note_at = note_at + 1 }
+    }
+    let kept: ref<array<Kept>> = struct.borrow(scene, field=kept)
+    note_at = 0
+    loop {
+      if note_at >= array.len(kept) { break }
+      if struct.get(array.borrow(kept, note_at), field=owner) == gone { take_out(kept, note_at) } else { note_at = note_at + 1 }
+    }
+    var list: u64 = 0
+    loop {
+      if list == LISTS { break }
+      slot = 0
+      loop {
+        if slot == count(scene, list) { break }
+        if leans_on(scene, list, slot, gone) { array.push(going, id_at(scene, list, slot)) }
+        if list == SHOTS {
+          let hide: ref<array<u64>> = struct.borrow(array.borrow(struct.borrow(scene, field=shots), slot), field=hide)
+          var i: u64 = 0
+          loop {
+            if i >= array.len(hide) { break }
+            if array.get(hide, i) == gone { take_out(hide, i) } else { i = i + 1 }
+          }
+        }
+        slot = slot + 1
+      }
+      list = list + 1
+    }
+    next = next + 1
+  }
+  result.ok(array.len(going))
+}
+// A second copy of a thing and of everything inside it, moved by `by`, with their notes. Its motion is not copied.
+pub fn duplicate(scene: ref<Scene>, id: u64, by: space.Vec) -> result<u64, codec.Error> effects {alloc} {
+  var from_ids: array<u64> = array.new()
+  var to_ids: array<u64> = array.new()
+  array.push(from_ids, id)
+  var next: u64 = 0
+  loop {
+    if next == array.len(from_ids) { break }
+    let old: u64 = array.get(from_ids, next)
+    let slot: u64 = match slot_of(scene, OBJECTS, old) { some(value) => value,
+      none => { return result.err(bad("", "the id of an object", string.from_int(old))) }, }
+    var entry: Object = copy_object(array.borrow(struct.borrow(scene, field=objects), slot))
+    if next == 0 { entry.at = space.plus(entry.at, by) } else {
+      var i: u64 = 0
+      loop {
+        if array.get(from_ids, i) == entry.parent { break }
+        i = i + 1
+      }
+      entry.parent = array.get(to_ids, i)
+    }
+    let made: u64 = try add_object(scene, entry)
+    array.push(to_ids, made)
+    copy_notes(scene, old, made)
+    var i: u64 = 0
+    loop {
+      if i == count(scene, OBJECTS) { break }
+      let inside: ref<Object> = array.borrow(struct.borrow(scene, field=objects), i)
+      if inside.parent == old and inside.id < array.get(to_ids, 0) { array.push(from_ids, inside.id) }
+      i = i + 1
+    }
+    next = next + 1
+  }
+  // Copies are combined with copies, where there are any.
+  next = 0
+  loop {
+    if next == array.len(to_ids) { break }
+    match slot_of(scene, OBJECTS, array.get(to_ids, next)) {
+      some(slot) => {
+        let words: ref<string> = struct.borrow(array.borrow(struct.borrow(scene, field=objects), slot), field=modifiers)
+        if str.len(str.view(words)) > 0 { let _ = ref.swap(words, list_of.with_others(str.view(words), from_ids, to_ids)) } },
+      none => {},
+    }
+    next = next + 1
+  }
+  // Copies are tied to copies too, at places that moved along. `by` is seen from the group the thing is in.
+  var way: space.Vec = by
+  var above: u64 = match slot_of(scene, OBJECTS, id) { some(slot) => array.borrow(struct.borrow(scene, field=objects), slot).parent, none => 0, }
+  loop {
+    match slot_of(scene, OBJECTS, above) { some(slot) => {
+      let entry: ref<Object> = array.borrow(struct.borrow(scene, field=objects), slot)
+      way = space.turned(entry.turn, way)
+      above = entry.parent }, none => { break }, }
+  }
+  next = 0
+  loop {
+    if next == array.len(struct.borrow(scene, field=notes)) { break }
+    let e: ref<Note> = array.borrow(struct.borrow(scene, field=notes), next)
+    if e.owner >= array.get(to_ids, 0) and str.starts_with(str.view(struct.borrow(e, field=name)), "sim.") {
+      let words: string = links.copied(str.view(struct.borrow(e, field=name)), str.view(struct.borrow(e, field=text)), from_ids, to_ids, way.x, way.y, way.z)
+      let _ = ref.swap(struct.borrow(e, field=text), words)
+    } else if e.owner >= array.get(to_ids, 0) and str.eq(str.view(struct.borrow(e, field=name)), effect_links.NOTE) {
+      let words: string = effect_links.copied(str.view(struct.borrow(e, field=text)), from_ids, to_ids)
+      let _ = ref.swap(struct.borrow(e, field=text), words)
+    }
+    next = next + 1
+  }
+  result.ok(array.get(to_ids, 0))
+}
+fn copy_notes(scene: ref<Scene>, from: u64, to: u64) -> unit effects {alloc} {
+  let notes: ref<array<Note>> = struct.borrow(scene, field=notes)
+  let count: u64 = array.len(notes)
+  var i: u64 = 0
+  loop {
+    if i == count { break }
+    let e: ref<Note> = array.borrow(notes, i)
+    let owner: u64 = e.owner
+    let name: string = dup(struct.borrow(e, field=name))
+    let words: string = dup(struct.borrow(e, field=text))
+    if owner == from { array.push(notes, Note {owner: to, name: name, text: words}) }
+    i = i + 1
+  }
+  ()
+}
+fn copy_object(entry: ref<Object>) -> Object effects {alloc} {
+  Object {id: 0, name: string.copy(str.view(struct.borrow(entry, field=name))), label: string.copy(str.view(struct.borrow(entry, field=label))),
+    kind: string.copy(str.view(struct.borrow(entry, field=kind))), parent: entry.parent, at: entry.at, turn: entry.turn, size: entry.size,
+    body: dup(struct.borrow(entry, field=body)), modifiers: dup(struct.borrow(entry, field=modifiers)), body_low: entry.body_low, body_high: entry.body_high,
+    asset: dup(struct.borrow(entry, field=asset)), as_block: entry.as_block, clip: dup(struct.borrow(entry, field=clip)),
+    clip_start: entry.clip_start, clip_speed: entry.clip_speed, clip_loop: entry.clip_loop,
+    r: entry.r, g: entry.g, b: entry.b, colored: entry.colored, checker: entry.checker, lit: entry.lit, hidden: entry.hidden,
+    about: dup(struct.borrow(entry, field=about)), picture: dup(struct.borrow(entry, field=picture))}
+}
+
+// ---------------------------------------------------------------- what a shot shows
+// Is an object the holder itself, or somewhere inside it?
+pub fn is_within(scene: ref<Scene>, slot: u64, holder: u64) -> bool effects {} {
+  var at: u64 = slot
+  var steps: u64 = 0
+  loop {
+    let entry: ref<Object> = array.borrow(struct.borrow(scene, field=objects), at)
+    if entry.id == holder { return true }
+    let above: u64 = entry.parent
+    steps = steps + 1
+    if above == 0 or steps > DEEPEST { break }
+    match slot_of(scene, OBJECTS, above) { some(value) => { at = value }, none => { break }, }
+  }
+  false
+}
+// Is this object there to be drawn? Hidden things take what is inside them along. With a shot, what the
+// shot leaves out is left out too; without one everything not hidden is there.
+pub fn shows_object(scene: ref<Scene>, shot_slot: option<u64>, slot: u64) -> bool effects {} {
+  let room: u64 = match shot_slot { some(value) => struct.get(array.borrow(struct.borrow(scene, field=shots), value), field=room), none => 0, }
+  var at: u64 = slot
+  loop {
+    let entry: ref<Object> = array.borrow(struct.borrow(scene, field=objects), at)
+    let id: u64 = entry.id
+    let above: u64 = entry.parent
+    if entry.hidden { return false }
+    if room != 0 and id != room and str.eq(str.view(struct.borrow(entry, field=kind)), "room") { return false }
+    if is_left_out(scene, shot_slot, id) { return false }
+    if above == 0 { break }
+    match slot_of(scene, OBJECTS, above) { some(value) => { at = value }, none => { break }, }
+  }
+  true
+}
+pub fn shows_actor(scene: ref<Scene>, shot_slot: option<u64>, slot: u64) -> bool effects {} {
+  let entry: ref<Actor> = array.borrow(struct.borrow(scene, field=actors), slot)
+  let id: u64 = entry.id
+  if entry.hidden { return false }
+  not is_left_out(scene, shot_slot, id)
+}
+fn is_left_out(scene: ref<Scene>, shot_slot: option<u64>, id: u64) -> bool effects {} {
+  let which: u64 = match shot_slot { some(value) => value, none => { return false }, }
+  let hide: ref<array<u64>> = struct.borrow(array.borrow(struct.borrow(scene, field=shots), which), field=hide)
+  var i: u64 = 0
+  var out: bool = false
+  loop {
+    if i == array.len(hide) { break }
+    if array.get(hide, i) == id { out = true }
+    i = i + 1
+  }
+  out
+}

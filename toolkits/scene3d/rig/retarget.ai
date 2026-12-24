@@ -1,0 +1,462 @@
+// A movement made for one character put on another: other names, other proportions, other axes. What carries over is
+// how each bone is turned away from the direction it points in, how far the hips go measured in leg lengths, and
+// where the feet are. Feet are brought to their places by the legs, so one that stood still for the one stands still
+// for the other.
+module toolkit.scene3d.rig.retarget
+import "../space.ai" as space
+import "skeleton.ai" as skeleton
+import "pose.ai" as pose
+import "clip.ai" as clip
+import "solve.ai" as solve
+import std.float as fl
+import std.text as text
+
+// ---------------------------------------------------------------- what a bone is, by its name
+pub const NOBODY: u64 = 0
+pub const HIPS: u64 = 1
+pub const SPINE: u64 = 2      // every bone between hips and neck
+pub const NECK: u64 = 3
+pub const HEAD: u64 = 4
+pub const SHOULDER: u64 = 5   // the collar bone; from here on left ones; right ones are 10 more
+pub const UPPER_ARM: u64 = 6
+pub const FOREARM: u64 = 7
+pub const HAND: u64 = 8
+pub const THIGH: u64 = 9
+pub const SHIN: u64 = 10
+pub const FOOT: u64 = 11
+pub const TOES: u64 = 12
+pub const RIGHT: u64 = 20     // added for the right side
+
+fn has(name: str, word: str) -> bool effects {} { text.contains(name, word) }
+// collars: the skeleton has bones named collar or clavicle, so that "shoulder" is the upper arm.
+fn role_of(full: str, collars: bool) -> u64 effects {alloc} {
+  // A prefix before a colon says whose bone it is, not which.
+  let after: string = match str.find(full, ":") { some(i) => string.copy(str.slice(full, i + 1, str.len(full))), none => string.copy(full), }
+  let name: string = text.lower_ascii(str.view(after))
+  let n: str = str.view(name)
+  let other: string = skeleton.other_side(str.view(after))
+  let sided: bool = str.len(str.view(other)) > 0
+  let right: bool = sided and (has(n, "right") or (not has(n, "left") and is_right(str.view(after), str.view(other))))
+  var out: u64 = 0
+  if has(n, "twist") or has(n, "roll") or has(n, "_end") or has(n, "end site") or has(n, "ik") or has(n, "pole") or has(n, "thumb") or has(n, "index") or has(n, "middle") or has(n, "ring") or has(n, "pinky") or has(n, "finger") or has(n, "eye") or has(n, "jaw") { return 0 }
+  if sided {
+    if has(n, "clavicle") or has(n, "collar") or (has(n, "shoulder") and not collars) { out = 5 }
+    else if has(n, "forearm") or has(n, "fore_arm") or has(n, "lowerarm") or has(n, "lower_arm") or has(n, "elbow") or has(n, "lowarm") { out = 7 }
+    else if has(n, "hand") or has(n, "wrist") { out = 8 }
+    else if has(n, "arm") or has(n, "shoulder") { out = 6 }
+    else if has(n, "toe") or has(n, "ball") { out = 12 }
+    else if has(n, "foot") or has(n, "ankle") { out = 11 }
+    else if has(n, "hipjoint") { return 0 }
+    else if has(n, "thigh") or has(n, "upleg") or has(n, "up_leg") or has(n, "upperleg") or has(n, "upper_leg") or has(n, "hip") { out = 9 }
+    else if has(n, "shin") or has(n, "calf") or has(n, "knee") or has(n, "leg") { out = 10 }
+    return if out > 0 and right { out + 20 } else { out }
+  }
+  if has(n, "hip") or has(n, "pelvis") { return 1 }
+  if has(n, "spine") or has(n, "chest") or has(n, "torso") or has(n, "abdomen") or has(n, "back") or has(n, "waist") { return 2 }
+  if has(n, "neck") { return 3 }
+  if has(n, "head") { return 4 }
+  0
+}
+// Of a name with an l or r standing alone: is it the r? The two names differ in one letter.
+fn is_right(name: str, other: str) -> bool effects {} {
+  var i: u64 = 0
+  loop {
+    if i == str.len(name) or i == str.len(other) { return false }
+    let c: u8 = cast.bits(view.get(str.bytes(name), i))
+    let d: u8 = cast.bits(view.get(str.bytes(other), i))
+    if c != d { return c == 82 or c == 114 }
+    i = i + 1
+  }
+  false
+}
+// The part every bone plays in a body; 0 for none that is known. Each part but SPINE and NECK is given once, to the
+// bone nearest the root.
+pub fn roles(s: ref<skeleton.Skeleton>) -> array<u64> effects {alloc} {
+  var collars: bool = false
+  var i: u64 = 0
+  loop {
+    if i == skeleton.count(s) { break }
+    let name: string = text.lower_ascii(str.view(struct.borrow(array.borrow(struct.borrow(s, field=bones), i), field=name)))
+    if has(str.view(name), "collar") or has(str.view(name), "clavicle") { collars = true }
+    i = i + 1
+  }
+  var out: array<u64> = array.new()
+  i = 0
+  loop {
+    if i == skeleton.count(s) { break }
+    var role: u64 = role_of(str.view(struct.borrow(array.borrow(struct.borrow(s, field=bones), i), field=name)), collars)
+    if role != 0 and role != 2 and role != 3 {
+      var j: u64 = 0
+      loop {
+        if j == i { break }
+        if array.get(out, j) == role { role = 0 }
+        j = j + 1
+      }
+    }
+    array.push(out, role)
+    i = i + 1
+  }
+  out
+}
+
+// ---------------------------------------------------------------- who follows whom
+// For each bone of the one that learns: the bone it follows (a slot, or skeleton.NONE), a second one and how much
+// of that is mixed in, for a back with more or fewer bones. limb: it is turned from where its limb points at rest.
+pub type Match = struct { from: u64, second: u64, part: f64, limb: bool, role: u64 }
+fn of_role(list: ref<array<u64>>, role: u64) -> array<u64> effects {alloc} {
+  var out: array<u64> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { break }
+    if array.get(list, i) == role { array.push(out, i) }
+    i = i + 1
+  }
+  out
+}
+// Bones of the same part follow each other, others those of the same name. Change the answer before using it where it
+// is wrong.
+pub fn matches(teacher: ref<skeleton.Skeleton>, learner: ref<skeleton.Skeleton>) -> array<Match> effects {alloc} {
+  var theirs: array<u64> = roles(teacher)
+  var mine: array<u64> = roles(learner)
+  var out: array<Match> = array.new()
+  let none: u64 = skeleton.NONE
+  var i: u64 = 0
+  loop {
+    if i == skeleton.count(learner) { break }
+    let role: u64 = array.get(mine, i)
+    var made: Match = Match {from: none, second: none, part: 0.0, limb: false, role: role}
+    if role == 2 or role == 3 {
+      var chain: array<u64> = of_role(theirs, role)
+      var own_chain: array<u64> = of_role(mine, role)
+      let n: u64 = array.len(chain)
+      if n > 0 {
+        var k: u64 = 0
+        loop {
+          if array.get(own_chain, k) == i { break }
+          k = k + 1
+        }
+        // The k-th of m bones is as far up the back as this bone of the teacher's n.
+        let a: f64 = cast.float((k + 1) * n)
+        let b: f64 = cast.float(array.len(own_chain))
+        let up: f64 = a / b
+        let whole: u64 = cast.trunc(up + 1.0e-9)
+        let below: f64 = cast.float(whole)
+        let part: f64 = if up - below > 1.0e-6 { up - below } else { 0.0 }
+        made.from = if whole > 0 { array.get(chain, whole - 1) } else { array.borrow(struct.borrow(teacher, field=bones), array.get(chain, 0)).parent }
+        if part > 0.0 and whole < n {
+          if made.from == none { made.from = array.get(chain, whole) } else {
+            made.second = array.get(chain, whole)
+            made.part = part
+          }
+        }
+      }
+    } else if role != 0 {
+      var found: array<u64> = of_role(theirs, role)
+      if array.len(found) > 0 { made.from = array.get(found, 0) }
+      let side: u64 = if role > 20 { role - 20 } else { role }
+      made.limb = (side >= 6 and side <= 10)
+    } else {
+      match skeleton.named(teacher, str.view(struct.borrow(array.borrow(struct.borrow(learner, field=bones), i), field=name))) {
+        some(slot) => { if array.get(theirs, slot) == 0 { made.from = slot } },
+        none => {},
+      }
+    }
+    array.push(out, made)
+    i = i + 1
+  }
+  out
+}
+fn slot_with(list: ref<array<Match>>, role: u64) -> u64 effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { return skeleton.NONE }
+    if array.get(list, i).role == role and (array.get(list, i).from != skeleton.NONE) { return i }
+    i = i + 1
+  }
+  skeleton.NONE
+}
+
+// Two points under a foot at rest, in its own axes, down on the ground: under the heel and under the ball. The ball is
+// where the toes begin or, without toes, where the foot's tail is; the heel is a little behind the ankle.
+pub type Sole = struct { heel: space.Vec, ball: space.Vec }
+pub fn sole_of(s: ref<skeleton.Skeleton>, foot: u64) -> Sole effects {alloc} {
+  var places: array<space.Place> = skeleton.rest_places(s)
+  let here: space.Place = array.get(places, foot)
+  var front: space.Vec = space.point(here, array.borrow(struct.borrow(s, field=bones), foot).tail)
+  var i: u64 = foot + 1
+  loop {
+    if i == skeleton.count(s) { break }
+    if array.borrow(struct.borrow(s, field=bones), i).parent == foot and space.length(space.flat(space.minus(array.get(places, i).at, here.at))) > 1.0e-6 {
+      front = array.get(places, i).at
+      break
+    }
+    i = i + 1
+  }
+  let under: space.Vec = space.flat(here.at)
+  let long: space.Vec = space.minus(space.flat(front), under)
+  let undo: space.Place = match space.inverse(here) { some(m) => m, none => space.here(), }
+  Sole {heel: space.point(undo, space.minus(under, space.times(long, 0.4375))), ball: space.point(undo, space.plus(under, long))}
+}
+
+// ---------------------------------------------------------------- one pose
+// What does not change from pose to pose. ratio: the learner's legs against the teacher's.
+type Plan = struct { matches: array<Match>, their_rest: array<space.Quat>, my_rest: array<space.Quat>, turn_in: array<space.Quat>,
+  their_places: array<space.Place>, my_places: array<space.Place>, ratio: f64, hips: u64, their_soles: array<Sole>, my_soles: array<Sole> }
+fn leg_length(places: ref<array<space.Place>>, thigh: u64, shin: u64, foot: u64) -> f64 effects {} {
+  space.distance(array.get(places, thigh).at, array.get(places, shin).at) + space.distance(array.get(places, shin).at, array.get(places, foot).at)
+}
+// Where a bone of a limb points at rest: to the bone that follows in the limb, else along its tail.
+fn points_to(s: ref<skeleton.Skeleton>, places: ref<array<space.Place>>, list: ref<array<u64>>, slot: u64, role: u64) -> space.Vec effects {} {
+  let here: space.Vec = array.get(places, slot).at
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { break }
+    if array.get(list, i) == role + 1 and role % 20 != 8 { return space.unit_or(space.minus(array.get(places, i).at, here), space.vec(0.0, -1.0, 0.0)) }
+    i = i + 1
+  }
+  space.unit_or(space.along(array.get(places, slot), array.borrow(struct.borrow(s, field=bones), slot).tail), space.vec(0.0, -1.0, 0.0))
+}
+fn plan(teacher: ref<skeleton.Skeleton>, learner: ref<skeleton.Skeleton>, given: ref<array<Match>>) -> Plan effects {alloc} {
+  let list: array<Match> = array.copy(array.view(given))
+  var out: Plan = Plan {matches: list, their_rest: skeleton.rest_turns(teacher), my_rest: skeleton.rest_turns(learner), turn_in: array.new(),
+    their_places: skeleton.rest_places(teacher), my_places: skeleton.rest_places(learner), ratio: 1.0, hips: skeleton.NONE, their_soles: array.new(), my_soles: array.new()}
+  var theirs: array<u64> = roles(teacher)
+  var mine: array<u64> = roles(learner)
+  var i: u64 = 0
+  loop {
+    if i == array.len(given) { break }
+    let m: Match = array.get(given, i)
+    var q: space.Quat = space.still()
+    if m.limb and (m.from != skeleton.NONE) {
+      let a: space.Vec = points_to(learner, struct.borrow(out, field=my_places), mine, i, m.role)
+      let b: space.Vec = points_to(teacher, struct.borrow(out, field=their_places), theirs, m.from, m.role)
+      q = skeleton.from_to(a, b)
+    }
+    array.push(struct.borrow(out, field=turn_in), q)
+    i = i + 1
+  }
+  out.hips = slot_with(given, 1)
+  i = 0
+  loop {
+    if i == 2 { break }
+    let slot: u64 = slot_with(given, if i == 0 { 11 } else { 31 })
+    let nothing: Sole = Sole {heel: space.zero(), ball: space.zero()}
+    array.push(struct.borrow(out, field=their_soles), if (slot == skeleton.NONE) { nothing } else { sole_of(teacher, array.get(given, slot).from) })
+    array.push(struct.borrow(out, field=my_soles), if (slot == skeleton.NONE) { nothing } else { sole_of(learner, slot) })
+    i = i + 1
+  }
+  let thigh: u64 = slot_with(given, 9)
+  let shin: u64 = slot_with(given, 10)
+  let foot: u64 = slot_with(given, 11)
+  if (thigh != skeleton.NONE) and (shin != skeleton.NONE) and (foot != skeleton.NONE) {
+    let a: f64 = leg_length(struct.borrow(out, field=their_places), array.get(given, thigh).from, array.get(given, shin).from, array.get(given, foot).from)
+    let b: f64 = leg_length(struct.borrow(out, field=my_places), thigh, shin, foot)
+    if a > 1.0e-6 and b > 1.0e-6 { out.ratio = b / a }
+  } else if (out.hips != skeleton.NONE) {
+    let a: f64 = array.get(struct.borrow(out, field=their_places), array.get(given, out.hips).from).at.y
+    let b: f64 = array.get(struct.borrow(out, field=my_places), out.hips).at.y
+    if a > 1.0e-6 and b > 1.0e-6 { out.ratio = b / a }
+  }
+  out
+}
+fn one_pose(teacher: ref<skeleton.Skeleton>, learner: ref<skeleton.Skeleton>, w: ref<Plan>, p: ref<pose.Pose>, feet: bool) -> pose.Pose effects {alloc} {
+  var out: pose.Pose = pose.rest(learner)
+  var there: array<space.Place> = pose.places(teacher, p, space.here())
+  var turns: array<space.Quat> = pose.turns(teacher, p, space.still())
+  let list: ref<array<Match>> = struct.borrow(w, field=matches)
+  let their_rest: ref<array<space.Quat>> = struct.borrow(w, field=their_rest)
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { break }
+    let m: Match = array.get(list, i)
+    if (m.from != skeleton.NONE) {
+      var away: space.Quat = space.then_by(array.get(turns, m.from), space.back(array.get(their_rest, m.from)))
+      if (m.second != skeleton.NONE) { away = space.slerp(away, space.then_by(array.get(turns, m.second), space.back(array.get(their_rest, m.second))), m.part) }
+      let want: space.Quat = space.then_by(space.then_by(away, array.get(struct.borrow(w, field=turn_in), i)), array.get(struct.borrow(w, field=my_rest), i))
+      pose.set_turn_in_world(learner, out, i, space.still(), space.quat_unit(want))
+      pose.set_stretch(out, i, pose.stretch_of(p, m.from))
+    }
+    if i == w.hips and (m.from != skeleton.NONE) {
+      let from_rest: space.Vec = space.minus(array.get(there, m.from).at, array.get(struct.borrow(w, field=their_places), m.from).at)
+      var places: array<space.Place> = pose.places(learner, out, space.here())
+      let _ = solve.put_at(learner, out, space.here(), places, i, space.plus(array.get(struct.borrow(w, field=my_places), i).at, space.times(from_rest, w.ratio)))
+    }
+    i = i + 1
+  }
+  if not feet { return out }
+  var side: u64 = 0
+  loop {
+    if side == 2 { break }
+    let add: u64 = if side == 0 { 0 } else { 20 }
+    side = side + 1
+    let thigh: u64 = slot_with(list, 9 + add)
+    let shin: u64 = slot_with(list, 10 + add)
+    let foot: u64 = slot_with(list, 11 + add)
+    if (thigh == skeleton.NONE) or (shin == skeleton.NONE) or (foot == skeleton.NONE) { continue }
+    let their_foot: u64 = array.get(list, foot).from
+    let held: space.Quat = space.then_by(pose.turn_above(learner, out, foot, space.still()), pose.turn_of(out, foot))
+    // The point a foot stands on goes over the ground in leg lengths: the heel while it is the lower end, the ball while that is. So a
+    // long foot and a short one both roll without sliding.
+    let theirs: Sole = array.get(struct.borrow(w, field=their_soles), side - 1)
+    let mine: Sole = array.get(struct.borrow(w, field=my_soles), side - 1)
+    let their_now: space.Place = array.get(there, their_foot)
+    let long: f64 = space.distance(theirs.heel, theirs.ball)
+    let rise: f64 = space.point(their_now, theirs.heel).y - space.point(their_now, theirs.ball).y
+    let part: f64 = if long > 1.0e-6 { space.smooth(0.5 + rise / long * 8.0) } else { 0.5 }
+    let from: space.Vec = space.between(theirs.heel, theirs.ball, part)
+    let to: space.Vec = space.between(mine.heel, mine.ball, part)
+    let rest_at: space.Vec = space.point(array.get(struct.borrow(w, field=their_places), their_foot), from)
+    let my_rest: space.Vec = space.point(array.get(struct.borrow(w, field=my_places), foot), to)
+    let spot: space.Vec = space.plus(my_rest, space.times(space.minus(space.point(their_now, from), rest_at), w.ratio))
+    let goal: space.Vec = space.minus(spot, space.turned(held, to))
+    let now: space.Vec = their_now.at
+    let knee: space.Vec = array.get(there, array.get(list, shin).from).at
+    let hip: space.Vec = array.get(there, array.get(list, thigh).from).at
+    let line: space.Vec = space.unit_or(space.minus(now, hip), space.vec(0.0, -1.0, 0.0))
+    var pole: space.Vec = space.minus(space.minus(knee, hip), space.times(line, space.dot(space.minus(knee, hip), line)))
+    // A straight leg says nothing about its knee: it goes to the front of the thigh.
+    if space.length(pole) < 0.01 * space.distance(now, hip) {
+      let thigh_turn: space.Quat = space.then_by(array.get(turns, array.get(list, thigh).from), space.back(array.get(their_rest, array.get(list, thigh).from)))
+      pole = space.plus(pole, space.times(space.turned(thigh_turn, space.vec(0.0, 0.0, 1.0)), 0.01 * space.distance(now, hip)))
+    }
+    let _ = solve.reach(learner, out, space.here(), thigh, shin, goal, solve.Reach {tip: pose.at_of(out, foot), pole: pole, amount: 1.0})
+    pose.set_turn_in_world(learner, out, foot, space.still(), held)
+  }
+  out
+}
+pub fn taught_pose(teacher: ref<skeleton.Skeleton>, learner: ref<skeleton.Skeleton>, list: ref<array<Match>>, p: ref<pose.Pose>, feet: bool) -> pose.Pose effects {alloc} {
+  var w: Plan = plan(teacher, learner, list)
+  one_pose(teacher, learner, w, p, feet)
+}
+// A whole movement, at `rate` poses a second. feet: bring the feet to their places too. none when there is nothing in
+// common to carry over.
+pub fn taught(c: ref<clip.Clip>, teacher: ref<skeleton.Skeleton>, learner: ref<skeleton.Skeleton>, list: ref<array<Match>>, rate: f64, feet: bool) -> option<clip.Clip> effects {alloc} {
+  if array.len(list) != skeleton.count(learner) or not (rate > 0.0 and rate <= 1000.0) or c.seconds * rate > 1000000.0 { return option.none() }
+  var any: bool = false
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { break }
+    let m: Match = array.get(list, i)
+    if (m.from != skeleton.NONE) {
+      any = true
+      if m.from >= skeleton.count(teacher) { return option.none() }
+    }
+    if (m.second != skeleton.NONE) and m.second >= skeleton.count(teacher) { return option.none() }
+    i = i + 1
+  }
+  if not any { return option.none() }
+  var w: Plan = plan(teacher, learner, list)
+  // Whole steps, so that the last pose is the clip's last moment.
+  let steps: f64 = fl.ceil(c.seconds * rate - 0.000001)
+  let even: f64 = if c.seconds > 0.0 and steps > 0.0 { steps / c.seconds } else { rate }
+  var poses: array<pose.Pose> = array.new()
+  var n: f64 = 0.0
+  loop {
+    if n > steps { break }
+    var p: pose.Pose = clip.at(c, teacher, n / even)
+    array.push(poses, one_pose(teacher, learner, w, p, feet))
+    n = n + 1.0
+  }
+  var out: clip.Clip = clip.from_poses(str.view(struct.borrow(c, field=name)), learner, poses, even)
+  out.loops = c.loops
+  if (w.hips != skeleton.NONE) and c.traveller != 0 { out.traveller = array.borrow(struct.borrow(learner, field=bones), w.hips).id }
+  option.some(out)
+}
+// The poses between two moments of a movement, `steps` even steps, both ends among them; feet brought to their places.
+pub fn taught_between(c: ref<clip.Clip>, teacher: ref<skeleton.Skeleton>, learner: ref<skeleton.Skeleton>, list: ref<array<Match>>, from: f64, to: f64, steps: f64) -> array<pose.Pose> effects {alloc} {
+  var w: Plan = plan(teacher, learner, list)
+  var out: array<pose.Pose> = array.new()
+  var n: f64 = 0.0
+  loop {
+    if n > steps { return out }
+    var p: pose.Pose = clip.at(c, teacher, from + (to - from) * n / steps)
+    array.push(out, one_pose(teacher, learner, w, p, true))
+    n = n + 1.0
+  }
+  out
+}
+
+// ---------------------------------------------------------------- standing feet
+// When a foot stands: from and to in seconds, and where.
+pub type Stand = struct { bone: u64, from: f64, to: f64, at: space.Vec }
+// How a clip's feet stand: a foot stands while it moves slower than `speed` metres a second and is lower than `high`
+// above the lowest it ever is, for a tenth of a second at least. points: under the sole, in the foot's own axes;
+// the slowest of them counts, so a foot that rolls still stands.
+pub fn stands(c: ref<clip.Clip>, s: ref<skeleton.Skeleton>, foot: u64, points: ref<array<space.Vec>>, speed: f64, high: f64) -> array<Stand> effects {alloc} {
+  var out: array<Stand> = array.new()
+  let steps: u64 = cast.sat(fl.ceil(space.clamp(c.seconds, 0.0, 20000.0) * 60.0))
+  if steps == 0 or array.len(points) == 0 { return out }
+  let count: u64 = array.len(points)
+  var tracks: array<space.Vec> = array.new()
+  var lowest: f64 = 1.0e300
+  var i: u64 = 0
+  loop {
+    if i > steps { break }
+    let n: f64 = cast.float(i)
+    let all: f64 = cast.float(steps)
+    var p: pose.Pose = clip.at(c, s, c.seconds * n / all)
+    var places: array<space.Place> = pose.places(s, p, space.here())
+    var k: u64 = 0
+    loop {
+      if k == count { break }
+      let at: space.Vec = space.point(array.get(places, foot), array.get(points, k))
+      if at.y < lowest { lowest = at.y }
+      array.push(tracks, at)
+      k = k + 1
+    }
+    i = i + 1
+  }
+  let every: f64 = cast.float(steps)
+  let dt: f64 = c.seconds / every
+  var k: u64 = 0
+  loop {
+    if k == count { break }
+    var since: option<u64> = option.none()
+    i = 0
+    loop {
+      if i > steps { break }
+      var still: bool = false
+      if i < steps {
+        let a: space.Vec = array.get(tracks, i * count + k)
+        let b: space.Vec = array.get(tracks, (i + 1) * count + k)
+        still = space.distance(a, b) <= speed * dt and a.y < lowest + high and b.y < lowest + high
+      }
+      match since {
+        some(start) => { if not still {
+          let from: f64 = cast.float(start)
+          let to: f64 = cast.float(i)
+          if (to - from) * dt >= 0.1 {
+            // Where it is on the whole.
+            var sum: space.Vec = space.zero()
+            var j: u64 = start
+            loop {
+              if j > i { break }
+              sum = space.plus(sum, array.get(tracks, j * count + k))
+              j = j + 1
+            }
+            array.push(out, Stand {bone: array.borrow(struct.borrow(s, field=bones), foot).id, from: from * dt, to: to * dt, at: space.times(sum, 1.0 / (to - from + 1.0))})
+          }
+          since = option.none()
+        } },
+        none => { if still { since = option.some(i) } },
+      }
+      i = i + 1
+    }
+    k = k + 1
+  }
+  out
+}
+// How far a foot slides while it should stand: the largest way any stand's point strays from its place, in metres.
+pub fn slide(c: ref<clip.Clip>, s: ref<skeleton.Skeleton>, foot: u64, point: space.Vec, stand: Stand) -> f64 effects {alloc} {
+  var most: f64 = 0.0
+  var i: f64 = 0.0
+  loop {
+    if i > 60.0 { break }
+    var p: pose.Pose = clip.at(c, s, stand.from + (stand.to - stand.from) * i / 60.0)
+    var places: array<space.Place> = pose.places(s, p, space.here())
+    let d: f64 = space.length(space.flat(space.minus(space.point(array.get(places, foot), point), stand.at)))
+    if d > most { most = d }
+    i = i + 1.0
+  }
+  most
+}

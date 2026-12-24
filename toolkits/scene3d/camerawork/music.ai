@@ -1,0 +1,305 @@
+// The beats of a piece of music, for pictures cut to it: where it gets louder in any pitch, how fast that comes back, and the row
+// of beats that fits both best (the usual dynamic programming over onset strength, after Ellis, "Beat tracking by dynamic
+// programming", 2007). WAV files are read here; any other sound goes through FFmpeg (`sound_of`).
+module toolkit.scene3d.camerawork.music
+import std.audio as audio
+import std.files as files
+import std.float as fl
+import std.media.ffmpeg as ffmpeg
+import std.media.ffmpeg_decode as decode
+import std.media.fft as fft
+import std.media.real_fft as real_fft
+import std.path as path
+import std.text as text
+
+// times: seconds of the beats from the beginning of the sound; strength: how strong each is, 1 is usual. bpm: beats a minute,
+// 0 when there is no beat to be found.
+pub type Beats = struct { times: array<f64>, strength: array<f64>, bpm: f64, seconds: f64 }
+pub fn silence() -> Beats effects {alloc} { Beats {times: array.new(), strength: array.new(), bpm: 0.0, seconds: 0.0} }
+
+const WINDOW: u64 = 1024
+const MOST_SECONDS: f64 = 1200.0
+// One channel at about 11 kHz: enough for beats, and quick.
+fn thinned(sound: ref<audio.AudioBuffer>) -> array<f64> effects {alloc} {
+  let channels: u64 = cast.wrap(sound.channels)
+  let every: u64 = step_of(sound.rate)
+  let frames: u64 = audio.num_frames(sound)
+  var out: array<f64> = array.new()
+  let samples: ref<array<f32>> = struct.borrow(sound, field=samples)
+  var i: u64 = 0
+  loop {
+    if i + every > frames { break }
+    var sum: f64 = 0.0
+    var k: u64 = 0
+    loop {
+      if k == every * channels { break }
+      let v: f64 = cast.float(array.get(samples, i * channels + k))
+      if fl.is_finite(v) { sum = sum + v }
+      k = k + 1
+    }
+    array.push(out, sum / cast.float(every * channels))
+    i = i + every
+  }
+  out
+}
+fn step_of(rate: u32) -> u64 effects {} {
+  let every: u64 = cast.wrap(rate / 11025)
+  if every == 0 { 1 } else { every }
+}
+// How much louder it gets at each moment, summed over pitches in 24 bands, on a scale that hears quiet and loud alike.
+fn onsets(sound: ref<array<f64>>, hop: u64) -> result<array<f64>, string> effects {alloc} {
+  var plan: real_fft.Plan = try real_fft.plan(WINDOW)
+  var out: array<f64> = array.new()
+  var before: array<f64> = array.repeat(0.0, 24)
+  var window: array<f64> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == WINDOW { break }
+    array.push(window, 0.5 - 0.5 * fl.cos(2.0 * 3.141592653589793 * cast.float(i) / cast.float(WINDOW)))
+    i = i + 1
+  }
+  let half: u64 = WINDOW / 2
+  let many: u64 = array.len(sound)
+  var at: u64 = 0
+  loop {
+    if at >= many { break }
+    var part: array<f64> = array.new()
+    i = 0
+    loop {
+      if i == WINDOW { break }
+      // The window is centred on the moment.
+      let from: u64 = at + i
+      array.push(part, if from >= half and from - half < many { array.get(sound, from - half) * array.get(window, i) } else { 0.0 })
+      i = i + 1
+    }
+    var tones: fft.Complex = try real_fft.forward(plan, array.view(part))
+    var flux: f64 = 0.0
+    var band: u64 = 0
+    var low: u64 = 1
+    loop {
+      if band == 24 { break }
+      let bins: f64 = cast.float(half)
+      let part_of: f64 = cast.float(band + 1)
+      let edge: f64 = 2.0 * fl.pow(bins * 0.5, part_of / 24.0)
+      let top: u64 = cast.sat(fl.round(edge))
+      let high: u64 = if top > low { top } else { low + 1 }
+      var power: f64 = 0.0
+      i = low
+      loop {
+        if i >= high or i > half { break }
+        let re: f64 = array.get(struct.borrow(tones, field=re), i)
+        let im: f64 = array.get(struct.borrow(tones, field=im), i)
+        power = power + re * re + im * im
+        i = i + 1
+      }
+      low = high
+      let loud: f64 = fl.log(1.0 + 1000.0 * power)
+      if at > 0 and loud > array.get(before, band) { flux = flux + loud - array.get(before, band) }
+      array.set(before, band, loud)
+      band = band + 1
+    }
+    array.push(out, flux)
+    at = at + hop
+  }
+  result.ok(out)
+}
+// Only what stands above its surroundings, with a spread of 1.
+fn evened(source: ref<array<f64>>, around: u64) -> array<f64> effects {alloc} {
+  let many: u64 = array.len(source)
+  var sums: array<f64> = [0.0]
+  var i: u64 = 0
+  loop {
+    if i == many { break }
+    array.push(sums, array.get(sums, i) + array.get(source, i))
+    i = i + 1
+  }
+  var out: array<f64> = array.new()
+  var square: f64 = 0.0
+  i = 0
+  loop {
+    if i == many { break }
+    let a: u64 = if i > around { i - around } else { 0 }
+    let b: u64 = if i + around + 1 < many { i + around + 1 } else { many }
+    let v: f64 = array.get(source, i) - (array.get(sums, b) - array.get(sums, a)) / cast.float(b - a)
+    let kept: f64 = if v > 0.0 { v } else { 0.0 }
+    array.push(out, kept)
+    square = square + kept * kept
+    i = i + 1
+  }
+  let spread: f64 = fl.sqrt(square / cast.float(if many == 0 { 1 } else { many }))
+  i = 0
+  loop {
+    if i == many or spread < 0.000001 { break }
+    array.set(out, i, array.get(out, i) / spread)
+    i = i + 1
+  }
+  if spread < 0.000001 { return array.new() }
+  out
+}
+// The time between beats, in steps, whole and a fraction: where the onsets repeat, people hearing about 120 a minute most readily.
+fn period_of(on: ref<array<f64>>, steps_a_second: f64) -> f64 effects {alloc} {
+  let many: u64 = array.len(on)
+  let low: u64 = cast.sat(fl.floor(steps_a_second * 60.0 / 220.0))
+  let high: u64 = cast.sat(fl.ceil(steps_a_second * 60.0 / 50.0))
+  if many < high * 2 { return 0.0 }
+  var again: array<f64> = array.new()
+  var lag: u64 = 0
+  loop {
+    if lag > high * 2 + 1 { break }
+    var sum: f64 = 0.0
+    var i: u64 = 0
+    loop {
+      if i + lag >= many { break }
+      sum = sum + array.get(on, i) * array.get(on, i + lag)
+      i = i + 1
+    }
+    array.push(again, sum / cast.float(many - (if lag < many { lag } else { many - 1 })))
+    lag = lag + 1
+  }
+  if array.get(again, 0) <= 0.0 { return 0.0 }
+  var best: u64 = 0
+  var most: f64 = 0.0
+  lag = if low < 2 { 2 } else { low }
+  loop {
+    if lag > high { break }
+    let octaves: f64 = fl.log2(cast.float(lag) / (steps_a_second * 0.5)) / 0.9
+    // What repeats after one beat repeats after two.
+    let twice: f64 = larger(array.get(again, lag * 2), larger(array.get(again, lag * 2 - 1), array.get(again, lag * 2 + 1)))
+    let mark: f64 = (array.get(again, lag) + 0.5 * twice) * fl.exp(-0.5 * octaves * octaves)
+    if mark > most {
+      most = mark
+      best = lag
+    }
+    lag = lag + 1
+  }
+  // Noise repeats nowhere much better than anywhere.
+  if best == 0 or most < 0.12 * array.get(again, 0) { return 0.0 }
+  let a: f64 = array.get(again, best - 1)
+  let b: f64 = array.get(again, best)
+  let c: f64 = array.get(again, best + 1)
+  let bend: f64 = a - 2.0 * b + c
+  cast.float(best) + (if bend < -0.000001 { 0.5 * (a - c) / bend } else { 0.0 })
+}
+fn larger(a: f64, b: f64) -> f64 effects {} { if a > b { a } else { b } }
+fn row_of(on: ref<array<f64>>, period: f64) -> array<u64> effects {alloc} {
+  let many: u64 = array.len(on)
+  let none: u64 = 18446744073709551615
+  var score: array<f64> = array.new()
+  var back: array<u64> = array.new()
+  let near: u64 = cast.sat(fl.round(period * 0.5))
+  let far: u64 = cast.sat(fl.round(period * 2.0))
+  var i: u64 = 0
+  loop {
+    if i == many { break }
+    var best: f64 = 0.0
+    var from: u64 = none
+    var lag: u64 = if near == 0 { 1 } else { near }
+    loop {
+      if lag > far or lag > i { break }
+      let off: f64 = fl.log(cast.float(lag) / period)
+      let mark: f64 = array.get(score, i - lag) - 100.0 * off * off
+      if mark > best {
+        best = mark
+        from = i - lag
+      }
+      lag = lag + 1
+    }
+    array.push(score, array.get(on, i) + best)
+    array.push(back, from)
+    i = i + 1
+  }
+  // From the best end near the end, back to the first.
+  var at: u64 = 0
+  var top: f64 = -1.0
+  i = if many > far { many - far } else { 0 }
+  loop {
+    if i >= many { break }
+    if array.get(score, i) > top {
+      top = array.get(score, i)
+      at = i
+    }
+    i = i + 1
+  }
+  var turned: array<u64> = array.new()
+  loop {
+    if at == none or array.len(turned) > many { break }
+    array.push(turned, at)
+    at = array.get(back, at)
+  }
+  var out: array<u64> = array.new()
+  loop { match array.pop(turned) { some(value) => { array.push(out, value) }, none => { break }, } }
+  out
+}
+pub fn beats(sound: ref<audio.AudioBuffer>) -> result<Beats, string> effects {alloc} {
+  if sound.rate < 4000 or sound.channels == 0 { return result.err(string.copy("the sound has a rate below 4000 a second or no channel")) }
+  let seconds: f64 = audio.duration_secs(sound)
+  if seconds > MOST_SECONDS { return result.err(string.copy("the sound is longer than 20 minutes")) }
+  var made: Beats = silence()
+  made.seconds = seconds
+  if seconds < 1.0 { return result.ok(made) }
+  var thin: array<f64> = thinned(sound)
+  let rate: f64 = cast.float(sound.rate) / cast.float(step_of(sound.rate))
+  let hop: u64 = cast.sat(fl.round(rate / 100.0))
+  let steps_a_second: f64 = rate / cast.float(hop)
+  var raw: array<f64> = try onsets(thin, hop)
+  var on: array<f64> = evened(raw, cast.sat(fl.round(steps_a_second * 0.5)))
+  if array.len(on) == 0 { return result.ok(made) }
+  let period: f64 = period_of(on, steps_a_second)
+  if period <= 0.0 { return result.ok(made) }
+  var row: array<u64> = row_of(on, period)
+  if array.len(row) < 2 { return result.ok(made) }
+  var i: u64 = 0
+  var sum: f64 = 0.0
+  loop {
+    if i == array.len(row) { break }
+    let step: u64 = array.get(row, i)
+    array.push(struct.borrow(made, field=times), cast.float(step) / steps_a_second)
+    // The strongest within two steps of the beat.
+    var strong: f64 = 0.0
+    var k: u64 = if step > 2 { step - 2 } else { 0 }
+    loop {
+      if k > step + 2 or k >= array.len(on) { break }
+      strong = larger(strong, array.get(on, k))
+      k = k + 1
+    }
+    array.push(struct.borrow(made, field=strength), strong)
+    sum = sum + strong
+    i = i + 1
+  }
+  let mean: f64 = sum / cast.float(array.len(row))
+  i = 0
+  loop {
+    if i == array.len(row) or mean <= 0.0 { break }
+    let strong: f64 = array.get(struct.borrow(made, field=strength), i)
+    array.set(struct.borrow(made, field=strength), i, strong / mean)
+    i = i + 1
+  }
+  let first: f64 = array.get(struct.borrow(made, field=times), 0)
+  let last: f64 = array.get(struct.borrow(made, field=times), array.len(row) - 1)
+  made.bpm = 60.0 * cast.float(array.len(row) - 1) / (last - first)
+  result.ok(made)
+}
+
+// ---------------------------------------------------------------- files
+// A sound file: WAV as it is, anything else through FFmpeg.
+pub fn sound_of(name: str) -> result<audio.AudioBuffer, string> effects {alloc, env, fs.meta, fs.read, fs.write, process, time} {
+  let there: bool = match files.is_file(name) { ok(found) => found, err(_) => false, }
+  if not there { return result.err(string.copy("there is no such sound file")) }
+  match audio.read_wav(name) { ok(sound) => { return result.ok(sound) }, err(_) => {}, }
+  let tool: string = match ffmpeg.find_ffmpeg() { ok(found) => found, err(_) => { return result.err(string.copy("this is no WAV file, and FFmpeg, which reads the others, was not found (AIR_FFMPEG)")) }, }
+  let whole_name: string = if path.is_absolute(name) { string.copy(name) } else { match files.cwd() { ok(here) => path.join(here, name), err(_) => string.copy(name), } }
+  // A folder of its own beside the sound's temporary files, gone again afterwards.
+  let base: string = match env.get("TEMP") { some(found) => found, none => string.copy("/tmp"), }
+  let folder: string = path.join(base, str.view(text.concat("air-beats-", str.view(string.from_int(time.monotonic_ns())))))
+  let limits: audio.WavReadLimits = audio.WavReadLimits {max_file_bytes: 600000000, max_frames: 60000000, max_channels: 8, max_decoded_bytes: 600000000}
+  var options: decode.Options = decode.Options {executable: tool, scratch_directory: string.copy(str.view(folder)), rate: 22050, channels: 1, limits: limits,
+    deadline_ns: time.monotonic_ns() + 120000000000, cancel_file: string.new(), log_limit: 20000}
+  var done: decode.Outcome = decode.read(whole_name, options)
+  let _ = files.remove(path.join(folder, "decoded.wav"))
+  let _ = files.remove(folder)
+  match struct.replace(done, result.err(decode.Failure.InvalidRequest), field=value) {
+    ok(found) => { var whole: audio.WavRead = found
+      result.ok(struct.replace(whole, audio.AudioBuffer {samples: array.new(), rate: 1, channels: 1}, field=buffer)) },
+    err(_) => result.err(string.copy("the sound could not be read; it takes WAV, and with FFmpeg (AIR_FFMPEG) anything FFmpeg reads")),
+  }
+}

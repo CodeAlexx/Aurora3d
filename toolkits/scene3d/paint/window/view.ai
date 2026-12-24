@@ -1,0 +1,555 @@
+// Painted things in the 3D view. The block picture draws them white, with its own light and soft edges (`wants` sees to that); then every one of their
+// pixels is multiplied with the paint there (`paint`). Which texel a pixel shows is worked out once for each eye and pose, so a stroke costs little
+// more than the texels it touches.
+//
+// Two are shown another way: raised places by a light from the upper left, and, when one channel alone is asked for, its plain numbers.
+module toolkit.scene3d.paint.window.view
+import "../../editor/handles.ai" as handles
+import "../../editor/session.ai" as session
+import "../../editor/states.ai" as states
+import "../../frame.ai" as frame
+import "../../model/body.ai" as body
+import "../../scene.ai" as scene
+import "../../space.ai" as space
+import "../easel.ai" as easel
+import "../layers.ai" as layers
+import "../picture.ai" as pictures
+import "../sheet.ai" as sheet
+import "../store.ai" as store
+import "../surface.ai" as surface
+import "../things.ai" as things
+import "hold.ai" as hold
+import "posed.ai" as posed
+import "state.ai" as state
+import "tool.ai" as tool
+import std.draw as draw
+import std.float as fl
+
+// The painting of an object as the scene names it now.
+fn painting_of(m: ref<state.State>, world: ref<scene.Scene>, id: u64) -> option<u64> effects {alloc} {
+  let name: string = store.of_object(world, id)
+  if str.len(str.view(name)) == 0 { return option.none() }
+  // A model drawn as plain blocks shows none of its surface.
+  if things.as_block(world, id) { return option.none() }
+  match state.slot_of(m, id) {
+    some(i) => {
+      let h: ref<state.Held> = array.borrow(m.held, i)
+      if str.eq(str.view(h.name), str.view(name)) and not h.other { option.some(i) } else { option.none() } },
+    none => option.none(),
+  }
+}
+pub fn wants(known: ref<states.States>, s: ref<session.Session>, picture: ref<frame.Frame>) -> bool effects {alloc} {
+  let m: ref<state.State> = struct.borrow(known, field=paint)
+  if array.len(m.held) == 0 { return false }
+  let _ = hold.follow(m, session.world(s))
+  var any: bool = false
+  var i: u64 = 0
+  var last: u64 = 0
+  var last_is: bool = false
+  loop {
+    if i == array.len(picture.instances) { break }
+    let id: u64 = body.wide(array.borrow(picture.instances, i).object_id)
+    if id != last {
+      last = id
+      last_is = option.is_some(painting_of(m, session.world(s), id))
+    }
+    if last_is {
+      any = true
+      let one: ref<frame.Instance> = array.borrow(struct.borrow(picture, field=instances), i)
+      one.r = 255
+      one.g = 255
+      one.b = 255
+      let at: u64 = body.wide(one.mesh)
+      let mesh: ref<frame.Mesh> = array.borrow(struct.borrow(picture, field=meshes), at)
+      if array.len(mesh.inks) > 0 {
+        mesh.inks = array.new()
+        if mesh.key != 0 { mesh.version = body.spread(mesh.version ^ 0x5041494E54) | 1 }
+      }
+    }
+    i += 1
+  }
+  any
+}
+
+// ---------------------------------------------------------------- which texel a pixel shows
+type Corner = struct { at: space.Vec, x: f64, y: f64 }
+type Lens = struct { mx: f64, my: f64, k: f64, flat: bool, near: f64 }
+fn placed(m: ref<array<f32>>) -> space.Place effects {} {
+  space.Place {x: space.vec(cast.float(array.get(m, 0)), cast.float(array.get(m, 4)), cast.float(array.get(m, 8))), y: space.vec(cast.float(array.get(m, 1)), cast.float(array.get(m, 5)), cast.float(array.get(m, 9))),
+    z: space.vec(cast.float(array.get(m, 2)), cast.float(array.get(m, 6)), cast.float(array.get(m, 10))), at: space.vec(cast.float(array.get(m, 3)), cast.float(array.get(m, 7)), cast.float(array.get(m, 11)))}
+}
+fn between(a: Corner, b: Corner, z: f64) -> Corner effects {} {
+  let t: f64 = (z - a.at.z) / (b.at.z - a.at.z)
+  Corner {at: space.between(a.at, b.at, t), x: space.mix(a.x, b.x, t), y: space.mix(a.y, b.y, t)}
+}
+fn raster(c: ref<state.Cells>, l: Lens, who: u32, p: Corner, q: Corner, r: Corner) -> unit effects {} {
+  // One over the distance for a view with perspective; for a parallel one all are as far.
+  let ip: f64 = if l.flat { 1.0 } else { -1.0 / p.at.z }
+  let iq: f64 = if l.flat { 1.0 } else { -1.0 / q.at.z }
+  let ir: f64 = if l.flat { 1.0 } else { -1.0 / r.at.z }
+  let ax: f64 = l.mx + p.at.x * ip * l.k
+  let ay: f64 = l.my - p.at.y * ip * l.k
+  let bx: f64 = l.mx + q.at.x * iq * l.k
+  let by: f64 = l.my - q.at.y * iq * l.k
+  let cx: f64 = l.mx + r.at.x * ir * l.k
+  let cy: f64 = l.my - r.at.y * ir * l.k
+  let whole: f64 = (bx - ax) * (cy - ay) - (cx - ax) * (by - ay)
+  if not (whole != 0.0) or not fl.is_finite(whole) { return () }
+  let high_x: f64 = body.lesser(body.greater(ax, body.greater(bx, cx)), body.count_f(c.wide))
+  let high_y: f64 = body.lesser(body.greater(ay, body.greater(by, cy)), body.count_f(c.high))
+  if high_x < 0.0 or high_y < 0.0 { return () }
+  let first_x: u64 = surface.at_least_0(body.lesser(ax, body.lesser(bx, cx)))
+  let over: f64 = 1.0 / whole
+  let db: f64 = (cy - ay) * over
+  let dg: f64 = -(by - ay) * over
+  var y: u64 = surface.at_least_0(body.lesser(ay, body.lesser(by, cy)))
+  loop {
+    if y >= c.high or body.count_f(y) > high_y { break }
+    let py: f64 = body.count_f(y) + 0.5 - ay
+    // Both shares at column 0 of this row; they grow by the same with every pixel.
+    let b0: f64 = ((0.5 - ax) * (cy - ay) - (cx - ax) * py) * over
+    let g0: f64 = ((bx - ax) * py - (0.5 - ax) * (by - ay)) * over
+    // Only the columns where each share can be large enough, a pixel more on both sides.
+    var from_x: f64 = body.count_f(first_x)
+    var to_x: f64 = body.lesser(high_x, body.count_f(c.wide) - 1.0)
+    if db > 0.0 { from_x = body.greater(from_x, -b0 / db - 1.0) } else if db < 0.0 { to_x = body.lesser(to_x, -b0 / db + 1.0) } else if b0 < -0.001 { to_x = -1.0 }
+    if dg > 0.0 { from_x = body.greater(from_x, -g0 / dg - 1.0) } else if dg < 0.0 { to_x = body.lesser(to_x, -g0 / dg + 1.0) } else if g0 < -0.001 { to_x = -1.0 }
+    let ds: f64 = db + dg
+    if ds > 0.0 { to_x = body.lesser(to_x, (1.0 - b0 - g0) / ds + 1.0) } else if ds < 0.0 { from_x = body.greater(from_x, (1.0 - b0 - g0) / ds - 1.0) }
+    var x: u64 = surface.at_least_0(from_x)
+    loop {
+      if x >= c.wide or body.count_f(x) > to_x { break }
+      let b: f64 = b0 + db * body.count_f(x)
+      let g: f64 = g0 + dg * body.count_f(x)
+      // A hair wider than the triangle, so that no pixel on a side belongs to neither.
+      if b >= -0.001 and g >= -0.001 and b + g <= 1.001 {
+        let a: f64 = 1.0 - b - g
+        let near: f64 = if l.flat { a * p.at.z + b * q.at.z + g * r.at.z + 1000000.0 } else { a * ip + b * iq + g * ir }
+        let i: u64 = y * c.wide + x
+        if near > cast.float(array.get(c.near, i)) {
+          let share: f64 = if l.flat { 1.0 } else { 1.0 / near }
+          array.set(c.near, i, cast.float(near))
+          array.set(c.who, i, who)
+          array.set(c.x, i, cast.float((a * ip * p.x + b * iq * q.x + g * ir * r.x) * share))
+          array.set(c.y, i, cast.float((a * ip * p.y + b * iq * q.y + g * ir * r.y) * share))
+        }
+      }
+      x += 1
+    }
+    y += 1
+  }
+}
+fn draw_one(c: ref<state.Cells>, l: Lens, who: u32, p: Corner, q: Corner, r: Corner) -> unit effects {alloc} {
+  if l.flat {
+    raster(c, l, who, p, q, r)
+    return ()
+  }
+  let z: f64 = -l.near
+  let a: bool = p.at.z < z
+  let b: bool = q.at.z < z
+  let g: bool = r.at.z < z
+  if a and b and g {
+    raster(c, l, who, p, q, r)
+    return ()
+  }
+  if not a and not b and not g { return () }
+  // What is behind the eye is cut off.
+  let all: array<Corner> = [p, q, r]
+  var kept: array<Corner> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == 3 { break }
+    let here: Corner = array.get(all, i)
+    let next: Corner = array.get(all, (i + 1) % 3)
+    if here.at.z < z { array.push(kept, here) }
+    if (here.at.z < z) != (next.at.z < z) { array.push(kept, between(here, next, z * 1.0001)) }
+    i += 1
+  }
+  i = 2
+  loop {
+    if i >= array.len(kept) { break }
+    raster(c, l, who, array.get(kept, 0), array.get(kept, i - 1), array.get(kept, i))
+    i += 1
+  }
+}
+fn note_place(to: ref<array<f64>>, p: space.Place) -> unit effects {alloc} {
+  let list: array<f64> = [p.x.x, p.x.y, p.x.z, p.y.x, p.y.y, p.y.z, p.z.x, p.z.y, p.z.z, p.at.x, p.at.y, p.at.z]
+  var i: u64 = 0
+  loop {
+    if i == 12 { break }
+    array.push(to, array.get(list, i))
+    i += 1
+  }
+}
+fn same(a: ref<array<f64>>, b: ref<array<f64>>) -> bool effects {} {
+  if array.len(a) != array.len(b) { return false }
+  var i: u64 = 0
+  loop {
+    if i == array.len(a) { return true }
+    if array.get(a, i) != array.get(b, i) { return false }
+    i += 1
+  }
+  true
+}
+fn forget_inks(c: ref<state.Cells>) -> unit effects {alloc} { c.ink = array.repeat(0, c.wide * c.high) }
+// The painted things of a picture: their places in `held`, in the order they are met. Fills the cells anew when the eye, a pose or a shape is another one.
+fn look_through(m: ref<state.State>, world: ref<scene.Scene>, picture: ref<frame.Frame>, wide: u64, high: u64) -> array<u64> effects {alloc} {
+  let eye: space.Place = placed(struct.borrow(struct.borrow(picture, field=camera), field=view))
+  let flat: f64 = cast.float(picture.camera.flat_height)
+  let fov: f64 = cast.float(picture.camera.fov_y)
+  let near: f64 = cast.float(picture.camera.near)
+  let lens: Lens = Lens {mx: body.count_f(wide) * 0.5, my: body.count_f(high) * 0.5, k: if flat > 0.0 { body.count_f(high) / flat } else { body.count_f(high) * 0.5 / fl.tan(fov * 0.5) }, flat: flat > 0.0, near: near}
+  var which: array<u64> = array.new()
+  var places: array<space.Place> = array.new()
+  // For things of many meshes: where in m.stands their triangles are as they stand now, one more than its place there; 0 for all others.
+  var stands: array<u64> = array.new()
+  var print: array<f64> = [body.count_f(wide), body.count_f(high), lens.k, flat, near]
+  note_place(print, eye)
+  var last: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i == array.len(picture.instances) { break }
+    let one: ref<frame.Instance> = array.borrow(picture.instances, i)
+    let id: u64 = body.wide(one.object_id)
+    i += 1
+    // The meshes of one body follow each other.
+    if id == 0 or id == last { continue }
+    last = id
+    match painting_of(m, world, id) {
+      some(slot) => {
+        var p: space.Place = placed(struct.borrow(one, field=model))
+        var stand: u64 = 0
+        if posed.is_many(world, id) {
+          let corners: u64 = array.len(array.borrow(m.held, slot).easel.floor.at)
+          let at: u64 = match posed.note(m, corners, picture, id) { some(value) => value, none => { continue }, }
+          stand = at + 1
+          p = space.here()
+          let now: u64 = array.borrow(m.stands, at).print
+          array.push(print, body.count_f(now >> 32))
+          array.push(print, body.count_f(now & 4294967295))
+        }
+        array.push(stands, stand)
+        array.push(which, slot)
+        array.push(places, p)
+        array.push(print, body.count_f(id))
+        array.push(print, body.count_f(array.borrow(m.held, slot).easel.doc.size))
+        array.push(print, body.count_f(array.borrow(m.held, slot).easel.laid))
+        note_place(print, p) },
+      none => {},
+    }
+  }
+  let c: ref<state.Cells> = struct.borrow(m, field=cells)
+  if same(print, struct.borrow(c, field=print)) {
+    if c.draft {
+      // The second time from the same eye: now with care.
+      c.draft = false
+      forget_inks(c)
+    }
+    return which
+  }
+  c.print = print
+  c.wide = wide
+  c.high = high
+  c.who = array.repeat(0, wide * high)
+  c.near = array.repeat(0.0, wide * high)
+  c.draft = array.len(which) > 0
+  c.made = array.new()
+  forget_inks(c)
+  if array.len(c.x) != wide * high {
+    c.x = array.repeat(0.0, wide * high)
+    c.y = array.repeat(0.0, wide * high)
+  }
+  i = 0
+  loop {
+    if i == array.len(which) { break }
+    let f: ref<surface.Surface> = struct.borrow(struct.borrow(array.borrow(struct.borrow(m, field=held), array.get(which, i)), field=easel), field=floor)
+    let to_eye: space.Place = space.inside(eye, array.get(places, i))
+    let stand: u64 = array.get(stands, i)
+    var ats: array<space.Vec> = if stand == 0 { array.copy(array.view(f.at)) } else { array.copy(array.view(array.borrow(m.stands, stand - 1).floor.at)) }
+    let many: u64 = surface.count(f)
+    var t: u64 = 0
+    loop {
+      if t == many { break }
+      let p: Corner = Corner {at: space.point(to_eye, array.get(ats, t * 3)), x: array.get(f.px, t * 3), y: array.get(f.py, t * 3)}
+      let q: Corner = Corner {at: space.point(to_eye, array.get(ats, t * 3 + 1)), x: array.get(f.px, t * 3 + 1), y: array.get(f.py, t * 3 + 1)}
+      let r: Corner = Corner {at: space.point(to_eye, array.get(ats, t * 3 + 2)), x: array.get(f.px, t * 3 + 2), y: array.get(f.py, t * 3 + 2)}
+      draw_one(c, lens, body.slim(i + 1), p, q, r)
+      t += 1
+    }
+    i += 1
+  }
+  which
+}
+
+// ---------------------------------------------------------------- the paint
+fn texel(size: u64, x: f32, y: f32, dx: f64, dy: f64) -> u64 effects {} {
+  let side: f64 = body.count_f(size) - 1.0
+  let tx: u64 = surface.at_least_0(body.lesser(body.greater(cast.float(x) + dx, 0.0), side))
+  let ty: u64 = surface.at_least_0(body.lesser(body.greater(cast.float(y) + dy, 0.0), side))
+  ty * size + tx
+}
+fn out_at(e: ref<easel.Easel>, c: u64, t: u64) -> u32 effects {} { easel.shown(e, c, t % e.doc.size, t / e.doc.size) }
+fn dark(v: f64) -> u8 effects {} { cast.sat(fl.round(space.clamp(v, 0.0, 1.0) * 255.0)) }
+pub fn paint(known: ref<states.States>, s: ref<session.Session>, picture: ref<frame.Frame>, _view: handles.View, ids: ref<array<u32>>, target: ref<draw.Surface>) -> unit effects {alloc, thread} {
+  let m: ref<state.State> = struct.borrow(known, field=paint)
+  let wide: u64 = body.wide(target.width)
+  let high: u64 = body.wide(target.height)
+  if wide == 0 or array.len(ids) < wide * high { return () }
+  var which: array<u64> = look_through(m, session.world(s), picture, wide, high)
+  let show: u64 = m.show
+  if m.cells.show != show {
+    let c: ref<state.Cells> = struct.borrow(m, field=cells)
+    c.show = show
+    forget_inks(c)
+  }
+  // One walk over the picture says which tiles each of them needs, and in which rows it is.
+  var tiles_of: array<array<bool>> = array.new()
+  var sizes: array<u64> = array.new()
+  var first: array<u64> = array.repeat(high, array.len(which))
+  var last: array<u64> = array.repeat(0, array.len(which))
+  var k: u64 = 0
+  loop {
+    if k == array.len(which) { break }
+    let size: u64 = array.borrow(m.held, array.get(which, k)).easel.doc.size
+    array.push(sizes, size)
+    array.push(tiles_of, array.repeat(false, (size / surface.TILE) * (size / surface.TILE)))
+    k += 1
+  }
+  var i: u64 = 0
+  loop {
+    if i == wide * high { break }
+    let who: u32 = array.get(m.cells.who, i)
+    if who != 0 {
+      let one: u64 = body.wide(who) - 1
+      let size: u64 = array.get(sizes, one)
+      let across: u64 = size / surface.TILE
+      let a: u64 = texel(size, array.get(m.cells.x, i), array.get(m.cells.y, i), -2.0, -2.0)
+      let b: u64 = texel(size, array.get(m.cells.x, i), array.get(m.cells.y, i), 2.0, 2.0)
+      let tiles: ref<array<bool>> = array.borrow(tiles_of, one)
+      array.set(tiles, a / size / surface.TILE * across + a % size / surface.TILE, true)
+      array.set(tiles, b / size / surface.TILE * across + b % size / surface.TILE, true)
+      let row: u64 = i / wide
+      if row < array.get(first, one) { array.set(first, one, row) }
+      if row > array.get(last, one) { array.set(last, one, row) }
+    }
+    i += 1
+  }
+  k = 0
+  loop {
+    if k == array.len(which) { break }
+    let slot: u64 = array.get(which, k)
+    let id: u32 = body.slim(array.borrow(m.held, slot).id)
+    let tiles: ref<array<bool>> = array.borrow(tiles_of, k)
+    let from_row: u64 = array.get(first, k)
+    let to_row: u64 = array.get(last, k)
+    k += 1
+    let mark: u32 = body.slim(k)
+    // Not more than a moment's work; what is left comes with the ticks (hold.ai), and shows meanwhile as it was.
+    // While a stroke is drawn its tiles come at once; otherwise a view that waits for the rest already leaves all to the ticks.
+    let waits: bool = m.left_of != 0 and not state.drawing(m)
+    let pace: u64 = if waits { 0 } else { m.pace }
+    var all: array<bool> = array.copy(array.view(tiles))
+    let share: state.Share = state.first_of(hold.easel_of(m, slot), tiles, pace)
+    if share.later > 0 {
+      m.left_of = array.borrow(m.held, slot).id
+      m.left = all
+    }
+    if share.now > 0 { let _ = easel.freshen_some(hold.easel_of(m, slot), tiles) }
+    let e: ref<easel.Easel> = struct.borrow(array.borrow(struct.borrow(m, field=held), slot), field=easel)
+    if from_row <= to_row {
+      var old: array<bool> = array.new()
+      let turns: array<u32> = array.copy(array.view(e.turns))
+      let c: ref<state.Cells> = struct.borrow(m, field=cells)
+      let known_ones: bool = body.wide(mark) <= array.len(c.made)
+      var t: u64 = 0
+      loop {
+        if t == array.len(turns) { break }
+        array.push(old, if known_ones { array.get(array.borrow(c.made, body.wide(mark) - 1), t) != array.get(turns, t) } else { true })
+        t += 1
+      }
+      if known_ones { let _ = ref.swap(array.borrow(struct.borrow(c, field=made), body.wide(mark) - 1), turns) } else { array.push(struct.borrow(c, field=made), turns) }
+      lay_on(c, struct.borrow(array.borrow(struct.borrow(m, field=held), slot), field=easel), show, mark, id, ids, target, old, from_row * wide, (to_row + 1) * wide)
+    } else if body.wide(mark) > array.len(m.cells.made) { array.push(struct.borrow(struct.borrow(m, field=cells), field=made), array.new()) }
+  }
+  show_stencil(m, picture, which, target)
+}
+fn lay_on(c: ref<state.Cells>, e: ref<easel.Easel>, show: u64, mark: u32, id: u32, ids: ref<array<u32>>, target: ref<draw.Surface>, old: ref<array<bool>>, start: u64, all: u64) -> unit effects {alloc} {
+  let size: u64 = e.doc.size
+  let wide: u64 = c.wide
+  let raised: bool = sheet.held(array.borrow(e.out, layers.HEIGHT)) > 0 and e.doc.bump > 0.0
+  let glows: bool = sheet.held(array.borrow(e.out, layers.GLOW)) > 0
+  let across: u64 = size / surface.TILE
+  let raw: bool = show < layers.CHANNELS
+  let curve: ref<sheet.Curve> = struct.borrow(e, field=curve)
+  var i: u64 = start
+  loop {
+    if i == all { break }
+    let here: u64 = i
+    i += 1
+    if array.get(ids, here) != id or array.get(c.who, here) != mark { continue }
+    let at: u64 = here * 4
+    let x: f32 = array.get(c.x, here)
+    let y: f32 = array.get(c.y, here)
+    let t: u64 = texel(size, x, y, 0.0, 0.0)
+    var ink: u32 = array.get(c.ink, here)
+    let tile: u64 = t / size / surface.TILE * across + t % size / surface.TILE
+    if ink == 0 or array.get(old, tile) {
+      ink = ink_for(c, e, show, mark, here, x, y, t, raised, glows)
+      array.set(c.ink, here, ink)
+    }
+    if raw {
+      put(target, at, ink)
+      continue
+    }
+    let base: sheet.Tone = sheet.light_of(curve, ink_at(target, at))
+    let tone: sheet.Tone = sheet.light_of(curve, ink)
+    var out: sheet.Tone = sheet.Tone {r: base.r * tone.r, g: base.g * tone.g, b: base.b * tone.b}
+    if glows {
+      let g: sheet.Tone = sheet.light_of(curve, out_at(e, layers.GLOW, t))
+      out = sheet.Tone {r: out.r + g.r, g: out.g + g.g, b: out.b + g.b}
+    }
+    put(target, at, sheet.ink_of(curve, out))
+  }
+}
+// The paint of one pixel, before light falls on it; its top byte is full, so it is never 0.
+fn ink_for(c: ref<state.Cells>, e: ref<easel.Easel>, show: u64, mark: u32, here: u64, x: f32, y: f32, t: u64, raised: bool, glows: bool) -> u32 effects {} {
+  let _ = glows
+  let size: u64 = e.doc.size
+  let wide: u64 = c.wide
+  let curve: ref<sheet.Curve> = struct.borrow(e, field=curve)
+  let full: u32 = 4278190080
+  if (show < layers.CHANNELS) {
+    let v: u32 = out_at(e, show, t)
+    if layers.is_colour(show) { return v | full }
+    let g: u8 = dark(sheet.value_of(v))
+    let wide_g: u32 = cast.wrap(g)
+    return full | (wide_g << 16) | (wide_g << 8) | wide_g
+  }
+  let seen: u32 = out_at(e, layers.COLOUR, t)
+  // Nothing worked out there yet: the thing's own colour.
+  if seen >> 24 == 0 { return array.get(e.tones, 0) | full }
+  if c.draft { return seen | full }
+  // How many texels go into a pixel, from the pixel beside it on the same piece.
+  var step: f64 = 0.0
+  if here % wide > 0 and array.get(c.who, here - 1) == mark {
+    let dx: f64 = fl.abs(cast.float(x) - cast.float(array.get(c.x, here - 1)))
+    let dy: f64 = fl.abs(cast.float(y) - cast.float(array.get(c.y, here - 1)))
+    step = body.greater(dx, dy)
+    if step > 12.0 { step = 0.0 }
+  }
+  var tone: sheet.Tone = sheet.light_of(curve, seen)
+  if step > 1.4 {
+    // Four places of the pixel's own patch, so that fine detail does not sparkle.
+    let q: f64 = step * 0.25
+    let a: sheet.Tone = sheet.light_of(curve, out_at(e, layers.COLOUR, texel(size, x, y, -q, -q)))
+    let b: sheet.Tone = sheet.light_of(curve, out_at(e, layers.COLOUR, texel(size, x, y, q, -q)))
+    let g: sheet.Tone = sheet.light_of(curve, out_at(e, layers.COLOUR, texel(size, x, y, -q, q)))
+    let h: sheet.Tone = sheet.light_of(curve, out_at(e, layers.COLOUR, texel(size, x, y, q, q)))
+    tone = sheet.Tone {r: (a.r + b.r + g.r + h.r) * 0.25, g: (a.g + b.g + g.g + h.g) * 0.25, b: (a.b + b.b + g.b + h.b) * 0.25}
+  } else if step > 0.0 and step < 0.7 {
+    // Close by, texels run into each other as they do in the realistic picture.
+    let near: sheet.Dab = sheet.between(array.borrow(struct.borrow(e, field=out), layers.COLOUR), struct.borrow(e, field=floor), curve, true, cast.float(x), cast.float(y))
+    if near.opacity > 0.5 { tone = near.tone }
+  }
+  // Bare metal is darker where nothing bright stands before it.
+  var light: f64 = 1.0 - 0.4 * sheet.value_of(out_at(e, layers.METAL, t))
+  if raised and here >= wide and step > 0.0 {
+    if array.get(c.who, here - wide) == mark {
+      let h0: f64 = sheet.value_of(out_at(e, layers.HEIGHT, t))
+      let hx: f64 = sheet.value_of(out_at(e, layers.HEIGHT, texel(size, array.get(c.x, here - 1), array.get(c.y, here - 1), 0.0, 0.0)))
+      let hy: f64 = sheet.value_of(out_at(e, layers.HEIGHT, texel(size, array.get(c.x, here - wide), array.get(c.y, here - wide), 0.0, 0.0)))
+      // The slope toward the upper left, in metres for a metre.
+      let slope: f64 = (h0 - hx + h0 - hy) * e.doc.bump * e.floor.per_metre / body.greater(step, 0.25)
+      light = light * space.clamp(1.0 + slope * 0.7, 0.35, 1.7)
+    }
+  }
+  sheet.ink_of(curve, sheet.Tone {r: body.lesser(tone.r * light, 1.0), g: body.lesser(tone.g * light, 1.0), b: body.lesser(tone.b * light, 1.0)}) | full
+}
+// The stencil on the thing: the colour of the brush, thin, where paint would go through, and a little darker where it keeps off.
+fn show_stencil(m: ref<state.State>, picture_: ref<frame.Frame>, which: ref<array<u64>>, target: ref<draw.Surface>) -> unit effects {alloc} {
+  if not m.stencil.on or str.len(str.view(m.stencil.name)) == 0 { return () }
+  var k: u64 = 0
+  loop {
+    if k == array.len(which) { return () }
+    if array.borrow(m.held, array.get(which, k)).id == m.stencil.id { break }
+    k += 1
+  }
+  let slot: u64 = array.get(which, k)
+  let id: u64 = m.stencil.id
+  var on: option<space.Place> = option.none()
+  var i: u64 = 0
+  loop {
+    if i == array.len(picture_.instances) { break }
+    let one: ref<frame.Instance> = array.borrow(picture_.instances, i)
+    if body.wide(one.object_id) == id {
+      on = option.some(placed(struct.borrow(one, field=model)))
+      break
+    }
+    i += 1
+  }
+  let first: space.Place = match on { some(value) => value, none => { return () }, }
+  let thing: space.Place = tool.stencil_stands(m, slot, first)
+  let eye: space.Place = placed(struct.borrow(struct.borrow(picture_, field=camera), field=view))
+  let q: space.Place = space.inside(space.inside(eye, thing), tool.stencil_place(struct.borrow(m, field=stencil)))
+  let back: space.Place = match space.inverse(q) { some(value) => value, none => { return () }, }
+  let name: string = string.copy(str.view(m.stencil.name))
+  let half: f64 = m.stencil.wide * hold.metres(thing) * 0.5
+  let inverted: bool = m.stencil.inverted
+  let ink: u32 = if m.on_mask { 0xFFFFFF } else { m.load.ink }
+  let wide: u64 = m.cells.wide
+  let high: u64 = m.cells.high
+  let flat: f64 = cast.float(picture_.camera.flat_height)
+  let k_px: f64 = if flat > 0.0 { body.count_f(high) / flat } else { body.count_f(high) * 0.5 / fl.tan(cast.float(picture_.camera.fov_y) * 0.5) }
+  let mark: u32 = body.slim(k + 1)
+  let e: ref<easel.Easel> = struct.borrow(array.borrow(struct.borrow(m, field=held), slot), field=easel)
+  let at: u64 = match pictures.slot_of(struct.borrow(e, field=pictures), str.view(name)) { some(value) => value, none => { return () }, }
+  let tall: f64 = half / pictures.shape_of(struct.borrow(e, field=pictures), str.view(name))
+  let far: f64 = body.greater(space.length(q.at), 0.000001)
+  let level: u64 = pictures.level_for(struct.borrow(e, field=pictures), at, half * 2.0 * space.length(q.x) * k_px / (if flat > 0.0 { 1.0 } else { far }))
+  let curve: ref<sheet.Curve> = struct.borrow(e, field=curve)
+  let tint: sheet.Tone = sheet.light_of(curve, ink)
+  let from_eye: space.Vec = space.point(back, space.zero())
+  let c: ref<state.Cells> = struct.borrow(m, field=cells)
+  i = 0
+  loop {
+    if i == wide * high { break }
+    let here: u64 = i
+    i += 1
+    if array.get(c.who, here) != mark { continue }
+    // Where the line of sight through this pixel meets the plane of the stencil.
+    let px: f64 = (body.count_f(here % wide) + 0.5 - body.count_f(wide) * 0.5) / k_px
+    let py: f64 = (body.count_f(high) * 0.5 - body.count_f(here / wide) - 0.5) / k_px
+    let start: space.Vec = if flat > 0.0 { space.point(back, space.vec(px, py, 0.0)) } else { from_eye }
+    let along: space.Vec = if flat > 0.0 { space.along(back, space.vec(0.0, 0.0, -1.0)) } else { space.along(back, space.vec(px, py, -1.0)) }
+    if along.z == 0.0 { continue }
+    let t: f64 = -start.z / along.z
+    if not (t > 0.0) { continue }
+    let x: f64 = start.x + along.x * t
+    let y: f64 = start.y + along.y * t
+    if x < -half or x > half or y < -tall or y > tall { continue }
+    let seen: sheet.Dab = pictures.at(struct.borrow(e, field=pictures), at, level, (x + half) / (half * 2.0), 0.5 - y / (tall * 2.0), false)
+    let bright: f64 = seen.opacity * sheet.to_screen(space.clamp(0.2126 * seen.tone.r + 0.7152 * seen.tone.g + 0.0722 * seen.tone.b, 0.0, 1.0))
+    let through: f64 = if inverted { 1.0 - bright } else { bright }
+    let base: sheet.Tone = sheet.light_of(curve, ink_at(target, here * 4))
+    let part: f64 = 0.55 * through
+    let dim: f64 = 1.0 - 0.3 * (1.0 - through)
+    put(target, here * 4, sheet.ink_of(curve, sheet.Tone {r: base.r * dim * (1.0 - part) + tint.r * part, g: base.g * dim * (1.0 - part) + tint.g * part, b: base.b * dim * (1.0 - part) + tint.b * part}))
+  }
+}
+fn put(s: ref<draw.Surface>, at: u64, ink: u32) -> unit effects {} {
+  let r: u8 = cast.wrap(ink >> 16)
+  let g: u8 = cast.wrap(ink >> 8)
+  let b: u8 = cast.wrap(ink)
+  array.set(s.pixels, at, cast.bits(r))
+  array.set(s.pixels, at + 1, cast.bits(g))
+  array.set(s.pixels, at + 2, cast.bits(b))
+}
+fn ink_at(s: ref<draw.Surface>, at: u64) -> u32 effects {} {
+  let r: u8 = cast.bits(array.get(s.pixels, at))
+  let g: u8 = cast.bits(array.get(s.pixels, at + 1))
+  let b: u8 = cast.bits(array.get(s.pixels, at + 2))
+  let r32: u32 = cast.wrap(r)
+  let g32: u32 = cast.wrap(g)
+  let b32: u32 = cast.wrap(b)
+  (r32 << 16) | (g32 << 8) | b32
+}

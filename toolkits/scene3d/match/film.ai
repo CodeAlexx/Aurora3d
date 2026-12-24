@@ -1,0 +1,370 @@
+// A film from a file to a camera's way: reading its pictures in small batches, following what is in them, finding the cuts, and solving one shot. This is
+// the whole of tracking in one call for a program; the command line is in from_film.ai.
+module toolkit.scene3d.match.film
+import "../space.ai" as space
+import "numbers.ai" as numbers
+import "lens.ai" as lens
+import "lines.ai" as lines
+import "picture.ai" as picture
+import "photo.ai" as photo
+import "follow.ai" as follow
+import "bundle.ai" as bundle
+import "solve.ai" as solve
+import "rows.ai" as rows
+import "zoom.ai" as zoom
+import "ground.ai" as ground
+import "shot.ai" as shot
+import std.draw as draw
+import std.files as files
+import std.float as fl
+import std.media.ffmpeg as ffmpeg
+import std.media.video_clip as clip
+import std.process as proc
+import std.text as text
+
+// The size films are followed in, and the most pictures looked at in one go.
+pub const FOLLOW_SIDE: u64 = 960
+pub const MOST_PICTURES: u64 = 1500
+const BATCH: u64 = 24
+
+pub type Reel = struct { source: clip.Source, width: f64, height: f64 }
+// A phone held upright writes lying pictures and says that they are to be turned; FFmpeg turns them, so the size is swapped here.
+fn is_turned(file: str) -> bool effects {alloc, env, fs.meta, io.write, process, thread, time} {
+  var argv: array<string> = [ffmpeg.ffprobe_program(), "-v", "error", "-select_streams", "v:0", "-show_entries", "stream_side_data=rotation:stream_tags=rotate", "-of", "csv=p=0"]
+  array.push(argv, string.copy(file))
+  match proc.output(argv, 65536, 60000) { ok(done) => text.contains(done.stdout, "90") or text.contains(done.stdout, "270"), err(_) => false, }
+}
+pub fn open(file: str) -> result<Reel, string> effects {alloc, env, fs.meta, io.write, process, thread, time} {
+  var source: clip.Source = try clip.open(file)
+  if is_turned(file) {
+    let w: u64 = source.width
+    source.width = source.height
+    source.height = w
+  }
+  if source.width < 64 or source.height < 64 { return result.err("the film is smaller than 64 pixels") }
+  let w: f64 = numbers.whole(source.width)
+  let h: f64 = numbers.whole(source.height)
+  result.ok(Reel {source: source, width: w, height: h})
+}
+// Seconds of the film at which a picture is shown, from its first picture on, and the picture shown at a time.
+pub fn time_of(r: ref<Reel>, number: u64) -> f64 effects {} {
+  let us: i64 = array.get(r.source.times_us, number) - array.get(r.source.times_us, 0)
+  let v: f64 = cast.float(us)
+  v / 1000000.0
+}
+pub fn picture_at(r: ref<Reel>, time: f64) -> u64 effects {} {
+  var i: u64 = 0
+  loop {
+    if i + 1 >= r.source.frames { break }
+    if time_of(r, i + 1) > time + 0.0005 { break }
+    i += 1
+  }
+  i
+}
+pub fn one_picture(r: ref<Reel>, number: u64, side: u64, scratch: str) -> result<draw.Surface, string> effects {alloc, env, fs.meta, fs.read, fs.write, io.write, process, thread, time} {
+  clip.frame(r.source, number, side, side, scratch)
+}
+// Feeds a follower with `count` pictures from `first` on; a new one takes its size from the first picture. Returns how many there were.
+pub fn follow_some(r: ref<Reel>, f: ref<follow.Follower>, first: u64, count: u64, scratch: str) -> result<u64, string> effects {alloc, env, fs.meta, fs.read, fs.write, io.write, process, thread, time} {
+  var list: array<draw.Surface> = try clip.frames(r.source, first, count, FOLLOW_SIDE, FOLLOW_SIDE, scratch)
+  var k: u64 = 0
+  loop {
+    if k == array.len(list) { break }
+    var g: lines.Grey = lines.grey(array.borrow(list, k))
+    if array.len(f.shots) == 0 { let _ = ref.swap(f, follow.follower(g.wide, g.high, 500)) }
+    follow.add(f, g)
+    k += 1
+  }
+  result.ok(array.len(list))
+}
+// A follower fed with the pictures from first to last. Its picture 0 is `first`.
+pub fn follow_all(r: ref<Reel>, first: u64, last: u64, scratch: str) -> result<follow.Follower, string> effects {alloc, env, fs.meta, fs.read, fs.write, io.write, process, thread, time} {
+  var out: follow.Follower = follow.follower(1, 1, 500)
+  var i: u64 = first
+  loop {
+    if i > last { break }
+    let count: u64 = if last + 1 - i < BATCH { last + 1 - i } else { BATCH }
+    let got: u64 = try follow_some(r, out, i, count, scratch)
+    i += got
+    if got < count { break }
+  }
+  result.ok(out)
+}
+
+// from, to: seconds of the film. shot: which one, from 1, when there are cuts between them. mm: the lens, 0 if not known. bend likewise. known: lengths and places on the floor; their places are
+// one_lens: it does not zoom, somebody knows that. rows: how long a picture takes to be read from its first row to its last, as a share of the time between two (rolling shutter); found by itself unless rows_known.
+// in the film's pixels and their pictures count from the film's beginning. calm: how many pictures long the tremble is that is taken out, 0 none.
+pub type Wish = struct { from: f64 = 0.0, to: f64 = 1.0e9, shot: u64 = 1, mm: f64 = 0.0, bend_known: bool = false, bend: f64 = 0.0, calm: f64 = 0.0, known: ground.Known, rows_known: bool = false, rows: f64 = 0.0, one_lens: bool = false }
+// shots: where each shot begins and ends, in pictures of the film.
+pub type Tracked = struct { kind: u64, way: shot.Way, words: array<string>, shots: array<u64> }
+
+// A mark in the pixels of the follower, and with a zoom where one lens would have shown it.
+fn marked(p: lens.Spot, k: f64, ratios: ref<array<f64>>, l: lens.Lens, picture: u64) -> lens.Spot effects {} {
+  if picture < array.len(ratios) { zoom.steady(scaled(p, k), l, array.get(ratios, picture)) } else { scaled(p, k) }
+}
+fn scaled(p: lens.Spot, k: f64) -> lens.Spot effects {} { lens.spot(p.x * k, p.y * k) }
+fn grade_of(p: ref<photo.Photo>) -> u64 effects {} { photo.turn_grade(p) }
+pub fn track(r: ref<Reel>, wish: ref<Wish>, scratch: str) -> result<Tracked, string> effects {alloc, env, fs.meta, fs.read, fs.write, io.write, process, thread, time} {
+  let span: Span = try span_of(r, wish)
+  var f: follow.Follower = try follow_all(r, span.first, span.last, scratch)
+  finish(r, wish, f, span.first, scratch)
+}
+// The pictures a wish is about, first and last.
+pub type Span = struct { first: u64, last: u64 }
+pub fn span_of(r: ref<Reel>, wish: ref<Wish>) -> result<Span, string> effects {alloc} {
+  let first: u64 = picture_at(r, wish.from)
+  let last: u64 = if wish.to >= time_of(r, r.source.frames - 1) { r.source.frames - 1 } else { picture_at(r, wish.to) }
+  if last <= first + 1 { return result.err("that piece of the film has fewer than three pictures") }
+  if (last + 1 - first > MOST_PICTURES) { return result.err("that is more than 1500 pictures; choose a piece with --from and --to") }
+  result.ok(Span {first: first, last: last})
+}
+// Cuts, the solve, up, floor and size, once every picture has been followed. f: its picture 0 is `first` of the film.
+pub fn finish(r: ref<Reel>, wish: ref<Wish>, f: ref<follow.Follower>, first: u64, scratch: str) -> result<Tracked, string> effects {alloc, env, fs.meta, fs.read, fs.write, io.write, process, thread, time} {
+  if array.len(f.shots) < 2 { return result.err("the film gave fewer than two pictures there") }
+  let last: u64 = first + array.len(f.shots) - 1
+  var said: array<string> = array.new()
+  // Which shot.
+  var cuts: array<u64> = follow.cuts(f)
+  var shots: array<u64> = [first]
+  var i: u64 = 0
+  loop {
+    if i == array.len(cuts) { break }
+    array.push(shots, first + array.get(cuts, i) - 1)
+    array.push(shots, first + array.get(cuts, i))
+    i += 1
+  }
+  array.push(shots, last)
+  let count: u64 = array.len(shots) / 2
+  if wish.shot == 0 or wish.shot > count {
+    var line: string = string.copy("there is no shot of that number; there are ")
+    string.append(line, string.from_int(count))
+    return result.err(line)
+  }
+  let a: u64 = array.get(shots, wish.shot * 2 - 2) - first
+  let b: u64 = array.get(shots, wish.shot * 2 - 1) - first
+  if count > 1 {
+    var line: string = string.copy("cuts found, ")
+    string.append(line, string.from_int(count))
+    string.append(line, " shots:")
+    i = 0
+    loop {
+      if i == count { break }
+      string.append(line, if i == 0 { " " } else { ", " })
+      string.append(line, photo.digits(time_of(r, array.get(shots, i * 2)), 2))
+      string.append(line, " to ")
+      string.append(line, photo.digits(time_of(r, array.get(shots, i * 2 + 1)), 2))
+      i += 1
+    }
+    string.append(line, " s; this is number ")
+    string.append(line, string.from_int(wish.shot))
+    array.push(said, line)
+  }
+  // The edges of a few pictures of it, larger than what was followed.
+  var numbers_of: array<u64> = [a, a + (b - a) / 3, a + (b - a) * 2 / 3, b]
+  var edges: array<lines.Found> = array.new()
+  i = 0
+  loop {
+    if i == 4 { break }
+    var large: draw.Surface = try one_picture(r, first + array.get(numbers_of, i), photo.WORK_SIDE, scratch)
+    array.push(edges, photo.edges_in(large))
+    i += 1
+  }
+  let wide: f64 = numbers.whole(f.wide)
+  let high: f64 = numbers.whole(f.high)
+  let down: f64 = wide / r.width
+  var w: solve.Wish = solve.Wish {bend_known: wish.bend_known, bend: wish.bend}
+  // The pictures' own edges often say which lens it was, and nearly always whether it bends lines.
+  if wish.mm > 0.0 { w.focal = lens.pixels_of(wish.mm, wide, high) }
+  var best: f64 = 0.12
+  var bends: f64 = 0.0
+  var weights: f64 = 0.0
+  var seen_lens: array<f64> = array.new()
+  var hints: array<zoom.Hint> = array.new()
+  var seen_off: f64 = 0.0
+  i = 0
+  loop {
+    if i == 4 { break }
+    var help: photo.Help = photo.no_help()
+    help.mm = wish.mm
+    help.bend_known = wish.bend_known
+    help.bend = wish.bend
+    var p: photo.Photo = photo.solve_lines(lines.copy_found(array.borrow(edges, i)), help, wide, high)
+    if photo.turn_grade(p) == 2 {
+      if wish.mm <= 0.0 and p.lens_off < best {
+        best = p.lens_off
+        w.focal = p.lens.focal
+        w.focal_off = numbers.most(3.0 * p.lens_off, 0.03)
+      }
+      if p.lens_off < 0.06 {
+        array.push(seen_lens, lens.millimetres(p.lens))
+        array.push(hints, zoom.Hint {picture: array.get(numbers_of, i), focal: p.lens.focal, off: p.lens_off})
+        seen_off = numbers.most(seen_off, p.lens_off)
+      }
+      let off: f64 = numbers.most(p.bend_off, 0.003)
+      bends = bends + p.lens.bend / (off * off)
+      weights = weights + 1.0 / (off * off)
+    }
+    i += 1
+  }
+  // Edges that say something else in one picture than in another: the lens zooms, and what they said is good for one picture only.
+  let least_mm: f64 = numbers.quantile(seen_lens, 0.0)
+  let most_mm: f64 = numbers.quantile(seen_lens, 1.0)
+  let differ: bool = wish.mm <= 0.0 and array.len(seen_lens) > 1 and most_mm > least_mm * (1.0 + numbers.most(0.15, 6.0 * seen_off))
+  if differ { w.focal = 0.0 }
+  if weights > 0.0 and not wish.bend_known {
+    w.bend = bends / weights
+    w.bend_off = space.clamp(2.0 / fl.sqrt(weights), 0.004, 0.02)
+  }
+  var m: solve.Move = solve.camera_way(f, a, b, w)
+  if (m.kind == solve.FAILED) and w.focal > 0.0 and wish.mm <= 0.0 {
+    w.focal = 0.0
+    m = solve.camera_way(f, a, b, w)
+  }
+  // Does the lens zoom? Then everything goes on with tracks as one lens would have shown them.
+  var ratios: array<f64> = array.new()
+  var zoomed: option<follow.Follower> = option.none()
+  var film_lens: lens.Lens = lens.straight(wide, high, numbers.most(wide, high))
+  film_lens.bend = if wish.bend_known { wish.bend } else if weights > 0.0 { bends / weights } else if (m.kind != solve.FAILED) { m.lens.bend } else { 0.0 }
+  if not wish.one_lens { match zoom.find(f, a, b, m, hints, film_lens, w) { some(found) => { var z: zoom.Zoom = found
+    ratios = array.copy(array.view(z.ratios))
+    m = struct.replace(z, solve.nothing(a), field=move)
+    zoomed = option.some(zoom.straightened(f, a, ratios, film_lens))
+    var line: string = string.copy("the lens zooms, from ")
+    string.append(line, photo.digits(lens.millimetres(m.lens), 0))
+    string.append(line, " to ")
+    string.append(line, photo.digits(lens.millimetres(m.lens) * array.get(ratios, array.len(ratios) - 1), 0))
+    string.append(line, " mm")
+    if (m.kind != solve.SOLVED) { string.append(line, ", and the camera stands on one spot (a camera that goes straight at a flat wall would look the same)") }
+    array.push(said, line) }, none => {}, } }
+  let zooms: bool = array.len(ratios) > 0
+  // Read row by row? Then the tracks are put right and all is solved once more.
+  var steady: option<follow.Follower> = option.none()
+  let read: rows.Rows = if wish.rows_known { rows.Rows {share: wish.rows, off: 0.0, gain: 1.0, sure: wish.rows > 0.0 and not zooms} } else if zooms { rows.Rows {share: 0.0, off: 1.0, gain: 0.0, sure: false} } else { rows.find(f, m, a, w) }
+  if read.sure {
+    var made: follow.Follower = rows.straightened(f, read.share)
+    var again: solve.Move = solve.camera_way(made, a, b, w)
+    if (again.kind != solve.FAILED) and ((m.kind == solve.FAILED) or wish.rows_known or again.spread < m.spread) {
+      m = again
+      i = 0
+      loop {
+        if i == 4 { break }
+        rows.edges_right(array.borrow(edges, i), f, array.get(numbers_of, i), read.share)
+        i += 1
+      }
+      steady = option.some(made)
+      var line: string = string.copy("each picture is read row by row, in ")
+      string.append(line, photo.digits(1000.0 * read.share / r.source.fps, 0))
+      string.append(line, " ms from top to bottom (rolling shutter); that is taken out, and the camera is where it was at the middle row")
+      array.push(said, line)
+    }
+  }
+  if str.len(m.why) > 0 { array.push(said, string.copy(m.why)) }
+  if (m.kind == solve.FAILED) {
+    var none: solve.Move = m
+    return result.ok(Tracked {kind: solve.FAILED, way: shot.way_of(none, r.source.file, r.width, r.height, r.source.fps, false, said), words: said, shots: shots})
+  }
+  // Each of those pictures by itself, now with the lens known: up, and which way walls run.
+  var uprights: array<ground.Upright> = array.new()
+  var still_lens: f64 = 1.0
+  i = 0
+  loop {
+    if i == 4 { break }
+    var help: photo.Help = photo.no_help()
+    if (m.kind == solve.STILL) {
+      help.mm = wish.mm
+      help.bend_known = wish.bend_known
+      help.bend = wish.bend
+    } else {
+      help.mm = lens.millimetres(m.lens) * (if zooms { array.get(ratios, array.get(numbers_of, i) - a) } else { 1.0 })
+      help.mm_off = numbers.most(m.focal_off, 0.003)
+      help.bend_known = true
+      help.bend = if zooms { film_lens.bend } else { m.lens.bend }
+    }
+    var p: photo.Photo = photo.solve_lines(lines.copy_found(array.borrow(edges, i)), help, wide, high)
+    // A camera that stands still has only its pictures to tell the lens.
+    if (m.kind == solve.STILL) and p.lens_off < still_lens {
+      still_lens = p.lens_off
+      m.lens = p.lens
+      if zooms { m.lens.focal = p.lens.focal / array.get(ratios, array.get(numbers_of, i) - a) }
+      m.focal_off = p.lens_off
+    }
+    array.push(uprights, ground.Upright {picture: array.get(numbers_of, i), turn: p.turn, grade: grade_of(p), off: numbers.most(p.tilt_off, p.roll_off)})
+    i += 1
+  }
+  if (m.kind == solve.STILL) and still_lens > 0.15 { array.push(said, string.copy("which lens it was could not be seen; give --mm")) }
+  // What is known, in the pixels and pictures of the follower.
+  var known: ground.Known = ground.nothing_known()
+  known.height = wish.known.height
+  i = 0
+  loop {
+    if i == array.len(wish.known.sizes) { break }
+    let one: ground.Size = array.get(wish.known.sizes, i)
+    if one.picture >= first + a and one.picture <= first + b {
+      array.push(known.sizes, ground.Size {picture: one.picture - first, size: photo.Size {standing: one.size.standing, a: marked(one.size.a, down, ratios, film_lens, one.picture - first - a), b: marked(one.size.b, down, ratios, film_lens, one.picture - first - a), metres: one.size.metres}})
+    } else { array.push(said, string.copy("a known length was marked outside this shot and does not count")) }
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == array.len(wish.known.floor) { break }
+    let one: ground.Floor = array.get(wish.known.floor, i)
+    if one.picture >= first + a and one.picture <= first + b { array.push(known.floor, ground.Floor {picture: one.picture - first, at: marked(one.at, down, ratios, film_lens, one.picture - first - a)}) }
+    i += 1
+  }
+  var g: ground.Ground = match steady { some(made) => { var held: follow.Follower = made
+    ground.settle(m, held, uprights, known) }, none => match zoomed { some(made) => { var held: follow.Follower = made
+    ground.settle(m, held, uprights, known) }, none => ground.settle(m, f, uprights, known), }, }
+  if wish.calm > 0.0 { ground.smooth(m, wish.calm) }
+  numbers_said(said, m, g)
+  let kind: u64 = m.kind
+  m.first = first + a
+  if zooms { m.lens.bend = film_lens.bend }
+  var way: shot.Way = shot.way_of(m, r.source.file, r.width, r.height, r.source.fps, g.sized, said)
+  if zooms { shot.give_zooms(way, ratios) }
+  result.ok(Tracked {kind: kind, way: way, words: said, shots: shots})
+}
+fn numbers_said(said: ref<array<string>>, m: ref<solve.Move>, g: ref<ground.Ground>) -> unit effects {alloc} {
+  var line: string = string.copy("lens ")
+  string.append(line, photo.digits(lens.millimetres(m.lens), 1))
+  string.append(line, " mm on a full frame, give or take ")
+  string.append(line, photo.digits(100.0 * m.focal_off, 1))
+  string.append(line, " percent")
+  if fl.abs(m.lens.bend) > 0.004 {
+    string.append(line, "; bends lines by ")
+    string.append(line, photo.digits(100.0 * fl.abs(m.lens.bend), 1))
+    string.append(line, " percent at the corners")
+  }
+  array.push(said, line)
+  if (m.kind == solve.SOLVED) {
+    var found: u64 = 0
+    var long: f64 = 0.0
+    var i: u64 = 0
+    loop {
+      if i == array.len(m.eyes) { break }
+      if array.get(m.good, i) { found += 1 }
+      if i > 0 { long = long + space.distance(array.get(m.eyes, i).at, array.get(m.eyes, i - 1).at) }
+      i += 1
+    }
+    line = string.copy("the camera goes ")
+    string.append(line, photo.digits(long, 2))
+    string.append(line, " m in ")
+    string.append(line, string.from_int(array.len(m.eyes)))
+    string.append(line, " pictures, ")
+    string.append(line, string.from_int(found))
+    string.append(line, " of them found; ")
+    string.append(line, string.from_int(array.len(m.points)))
+    string.append(line, " places, ")
+    string.append(line, photo.digits(m.spread, 2))
+    string.append(line, " pixels off; ")
+    string.append(line, string.from_int(m.strays))
+    string.append(line, " tracks left out as moving or wrong")
+    array.push(said, line)
+    if m.angle < 1.5 { array.push(said, string.copy("the look at things hardly changes: distances are only rough")) }
+  }
+  var i: u64 = 0
+  loop {
+    if i == array.len(g.words) { break }
+    array.push(said, string.copy(array.borrow(g.words, i)))
+    i += 1
+  }
+}

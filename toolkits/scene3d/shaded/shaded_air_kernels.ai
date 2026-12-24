@@ -1,0 +1,2803 @@
+// The kernels of the shaded view.
+//
+// First what is seen: the block renderer's clear, setup and tiles put triangles onto points, then
+//   surfaces   per pixel, the place, normal, roughness and colour under its centre, by the studio's own `stand`
+//   edges      which pixels show more than one surface; `more` works those out too, so that edges are smooth
+//   follow     rays through the studio's trees: the nearest hit, how much light gets through, or all glass on the way
+//
+// Then the light. The studio finds light by sending very many rays; here every kind has a way of its own that
+// needs few or none, in the same units, from the same sky, sun and lamps:
+//
+//   the sun          a map of what it sees (a shadow map), read with a width that grows with the distance between
+//                    a thing and its shadow (Fernando, "Percentage-closer soft shadows", 2005)
+//   windows, open    what would arrive if nothing were in the way is worked out for every pixel; one ray for every
+//   sky, lamps       four pixels says how much of it is, and only that share is smoothed (a ratio estimator: Heitz, Hill
+//                    and McGuire, "Combining analytic direct illumination and stochastic shadows", 2018)
+//   bounced light    a grid of probes over the scene, each keeping the light around it as spherical harmonics of
+//                    second order and how far it sees, renewed a little with every picture (Majercik and others,
+//                    "Dynamic diffuse global illumination with ray-traced irradiance fields", 2019)
+//   corners          darkened by what the picture itself shows near by, bounced light only
+//   mirrors          one ray for every pixel of smooth things, one for every four of rougher ones
+//
+// Light is in candela per square metre as in the studio, before exposure.
+module toolkit.scene3d.shaded.shaded_air_kernels
+import "../render_air_kernels.ai" as rk
+import "../studio/vector_air_kernels.ai" as v
+import "../studio/trace_air_kernels.ai" as t
+import "../studio/surface_air_kernels.ai" as s
+import "../studio/path_air_kernels.ai" as path
+
+// ax, ay: half width and height of the view plane at distance 1, or of the picture in metres when flat = 1. points: per
+// axis and pixel, odd. cone: how wide a pixel is at distance 1 (flat: at any).
+pub type Picture = struct { width: u32, height: u32, points: u32, flat: u32, ax: f32, ay: f32, near: f32, far: f32, cone: f32 }
+
+// ---- Strands --------------------------------------------------------------------------------------------------------
+// Hair and rope (sim/shared.ai) are drawn straight into the points that triangles are drawn into, as number 2^31 + segment.
+// fibres, 2 f32x4 per segment: the ends in the world, each with its radius. bundles, one f32x4: linear colour, object id; bundle_of
+// says whose a segment is. A strand thinner than a point covers a share of the points it crosses, always the same ones, so
+// that a head of hair is soft and does not grow when seen from afar.
+
+// x.., y.., z..: the axes of what sees, z toward it; o..: where it stands. kx, ky, ax, ay, near, far, flat: as in rk.View.
+pub type Seer = struct { count: u32, columns: u32, rows: u32, flat: u32, kx: f32, ky: f32, ax: f32, ay: f32, near: f32, far: f32, ox: f64, oy: f64, oz: f64,
+  xx: f32, xy: f32, xz: f32, yx: f32, yy: f32, yz: f32, zx: f32, zy: f32, zz: f32 }
+
+pub kernel fn threads(see: Seer, fibres: cptr<f32x4>, visible: ptr<u64>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  if me >= see.count { return }
+  local x: [2]f32
+  local y: [2]f32
+  local d: [2]f32
+  local w: [2]f32
+  comptime for i in range(0, 2) {
+    let p: f32x4 = fibres[u64(me) * 2 + u64(i)]
+    let q: f32x4 = v.v3(f32(f64(p.x) - see.ox), f32(f64(p.y) - see.oy), f32(f64(p.z) - see.oz))
+    x[i] = q.x * see.xx + q.y * see.xy + q.z * see.xz
+    y[i] = q.x * see.yx + q.y * see.yy + q.z * see.yz
+    d[i] = -(q.x * see.zx + q.y * see.zy + q.z * see.zz)
+    w[i] = p.w
+  }
+  if not (isfinite(x[0] + x[1] + y[0] + y[1] + d[0] + d[1])) { return }
+  // The part in front of the near plane.
+  if d[0] < see.near and d[1] < see.near { return }
+  if d[0] < see.near or d[1] < see.near {
+    let back: u32 = select(d[0] < see.near, u32(0), u32(1))
+    let t_: f32 = (see.near - d[back]) / (d[1 - back] - d[back])
+    x[back] += (x[1 - back] - x[back]) * t_
+    y[back] += (y[1 - back] - y[back]) * t_
+    w[back] += (w[1 - back] - w[back]) * t_
+    d[back] = see.near
+  }
+  local sx: [2]f32
+  local sy: [2]f32
+  local key: [2]f32
+  local wide: [2]f32
+  comptime for i in range(0, 2) {
+    let by: f32 = select(see.flat == 0, 1.0 / d[i], 1.0)
+    sx[i] = (x[i] * by + see.ax) / see.kx
+    sy[i] = (see.ay - y[i] * by) / see.ky
+    key[i] = select(see.flat == 0, 1.0 / d[i], d[i])
+    wide[i] = w[i] * by / see.kx
+  }
+  // Steps of one point along the longer side, across it as many as it is wide.
+  let steep: bool = fabs(sy[1] - sy[0]) > fabs(sx[1] - sx[0])
+  let a0: f32 = select(steep, sy[0], sx[0])
+  let a1: f32 = select(steep, sy[1], sx[1])
+  let b0: f32 = select(steep, sx[0], sy[0])
+  let b1: f32 = select(steep, sx[1], sy[1])
+  let most_a: f32 = f32(select(steep, see.rows, see.columns))
+  let most_b: f32 = f32(select(steep, see.columns, see.rows))
+  let run: f32 = a1 - a0
+  let lean: f32 = select(run == 0.0, 0.0, (b1 - b0) / run)
+  let wider: f32 = sqrt(1.0 + lean * lean)
+  let low: f32 = fmax(fmin(a0, a1), 0.0)
+  let high: f32 = fmin(fmax(a0, a1), most_a)
+  if not (low < high) { return }
+  // A step owns the middle of a row or column, so that the segments of a strand meet without gap or overlap.
+  var i: i32 = i32(ceil(low - 0.5))
+  let last: i32 = i32(ceil(high - 0.5))
+  loop {
+    if i >= last { break }
+    let t_: f32 = v.unit_range((f32(i) + 0.5 - a0) / run)
+    let middle: f32 = b0 + (b1 - b0) * t_
+    let half: f32 = (wide[0] + (wide[1] - wide[0]) * t_) * wider
+    let depth: f32 = key[0] + (key[1] - key[0]) * t_
+    let reach: f32 = select(see.flat == 0, 1.0 / depth, depth)
+    if reach >= see.near and reach <= see.far {
+      let thin: bool = half < 0.5
+      var j: i32 = i32(floor(middle))
+      var end: i32 = j + 1
+      if not thin {
+        j = i32(ceil(middle - half - 0.5))
+        end = i32(ceil(middle + half - 0.5))
+      }
+      // Of what a thread covers less than whole, a share of points, by a number that belongs to thread and place.
+      let shown: bool = not thin or f32(v.mixed2(me * 2654435 + u32(i), 77) >> 8) * 0.000000059604644775390625 < half * 2.0
+      j = max(j, i32(0))
+      end = min(end, i32(most_b))
+      loop {
+        if j >= end or not shown { break }
+        // Round: nearer in its middle than at its sides.
+        let off: f32 = select(thin, 0.0, (f32(j) + 0.5 - middle) / half)
+        let rise: f32 = (w[0] + (w[1] - w[0]) * t_) * sqrt(fmax(1.0 - off * off, 0.0))
+        let near: f32 = fmax(reach - rise, see.near)
+        let front: u32 = select(see.flat == 0, 4294967295 - f32_bits(1.0 / near), f32_bits(near))
+        let place: u64 = select(steep, u64(u32(i)) * u64(see.columns) + u64(u32(j)), u64(u32(j)) * u64(see.columns) + u64(u32(i)))
+        atomic_min(visible[place], (u64(front) << 32) | u64(me | 2147483648))
+        j += 1
+      }
+    }
+    i += 1
+  }
+}
+
+// ---- Surfaces -------------------------------------------------------------------------------------------------------
+// A surface is 5 f32x4: 0 place, copy number (~0: sky); 1 shading normal, roughness; 2 colour, material number;
+// 3 true normal on the eye's side, how far along the ray; 4 where rays leave from, how much of a metal it is here, or below 0,
+// -1 less that, when the back is seen (metal_of).
+// Places count from the picture's home, as everything in the studio.
+
+pub device fn ray_of(view: Picture, eye: cptr<f32x4>, x: f32, y: f32, from: ptr<f32>) -> f32x4 effects {gpu} {
+  let px: f32 = (x / f32(view.width) * 2.0 - 1.0) * view.ax
+  let py: f32 = (1.0 - y / f32(view.height) * 2.0) * view.ay
+  var o: f32x4 = v.v3(0.0, 0.0, 0.0)
+  var d: f32x4 = v.v3(px, py, -1.0)
+  if view.flat == 1 {
+    o = v.v3(px, py, 0.0)
+    d = v.v3(0.0, 0.0, -1.0)
+  }
+  let w: f32x4 = v.point_by(eye[0], eye[1], eye[2], o)
+  from[0] = w.x
+  from[1] = w.y
+  from[2] = w.z
+  v.along_by(eye[0], eye[1], eye[2], d)
+}
+// A direction in 32 bits, as the studio packs its normals.
+device fn folded(d: f32x4) -> u32 effects {gpu} {
+  let on: f32x2 = map_eight(d)
+  u32(on.x * 65534.0 + 0.5) | (u32(on.y * 65534.0 + 0.5) << 16)
+}
+// g[4].w: metal, -1 less it on a back, 2 more on the front of a triangle that stands for a round surface.
+device fn metal_of(g: cptr<f32x4>) -> f32 effects {gpu} { v.unit_range(select(g[4].w < 0.0, -1.0 - g[4].w, select(g[4].w >= 2.0, g[4].w - 2.0, g[4].w))) }
+device fn is_strand(g: cptr<f32x4>) -> bool effects {gpu} { (f32_bits(g[2].w) >> 31) != 0 }
+// The surface that point (column, row) of the picture shows, whose record is number `at` of `out`.
+device fn stand_at(view: Picture, eye: cptr<f32x4>, column: u32, row: u32, tris: cptr<f32>, visible: cptr<u64>, info: cptr<u32>, copies: cptr<f32x4>,
+    corners: cptr<f32x4>, normals: cptr<u32x4>, materials: cptr<f32>, records: cptr<u32>, texels: cptr<u32>, curve: cptr<f32>, fibres: cptr<f32x4>, bundle_of: cptr<u32>, bundles: cptr<f32x4>, out: ptr<f32x4>)
+    effects {gpu} {
+  let n: f32 = f32(view.points)
+  let key: u64 = visible[u64(row) * u64(view.width * view.points) + u64(column)]
+  local from: [3]f32
+  let along: f32x4 = ray_of(view, eye, (f32(column) + 0.5) / n, (f32(row) + 0.5) / n, from)
+  let long: f32 = sqrt(v.vdot(along, along))
+  let d: f32x4 = v.vtimes(along, 1.0 / long)
+  if key == ~u64(0) {
+    out[0] = f32x4(from[0], from[1], from[2], f32_from_bits(4294967295))
+    out[1] = f32x4(d.x, d.y, d.z, 0.0)
+    out[2] = f32x4(0.0, 0.0, 0.0, 0.0)
+    out[3] = f32x4(0.0, 0.0, 0.0, 1.0e30)
+    out[4] = f32x4(0.0, 0.0, 0.0, 0.0)
+    return
+  }
+  let number: u32 = u32(key & 4294967295)
+  let front: u32 = u32(key >> 32)
+  if (number >> 31) != 0 {
+    // A strand: its material number is 2^31 + bundle, and the roughness is its direction, packed.
+    let segment: u32 = number & 2147483647
+    let reach: f32 = select(view.flat == 0, 1.0 / f32_from_bits(4294967295 - front), f32_from_bits(front)) * long
+    let p: f32x4 = v.vadd(v.v3(from[0], from[1], from[2]), v.vtimes(d, reach))
+    let line: f32x4 = v.vunit(v.vsub(fibres[u64(segment) * 2 + 1], fibres[u64(segment) * 2]))
+    // Facing the eye, square to the strand.
+    var facing: f32x4 = v.vunit(v.vsub(v.vtimes(d, -1.0), v.vtimes(line, -v.vdot(line, d))))
+    if v.vdot(facing, facing) < 0.5 { facing = v.vtimes(d, -1.0) }
+    let whose: u32 = bundle_of[segment]
+    let ink: f32x4 = bundles[whose]
+    out[0] = f32x4(p.x, p.y, p.z, f32_from_bits(2147483648 | whose))
+    out[1] = f32x4(facing.x, facing.y, facing.z, f32_from_bits(folded(line)))
+    out[2] = f32x4(ink.x, ink.y, ink.z, f32_from_bits(2147483648 | whose))
+    out[3] = f32x4(facing.x, facing.y, facing.z, reach)
+    let off: f32x4 = v.vadd(p, v.vtimes(facing, 0.002))
+    out[4] = f32x4(off.x, off.y, off.z, 0.0)
+    return
+  }
+  let distance: f32 = select(view.flat == 0, 1.0 / f32_from_bits(4294967295 - front), f32_from_bits(front))
+  let tri: cptr<f32> = tris + u64(number) * 18
+  let which: u32 = f32_bits(tri[15]) & 2147483647
+  let mine: cptr<u32> = info + u64(which) * 8
+  let fx: f32 = f32(column)
+  let fy: f32 = f32(row)
+  let w0: f32 = fmax(rk.at(tri, fx, fy) * tri[12], 0.0)
+  let w1: f32 = fmax(rk.at(tri + 3, fx, fy) * tri[13], 0.0)
+  let w2: f32 = fmax(rk.at(tri + 6, fx, fy) * tri[14], 0.0)
+  let sum: f32 = fmax(w0 + w1 + w2, 0.000000000000000000000000000001)
+  let hit: f32x4 = f32x4(distance * long, w1 / sum, w2 / sum, f32_from_bits(mine[1] + number - mine[0]))
+  let cone: f32 = view.cone * select(view.flat == 0, distance, 1.0)
+  local o: [24]f32
+  path.stand(hit, mine[2], d, 0.0, cone, copies, corners, normals, materials, records, texels, curve, o)
+  out[0] = f32x4(o[0], o[1], o[2], f32_from_bits(mine[2]))
+  out[1] = f32x4(o[8], o[9], o[10], o[11])
+  out[2] = f32x4(o[12], o[13], o[14], copies[u64(mine[2]) * 16 + 9].y)
+  out[3] = f32x4(o[4], o[5], o[6], distance * long)
+  out[4] = f32x4(o[16], o[17], o[18], select(o[7] > 0.0, -1.0 - o[19], o[19] + select(o[7] < 0.0, 2.0, 0.0)))
+}
+pub kernel fn surfaces(view: Picture, eye: cptr<f32x4>, tris: cptr<f32>, visible: cptr<u64>, info: cptr<u32>, copies: cptr<f32x4>, corners: cptr<f32x4>,
+    normals: cptr<u32x4>, materials: cptr<f32>, records: cptr<u32>, texels: cptr<u32>, curve: cptr<f32>, fibres: cptr<f32x4>, bundle_of: cptr<u32>, bundles: cptr<f32x4>, out: ptr<f32x4>, ids: ptr<u32>,
+    distance: ptr<f32>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  if me >= view.width * view.height { return }
+  let n: u32 = view.points
+  let mine: ptr<f32x4> = out + u64(me) * 5
+  stand_at(view, eye, (me % view.width) * n + n / 2, (me / view.width) * n + n / 2, tris, visible, info, copies, corners, normals, materials, records, texels, curve, fibres, bundle_of, bundles, mine)
+  let copy: u32 = f32_bits(mine[0].w)
+  ids[me] = 0
+  distance[me] = 0.0
+  if copy != 4294967295 {
+    if is_strand(mine) { ids[me] = f32_bits(bundles[copy & 2147483647].w) } else { ids[me] = f32_bits(copies[u64(copy) * 16 + 9].z) }
+    let key: u64 = visible[u64((me / view.width) * n + n / 2) * u64(view.width * n) + u64((me % view.width) * n + n / 2)]
+    let front: u32 = u32(key >> 32)
+    distance[me] = select(view.flat == 0, 1.0 / f32_from_bits(4294967295 - front), f32_from_bits(front))
+  }
+}
+
+// ---- Edges ----------------------------------------------------------------------------------------------------------
+// parts, one u32x4 per pixel: the first of its other surfaces, how many, the share of the one at its centre.
+// others, one u32x4 each: the point's column and row, its share, the pixel. counter: how many there are; `room` is the most.
+
+device fn face_of(tris: cptr<f32>, info: cptr<u32>, corners: cptr<f32x4>, number: u32, copy: ptr<u32>) -> f32x4 effects {gpu} {
+  let which: u32 = f32_bits(tris[u64(number) * 18 + 15]) & 2147483647
+  let mine: cptr<u32> = info + u64(which) * 8
+  copy[0] = mine[2]
+  let c: cptr<f32x4> = corners + (u64(mine[1]) + u64(number - mine[0])) * 3
+  v.vunit(v.vcross(v.vsub(c[1], c[0]), v.vsub(c[2], c[0])))
+}
+pub kernel fn edges(view: Picture, room: u32, tris: cptr<f32>, visible: cptr<u64>, info: cptr<u32>, corners: cptr<f32x4>, counter: ptr<u32>,
+    parts: ptr<u32x4>, others: ptr<u32x4>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  if me >= view.width * view.height { return }
+  let n: u32 = view.points
+  parts[me] = u32x4(0, 0, f32_bits(1.0), 0)
+  if n == 1 { return }
+  let x: u32 = (me % view.width) * n
+  let y: u32 = (me / view.width) * n
+  let line: u64 = u64(view.width * n)
+  let middle: u32 = (n * n) / 2
+  let first: u64 = visible[u64(y + n / 2) * line + u64(x + n / 2)]
+  var same: bool = true
+  var i: u32 = 0
+  loop {
+    if i >= n * n { break }
+    if u32(visible[u64(y + i / n) * line + u64(x + i % n)] & 4294967295) != u32(first & 4294967295) { same = false }
+    i += 1
+  }
+  if same { return }
+  // Groups of points on one surface: the same copy, facing about the same way, at about the same distance.
+  local group: [25]u32
+  local where_: [9]u32
+  local many: [9]u32
+  local owner: [9]u32
+  local front: [9]f32
+  local face: [9]f32x4
+  local at_: [1]u32
+  var groups: u32 = 0
+  i = 0
+  loop {
+    if i >= n * n { break }
+    // The centre comes first, so that its group is number 0.
+    let k: u32 = select(i == 0, middle, select(i <= middle, i - 1, i))
+    let key: u64 = visible[u64(y + k / n) * line + u64(x + k % n)]
+    var copy: u32 = 4294967295
+    var depth: f32 = 0.0
+    var normal: f32x4 = v.v3(0.0, 0.0, 0.0)
+    if key != ~u64(0) and (u32(key & 4294967295) >> 31) != 0 {
+      // Strands of one kind count as one surface.
+      copy = 2147483648
+      depth = f32_from_bits(select(view.flat == 0, 4294967295 - u32(key >> 32), u32(key >> 32)))
+      normal = v.v3(0.0, 0.0, 1.0)
+    } else { if key != ~u64(0) {
+      normal = face_of(tris, info, corners, u32(key & 4294967295), at_)
+      copy = at_[0]
+      depth = f32_from_bits(select(view.flat == 0, 4294967295 - u32(key >> 32), u32(key >> 32)))
+    } }
+    var g: u32 = 0
+    loop {
+      if g >= groups { break }
+      if owner[g] == copy and (copy == 4294967295 or (v.vdot(face[g], normal) > 0.85 and fabs(front[g] - depth) < 0.06 * fmax(front[g], depth))) { break }
+      g += 1
+    }
+    if g == groups {
+      if groups < 9 {
+        where_[g] = k
+        many[g] = 1
+        owner[g] = copy
+        front[g] = depth
+        face[g] = normal
+        groups += 1
+      } else { many[0] += 1 }
+    } else { many[g] += 1 }
+    i += 1
+  }
+  if groups == 1 { return }
+  let slot: u32 = atomic_add(counter[0], groups - 1)
+  if slot + groups - 1 > room { return }
+  let whole: f32 = 1.0 / f32(n * n)
+  parts[me] = u32x4(slot, groups - 1, f32_bits(f32(many[0]) * whole), 0)
+  i = 1
+  loop {
+    if i >= groups { break }
+    others[slot + i - 1] = u32x4(x + where_[i] % n, y + where_[i] / n, f32_bits(f32(many[i]) * whole), me)
+    i += 1
+  }
+}
+pub kernel fn more(view: Picture, room: u32, counter: cptr<u32>, others: cptr<u32x4>, eye: cptr<f32x4>, tris: cptr<f32>, visible: cptr<u64>, info: cptr<u32>, copies: cptr<f32x4>,
+    corners: cptr<f32x4>, normals: cptr<u32x4>, materials: cptr<f32>, records: cptr<u32>, texels: cptr<u32>, curve: cptr<f32>, fibres: cptr<f32x4>, bundle_of: cptr<u32>, bundles: cptr<f32x4>, out: ptr<f32x4>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  if me >= min(counter[0], room) { return }
+  let it: u32x4 = others[me]
+  stand_at(view, eye, it.x, it.y, tris, visible, info, copies, corners, normals, materials, records, texels, curve, fibres, bundle_of, bundles, out + u64(view.width * view.height + me) * 5)
+}
+
+// ---- Rays ---------------------------------------------------------------------------------------------------------
+// The studio's trees with a plainer triangle test (Moeller and Trumbore, 1997): what these rays are for does not need the
+// studio's care about the last digit. A ray is 2 f32x4: start and longest t (0: no ray), direction.
+// ANY = 0: out gets t, the weights of corners 1 and 2 and the triangle, owners the copy or ~0; thin glass is passed.
+// ANY = 1: out gets how much of each colour comes through, glass taking its share, and in w the distance to what is in the way.
+// ANY = 2: only glass is met: out gets the nearest LAYERS hits in order, as for 0, and owners their copies.
+// Of `count` rays only the first counter[0] are followed.
+pub const LAYERS: u32 = 6
+
+device fn over(x: f32) -> f32 effects {gpu} { select(fabs(x) < 0.00000000000000000001, copysign(100000000000000000000.0, x), 1.0 / x) }
+
+pub kernel fn follow<ANY: u32>(count: u32, counter: cptr<u32>, root: u32, rays: cptr<f32x4>, scene: cptr<f32x4>, nodes: cptr<f32x4>, tris: cptr<f32x4>,
+    copies: cptr<f32x4>, out: ptr<f32x4>, owners: ptr<u32>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  if me >= min(count, counter[0]) { return }
+  let start: f32x4 = rays[u64(me) * 2]
+  let dir: f32x4 = rays[u64(me) * 2 + 1]
+  var limit: f32 = start.w
+  var found: u32 = 4294967295
+  var hit_u: f32 = 0.0
+  var hit_v: f32 = 0.0
+  var hit_tri: u32 = 0
+  var pass: f32x4 = v.v3(1.0, 1.0, 1.0)
+  var taken: f32x4 = v.v3(0.0, 0.0, 0.0)
+  var wet: bool = false
+  local layer: [6]f32x4
+  local layer_of: [6]u32
+  var layers: u32 = 0
+  if limit > 0.0 {
+    var o: f32x4 = start
+    var d: f32x4 = dir
+    var ix: f32 = over(d.x)
+    var iy: f32 = over(d.y)
+    var iz: f32 = over(d.z)
+    var inside: u32 = 4294967295
+    local stack: [96]u32
+    var top: u32 = 0
+    var code: u32 = root
+    var tree: cptr<f32x4> = scene
+    var stop: bool = false
+    loop {
+      loop {
+        if code >= 2147483646 { break }
+        let n: u64 = u64(code) * 4
+        let a: f32x4 = tree[n]
+        let b: f32x4 = tree[n + 1]
+        let c: f32x4 = tree[n + 2]
+        let e: f32x4 = tree[n + 3]
+        let ax: f32 = (a.x - o.x) * ix
+        let bx: f32 = (b.x - o.x) * ix
+        let ay: f32 = (a.y - o.y) * iy
+        let by: f32 = (b.y - o.y) * iy
+        let az: f32 = (a.z - o.z) * iz
+        let bz: f32 = (b.z - o.z) * iz
+        let near0: f32 = fmax(fmax(fmin(ax, bx), fmin(ay, by)), fmax(fmin(az, bz), 0.0))
+        let far0: f32 = fmin(fmin(fmax(ax, bx), fmax(ay, by)), fmax(az, bz)) * 1.0000004
+        let cx: f32 = (c.x - o.x) * ix
+        let ex: f32 = (e.x - o.x) * ix
+        let cy: f32 = (c.y - o.y) * iy
+        let ey: f32 = (e.y - o.y) * iy
+        let cz: f32 = (c.z - o.z) * iz
+        let ez: f32 = (e.z - o.z) * iz
+        let near1: f32 = fmax(fmax(fmin(cx, ex), fmin(cy, ey)), fmax(fmin(cz, ez), 0.0))
+        let far1: f32 = fmin(fmin(fmax(cx, ex), fmax(cy, ey)), fmax(cz, ez)) * 1.0000004
+        let first: bool = near0 <= far0 and near0 <= limit
+        let second: bool = near1 <= far1 and near1 <= limit
+        let code0: u32 = f32_bits(a.w)
+        let code1: u32 = f32_bits(b.w)
+        if first and second {
+          let swap: bool = near1 < near0
+          stack[top] = select(swap, code0, code1)
+          top += 1
+          code = select(swap, code1, code0)
+        } else {
+          if first { code = code0 } else {
+            if second { code = code1 } else {
+              if top == 0 { code = 2147483647 } else {
+                top -= 1
+                code = stack[top]
+              }
+            }
+          }
+        }
+      }
+      if code == 2147483647 { break }
+      if code == 2147483646 {
+        o = start
+        d = dir
+        ix = over(d.x)
+        iy = over(d.y)
+        iz = over(d.z)
+        inside = 4294967295
+        tree = scene
+      } else {
+        let first: u32 = code & 268435455
+        let more: u32 = (code >> 28) & 7
+        if inside == 4294967295 {
+          let m: cptr<f32x4> = copies + u64(first) * 16
+          let about: f32x4 = m[9]
+          let kind: u32 = f32_bits(about.w)
+          if ANY == 1 or (ANY == 0 and (kind & 4) == 0) or (ANY == 2 and (kind & 12) != 0) {
+            inside = first
+            tree = nodes
+            o = v.point_by(m[6], m[7], m[8], start)
+            d = v.along_by(m[6], m[7], m[8], dir)
+            ix = over(d.x)
+            iy = over(d.y)
+            iz = over(d.z)
+            stack[top] = 2147483646
+            top += 1
+            code = f32_bits(about.x)
+            continue
+          }
+        } else {
+          var i: u32 = first
+          loop {
+            if i > first + more { break }
+            let p0: f32x4 = tris[u64(i) * 3]
+            let e1: f32x4 = v.vsub(tris[u64(i) * 3 + 1], p0)
+            let e2: f32x4 = v.vsub(tris[u64(i) * 3 + 2], p0)
+            let q: f32x4 = v.vcross(d, e2)
+            let det: f32 = v.vdot(e1, q)
+            if det != 0.0 {
+              let whole: f32 = 1.0 / det
+              let s: f32x4 = v.vsub(o, p0)
+              let u: f32 = v.vdot(s, q) * whole
+              if u >= 0.0 and u <= 1.0 {
+                let r: f32x4 = v.vcross(s, e1)
+                let w: f32 = v.vdot(d, r) * whole
+                let t_: f32 = v.vdot(e2, r) * whole
+                if w >= 0.0 and u + w <= 1.0 and t_ > 0.0 and t_ < limit {
+                  let m: cptr<f32x4> = copies + u64(inside) * 16
+                  if ANY == 2 {
+                    // Kept in order; the farthest drops out when there are too many.
+                    var at: u32 = min(layers, 5)
+                    if layers < 6 { layers += 1 }
+                    loop {
+                      if at == 0 { break }
+                      if layer[at - 1].x <= t_ { break }
+                      layer[at] = layer[at - 1]
+                      layer_of[at] = layer_of[at - 1]
+                      at -= 1
+                    }
+                    layer[at] = f32x4(t_, u, w, f32_from_bits(i))
+                    layer_of[at] = inside
+                    if layers == 6 { limit = layer[5].x }
+                  } else {
+                  if ANY == 1 and (f32_bits(m[9].w) & 12) != 0 {
+                    let n: f32x4 = v.vcross(e1, e2)
+                    let slant: f32 = v.vdot(n, d) / sqrt(fmax(v.vdot(n, n) * v.vdot(d, d), 0.000000000000000000000000000001))
+                    if (f32_bits(m[9].w) & 64) != 0 {
+                      // m[13] is what each metre inside takes (studio/trace_air_kernels.ai): less where the ray goes in, more where it comes out.
+                      pass = v.vtimes(pass, 1.0 - t.fresnel(fabs(slant), fmax(m[13].w, 1.0)))
+                      let out_: bool = (slant > 0.0) != ((f32_bits(m[9].w) & 2) != 0)
+                      taken = v.vadd(taken, v.vtimes(m[13], select(out_, t_, -t_)))
+                      wet = true
+                    } else { pass = v.vmul(pass, v.vtimes(m[13], 1.0 - t.sheet(fabs(slant), m[13].w))) }
+                  } else {
+                    limit = t_
+                    hit_u = u
+                    hit_v = w
+                    hit_tri = i
+                    found = inside
+                    if ANY == 1 { stop = true }
+                  }
+                  }
+                }
+              }
+            }
+            i += 1
+          }
+        }
+      }
+      if stop or top == 0 { break }
+      top -= 1
+      code = stack[top]
+    }
+  }
+  if ANY == 2 {
+    comptime for i in range(0, 6) {
+      let there: bool = i < layers
+      out[u64(me) * 6 + u64(i)] = f32x4(select(there, layer[i].x, 0.0), select(there, layer[i].y, 0.0), select(there, layer[i].z, 0.0), select(there, layer[i].w, 0.0))
+      owners[u64(me) * 6 + u64(i)] = select(there, layer_of[i], u32(4294967295))
+    }
+    return
+  }
+  if ANY == 1 {
+    let free: f32 = select(found == 4294967295, 1.0, 0.0)
+    if wet { pass = v.vmul(pass, v.v3(exp(-fmax(taken.x, 0.0)), exp(-fmax(taken.y, 0.0)), exp(-fmax(taken.z, 0.0)))) }
+    out[me] = f32x4(pass.x * free, pass.y * free, pass.z * free, select(free > 0.0, 1.0e30, limit))
+  } else {
+    out[me] = f32x4(limit, hit_u, hit_v, f32_from_bits(hit_tri))
+    owners[me] = found
+  }
+}
+
+// ==== Light ==========================================================================================================
+
+// map: side of the sun's map in cells, 0 without a sun. ox..: where it is seen from; ux.., vx..: its axes; span: half its
+// width in metres. soft: tangent of half the sun's width. spots: light points. nx..: probes along each side, low..: the first
+// one, step..: between two. seed: differs from picture to picture. sky: 1 when there is one. reach: metres of corner darkening,
+// corners: how strong. sun_r..: what the sun gives a surface facing it, disc: 1 - cos of its radius. panes: how many pieces of glass may be in its way.
+// maps: how many maps of the sun there are, one behind the other in memory, each wider than the last; ox1.., span1: the second, ox2.. the third.
+// face_r..: how bright the sun's own disc is.
+pub type Room = struct { map: u32, spots: u32, nx: u32, ny: u32, nz: u32, seed: u32, sky: u32, windows: u32, ox: f32, oy: f32, oz: f32, ux: f32, uy: f32,
+  uz: f32, vx: f32, vy: f32, vz: f32, span: f32, soft: f32, low_x: f32, low_y: f32, low_z: f32, step_x: f32, step_y: f32, step_z: f32, reach: f32,
+  sun_r: f32, sun_g: f32, sun_b: f32, sun_x: f32, sun_y: f32, sun_z: f32, corners: f32, panes: u32, disc: f32, face_r: f32, face_g: f32, face_b: f32,
+  sky_width: u32, sky_height: u32, volumes: u32, home_x: f64, home_y: f64, home_z: f64,
+  maps: u32, span1: f32, ox1: f32, oy1: f32, oz1: f32, span2: f32, ox2: f32, oy2: f32, oz2: f32,
+  outdoors: u32, close: u32, wide_nx: u32, wide_ny: u32, wide_nz: u32, wide_low_x: f32, wide_low_y: f32, wide_low_z: f32, wide_step_x: f32, wide_step_y: f32, wide_step_z: f32 }
+pub const PROBE: u32 = 20
+pub const MOMENTS: u32 = 64
+
+device fn pi() -> f32 effects {gpu} { 3.14159265358979 }
+
+// The studio's sky, a picture of all directions (path_air_kernels.sky_light), between its four nearest places.
+device fn sky_light(room: Room, sky: cptr<f32x4>, d: f32x4) -> f32x4 effects {gpu} {
+  let turn: f32 = atan2(d.x, -d.z) * 0.15915494309 + 0.5
+  let x: f32 = (turn - floor(turn)) * f32(room.sky_width) - 0.5
+  let y: f32 = fmin(fmax(acos(fmin(fmax(d.y, -1.0), 1.0)) * 0.31830988618 * f32(room.sky_height) - 0.5, 0.0), f32(room.sky_height - 1))
+  let x0: f32 = floor(x)
+  let y0: u32 = min(u32(y), room.sky_height - 1)
+  let y1: u32 = min(y0 + 1, room.sky_height - 1)
+  let left: u32 = u32(i32(x0) + i32(room.sky_width)) % room.sky_width
+  let right: u32 = (left + 1) % room.sky_width
+  let fx: f32 = x - x0
+  let a: f32x4 = v.vmix(sky[u64(y0) * u64(room.sky_width) + u64(left)], sky[u64(y0) * u64(room.sky_width) + u64(right)], fx)
+  let b: f32x4 = v.vmix(sky[u64(y1) * u64(room.sky_width) + u64(left)], sky[u64(y1) * u64(room.sky_width) + u64(right)], fx)
+  v.vmix(a, b, y - f32(y0))
+}
+
+// ---- Smoke and fire ---------------------------------------------------------------------------------------------------
+// Grids of density and heat (sim/shared.ai). clouds, 3 f32x4 each: the lowest corner in the world, the cell's side; cells along
+// x, y and z and where its numbers begin; 1 when it burns, how dense its flames count at least. fog: every cell's density,
+// heat, and share of the sun that reaches it through the rest.
+
+device fn haze(c: cptr<f32x4>, fog: cptr<f32x4>, x: f32, y: f32, z: f32) -> f32x4 effects {gpu} {
+  // Between the middles of the eight cells around; outside there is nothing.
+  let size: f32x4 = c[1]
+  let nx: i32 = i32(f32_bits(size.x))
+  let ny: i32 = i32(f32_bits(size.y))
+  let nz: i32 = i32(f32_bits(size.z))
+  let gx: f32 = x / c[0].w - 0.5
+  let gy: f32 = y / c[0].w - 0.5
+  let gz: f32 = z / c[0].w - 0.5
+  if not (gx > -1.0 and gy > -1.0 and gz > -1.0 and gx < f32(nx) and gy < f32(ny) and gz < f32(nz)) { return f32x4(0.0, 0.0, 1.0, 0.0) }
+  let ix: i32 = i32(floor(gx))
+  let iy: i32 = i32(floor(gy))
+  let iz: i32 = i32(floor(gz))
+  let fx: f32 = gx - f32(ix)
+  let fy: f32 = gy - f32(iy)
+  let fz: f32 = gz - f32(iz)
+  var density: f32 = 0.0
+  var heat: f32 = 0.0
+  var sun: f32 = 0.0
+  comptime for k in range(0, 8) {
+    let px: i32 = ix + i32(k & 1)
+    let py: i32 = iy + i32((k >> 1) & 1)
+    let pz: i32 = iz + i32((k >> 2) & 1)
+    let w: f32 = select((k & 1) != 0, fx, 1.0 - fx) * select((k & 2) != 0, fy, 1.0 - fy) * select((k & 4) != 0, fz, 1.0 - fz)
+    if px >= 0 and py >= 0 and pz >= 0 and px < nx and py < ny and pz < nz {
+      let cell: f32x4 = fog[u64(f32_bits(size.w)) + u64(u32(px)) + u64(u32(nx)) * (u64(u32(py)) + u64(u32(ny)) * u64(u32(pz)))]
+      density += cell.x * w
+      heat += cell.y * w
+      sun += cell.z * w
+    } else { sun += w }
+  }
+  f32x4(density, heat, sun, 0.0)
+}
+// The part of a ray inside a cloud's box: nearest and farthest t, the second below the first for none.
+device fn box_part(room: Room, c: cptr<f32x4>, p: f32x4, d: f32x4) -> f32x2 effects {gpu} {
+  let lx: f32 = f32(f64(c[0].x) - room.home_x) - p.x
+  let ly: f32 = f32(f64(c[0].y) - room.home_y) - p.y
+  let lz: f32 = f32(f64(c[0].z) - room.home_z) - p.z
+  let ix: f32 = over(d.x)
+  let iy: f32 = over(d.y)
+  let iz: f32 = over(d.z)
+  let ax: f32 = lx * ix
+  let ay: f32 = ly * iy
+  let az: f32 = lz * iz
+  let bx: f32 = (lx + f32(f32_bits(c[1].x)) * c[0].w) * ix
+  let by: f32 = (ly + f32(f32_bits(c[1].y)) * c[0].w) * iy
+  let bz: f32 = (lz + f32(f32_bits(c[1].z)) * c[0].w) * iz
+  f32x2(fmax(fmax(fmin(ax, bx), fmin(ay, by)), fmax(fmin(az, bz), 0.0)), fmin(fmin(fmax(ax, bx), fmax(ay, by)), fmax(az, bz)))
+}
+device fn haze_at(room: Room, c: cptr<f32x4>, fog: cptr<f32x4>, p: f32x4) -> f32x4 effects {gpu} {
+  haze(c, fog, f32(f64(p.x) + room.home_x - f64(c[0].x)), f32(f64(p.y) + room.home_y - f64(c[0].y)), f32(f64(p.z) + room.home_z - f64(c[0].z)))
+}
+// How much light comes from p along d through all clouds.
+device fn through_haze(room: Room, clouds: cptr<f32x4>, fog: cptr<f32x4>, p: f32x4, d: f32x4) -> f32 effects {gpu} {
+  var thick: f32 = 0.0
+  var i: u32 = 0
+  loop {
+    if i >= room.volumes { break }
+    let c: cptr<f32x4> = clouds + u64(i) * 3
+    let part: f32x2 = box_part(room, c, p, d)
+    if part.y > part.x {
+      let step: f32 = (part.y - part.x) / 24.0
+      comptime for k in range(0, 24) { thick += haze_at(room, c, fog, v.vadd(p, v.vtimes(d, part.x + (f32(k) + 0.5) * step))).x * step }
+    }
+    i += 1
+  }
+  exp(-thick)
+}
+// For every cell of one cloud, what the cells between it and the sun leave of it.
+pub kernel fn sun_in_haze(room: Room, which: u32, count: u32, clouds: cptr<f32x4>, fog: ptr<f32x4>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  if me >= count { return }
+  let c: cptr<f32x4> = clouds + u64(which) * 3
+  let nx: i32 = i32(f32_bits(c[1].x))
+  let ny: i32 = i32(f32_bits(c[1].y))
+  let nz: i32 = i32(f32_bits(c[1].z))
+  let base: u64 = u64(f32_bits(c[1].w))
+  let x: f32 = f32(i32(me) % nx) + 0.5
+  let y: f32 = f32(i32(me) / nx % ny) + 0.5
+  let z: f32 = f32(i32(me) / nx / ny) + 0.5
+  var thick: f32 = 0.0
+  var k: f32 = 1.0
+  loop {
+    let px: i32 = i32(floor(x + room.sun_x * k))
+    let py: i32 = i32(floor(y + room.sun_y * k))
+    let pz: i32 = i32(floor(z + room.sun_z * k))
+    if px < 0 or py < 0 or pz < 0 or px >= nx or py >= ny or pz >= nz or thick > 20.0 { break }
+    thick += fog[base + u64(u32(px)) + u64(u32(nx)) * (u64(u32(py)) + u64(u32(ny)) * u64(u32(pz)))].x * c[0].w
+    k += 1.0
+  }
+  let had: f32x4 = fog[base + u64(me)]
+  fog[base + u64(me)] = f32x4(had.x, had.y, exp(-thick), 0.0)
+}
+
+// ---- The sun --------------------------------------------------------------------------------------------------------
+
+device fn map_depth(map: cptr<u64>, side: u32, x: i32, y: i32) -> f32 effects {gpu} {
+  if x < 0 or y < 0 or x >= i32(side) or y >= i32(side) { return 1.0e30 }
+  let front: u32 = u32(map[u64(u32(y)) * u64(side) + u64(u32(x))] >> 32)
+  select(front == 4294967295, 1.0e30, f32_from_bits(front))
+}
+// The share of four cells around (x, y) that let the sun through to depth d, weighted by nearness.
+device fn map_open(map: cptr<u64>, side: u32, x: f32, y: f32, d: f32) -> f32 effects {gpu} {
+  let x0: f32 = floor(x - 0.5)
+  let y0: f32 = floor(y - 0.5)
+  let fx: f32 = x - 0.5 - x0
+  let fy: f32 = y - 0.5 - y0
+  let a: f32 = select(map_depth(map, side, i32(x0), i32(y0)) >= d, 1.0, 0.0)
+  let b: f32 = select(map_depth(map, side, i32(x0) + 1, i32(y0)) >= d, 1.0, 0.0)
+  let c: f32 = select(map_depth(map, side, i32(x0), i32(y0) + 1) >= d, 1.0, 0.0)
+  let e: f32 = select(map_depth(map, side, i32(x0) + 1, i32(y0) + 1) >= d, 1.0, 0.0)
+  (a * (1.0 - fx) + b * fx) * (1.0 - fy) + (c * (1.0 - fx) + e * fx) * fy
+}
+// Points spread evenly over a disc (Vogel 1979).
+device fn leaf(i: u32, count: u32, turn: f32) -> f32x2 effects {gpu} {
+  let r: f32 = sqrt((f32(i) + 0.5) / f32(count))
+  let a: f32 = f32(i) * 2.399963229728653 + turn
+  f32x2(r * cos(a), r * sin(a))
+}
+// How much of the sun reaches p, whose surface faces ng. panes: the same map of thin glass only, whose share is taken once.
+// blockers and taps: points looked at; 0 blockers: a sharp edge, for places seen only by way of others.
+pub device fn sunlit(room: Room, maps: cptr<u64>, pane_maps: cptr<u64>, pane_info: cptr<u32>, copies: cptr<f32x4>, p: f32x4, ng: f32x4, blockers: u32, taps: u32, turn: f32)
+    -> f32x4 effects {gpu} {
+  if room.map == 0 { return v.v3(0.0, 0.0, 0.0) }
+  let sun: f32x4 = v.v3(room.sun_x, room.sun_y, room.sun_z)
+  let facing: f32 = v.vdot(ng, sun)
+  // The finest map that has this place, with room for a soft edge around it.
+  var level: u32 = 0
+  var span: f32 = room.span
+  var from: f32x4 = v.v3(room.ox, room.oy, room.oz)
+  loop {
+    if level + 1 >= room.maps { break }
+    let away: f32x4 = v.vsub(p, from)
+    if fmax(fabs(v.vdot(away, v.v3(room.ux, room.uy, room.uz))), fabs(v.vdot(away, v.v3(room.vx, room.vy, room.vz)))) < span * 0.96 { break }
+    level += 1
+    span = select(level == 1, room.span1, room.span2)
+    from = v.v3(select(level == 1, room.ox1, room.ox2), select(level == 1, room.oy1, room.oy2), select(level == 1, room.oz1, room.oz2))
+  }
+  let map: cptr<u64> = maps + u64(level) * u64(room.map) * u64(room.map)
+  let panes: cptr<u64> = pane_maps + select(room.panes != 0, u64(level) * u64(room.map) * u64(room.map), u64(0))
+  let cell: f32 = 2.0 * span / f32(room.map)
+  // Off the surface by more the more the sun grazes it: a cell of the map is flat, the surface under it is not.
+  let off: f32 = cell * (0.6 + 1.6 * sqrt(fmax(1.0 - facing * facing, 0.0)))
+  let q: f32x4 = v.vsub(v.vadd(p, v.vtimes(ng, off)), from)
+  let x: f32 = (v.vdot(q, v.v3(room.ux, room.uy, room.uz)) / span * 0.5 + 0.5) * f32(room.map)
+  let y: f32 = (0.5 - v.vdot(q, v.v3(room.vx, room.vy, room.vz)) / span * 0.5) * f32(room.map)
+  let d: f32 = -v.vdot(q, sun)
+  // How the depth of the surface itself changes from cell to cell.
+  let lean: f32 = 1.0 / fmax(facing, 0.05)
+  let gx: f32 = fmin(fmax(v.vdot(ng, v.v3(room.ux, room.uy, room.uz)) * lean, -4.0), 4.0) * cell
+  let gy: f32 = -(fmin(fmax(v.vdot(ng, v.v3(room.vx, room.vy, room.vz)) * lean, -4.0), 4.0) * cell)
+  if x < 0.0 or y < 0.0 or x >= f32(room.map) or y >= f32(room.map) { return v.v3(1.0, 1.0, 1.0) }
+  var open: f32 = 0.0
+  if blockers == 0 { open = map_open(map, room.map, x, y, d) } else {
+    // Something at most twelve metres away can blur this shadow; find what is in the way and how far, on average.
+    let wide: f32 = fmin(fmax(room.soft * 12.0 / cell, 3.5), 40.0)
+    var sum: f32 = 0.0
+    var n: f32 = 0.0
+    var i: u32 = 0
+    loop {
+      if i >= blockers { break }
+      let at: f32x2 = leaf(i, blockers, turn)
+      let there: f32 = map_depth(map, room.map, i32(floor(x + at.x * wide)), i32(floor(y + at.y * wide)))
+      if there < d + (gx * at.x + gy * at.y) * wide - cell {
+        sum += there
+        n += 1.0
+      }
+      i += 1
+    }
+    if n == 0.0 { open = 1.0 }
+    if (n > 0.0 and n < f32(blockers)) or (n > 0.0 and room.soft * (d - sum / n) / cell > wide * 0.5) {
+      // Over less than that the cells of the map show as steps along the edge.
+      let blur: f32 = fmin(fmax(room.soft * (d - sum / n) / cell, 2.4), 40.0)
+      // A wide edge needs more points; each pixel turns them another way, or their pattern would show.
+      let many: u32 = min(max(taps * 2, u32(blur * blur * 0.7)), taps * 3)
+      i = 0
+      loop {
+        if i >= many { break }
+        let at: f32x2 = leaf(i, many, turn)
+        open += map_open(map, room.map, x + at.x * blur, y + at.y * blur, d + (gx * at.x + gy * at.y) * blur)
+        i += 1
+      }
+      open /= f32(many)
+    }
+  }
+  if open <= 0.0 { return v.v3(0.0, 0.0, 0.0) }
+  if room.panes == 0 { return v.v3(open, open, open) }
+  let key: u64 = panes[u64(min(u32(y), room.map - 1)) * u64(room.map) + u64(min(u32(x), room.map - 1))]
+  if key != ~u64(0) {
+    if f32_from_bits(u32(key >> 32)) < d {
+      let which: u32 = rk.instance_of(pane_info, room.panes, u32(key & 4294967295))
+      let copy: cptr<f32x4> = copies + u64(pane_info[u64(which) * 8 + 2]) * 16
+      // Water has no pane's tint there, and no thin side; how far the sun went in it is not known here.
+      if (f32_bits(copy[9].w) & 64) != 0 { return v.v3(open * 0.97, open * 0.97, open * 0.97) }
+      // The pane's slant: its thinnest side is what it faces with.
+      let size: f32x4 = copy[12]
+      let axis: u32 = select(size.x <= size.y and size.x <= size.z, u32(0), select(size.y <= size.z, u32(1), u32(2)))
+      let n: f32x4 = v.vunit(v.v3(select(axis == 0, copy[6].x, select(axis == 1, copy[7].x, copy[8].x)), select(axis == 0, copy[6].y, select(axis == 1, copy[7].y, copy[8].y)),
+        select(axis == 0, copy[6].z, select(axis == 1, copy[7].z, copy[8].z))))
+      // A pane with a thickness has two faces, and each throws some back.
+      let one: f32 = 1.0 - t.sheet(fabs(v.vdot(n, sun)), copy[13].w)
+      let sheets: f32 = select(copy[14].z == 1.0, one * one, one)
+      return v.vtimes(copy[13], open * sheets)
+    }
+  }
+  v.v3(open, open, open)
+}
+
+// ---- Light around a point ---------------------------------------------------------------------------------------------
+// Nine numbers per colour, real spherical harmonics up to the second order.
+
+device fn harmonic(i: u32, d: f32x4) -> f32 effects {gpu} {
+  if i == 0 { return 0.28209479 }
+  if i == 1 { return 0.48860251 * d.y }
+  if i == 2 { return 0.48860251 * d.z }
+  if i == 3 { return 0.48860251 * d.x }
+  if i == 4 { return 1.09254843 * d.x * d.y }
+  if i == 5 { return 1.09254843 * d.y * d.z }
+  if i == 6 { return 0.31539157 * (3.0 * d.z * d.z - 1.0) }
+  if i == 7 { return 1.09254843 * d.x * d.z }
+  0.54627422 * (d.x * d.x - d.y * d.y)
+}
+// What a matte surface facing n gets from that light, over pi (Ramamoorthi and Hanrahan 2001).
+device fn on_matte(sh: cptr<f32x4>, n: f32x4) -> f32x4 effects {gpu} {
+  var sum: f32x4 = v.v3(0.0, 0.0, 0.0)
+  comptime for i in range(0, 9) {
+    let w: f32 = select(i == 0, 3.14159265, select(i < 4, 2.0943951, 0.78539816)) * harmonic(i, n)
+    sum = v.vadd(sum, v.vtimes(sh[i], w))
+  }
+  v.v3(fmax(sum.x, 0.0), fmax(sum.y, 0.0), fmax(sum.z, 0.0))
+}
+// The same for what comes through windows and from things that glow, mostly from one side. Nine numbers would give a wall beside a window
+// a tenth of what one facing it gets, and it gets nothing: the more the light has one direction, the more that direction's cosine counts.
+device fn from_openings(sh: cptr<f32x4>, n: f32x4) -> f32x4 effects {gpu} {
+  let all: f32 = fmax(v.light_of(sh[0]) * 3.5449077, 0.0000001)
+  let x: f32 = v.light_of(sh[3]) * 2.0466534
+  let y: f32 = v.light_of(sh[1]) * 2.0466534
+  let z: f32 = v.light_of(sh[2]) * 2.0466534
+  let sharp: f32 = v.between(0.5, 0.9, sqrt(x * x + y * y + z * z) / all)
+  let flat: f32x4 = v.vadd(v.vtimes(sh[3], n.x * 2.0466534), v.vadd(v.vtimes(sh[1], n.y * 2.0466534), v.vtimes(sh[2], n.z * 2.0466534)))
+  v.vadd(v.vtimes(on_matte(sh, n), 1.0 - sharp), v.vtimes(v.v3(fmax(flat.x, 0.0), fmax(flat.y, 0.0), fmax(flat.z, 0.0)), sharp))
+}
+// The light from direction d, blurred as a surface of that roughness would.
+device fn from_way(sh: cptr<f32x4>, d: f32x4, rough: f32) -> f32x4 effects {gpu} {
+  let k1: f32 = 1.0 - 0.333 * rough
+  let k2: f32 = 1.0 - 0.75 * rough
+  var sum: f32x4 = v.v3(0.0, 0.0, 0.0)
+  comptime for i in range(0, 9) { sum = v.vadd(sum, v.vtimes(sh[i], select(i == 0, 1.0, select(i < 4, k1, k2)) * harmonic(i, d))) }
+  v.v3(fmax(sum.x, 0.0), fmax(sum.y, 0.0), fmax(sum.z, 0.0))
+}
+device fn map_eight(d: f32x4) -> f32x2 effects {gpu} {
+  // A direction on a square (Cigolle and others 2014).
+  let sum: f32 = fabs(d.x) + fabs(d.y) + fabs(d.z)
+  var x: f32 = d.x / sum
+  var y: f32 = d.y / sum
+  if d.z < 0.0 {
+    let ox: f32 = (1.0 - fabs(y)) * select(x >= 0.0, 1.0, -1.0)
+    y = (1.0 - fabs(x)) * select(y >= 0.0, 1.0, -1.0)
+    x = ox
+  }
+  f32x2(x * 0.5 + 0.5, y * 0.5 + 0.5)
+}
+device fn way_of(x: f32, y: f32) -> f32x4 effects {gpu} {
+  let a: f32 = x * 2.0 - 1.0
+  let b: f32 = y * 2.0 - 1.0
+  let z: f32 = 1.0 - fabs(a) - fabs(b)
+  let over: f32 = fmax(-z, 0.0)
+  v.vunit(v.v3(a + select(a >= 0.0, -over, over), b + select(b >= 0.0, -over, over), z))
+}
+// Probes stand in one grid, or in two when the camera is in a room: a close one there and, behind it in the same lists, a wide one over
+// all the rest (wide_nx 0: none). The room as either of them sees it.
+device fn grid_size(room: Room, wide: bool) -> u32x4 effects {gpu} {
+  if wide { return u32x4(room.wide_nx, room.wide_ny, room.wide_nz, 0) }
+  u32x4(room.nx, room.ny, room.nz, 0)
+}
+device fn grid_low(room: Room, wide: bool) -> f32x4 effects {gpu} {
+  if wide { return v.v3(room.wide_low_x, room.wide_low_y, room.wide_low_z) }
+  v.v3(room.low_x, room.low_y, room.low_z)
+}
+device fn grid_apart(room: Room, wide: bool) -> f32x4 effects {gpu} {
+  if wide { return v.v3(room.wide_step_x, room.wide_step_y, room.wide_step_z) }
+  v.v3(room.step_x, room.step_y, room.step_z)
+}
+// The probes of one grid around p, mixed into sh (9 f32x4) for a surface facing n: those behind it, inside things or with something in
+// between count for little. which: 0 light from surfaces, 9 all light but the sun's. Gives how open the sky is there.
+// back: the way back to where p was seen from, and in w how far that is free. Probes are judged from a little that way: what is seen lies on
+// the seer's side of every wall, while a probe behind the next wall may well be nearer to p (the bias of Majercik and others, 2019).
+device fn around_in(shut: f32, size: u32x4, low: f32x4, apart: f32x4, probes: cptr<f32x4>, moments: cptr<f32x2>, p: f32x4, n: f32x4, back: f32x4, which: u32, sh: ptr<f32x4>) -> f32 effects {gpu} {
+  comptime for i in range(0, 9) { sh[i] = v.v3(0.0, 0.0, 0.0) }
+  let smallest: f32 = fmin(apart.x, fmin(apart.y, apart.z))
+  let at: f32x4 = v.vadd(p, v.vtimes(v.vadd(v.vtimes(n, 0.25), v.vtimes(back, 0.75)), fmin(0.35 * smallest, 0.5 * back.w)))
+  // How near they are goes by the place itself: a step into the room would give a wall the light of the next row, a metre on.
+  let here: f32x4 = v.vadd(p, v.vtimes(n, 0.05 * smallest))
+  let gx: f32 = fmin(fmax((here.x - low.x) / apart.x, 0.0), f32(size.x) - 1.001)
+  let gy: f32 = fmin(fmax((here.y - low.y) / apart.y, 0.0), f32(size.y) - 1.001)
+  let gz: f32 = fmin(fmax((here.z - low.z) / apart.z, 0.0), f32(size.z) - 1.001)
+  let ix: u32 = u32(gx)
+  let iy: u32 = u32(gy)
+  let iz: u32 = u32(gz)
+  let fx: f32 = gx - f32(ix)
+  let fy: f32 = gy - f32(iy)
+  let fz: f32 = gz - f32(iz)
+  var all: f32 = 0.0
+  var open: f32 = 0.0
+  local weight_of: [8]f32
+  var most: f32 = 0.0
+  var known: f32 = 0.0
+  comptime for c in range(0, 8) {
+    weight_of[c] = 0.0
+    let cx: u32 = ix + (c & 1)
+    let cy: u32 = iy + ((c >> 1) & 1)
+    let cz: u32 = iz + ((c >> 2) & 1)
+    let number: u64 = u64((cz * size.y + cy) * size.x + cx)
+    let probe: cptr<f32x4> = probes + number * 20
+    let good: f32 = probe[0].w
+    if good > 0.0 {
+      let place: f32x4 = v.v3(low.x + f32(cx) * apart.x, low.y + f32(cy) * apart.y, low.z + f32(cz) * apart.z)
+      let line: f32x4 = v.vsub(place, at)
+      let far: f32 = sqrt(v.vdot(line, line))
+      let way: f32x4 = v.vtimes(line, 1.0 / fmax(far, 0.000001))
+      var w: f32 = 0.5 + 0.5 * v.vdot(way, n)
+      w = w * w + 0.05
+      // A probe behind the surface stands on the other side of what it belongs to, or in it: it counts only where there is no other.
+      // Outside a room it may be a hundred times brighter than all inside, so next to nothing is meant.
+      let behind: bool = v.vdot(v.vsub(place, p), n) < -0.02
+      if behind { w *= 0.00001 }
+      // Chebyshev's bound on the chance that the probe sees this far.
+      let on: f32x2 = map_eight(v.vtimes(way, -1.0))
+      let mx: f32 = fmin(fmax(on.x * 8.0 - 0.5, 0.0), 6.999)
+      let my: f32 = fmin(fmax(on.y * 8.0 - 0.5, 0.0), 6.999)
+      let m: cptr<f32x2> = moments + number * 64 + u64(u32(my) * 8 + u32(mx))
+      let ux: f32 = mx - floor(mx)
+      let uy: f32 = my - floor(my)
+      let mean: f32 = (m[0].x * (1.0 - ux) + m[1].x * ux) * (1.0 - uy) + (m[8].x * (1.0 - ux) + m[9].x * ux) * uy
+      let square: f32 = (m[0].y * (1.0 - ux) + m[1].y * ux) * (1.0 - uy) + (m[8].y * (1.0 - ux) + m[9].y * ux) * uy
+      var clear: f32 = 1.0
+      if far > mean {
+        let wide: f32 = fmax(square - mean * mean, 0.0004 * mean * mean + 0.000001)
+        let sees: f32 = wide / (wide + (far - mean) * (far - mean))
+        // No more than that for one out of sight: the open air under a floor is a hundred times brighter than the room on it.
+        clear = sees * sees * sees
+        w *= fmax(clear, 0.000002)
+      }
+      // Close under a ceiling the probes below would count for almost nothing by their place alone; they are the right ones.
+      w *= good * fmax(select((c & 1) != 0, fx, 1.0 - fx), 0.002) * fmax(select((c & 2) != 0, fy, 1.0 - fy), 0.002) * fmax(select((c & 4) != 0, fz, 1.0 - fz), 0.002)
+      w += 0.0000000001
+      weight_of[c] = w
+      most = fmax(most, w)
+      if not behind { known = fmax(known, clear) }
+    }
+  }
+  if most <= 0.0 { return 1.0 }
+  // What stands behind a wall, however thin, knows another place. Each counts by how much of all the others it has a free line to: the few
+  // beyond a wall drop out, and as one side takes over from the other the light changes little by little.
+  // On open ground a dark house beside the street must not put out the light in front of it: one that sees no sky and is next to black beside
+  // the others stands in there. In a room that somebody looks into from outside the probes see no sky either, but have light.
+  if shut < 1.0 {
+    var brightest: f32 = 0.0
+    comptime for c in range(0, 8) {
+      let probe: cptr<f32x4> = probes + u64(((iz + ((c >> 2) & 1)) * size.y + iy + ((c >> 1) & 1)) * size.x + ix + (c & 1)) * 20
+      if weight_of[c] > 0.0 { brightest = fmax(brightest, v.light_of(probe[9])) }
+    }
+    comptime for c in range(0, 8) {
+      let probe: cptr<f32x4> = probes + u64(((iz + ((c >> 2) & 1)) * size.y + iy + ((c >> 1) & 1)) * size.x + ix + (c & 1)) * 20
+      if probe[1].w < 0.005 and v.light_of(probe[9]) < 0.02 * brightest { weight_of[c] *= shut }
+    }
+  }
+  local walls: [8]u32
+  local with: [8]f32
+  var sum: f32 = 0.0
+  comptime for c in range(0, 8) {
+    let probe: cptr<f32x4> = probes + u64(((iz + ((c >> 2) & 1)) * size.y + iy + ((c >> 1) & 1)) * size.x + ix + (c & 1)) * 20
+    walls[c] = u32(probe[2].w)
+    with[c] = weight_of[c]
+    sum += weight_of[c]
+  }
+  comptime for c in range(1, 8) {
+    comptime for e in range(0, c) {
+      // One of the two has the other among the thirteen neighbours it was asked about (neighbour).
+      let step: i32 = (i32(c & 1) - i32(e & 1)) + 3 * (i32((c >> 1) & 1) - i32((e >> 1) & 1)) + 9 * (i32((c >> 2) & 1) - i32((e >> 2) & 1))
+      if ((walls[e] >> u32(step - 1)) & 1) == 0 {
+        with[c] += weight_of[e]
+        with[e] += weight_of[c]
+      }
+    }
+  }
+  comptime for c in range(0, 8) {
+    if weight_of[c] > 0.0 {
+      let probe: cptr<f32x4> = probes + u64(((iz + ((c >> 2) & 1)) * size.y + iy + ((c >> 1) & 1)) * size.x + ix + (c & 1)) * 20
+      // To the twelfth power: outdoors may be a thousand times brighter than a room, so a third of the weight must come to nothing.
+      let share: f32 = with[c] / sum
+      let cubed: f32 = share * share * share
+      let w: f32 = weight_of[c] * cubed * cubed * cubed * cubed
+      comptime for i in range(0, 9) { sh[i] = v.vadd(sh[i], v.vtimes(probe[which + i], w)) }
+      open += probe[1].w * w
+      all += w
+    }
+  }
+  // Beyond the probes the sky is open, little by little.
+  let beyond: f32 = fmax(fmax(fmax(low.x - p.x, p.x - low.x - apart.x * f32(size.x - 1)) / apart.x, fmax(low.z - p.z, p.z - low.z - apart.z * f32(size.z - 1)) / apart.z), 0.0)
+  comptime for i in range(0, 9) { sh[i] = v.vtimes(sh[i], 1.0 / all) }
+  // How well the one that sees p best does see it.
+  sh[0] = f32x4(sh[0].x, sh[0].y, sh[0].z, known)
+  open / all + (1.0 - open / all) * v.between(1.0, 4.0, beyond)
+}
+
+// The same from the grid that knows p: the close one in its room, the wide one outside, and in a doorway from one to the other.
+device fn around(room: Room, probes: cptr<f32x4>, moments: cptr<f32x2>, p: f32x4, n: f32x4, back: f32x4, which: u32, sh: ptr<f32x4>) -> f32 effects {gpu} {
+  let ex: f32 = fmax(room.low_x - p.x, p.x - room.low_x - room.step_x * f32(room.nx - 1))
+  let ey: f32 = fmax(room.low_y - p.y, p.y - room.low_y - room.step_y * f32(room.ny - 1))
+  let ez: f32 = fmax(room.low_z - p.z, p.z - room.low_z - room.step_z * f32(room.nz - 1))
+  // The outermost probes stand 0.12 before the walls.
+  let away: f32 = select(room.wide_nx == 0, 0.0, v.between(0.16, 0.46, fmax(ex, fmax(ey, ez))))
+  local one: [9]f32x4
+  comptime for i in range(0, 9) { sh[i] = v.v3(0.0, 0.0, 0.0) }
+  var open: f32 = 0.0
+  // The wide one first: where none of its probes sees p, as in a stairwell between two of them, those outdoors would light it. Then the
+  // nearest of the close ones know more.
+  var trust: f32 = 0.0
+  var turn: u32 = 0
+  loop {
+    if turn == 2 { break }
+    let wide: bool = turn == 0
+    if (wide and away > 0.0) or (not wide and trust < 1.0) {
+      let first: u64 = select(wide, u64(room.nx * room.ny * room.nz), u64(0))
+      let free: f32 = around_in(select(room.outdoors != 0, 0.003, 1.0), grid_size(room, wide), grid_low(room, wide), grid_apart(room, wide), probes + first * 20, moments + first * 64, p, n, back, which, one)
+      if wide { trust = away * v.between(0.5, 0.95, one[0].w) }
+      let share: f32 = select(wide, trust, 1.0 - trust)
+      open += share * free
+      comptime for i in range(0, 9) { sh[i] = v.vadd(sh[i], v.vtimes(one[i], share)) }
+    }
+    turn += 1
+  }
+  open
+}
+
+// ---- Windows, the open sky and lamps ------------------------------------------------------------------------------------
+// spots, 4 f32x4 each: place, radius; strength toward its front in candela; the way it faces, 1 when it shines like a matte
+// surface; cosine at the edge of a cone and that edge's width (0: no cone), how far short of it a ray must stop, 1 for a fire.
+// sky_sh: the whole sky as harmonics, then its upper half.
+
+// Each window has a map of what lies beyond it, 16 x 16 directions all round (map_eight), so it serves both of its sides: sky, land,
+// a street, a picture of a garden. Whatever is seen through a window comes from there, for pixels and for what rays meet, and is left out
+// of the light from surfaces: nine numbers per probe would spread it over walls that cannot see the window.
+device fn beyond_window(maps: cptr<f32x4>, i: u32, d: f32x4) -> f32x4 effects {gpu} {
+  let at: f32x2 = map_eight(d)
+  let x: f32 = fmin(fmax(at.x * 16.0 - 0.5, 0.0), 16.0 - 1.001)
+  let y: f32 = fmin(fmax(at.y * 16.0 - 0.5, 0.0), 16.0 - 1.001)
+  let one: cptr<f32x4> = maps + u64(i) * 256 + u64(u32(y) * 16 + u32(x))
+  v.vmix(v.vmix(one[0], one[1], x - floor(x)), v.vmix(one[16], one[17], x - floor(x)), y - floor(y))
+}
+// How much of a window a line of that length goes through, 0 for none: one that is just coming in counts in part (its weight stands behind its size).
+device fn by_window(room: Room, windows: cptr<f32x4>, start: f32x4, d: f32x4, far: f32) -> f32 effects {gpu} {
+  var through: f32 = 0.0
+  var i: u32 = 0
+  loop {
+    if i >= room.windows { break }
+    let a: f32x4 = windows[u64(i) * 4 + 1]
+    let b: f32x4 = windows[u64(i) * 4 + 2]
+    let n: f32x4 = v.vcross(a, b)
+    let c: f32 = v.vdot(n, d)
+    let line: f32x4 = v.vsub(windows[u64(i) * 4], start)
+    if fabs(c) > 0.0000001 {
+      let dist: f32 = v.vdot(line, n) / c
+      if dist > 0.0 and dist < far {
+        let on: f32x4 = v.vsub(v.vtimes(d, dist), line)
+        if fabs(v.vdot(on, a)) <= v.vdot(a, a) * 1.02 and fabs(v.vdot(on, b)) <= v.vdot(b, b) * 1.02 { through = fmax(through, windows[u64(i) * 4 + 3].y) }
+      }
+    }
+    i += 1
+  }
+  through
+}
+// A lamp's light, or a glowing thing's unless a window shows it: then it is in that window's map.
+device fn spot_here(room: Room, windows: cptr<f32x4>, spot: cptr<f32x4>, p: f32x4, n: f32x4) -> f32x4 effects {gpu} {
+  let got: f32x4 = spot_light(spot, p, n)
+  if spot[1].w > 0.5 or room.windows == 0 or v.most(got) <= 0.0 { return got }
+  let line: f32x4 = v.vsub(spot[0], p)
+  let far: f32 = sqrt(v.vdot(line, line))
+  v.vtimes(got, 1.0 - by_window(room, windows, p, v.vtimes(line, 1.0 / fmax(far, 0.000001)), far))
+}
+pub kernel fn window_rays(room: Room, windows: cptr<f32x4>, rays: ptr<f32x4>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  if me >= room.windows * 256 { return }
+  let k: u32 = me % 256
+  let u: f32x2 = v.sobol2(room.seed, v.mixed2(me, 61))
+  let w: f32x2 = v.sobol2(room.seed, v.mixed2(me, 67))
+  let from: f32x4 = in_pane(windows, me / 256, 4, (w.x - 0.5) * 2.2 + 0.5, (w.y - 0.5) * 2.2 + 0.5)
+  // Each place of the map is the mean over twice its width. The parts of a window look at it some ten degrees apart, and a narrow bright strip, as
+  // the horizon at sunset, would else lie on the walls as many times as there are rows of them.
+  let d: f32x4 = way_of(v.unit_range((f32(k % 16) + u.x * 2.0 - 0.5) / 16.0), v.unit_range((f32(k / 16) + u.y * 2.0 - 0.5) / 16.0))
+  rays[u64(me) * 2] = f32x4(from.x, from.y, from.z, 1.0e30)
+  rays[u64(me) * 2 + 1] = v.v3(d.x, d.y, d.z)
+}
+// Which way the flat surface faces that a ray met, unit length, and how far away it is; w 0 for none.
+pub kernel fn facing(count: u32, hits: cptr<f32x4>, owners: cptr<u32>, copies: cptr<f32x4>, tris: cptr<f32x4>, out: ptr<f32x4>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  if me >= count { return }
+  let owner: u32 = owners[me]
+  out[me] = f32x4(0.0, 0.0, 0.0, 0.0)
+  if owner == 4294967295 { return }
+  let hit: f32x4 = hits[me]
+  let copy: cptr<f32x4> = copies + u64(owner) * 16
+  let tri: u64 = u64(f32_bits(hit.w)) * 3
+  let flat: f32x4 = v.vcross(v.vsub(tris[tri + 1], tris[tri]), v.vsub(tris[tri + 2], tris[tri]))
+  let n: f32x4 = v.vunit(v.v3(copy[6].x * flat.x + copy[7].x * flat.y + copy[8].x * flat.z, copy[6].y * flat.x + copy[7].y * flat.y + copy[8].y * flat.z,
+    copy[6].z * flat.x + copy[7].z * flat.y + copy[8].z * flat.z))
+  out[me] = f32x4(n.x, n.y, n.z, hit.x)
+}
+pub kernel fn window_learn(count: u32, fresh: f32, found_: cptr<f32x4>, maps: ptr<f32x4>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  if me >= count { return }
+  let one: f32x4 = found_[u64(me) * 2 + 1]
+  let old: f32x4 = maps[me]
+  maps[me] = f32x4(toward(old.x, one.x, fresh), toward(old.y, one.y, fresh), toward(old.z, one.z, fresh), 0.0)
+}
+// A place in part number k of a window, by two chances.
+device fn in_pane(windows: cptr<f32x4>, i: u32, k: u32, u: f32, w: f32) -> f32x4 effects {gpu} {
+  let cx: f32 = select(k % 3 == 1, (u - 0.5) * 0.8888889, select(k % 3 == 0, -1.0 + u * 0.5555556, 1.0 - u * 0.5555556))
+  let cy: f32 = select(k / 3 == 1, (w - 0.5) * 0.8888889, select(k / 3 == 0, -1.0 + w * 0.5555556, 1.0 - w * 0.5555556))
+  v.vadd(windows[u64(i) * 4], v.vadd(v.vtimes(windows[u64(i) * 4 + 1], cx), v.vtimes(windows[u64(i) * 4 + 2], cy)))
+}
+// A window's part number k of nine: the light it would send to p, facing n, if nothing were in the way; toward: 3 numbers, the way to it.
+// The share of all it could get that a matte surface at p facing n gets from the whole window: exact for its four edges (Lambert 1760), and
+// where part of it is below the surface as for a ball that gives the same (Snyder, "Area light sources for real-time graphics", 1996).
+// xyz: the way most of it comes from.
+device fn window_share(windows: cptr<f32x4>, i: u32, p: f32x4, n: f32x4) -> f32x4 effects {gpu} {
+  let c: f32x4 = v.vsub(windows[u64(i) * 4], p)
+  let a: f32x4 = windows[u64(i) * 4 + 1]
+  let b: f32x4 = windows[u64(i) * 4 + 2]
+  var sum: f32x4 = v.v3(0.0, 0.0, 0.0)
+  comptime for k in range(0, 4) {
+    // Round the corners: --, +-, ++, -+.
+    let x0: f32 = select(k == 1 or k == 2, 1.0, -1.0)
+    let y0: f32 = select(k >= 2, 1.0, -1.0)
+    let x1: f32 = select(k == 0 or k == 1, 1.0, -1.0)
+    let y1: f32 = select(k == 1 or k == 2, 1.0, -1.0)
+    let from: f32x4 = v.vunit(v.vadd(c, v.vadd(v.vtimes(a, x0), v.vtimes(b, y0))))
+    let to: f32x4 = v.vunit(v.vadd(c, v.vadd(v.vtimes(a, x1), v.vtimes(b, y1))))
+    let across: f32x4 = v.vcross(from, to)
+    let long: f32 = sqrt(v.vdot(across, across))
+    let angle: f32 = atan2(long, v.vdot(from, to))
+    sum = v.vadd(sum, v.vtimes(across, angle / fmax(long, 0.0000001)))
+  }
+  // Seen from either side it gives its light toward p.
+  if v.vdot(sum, c) < 0.0 { sum = v.vtimes(sum, -1.0) }
+  let whole: f32 = sqrt(v.vdot(sum, sum)) * 0.15915494
+  if whole < 0.0000001 { return f32x4(0.0, 1.0, 0.0, 0.0) }
+  let high: f32 = v.vdot(sum, n) * 0.15915494 / whole
+  let way: f32x4 = v.vtimes(sum, 0.15915494 / whole)
+  f32x4(way.x, way.y, way.z, fmax((whole * whole + high) / (whole + 1.0), 0.0) * whole)
+}
+// One of a window's nine parts, xyz: the way to it; w: what it would give with a brightness of 1.
+device fn pane_shape(windows: cptr<f32x4>, i: u32, k: u32, p: f32x4, n: f32x4) -> f32x4 effects {gpu} {
+  // Three points a side with Gauss's weights.
+  let kx: u32 = k % 3
+  let ky: u32 = k / 3
+  let x: f32 = select(kx == 1, 0.0, select(kx == 0, -0.77459667, 0.77459667))
+  let y: f32 = select(ky == 1, 0.0, select(ky == 0, -0.77459667, 0.77459667))
+  let w: f32 = select(kx == 1, 0.44444444, 0.27777778) * select(ky == 1, 0.44444444, 0.27777778)
+  let a: f32x4 = windows[u64(i) * 4 + 1]
+  let b: f32x4 = windows[u64(i) * 4 + 2]
+  let line: f32x4 = v.vsub(v.vadd(windows[u64(i) * 4], v.vadd(v.vtimes(a, x), v.vtimes(b, y))), p)
+  let square: f32 = v.vdot(line, line)
+  let area: f32 = windows[u64(i) * 4 + 3].x
+  let d: f32x4 = v.vtimes(line, 1.0 / sqrt(fmax(square, 0.000001)))
+  let falls: f32 = v.vdot(n, d)
+  if falls <= 0.0 { return f32x4(d.x, d.y, d.z, 0.0) }
+  let leaves: f32 = fabs(v.vdot(v.vunit(v.vcross(a, b)), d))
+  // Close to the pane one part of it would shine without limit; it cannot fill more than its share of the view.
+  f32x4(d.x, d.y, d.z, falls * leaves * area * w / fmax(square, area * w * 0.35))
+}
+// How a window's nine parts give its true share together. w: what each is multiplied with. Close to it nine places are too few, and
+// they lie along the pane: xyz is the way the light really comes from, as long as how much that counts instead, 0 to 1. Never all at once:
+// at sunset the two are of different colours, and the border would be seen.
+device fn window_scale(windows: cptr<f32x4>, i: u32, p: f32x4, n: f32x4) -> f32x4 effects {gpu} {
+  var sum: f32 = 0.0
+  comptime for k in range(0, 9) {
+    let shape: f32x4 = pane_shape(windows, i, k, p, n)
+    sum += shape.w
+  }
+  let exact: f32x4 = window_share(windows, i, p, n)
+  let scale: f32 = fmin(exact.w * 3.14159265 / fmax(sum, 0.000001), 20.0)
+  let near: f32 = v.between(0.05, 0.9, fabs(scale - 1.0))
+  f32x4(exact.x * near, exact.y * near, exact.z * near, scale * windows[u64(i) * 4 + 3].y)
+}
+// The light of one part; scale: window_scale.
+device fn pane_light(maps: cptr<f32x4>, windows: cptr<f32x4>, i: u32, k: u32, p: f32x4, n: f32x4, scale: f32x4) -> f32x4 effects {gpu} {
+  let shape: f32x4 = pane_shape(windows, i, k, p, n)
+  if shape.w <= 0.0 { return v.v3(0.0, 0.0, 0.0) }
+  let near: f32 = sqrt(v.vdot(scale, scale))
+  var light: f32x4 = beyond_window(maps, i, shape)
+  if near > 0.001 { light = v.vmix(light, beyond_window(maps, i, v.vtimes(v.v3(scale.x, scale.y, scale.z), 1.0 / near)), near) }
+  v.vtimes(light, shape.w * scale.w)
+}
+// Where in that part a ray goes to ask whether anything is in the way.
+device fn to_pane(windows: cptr<f32x4>, i: u32, k: u32, p: f32x4, scale: f32x4, u: f32, w: f32) -> f32x4 effects {gpu} {
+  let near: f32 = sqrt(v.vdot(scale, scale))
+  // As many rays go the main way as it counts for.
+  if u >= near { return in_pane(windows, i, k, (u - near) / fmax(1.0 - near, 0.001), w) }
+  let way: f32x4 = v.vtimes(v.v3(scale.x, scale.y, scale.z), 1.0 / fmax(near, 0.000001))
+  let across: f32x4 = v.vcross(windows[u64(i) * 4 + 1], windows[u64(i) * 4 + 2])
+  let slant: f32 = v.vdot(way, across)
+  v.vadd(p, v.vtimes(way, v.vdot(v.vsub(windows[u64(i) * 4], p), across) / select(fabs(slant) < 0.000001, 0.000001, slant)))
+}
+device fn spot_light(spot: cptr<f32x4>, p: f32x4, n: f32x4) -> f32x4 effects {gpu} {
+  let line: f32x4 = v.vsub(spot[0], p)
+  let square: f32 = v.vdot(line, line)
+  let d: f32x4 = v.vtimes(line, 1.0 / sqrt(fmax(square, 0.0000001)))
+  let falls: f32 = v.vdot(n, d)
+  if falls <= 0.0 { return v.v3(0.0, 0.0, 0.0) }
+  let away: f32 = -v.vdot(spot[2], d)
+  var leaves: f32 = select(spot[2].w > 0.5, fmax(away, 0.0), 1.0)
+  if spot[3].y > 0.0 { leaves *= v.between(spot[3].x, spot[3].x + spot[3].y, away) }
+  // A disc a radius away gives half of what a point would; a ball counts as a point until its surface.
+  let wide: f32 = spot[0].w * spot[0].w
+  v.vtimes(spot[1], falls * leaves / select(spot[2].w > 0.5, square + wide, fmax(square, wide + 0.0001)))
+}
+// All of it together, the open sky counted by how open it is at p.
+device fn if_open(room: Room, maps: cptr<f32x4>, sky_sh: cptr<f32x4>, windows: cptr<f32x4>, spots: cptr<f32x4>, p: f32x4, n: f32x4, open: f32,
+    mean: ptr<f32>) -> f32x4 effects {gpu} {
+  // mean: 3 numbers, the directions of the light added up by how much it gives, over the whole of it.
+  var sum: f32x4 = v.v3(0.0, 0.0, 0.0)
+  var way: f32x4 = v.v3(0.0, 0.0, 0.0)
+  if room.sky != 0 {
+    sum = v.vtimes(on_matte(sky_sh, n), open)
+    way = v.vtimes(n, v.light_of(sum) * 0.3)
+  }
+  var i: u32 = 0
+  loop {
+    if i >= room.windows { break }
+    let to: f32x4 = v.vunit(v.vsub(windows[u64(i) * 4], p))
+    let had: f32 = v.light_of(sum)
+    let scale: f32x4 = window_scale(windows, i, p, n)
+    comptime for k in range(0, 9) { sum = v.vadd(sum, pane_light(maps, windows, i, k, p, n, scale)) }
+    way = v.vadd(way, v.vtimes(to, (v.light_of(sum) - had) * 0.8))
+    i += 1
+  }
+  i = 0
+  loop {
+    if i >= room.spots { break }
+    let part: f32x4 = spot_here(room, windows, spots + u64(i) * 4, p, n)
+    sum = v.vadd(sum, part)
+    way = v.vadd(way, v.vtimes(v.vunit(v.vsub(spots[u64(i) * 4], p)), v.light_of(part)))
+    i += 1
+  }
+  let all: f32 = 1.0 / fmax(v.light_of(sum), 0.000000000001)
+  mean[0] = way.x * all
+  mean[1] = way.y * all
+  mean[2] = way.z * all
+  sum
+}
+// The open sky is only worth asking about where the probes have seen some of it other than through a window.
+// In a closed room it begins little by little: there a hundredth of the sky is more than all the light on a ceiling, and where the jump lay a bright
+// rim was seen, as the smoothing mixed what the rays say on both sides of it.
+device fn openness(room: Room, open: f32) -> f32 effects {gpu} {
+  if room.outdoors == 0 { return fmin(open, 1.0) * v.between(0.01, 0.08, open) }
+  select(open < 0.01, 0.0, fmin(open, 1.0))
+}
+
+device fn sixteenth(x: u32, y: u32) -> f32 effects {gpu} {
+  // An even spread over any small neighbourhood (Jimenez, "Next generation post processing", 2014).
+  let a: f32 = 0.06711056 * f32(x) + 0.00583715 * f32(y)
+  let b: f32 = 52.9829189 * (a - floor(a))
+  b - floor(b)
+}
+pub device fn chosen(x: u32, y: u32, width: u32, height: u32) -> u32 effects {gpu} {
+  // Of every four pixels one, not always the same corner.
+  min(y * 2 + (x & 1), height - 1) * width + min(x * 2 + (y & 1), width - 1)
+}
+
+// For one pixel in four: which light to ask about and the ray that asks. asked: what that light's answer is worth as a share
+// of everything if_open gives; w: how light the corner is there. given, 3 f32x4: all of if_open; what surfaces send, off a matte
+// one; what this surface would mirror by what the probes know. Their w: the mean direction of the light, shorter the more it is spread.
+pub kernel fn ask(view: Picture, eye: cptr<f32x4>, room: Room, ground: cptr<f32x4>, sky: cptr<f32x4>, maps: cptr<f32x4>, sky_sh: cptr<f32x4>, windows: cptr<f32x4>,
+    spots: cptr<f32x4>, probes: cptr<f32x4>, moments: cptr<f32x2>, turn: u32, rays: ptr<f32x4>, asked: ptr<f32x4>, given: ptr<f32x4>) effects {gpu} {
+  let across: u32 = (view.width + 1) / 2
+  let down: u32 = (view.height + 1) / 2
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  if me >= across * down { return }
+  let x: u32 = me % across
+  let y: u32 = me / across
+  let pixel: u32 = chosen(x, y, view.width, view.height)
+  let g: cptr<f32x4> = ground + u64(pixel) * 5
+  let slot: u64 = u64(me) * 2
+  rays[slot] = f32x4(0.0, 0.0, 0.0, 0.0)
+  rays[slot + 1] = f32x4(0.0, 0.0, 1.0, 0.0)
+  asked[me] = f32x4(1.0, 1.0, 1.0, 1.0)
+  comptime for i in range(0, 3) { given[u64(me) * 3 + u64(i)] = f32x4(0.0, 0.0, 0.0, 0.0) }
+  if f32_bits(g[0].w) == 4294967295 { return }
+  let p: f32x4 = g[0]
+  let n: f32x4 = g[1]
+  let ng: f32x4 = g[3]
+
+  // ---- Corners: what the picture shows within reach that stands above this surface.
+  var dark: f32 = 0.0
+  let size: f32 = room.reach / (view.cone * select(view.flat == 0, fmax(ng.w, 0.001), 1.0))
+  if size > 1.5 and turn == 0 {
+    let spin: f32 = sixteenth(x, y) * 6.2831853
+    comptime for i in range(0, 12) {
+      let at: f32x2 = leaf(i, 12, spin)
+      let qx: i32 = i32(pixel % view.width) + i32(rint(at.x * fmin(size, 300.0)))
+      let qy: i32 = i32(pixel / view.width) + i32(rint(at.y * fmin(size, 300.0)))
+      if qx >= 0 and qy >= 0 and qx < i32(view.width) and qy < i32(view.height) {
+        let there: f32x4 = ground[(u64(u32(qy)) * u64(view.width) + u64(u32(qx))) * 5]
+        if f32_bits(there.w) != 4294967295 {
+          let line: f32x4 = v.vsub(there, p)
+          let square: f32 = v.vdot(line, line)
+          let high: f32 = v.vdot(line, ng) / sqrt(fmax(square, 0.0000000001))
+          let near: f32 = fmax(1.0 - square / (room.reach * room.reach), 0.0)
+          dark += fmax(high - 0.06, 0.0) * near
+        }
+      }
+    }
+  }
+  let light: f32 = v.unit_range(1.0 - room.corners * dark / 9.0)
+
+  let to_seer: f32x4 = back_to_eye(view, eye, g)
+  let seen_from: f32x4 = f32x4(to_seer.x, to_seer.y, to_seer.z, ng.w)
+  // ---- One light, chosen by what it would give here.
+  local around_here: [9]f32x4
+  let open: f32 = openness(room, around(room, probes, moments, p, n, seen_from, 0, around_here))
+  var weights: f32 = 0.0
+  var of_sky: f32x4 = v.v3(0.0, 0.0, 0.0)
+  if room.sky != 0 { of_sky = on_matte(sky_sh, n) }
+  let by_sky: f32 = v.light_of(of_sky) * open
+  local mean: [4]f32
+  let whole: f32x4 = if_open(room, maps, sky_sh, windows, spots, p, n, open, mean)
+  if turn == 0 {
+    let bounced: f32x4 = on_matte(around_here, n)
+    given[u64(me) * 3] = f32x4(whole.x, whole.y, whole.z, mean[0])
+    given[u64(me) * 3 + 1] = f32x4(bounced.x, bounced.y, bounced.z, mean[1])
+    let to_eye: f32x4 = back_to_eye(view, eye, g)
+    local all_light: [9]f32x4
+    let _o: f32 = around(room, probes, moments, p, n, seen_from, 9, all_light)
+    let seen: f32x4 = from_way(all_light, mirrored(n, to_eye), select(is_strand(g), 0.6, n.w))
+    given[u64(me) * 3 + 2] = f32x4(seen.x, seen.y, seen.z, mean[2])
+  }
+  let total: f32 = v.light_of(whole)
+  if total <= 0.0 {
+    asked[me] = f32x4(1.0, 1.0, 1.0, light)
+    return
+  }
+  let shift: f32 = f32((room.seed * 7 + turn * 3) % 64) * 0.61803399
+  let a0: f32 = sixteenth(x, y) + shift
+  // Eight by eight neighbours share 64 directions that lie evenly over the hemisphere, any two by two or four by four of them evenly too:
+  // the smoothing finds the same mix everywhere. By chance alone it would leave blotches that crawl over the surface as the camera moves.
+  let seat: u32 = (x & 1) | ((y & 1) << 1) | ((x & 2) << 1) | ((y & 2) << 2) | ((x & 4) << 2) | ((y & 4) << 3)
+  let u: f32x2 = v.sobol2((room.seed * 4 + turn) * 64 + seat, 91)
+  var z: f32 = (a0 - floor(a0)) * total
+  var to: f32x4 = v.v3(0.0, 1.0, 0.0)
+  var far: f32 = 1.0e30
+  var got: f32x4 = v.v3(0.0, 0.0, 0.0)
+  var share: f32 = 0.0
+  if z < by_sky {
+    // Evenly by the cosine, a colour as the sky has it there.
+    let q: f32x2 = s.disc(u.x, u.y)
+    let tx: f32x4 = v.side_of(n)
+    let ty: f32x4 = v.vcross(n, tx)
+    to = v.vunit(v.vadd(v.vtimes(n, sqrt(fmax(1.0 - q.x * q.x - q.y * q.y, 0.0001))), v.vadd(v.vtimes(tx, q.x), v.vtimes(ty, q.y))))
+    // Only whether the sky is free that way: one ray cannot say how bright all of it is, and `whole` already does. But above the horizon it is
+    // another colour than below, and it is the lower half that things on the ground hide.
+    let upper: f32x4 = on_matte(sky_sh + 9, n)
+    let up: f32 = v.unit_range(0.5 + 0.5 * n.y)
+    if to.y > 0.0 { got = v.vtimes(upper, 1.0 / fmax(up, 0.02)) } else {
+      got = v.vtimes(v.v3(fmax(of_sky.x - upper.x, 0.0), fmax(of_sky.y - upper.y, 0.0), fmax(of_sky.z - upper.z, 0.0)), 1.0 / fmax(1.0 - up, 0.02))
+    }
+    // How open the sky is stands in `whole`, and the ray finds it out by itself.
+    share = 1.0 / fmax(by_sky / total, 0.000001)
+  } else {
+    z -= by_sky
+    var scale: f32x4 = f32x4(0.0, 0.0, 0.0, 1.0)
+    var i: u32 = 0
+    loop {
+      if i >= room.windows * 9 { break }
+      if i % 9 == 0 { scale = window_scale(windows, i / 9, p, n) }
+      let part: f32x4 = pane_light(maps, windows, i / 9, i % 9, p, n, scale)
+      let w: f32 = v.light_of(part)
+      if z < w and w > 0.0 {
+        let k: u32 = i % 9
+        let place: f32x4 = to_pane(windows, i / 9, k, p, scale, u.x, u.y)
+        let line: f32x4 = v.vsub(place, p)
+        far = sqrt(v.vdot(line, line))
+        to = v.vtimes(line, 1.0 / fmax(far, 0.000001))
+        // Only just through the pane: what stands beyond is in the map.
+        far += 0.05
+        got = part
+        share = total / w
+        break
+      }
+      z -= w
+      i += 1
+    }
+    if share == 0.0 {
+      i = 0
+      loop {
+        if i >= room.spots { break }
+        let spot: cptr<f32x4> = spots + u64(i) * 4
+        let part: f32x4 = spot_here(room, windows, spot, p, n)
+        let w: f32 = v.light_of(part)
+        if w > 0.0 and (z < w or i + 1 == room.spots) {
+          let q: f32x2 = s.disc(u.x, u.y)
+          let axis: f32x4 = v.vunit(v.vsub(p, spot[0]))
+          var face: f32x4 = axis
+          if spot[2].w > 0.5 { face = v.v3(spot[2].x, spot[2].y, spot[2].z) }
+          let tx: f32x4 = v.side_of(face)
+          let ty: f32x4 = v.vcross(face, tx)
+          let place: f32x4 = v.vadd(spot[0], v.vtimes(v.vadd(v.vtimes(tx, q.x), v.vtimes(ty, q.y)), spot[0].w))
+          let line: f32x4 = v.vsub(place, p)
+          far = sqrt(v.vdot(line, line))
+          to = v.vtimes(line, 1.0 / far)
+          far = fmax(far * 0.999 - spot[3].z, 0.0001)
+          got = part
+          share = total / w
+          break
+        }
+        z -= w
+        i += 1
+      }
+    }
+  }
+  if share == 0.0 {
+    asked[me] = f32x4(1.0, 1.0, 1.0, light)
+    return
+  }
+  let from: f32x4 = g[4]
+  rays[slot] = f32x4(from.x, from.y, from.z, select(v.vdot(to, ng) > 0.0, far, 0.0))
+  rays[slot + 1] = f32x4(to.x, to.y, to.z, 0.0)
+  // Below the true surface nothing arrives; the ray's zero length leaves the answer at all, so its worth is none.
+  let worth: f32 = select(v.vdot(to, ng) > 0.0, share, 0.0)
+  asked[me] = f32x4(fmin(got.x * worth / fmax(whole.x, 0.000001), 4.0), fmin(got.y * worth / fmax(whole.y, 0.000001), 4.0),
+    fmin(got.z * worth / fmax(whole.z, 0.000001), 4.0), light)
+}
+// A short ray from every fourth pixel anywhere over its surface: how near the nearest thing is says how much of the bounced light
+// is kept from here. The probes stand too far apart to know.
+// ---- What is close ------------------------------------------------------------------------------------------------------------
+// Probes know nothing smaller than the distance between them: that the ground before a box lies in its shadow, that a wall gets darker toward
+// the floor. One ray for each quarter pixel goes that far, and what it meets is lit as what probes meet. The light it really sends takes the
+// place of what the probes would have from there; where nothing is close, nothing changes (a control variate over the probes' nine numbers).
+device fn how_close(room: Room, p: f32x4) -> f32 effects {gpu} {
+  let ex: f32 = fmax(room.low_x - p.x, p.x - room.low_x - room.step_x * f32(room.nx - 1))
+  let ey: f32 = fmax(room.low_y - p.y, p.y - room.low_y - room.step_y * f32(room.ny - 1))
+  let ez: f32 = fmax(room.low_z - p.z, p.z - room.low_z - room.step_z * f32(room.nz - 1))
+  let wide: bool = room.wide_nx != 0 and fmax(ex, fmax(ey, ez)) > 0.3
+  let apart: f32x4 = grid_apart(room, wide)
+  fmin(1.5 * fmax(apart.x, fmax(apart.y, apart.z)), 2.5)
+}
+pub kernel fn close_rays(view: Picture, room: Room, ground: cptr<f32x4>, rays: ptr<f32x4>) effects {gpu} {
+  let across: u32 = (view.width + 1) / 2
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  if me >= across * ((view.height + 1) / 2) { return }
+  let x: u32 = me % across
+  let y: u32 = me / across
+  let g: cptr<f32x4> = ground + u64(chosen(x, y, view.width, view.height)) * 5
+  rays[u64(me) * 2] = f32x4(0.0, 0.0, 0.0, 0.0)
+  rays[u64(me) * 2 + 1] = f32x4(0.0, 0.0, 1.0, 0.0)
+  if f32_bits(g[0].w) == 4294967295 { return }
+  // Eight by eight neighbours share 64 directions, as in `ask`.
+  let seat: u32 = (x & 1) | ((y & 1) << 1) | ((x & 2) << 1) | ((y & 2) << 2) | ((x & 4) << 2) | ((y & 4) << 3)
+  let u: f32x2 = v.sobol2((room.seed * 4 + 3) * 64 + seat, 57)
+  let q: f32x2 = s.disc(u.x, u.y)
+  let n: f32x4 = g[3]
+  let tx: f32x4 = v.side_of(n)
+  let ty: f32x4 = v.vcross(n, tx)
+  let to: f32x4 = v.vunit(v.vadd(v.vtimes(n, sqrt(fmax(1.0 - q.x * q.x - q.y * q.y, 0.0001))), v.vadd(v.vtimes(tx, q.x), v.vtimes(ty, q.y))))
+  rays[u64(me) * 2] = f32x4(g[4].x, g[4].y, g[4].z, how_close(room, g[0]))
+  rays[u64(me) * 2 + 1] = to
+}
+// out: what has to be added to the light from surfaces, over the whole hemisphere; w 1. veil: its w gets darker with what is close, for what is mirrored.
+pub kernel fn close_found(view: Picture, room: Room, strength: f32, eye: cptr<f32x4>, ground: cptr<f32x4>, rays: cptr<f32x4>, hits: cptr<f32x4>, owners: cptr<u32>, found_: cptr<f32x4>,
+    probes: cptr<f32x4>, moments: cptr<f32x2>, veil: ptr<f32x4>, out: ptr<f32x4>) effects {gpu} {
+  let across: u32 = (view.width + 1) / 2
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  if me >= across * ((view.height + 1) / 2) { return }
+  out[me] = f32x4(0.0, 0.0, 0.0, 1.0)
+  let start: f32x4 = rays[u64(me) * 2]
+  if start.w <= 0.0 or owners[me] == 4294967295 { return }
+  let far: f32 = hits[me].x
+  let had: f32x4 = veil[me]
+  let close: f32 = fmin(far / 0.6, 1.0)
+  veil[me] = f32x4(had.x, had.y, had.z, had.w * v.unit_range(1.0 - strength * 0.42 * (1.0 - close * close)))
+  let g: cptr<f32x4> = ground + u64(chosen(me % across, me / across, view.width, view.height)) * 5
+  let to_seer: f32x4 = back_to_eye(view, eye, g)
+  let d: f32x4 = rays[u64(me) * 2 + 1]
+  local sh: [9]f32x4
+  let _open: f32 = around(room, probes, moments, v.v3(g[0].x, g[0].y, g[0].z), v.v3(g[1].x, g[1].y, g[1].z), f32x4(to_seer.x, to_seer.y, to_seer.z, g[3].w), 0, sh)
+  let thought: f32x4 = from_way(sh, d, 0.0)
+  let true_: f32x4 = found_[u64(me) * 2]
+  // Toward its end the ray counts for less, so that nothing appears at a line.
+  let k: f32 = 3.14159265 * (1.0 - v.between(0.6 * start.w, start.w, far))
+  // A few rays that meet a sunlit spot would leave dots.
+  let most: f32 = 12.0 * v.light_of(sh[0]) * 0.28209479 + 0.000001
+  let bright: f32 = v.light_of(true_)
+  let tame: f32 = select(bright > most, most / bright, 1.0)
+  out[me] = f32x4((true_.x * tame - thought.x) * k, (true_.y * tame - thought.y) * k, (true_.z * tame - thought.z) * k, 1.0)
+}
+pub kernel fn ask_corners(view: Picture, room: Room, ground: cptr<f32x4>, rays: ptr<f32x4>) effects {gpu} {
+  let across: u32 = (view.width + 1) / 2
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  if me >= across * ((view.height + 1) / 2) { return }
+  let g: cptr<f32x4> = ground + u64(chosen(me % across, me / across, view.width, view.height)) * 5
+  rays[u64(me) * 2] = f32x4(0.0, 0.0, 0.0, 0.0)
+  rays[u64(me) * 2 + 1] = f32x4(0.0, 0.0, 1.0, 0.0)
+  if f32_bits(g[0].w) == 4294967295 { return }
+  let u: f32x2 = v.sobol2(room.seed * 4 + 3, v.mixed2(me, 57))
+  let q: f32x2 = s.disc(u.x, u.y)
+  let n: f32x4 = g[3]
+  let tx: f32x4 = v.side_of(n)
+  let ty: f32x4 = v.vcross(n, tx)
+  let to: f32x4 = v.vunit(v.vadd(v.vtimes(n, sqrt(fmax(1.0 - q.x * q.x - q.y * q.y, 0.0001))), v.vadd(v.vtimes(tx, q.x), v.vtimes(ty, q.y))))
+  rays[u64(me) * 2] = f32x4(g[4].x, g[4].y, g[4].z, 0.6)
+  rays[u64(me) * 2 + 1] = to
+}
+pub kernel fn answered_corners(count: u32, strength: f32, through: cptr<f32x4>, veil: ptr<f32x4>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  if me >= count { return }
+  let far: f32 = fmin(through[me].w / 0.6, 1.0)
+  // What is in the way sends some light itself.
+  let had: f32x4 = veil[me]
+  veil[me] = f32x4(had.x, had.y, had.z, had.w * v.unit_range(1.0 - strength * 0.42 * (1.0 - far * far)))
+}
+// What came through, into `veil` for the first of `turns` rays, on top for the others.
+pub kernel fn answered(count: u32, turn: u32, turns: u32, asked: cptr<f32x4>, through: cptr<f32x4>, veil: ptr<f32x4>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  if me >= count { return }
+  let a: f32x4 = asked[me]
+  let b: f32x4 = through[me]
+  let k: f32 = 1.0 / f32(turns)
+  var had: f32x4 = f32x4(0.0, 0.0, 0.0, a.w)
+  if turn > 0 { had = veil[me] }
+  veil[me] = f32x4(had.x + a.x * b.x * k, had.y + a.y * b.y * k, had.z + a.z * b.z * k, had.w)
+}
+
+// One smoothing pass over a quarter-size picture, points `step` apart: what lies on the same surface is averaged
+// (Dammertz and others, "Edge-avoiding A-trous wavelet transform", 2010). WHAT = 1: mirrored light; its w is how far the ray
+// went, and smoother things are blurred less.
+// What smoothing asks of every fourth pixel, close together, since each is asked for a hundred times: brief, 2 f32x4 per pixel: place, how
+// far away (below 0: sky); the normal, roughness (strands: 9). The normal is the true one: a groove is smoothed with the
+// floor it is in.
+pub kernel fn shorten(view: Picture, ground: cptr<f32x4>, brief: ptr<f32x4>) effects {gpu} {
+  let across: u32 = (view.width + 1) / 2
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  if me >= across * ((view.height + 1) / 2) { return }
+  let g: cptr<f32x4> = ground + u64(chosen(me % across, me / across, view.width, view.height)) * 5
+  let there: bool = f32_bits(g[0].w) != 4294967295
+  let n: f32x4 = g[3]
+  brief[u64(me) * 2] = f32x4(g[0].x, g[0].y, g[0].z, select(there, g[3].w, -1.0))
+  brief[u64(me) * 2 + 1] = f32x4(n.x, n.y, n.z, select(is_strand(g), 9.0, g[1].w))
+}
+pub kernel fn smooth<WHAT: u32>(view: Picture, step: i32, brief: cptr<f32x4>, from: cptr<f32x4>, out: ptr<f32x4>) effects {gpu} {
+  let across: u32 = (view.width + 1) / 2
+  let down: u32 = (view.height + 1) / 2
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  if me >= across * down { return }
+  let x: i32 = i32(me % across)
+  let y: i32 = i32(me / across)
+  let mine: f32x4 = from[me]
+  let g: cptr<f32x4> = brief + u64(me) * 2
+  let p: f32x4 = g[0]
+  if p.w < 0.0 or (WHAT == 1 and mine.w < 0.0) {
+    out[me] = mine
+    return
+  }
+  let n: f32x4 = g[1]
+  let wide: f32 = view.cone * select(view.flat == 0, p.w, 1.0) * 2.0 * f32(step)
+  var sum: f32x4 = f32x4(0.0, 0.0, 0.0, 0.0)
+  var all: f32 = 0.0
+  // How much of the neighbourhood lies on the same surface and was asked, however far its light may be spread.
+  var company: f32 = 0.0
+  comptime for k in range(0, 25) {
+    let dx: i32 = i32(k % 5) - 2
+    let dy: i32 = i32(k / 5) - 2
+    let qx: i32 = x + dx * step
+    let qy: i32 = y + dy * step
+    if qx >= 0 and qy >= 0 and qx < i32(across) and qy < i32(down) {
+      let q: u64 = u64(u32(qy)) * u64(across) + u64(u32(qx))
+      let there: f32x4 = brief[q * 2]
+      let other: f32x4 = brief[q * 2 + 1]
+      let value: f32x4 = from[q]
+      if there.w >= 0.0 and not (WHAT == 1 and value.w < 0.0) {
+        let turned: f32 = fmax(v.vdot(n, other), 0.0)
+        // How far off this surface's plane, against how far apart the points are.
+        let lift: f32 = fabs(v.vdot(v.vsub(there, p), n)) / (wide + 0.0001)
+        var w: f32 = select(dx == 0, 0.375, select(dx * dx == 1, 0.25, 0.0625)) * select(dy == 0, 0.375, select(dy * dy == 1, 0.25, 0.0625))
+        let turned4: f32 = turned * turned * turned * turned
+        w *= turned4 * turned4 * exp(-4.0 * lift * lift)
+        company += w
+        if WHAT == 1 {
+          // The blur a rough mirror makes grows with its roughness and with how far away the mirrored thing is.
+          let rough: f32 = n.w * n.w
+          let reach: f32 = rough * mine.w / fmax(p.w + mine.w, 0.001) * p.w * 0.3 + wide * 0.3
+          let apart: f32 = f32(dx * dx + dy * dy) * wide * wide
+          w *= exp(-apart / (2.0 * reach * reach)) * exp(-20.0 * fabs(n.w - other.w))
+        }
+        sum = f32x4(sum.x + value.x * w, sum.y + value.y * w, sum.z + value.z * w, sum.w + value.w * w)
+        all += w
+      }
+    }
+  }
+  // A mirror ray with nobody beside it to say whether it stands for more than itself is dropped; the probes answer instead.
+  if WHAT == 1 and step == 1 and company < 0.2 {
+    out[me] = f32x4(0.0, 0.0, 0.0, -1.0)
+    return
+  }
+  if all <= 0.0 { out[me] = mine } else {
+    // Corners are small: the widest pass would wipe them away.
+    out[me] = f32x4(sum.x / all, sum.y / all, sum.z / all, select(WHAT == 0 and step >= 4, mine.w, sum.w / all))
+  }
+}
+
+// ---- Light from surfaces ------------------------------------------------------------------------------------------------
+
+// The light a surface met by a ray sends back along it, simply: matte, lit by the sun and by what the probes know.
+device fn sent_back(room: Room, map: cptr<u64>, panes: cptr<u64>, pane_info: cptr<u32>, hit: f32x4, owner: u32, start: f32x4, d: f32x4, cone: f32,
+    copies: cptr<f32x4>, tris: cptr<f32x4>, normals: cptr<u32x4>, materials: cptr<f32>, records: cptr<u32>, texels: cptr<u32>, curve: cptr<f32>,
+    probes: cptr<f32x4>, moments: cptr<f32x2>, spots: cptr<f32x4>, lamp_share: f32x4,
+    asked_lamps: u32, maps: cptr<f32x4>, sky_sh: cptr<f32x4>, windows: cptr<f32x4>) -> f32x4 effects {gpu} {
+  local o: [24]f32
+  path.stand(hit, owner, d, 0.0, cone, copies, tris, normals, materials, records, texels, curve, o)
+  let p: f32x4 = v.v3(o[0], o[1], o[2])
+  let ng: f32x4 = v.v3(o[4], o[5], o[6])
+  let n: f32x4 = v.v3(o[8], o[9], o[10])
+  local sh: [9]f32x4
+  local near_: [9]f32x4
+  let seen_from: f32x4 = f32x4(-d.x, -d.y, -d.z, hit.x)
+  let _open: f32 = around(room, probes, moments, p, n, seen_from, 9, sh)
+  let open_here: f32 = around(room, probes, moments, p, n, seen_from, 0, near_)
+  comptime for i in range(0, 9) { sh[i] = v.vsub(sh[i], near_[i]) }
+  var got: f32x4 = on_matte(near_, n)
+  // What comes through windows changes within a hand's breadth beside them and the probes stand farther apart. A ray that has asked for one
+  // lets it be worked out here, as for a pixel; else the probes' word is taken.
+  if asked_lamps == 2 {
+    local mean: [4]f32
+    got = v.vadd(got, v.vmul(if_open(room, maps, sky_sh, windows, spots, p, n, 0.0, mean), lamp_share))
+    if room.sky != 0 { got = v.vadd(got, v.vtimes(on_matte(sky_sh, n), openness(room, open_here))) }
+  } else { got = v.vadd(got, from_openings(sh, n)) }
+  let falls: f32 = room.sun_x * n.x + room.sun_y * n.y + room.sun_z * n.z
+  if falls > 0.0 and room.map != 0 {
+    let sun: f32x4 = sunlit(room, map, panes, pane_info, copies, p, ng, 0, 0, 0.0)
+    got = v.v3(got.x + sun.x * room.sun_r * falls, got.y + sun.y * room.sun_g * falls, got.z + sun.z * room.sun_b * falls)
+  }
+  // The probes see everything that glows, but lamps are points: they are added here. A ray has asked one of them, chosen
+  // by what it gives here, and what came through (lamp_share) is taken for all: with nothing in the way that is exact.
+  if asked_lamps == 1 and v.most(lamp_share) > 0.0 {
+    var lamps: f32x4 = v.v3(0.0, 0.0, 0.0)
+    var i: u32 = 0
+    loop {
+      if i >= room.spots { break }
+      if spots[u64(i) * 4 + 1].w > 0.5 { lamps = v.vadd(lamps, spot_light(spots + u64(i) * 4, p, n)) }
+      i += 1
+    }
+    got = v.vadd(got, v.vmul(lamps, lamp_share))
+  }
+  // A metal sends about as much back as a matte thing of its colour would, only not evenly.
+  v.vtimes(v.vmul(got, v.v3(o[12], o[13], o[14])), 0.318309886)
+}
+
+// Neighbour number j, 0 to 12, of a probe lies j + 1 steps on when x counts 1, y 3 and z 9: half of the 26 around it; the others have
+// this one among theirs.
+device fn neighbour(j: u32, axis: u32) -> i32 effects {gpu} {
+  let code: i32 = i32(j) + 14
+  select(axis == 0, code % 3 - 1, select(axis == 1, code / 3 % 3 - 1, code / 9 - 1))
+}
+pub kernel fn look_across(room: Room, rays: ptr<f32x4>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  let close: u32 = room.nx * room.ny * room.nz
+  let count: u32 = close + room.wide_nx * room.wide_ny * room.wide_nz
+  if me >= count * 13 { return }
+  let size: u32x4 = grid_size(room, me / 13 >= close)
+  let low: f32x4 = grid_low(room, me / 13 >= close)
+  let apart: f32x4 = grid_apart(room, me / 13 >= close)
+  let i: u32 = select(me / 13 >= close, me / 13 - close, me / 13)
+  let x: i32 = i32(i % size.x)
+  let y: i32 = i32(i / size.x % size.y)
+  let z: i32 = i32(i / size.x / size.y)
+  let ox: i32 = x + neighbour(me % 13, 0)
+  let oy: i32 = y + neighbour(me % 13, 1)
+  let oz: i32 = z + neighbour(me % 13, 2)
+  let there: bool = ox >= 0 and oy >= 0 and oz >= 0 and ox < i32(size.x) and oy < i32(size.y) and oz < i32(size.z)
+  let line: f32x4 = v.v3(f32(ox - x) * apart.x, f32(oy - y) * apart.y, f32(oz - z) * apart.z)
+  let far: f32 = sqrt(v.vdot(line, line))
+  rays[u64(me) * 2] = f32x4(low.x + f32(x) * apart.x, low.y + f32(y) * apart.y, low.z + f32(z) * apart.z, select(there, far, 0.0))
+  rays[u64(me) * 2 + 1] = v.vtimes(line, 1.0 / fmax(far, 0.000001))
+}
+pub kernel fn note_walls(count: u32, through: cptr<f32x4>, probes: ptr<f32x4>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  if me >= count { return }
+  var walls: u32 = 0
+  comptime for j in range(0, 13) { if through[u64(me) * 13 + u64(j)].w < 1.0e29 { walls |= u32(1) << j } }
+  let had: f32x4 = probes[u64(me) * 20 + 2]
+  probes[u64(me) * 20 + 2] = f32x4(had.x, had.y, had.z, f32(walls))
+}
+
+// From where rays ended toward a lamp each, the more often the more light it gives there. A ray that need not be sent has length 0.
+pub kernel fn lamp_rays(room: Room, count: u32, counter: cptr<u32>, rays: cptr<f32x4>, hits: cptr<f32x4>, owners: cptr<u32>, copies: cptr<f32x4>, tris: cptr<f32x4>, spots: cptr<f32x4>,
+    maps: cptr<f32x4>, windows: cptr<f32x4>, with_windows: u32, out: ptr<f32x4>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  if me >= min(count, counter[0]) { return }
+  out[u64(me) * 2] = f32x4(0.0, 0.0, 0.0, 0.0)
+  out[u64(me) * 2 + 1] = f32x4(0.0, 1.0, 0.0, 0.0)
+  let owner: u32 = owners[me]
+  if owner == 4294967295 { return }
+  let d: f32x4 = rays[u64(me) * 2 + 1]
+  let hit: f32x4 = hits[me]
+  // The flat normal on the ray's side; normals go by the inverse turned over.
+  let copy: cptr<f32x4> = copies + u64(owner) * 16
+  let tri: u64 = u64(f32_bits(hit.w)) * 3
+  let flat: f32x4 = v.vcross(v.vsub(tris[tri + 1], tris[tri]), v.vsub(tris[tri + 2], tris[tri]))
+  var n: f32x4 = v.vunit(v.v3(copy[6].x * flat.x + copy[7].x * flat.y + copy[8].x * flat.z, copy[6].y * flat.x + copy[7].y * flat.y + copy[8].y * flat.z,
+    copy[6].z * flat.x + copy[7].z * flat.y + copy[8].z * flat.z))
+  if v.vdot(n, d) > 0.0 { n = v.vtimes(n, -1.0) }
+  // A millimetre short of the surface.
+  let p: f32x4 = v.vadd(rays[u64(me) * 2], v.vadd(v.vtimes(d, hit.x), v.vtimes(n, 0.001 + hit.x * 0.00001)))
+  var total: f32 = 0.0
+  var i: u32 = 0
+  var scale: f32x4 = f32x4(0.0, 0.0, 0.0, 1.0)
+  let parts: u32 = select(with_windows != 0, room.windows * 9, u32(0))
+  loop {
+    if i >= parts { break }
+    if i % 9 == 0 { scale = window_scale(windows, i / 9, p, n) }
+    total += v.light_of(pane_light(maps, windows, i / 9, i % 9, p, n, scale))
+    i += 1
+  }
+  i = 0
+  loop {
+    if i >= room.spots { break }
+    if spots[u64(i) * 4 + 1].w > 0.5 or with_windows != 0 { total += v.light_of(spot_here(room, windows, spots + u64(i) * 4, p, n)) }
+    i += 1
+  }
+  if not (total > 0.0) { return }
+  var z: f32 = f32(v.mixed2(me, room.seed * 31 + 7) >> 8) * 0.000000059604644775390625 * total
+  var lamp: u32 = 0
+  i = 0
+  loop {
+    if i >= parts { break }
+    if i % 9 == 0 { scale = window_scale(windows, i / 9, p, n) }
+    let part: f32 = v.light_of(pane_light(maps, windows, i / 9, i % 9, p, n, scale))
+    if z < part {
+      let u: f32x2 = v.sobol2(room.seed, v.mixed2(me, 53))
+      let to: f32x4 = v.vsub(to_pane(windows, i / 9, i % 9, p, scale, u.x, u.y), p)
+      let far: f32 = sqrt(v.vdot(to, to))
+      out[u64(me) * 2] = f32x4(p.x, p.y, p.z, far + 0.05)
+      out[u64(me) * 2 + 1] = v.vtimes(to, 1.0 / fmax(far, 0.000001))
+      return
+    }
+    z -= part
+    i += 1
+  }
+  i = 0
+  loop {
+    if i >= room.spots { break }
+    if spots[u64(i) * 4 + 1].w > 0.5 or with_windows != 0 {
+      let part: f32 = v.light_of(spot_here(room, windows, spots + u64(i) * 4, p, n))
+      if part > 0.0 {
+        lamp = i
+        if z < part { break }
+        z -= part
+      }
+    }
+    i += 1
+  }
+  let line: f32x4 = v.vsub(spots[u64(lamp) * 4], p)
+  let far: f32 = sqrt(v.vdot(line, line))
+  out[u64(me) * 2] = f32x4(p.x, p.y, p.z, fmax(far * 0.999 - fmax(spots[u64(lamp) * 4].w, spots[u64(lamp) * 4 + 3].z), 0.0001))
+  out[u64(me) * 2 + 1] = v.vtimes(line, 1.0 / fmax(far, 0.000001))
+}
+
+// ---- Probes ---------------------------------------------------------------------------------------------------------------
+// 20 f32x4 each: 0-8 the light from surfaces that lamps do not give themselves, 9-17 all light but the sun's straight; w of 0:
+// 1, or 0 for a probe inside something; w of 2: one bit for each of thirteen neighbours a wall stands before; w of 1: how much of its view is open sky not behind a window. moments: 64 f32x2, how
+// far it sees each way and that squared.
+
+device fn probe_way(j: u32, count: u32, seed: u32) -> f32x4 effects {gpu} {
+  // A spiral of evenly spread directions, turned another way every time.
+  let a: f32x2 = v.sobol2(seed, 501)
+  let b: f32x2 = v.sobol2(seed, 502)
+  let z: f32 = 1.0 - (2.0 * f32(j) + 1.0) / f32(count)
+  let r: f32 = sqrt(fmax(1.0 - z * z, 0.0))
+  let turn: f32 = f32(j) * 2.399963229728653
+  let d: f32x4 = v.v3(r * cos(turn), r * sin(turn), z)
+  let axis: f32x4 = way_of(a.x, a.y)
+  let x: f32x4 = v.side_of(axis)
+  let y: f32x4 = v.vcross(axis, x)
+  let c: f32 = cos(b.x * 6.2831853)
+  let k: f32 = sin(b.x * 6.2831853)
+  v.vunit(v.vadd(v.vtimes(x, d.x * c - d.y * k), v.vadd(v.vtimes(y, d.x * k + d.y * c), v.vtimes(axis, d.z))))
+}
+pub kernel fn look_around(room: Room, each: u32, rays: ptr<f32x4>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  let close: u32 = room.nx * room.ny * room.nz
+  if me >= (close + room.wide_nx * room.wide_ny * room.wide_nz) * each { return }
+  let size: u32x4 = grid_size(room, me / each >= close)
+  let low: f32x4 = grid_low(room, me / each >= close)
+  let apart: f32x4 = grid_apart(room, me / each >= close)
+  let i: u32 = select(me / each >= close, me / each - close, me / each)
+  let d: f32x4 = probe_way(me % each, each, room.seed)
+  rays[u64(me) * 2] = f32x4(low.x + f32(i % size.x) * apart.x, low.y + f32(i / size.x % size.y) * apart.y, low.z + f32(i / size.x / size.y) * apart.z, 1.0e30)
+  rays[u64(me) * 2 + 1] = d
+}
+// The light at the end of rays. out, 2 f32x4 per ray: light from surfaces without their own glow, how far (below 0: the inside of
+// something); all light, 1 when it is open sky not behind a window, -1 when the back of something was met.
+pub kernel fn found(room: Room, count: u32, counter: cptr<u32>, rays: cptr<f32x4>, hits: cptr<f32x4>, owners: cptr<u32>, map: cptr<u64>, panes: cptr<u64>,
+    pane_info: cptr<u32>, copies: cptr<f32x4>, tris: cptr<f32x4>, normals: cptr<u32x4>, materials: cptr<f32>, records: cptr<u32>, texels: cptr<u32>, curve: cptr<f32>,
+    sky: cptr<f32x4>, windows: cptr<f32x4>, probes: cptr<f32x4>, moments: cptr<f32x2>, spots: cptr<f32x4>, asked_lamps: u32, lamp_light: cptr<f32x4>,
+    maps: cptr<f32x4>, sky_sh: cptr<f32x4>, out: ptr<f32x4>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  if me >= min(count, counter[0]) { return }
+  let start: f32x4 = rays[u64(me) * 2]
+  let d: f32x4 = rays[u64(me) * 2 + 1]
+  let owner: u32 = owners[me]
+  let slot: u64 = u64(me) * 2
+  if owner == 4294967295 {
+    var glow: f32x4 = v.v3(0.0, 0.0, 0.0)
+    if room.sky != 0 { glow = sky_light(room, sky, d) }
+    let free: f32 = 1.0 - by_window(room, windows, start, d, 1.0e30)
+    out[slot] = f32x4(0.0, 0.0, 0.0, 1000.0)
+    out[slot + 1] = f32x4(glow.x, glow.y, glow.z, free)
+    return
+  }
+  let hit: f32x4 = hits[me]
+  var lamp_share: f32x4 = v.v3(0.0, 0.0, 0.0)
+  if asked_lamps != 0 { lamp_share = lamp_light[me] }
+  let got: f32x4 = sent_back(room, map, panes, pane_info, hit, owner, start, d, 0.05 * hit.x + 0.02, copies, tris, normals, materials, records, texels, curve, probes, moments, spots, lamp_share, asked_lamps, maps, sky_sh, windows)
+  // Which side was met, by the same reckoning as `stand`.
+  let copy: cptr<f32x4> = copies + u64(owner) * 16
+  let tri: u32 = f32_bits(hit.w)
+  let p0: f32x4 = tris[u64(tri) * 3]
+  let flat: f32x4 = v.vcross(v.vsub(tris[u64(tri) * 3 + 1], p0), v.vsub(tris[u64(tri) * 3 + 2], p0))
+  let within: f32x4 = v.along_by(copy[6], copy[7], copy[8], d)
+  let back: bool = v.vdot(flat, within) > 0.0
+  let m: cptr<f32> = materials + u64(f32_bits(copy[9].y)) * 48
+  var glow_: f32x4 = v.v3(0.0, 0.0, 0.0)
+  if not back { glow_ = v.v3(m[16], m[17], m[18]) }
+  // Only what has an inside can be looked at from inside; for the rest see `remember`.
+  // What a window shows is in its map and not among the surfaces around.
+  let near: f32 = 1.0 - by_window(room, windows, start, d, hit.x)
+  out[slot] = f32x4(got.x * near, got.y * near, got.z * near, select(back and copy[14].z == 1.0, -hit.x, hit.x))
+  out[slot + 1] = f32x4(got.x + glow_.x, got.y + glow_.y, got.z + glow_.z, select(back, -1.0, 0.0))
+}
+// Before the first round of a new scene: nothing is known, so that nothing of the last one is left.
+pub kernel fn blank(count: u32, out: ptr<f32x4>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  if me < count { out[me] = f32x4(0.0, 0.0, 0.0, 0.0) }
+}
+// `old` moved toward `new_one` by that share. At 1, and where the old number is none, it is not looked at: a buffer never written
+// holds anything, and a single not-a-number would stay for good.
+device fn toward(old: f32, new_one: f32, share: f32) -> f32 effects {gpu} {
+  if not isfinite(new_one) { return select(isfinite(old) and share < 1.0, old, 0.0) }
+  if share >= 1.0 or not isfinite(old) { return new_one }
+  old + (new_one - old) * share
+}
+// The rays of a probe into its numbers; fresh: the share of the new ones.
+pub kernel fn remember(room: Room, each: u32, fresh: f32, rays: cptr<f32x4>, found_: cptr<f32x4>, probes: ptr<f32x4>, moments: ptr<f32x2>) effects {gpu} {
+  // One group per probe, 64 threads: each takes one direction of the moments, the first nine the harmonics too.
+  let i: u32 = block_idx.x
+  let me: u32 = thread_idx.x
+  let close: u32 = room.nx * room.ny * room.nz
+  if i >= close + room.wide_nx * room.wide_ny * room.wide_nz { return }
+  let size: u32x4 = grid_size(room, i >= close)
+  let low: f32x4 = grid_low(room, i >= close)
+  let apart: f32x4 = grid_apart(room, i >= close)
+  let probe: ptr<f32x4> = probes + u64(i) * 20
+  let far_most: f32 = 1.5 * sqrt(apart.x * apart.x + apart.y * apart.y + apart.z * apart.z)
+  let way: f32x4 = way_of((f32(me % 8) + 0.5) / 8.0, (f32(me / 8) + 0.5) / 8.0)
+  var near_sum: f32x4 = v.v3(0.0, 0.0, 0.0)
+  var all_sum: f32x4 = v.v3(0.0, 0.0, 0.0)
+  var a: f32 = 0.0
+  var b: f32 = 0.0
+  var w: f32 = 0.0
+  var inside: f32 = 0.0
+  var open: f32 = 0.0
+  var backs: f32 = 0.0
+  var met: f32 = 0.0
+  var j: u32 = 0
+  loop {
+    if j >= each { break }
+    let at: u64 = u64(i * each + j)
+    let d: f32x4 = rays[at * 2 + 1]
+    let one: f32x4 = found_[at * 2]
+    let two: f32x4 = found_[at * 2 + 1]
+    if me < 9 {
+      let h: f32 = harmonic(me, d)
+      near_sum = v.vadd(near_sum, v.vtimes(one, h))
+      all_sum = v.vadd(all_sum, v.vtimes(two, h))
+      inside += select(one.w < 0.0, 1.0, 0.0)
+      open += fmax(two.w, 0.0)
+      backs += select(two.w < 0.0, 1.0, 0.0)
+      met += select(one.w != 1000.0, 1.0, 0.0)
+    }
+    let c: f32 = fmax(v.vdot(way, d), 0.0)
+    let c2: f32 = c * c
+    let c8: f32 = c2 * c2 * c2 * c2
+    let k: f32 = c8 * c8 * c8 * c8
+    let far: f32 = fmin(fabs(one.w), far_most)
+    a += k * far
+    b += k * far * far
+    w += k
+    j += 1
+  }
+  let m: f32x2 = moments[u64(i) * 64 + u64(me)]
+  if w > 0.0 { moments[u64(i) * 64 + u64(me)] = f32x2(toward(m.x, a / w, fresh), toward(m.y, b / w, fresh)) }
+  if me < 9 {
+    let k: f32 = 12.5663706 / f32(each)
+    let old: f32x4 = probe[me]
+    let old_all: f32x4 = probe[9 + me]
+    var last: f32 = 0.0
+    if me == 0 { 
+      // Under an open sheet such as the ground hardly anything shows its front; between leaves about half does.
+      last = select(inside > 0.25 * f32(each) or (met > 0.15 * f32(each) and backs > 0.85 * met), 0.0, 1.0)
+    }
+    if me == 1 { last = toward(old.w, open / f32(each), fresh) }
+    if me == 2 { last = old.w }
+    probe[me] = f32x4(toward(old.x, near_sum.x * k, fresh), toward(old.y, near_sum.y * k, fresh), toward(old.z, near_sum.z * k, fresh), last)
+    probe[9 + me] = f32x4(toward(old_all.x, all_sum.x * k, fresh), toward(old_all.y, all_sum.y * k, fresh), toward(old_all.z, all_sum.z * k, fresh), 0.0)
+  }
+}
+// The whole sky as harmonics, by one group.
+pub kernel fn whole_sky(room: Room, sky: cptr<f32x4>, out: ptr<f32x4>) effects {gpu} {
+  let me: u32 = thread_idx.x
+  // Nine for all of it, then nine for what is above the horizon.
+  if me >= 18 or block_idx.x > 0 { return }
+  var sum: f32x4 = v.v3(0.0, 0.0, 0.0)
+  if room.sky_width > 0 {
+    var j: u32 = 0
+    loop {
+      if j == 8192 { break }
+      let z: f32 = 1.0 - (2.0 * f32(j) + 1.0) / 8192.0
+      let r: f32 = sqrt(fmax(1.0 - z * z, 0.0))
+      let turn: f32 = f32(j) * 2.399963229728653
+      let d: f32x4 = v.v3(r * cos(turn), z, r * sin(turn))
+      if me < 9 or z > 0.0 { sum = v.vadd(sum, v.vtimes(sky_light(room, sky, d), harmonic(me % 9, d))) }
+      j += 1
+    }
+  }
+  out[me] = v.vtimes(sum, 12.5663706 / 8192.0)
+}
+
+// Rays start at the camera, which is the middle of the picture's world, or in a parallel view all run one way.
+device fn back_to_eye(view: Picture, eye: cptr<f32x4>, g: cptr<f32x4>) -> f32x4 effects {gpu} {
+  if view.flat == 1 { return v.vunit(v.along_by(eye[0], eye[1], eye[2], v.v3(0.0, 0.0, 1.0))) }
+  v.vunit(v.vtimes(g[0], -1.0))
+}
+device fn mirrored(n: f32x4, to_eye: f32x4) -> f32x4 effects {gpu} { v.vunit(v.vsub(v.vtimes(n, 2.0 * v.vdot(n, to_eye)), to_eye)) }
+
+// ---- Mirrored light -------------------------------------------------------------------------------------------------------
+
+// What share of light a surface mirrors, seen at this cosine: under its coat and by the coat.
+device fn shine_of(m: cptr<f32>, metal: f32, tables: cptr<f32>, cosine: f32, rough: f32, base: f32x4, coat_part: ptr<f32>) -> f32x4 effects {gpu} {
+  let by_coat: f32 = select(m[12] > 0.0, m[12] * s.returned(tables, 1, cosine, m[13], m[14]), 0.0)
+  coat_part[0] = by_coat
+  let under: f32 = 1.0 - by_coat
+  let e: f32 = 1.0 - v.unit_range(cosine)
+  let e5: f32 = e * e * e * e * e * (1.0 - rough) * (1.0 - rough)
+  let clear: f32 = select(m[6] > 1.0, s.returned(tables, 1, cosine, rough, m[6]), 0.0) * (1.0 - metal)
+  v.v3(under * (metal * (base.x + (1.0 - base.x) * e5) + clear), under * (metal * (base.y + (1.0 - base.y) * e5) + clear), under * (metal * (base.z + (1.0 - base.z) * e5) + clear))
+}
+// The roughness that decides how a pixel's mirrored light is found: the coat's when there is one worth seeing.
+device fn sharpest(m: cptr<f32>, rough: f32) -> f32 effects {gpu} { select(m[12] > 0.2, fmin(m[13], rough), rough) }
+
+// Which pixels need a ray for what they mirror. Smooth things are asked for every pixel, straight along the mirror's way; rougher
+// ones for one in four, somewhere in the lobe. queue: the pixel, bit 31 for those of the quarter picture (then its number).
+pub kernel fn mirror_rays(view: Picture, eye: cptr<f32x4>, room: Room, limit: f32, ground: cptr<f32x4>, materials: cptr<f32>, tables: cptr<f32>, counter: ptr<u32>,
+    queue: ptr<u32>, rays: ptr<f32x4>, shine: ptr<f32x4>, dim: ptr<f32x4>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  if me >= view.width * view.height { return }
+  let g: cptr<f32x4> = ground + u64(me) * 5
+  shine[me] = f32x4(0.0, 0.0, 0.0, -1.0)
+  let x: u32 = me % view.width
+  let y: u32 = me / view.width
+  let across: u32 = (view.width + 1) / 2
+  let quarter: u32 = (y / 2) * across + x / 2
+  let is_quarter: bool = chosen(x / 2, y / 2, view.width, view.height) == me
+  if is_quarter { dim[quarter] = f32x4(0.0, 0.0, 0.0, -1.0) }
+  if f32_bits(g[0].w) == 4294967295 { return }
+  if is_strand(g) { return }
+  let m: cptr<f32> = materials + u64(f32_bits(g[2].w)) * 48
+  let n: f32x4 = g[1]
+  let ng: f32x4 = g[3]
+  let to_eye: f32x4 = back_to_eye(view, eye, g)
+  let cosine: f32 = fmax(v.vdot(n, to_eye), 0.0)
+  local coat: [1]f32
+  let under: f32x4 = shine_of(m, metal_of(g), tables, cosine, n.w, g[2], coat)
+  if v.most(under) + coat[0] < limit { return }
+  let rough: f32 = sharpest(m, n.w)
+  let smooth_one: bool = rough < 0.17
+  if rough > 0.6 or (not smooth_one and not is_quarter) { return }
+  var h: f32x4 = path.tilted(n, ng, to_eye)
+  let middle: f32x4 = h
+  var weight: f32 = 1.0
+  if not smooth_one {
+    let u: f32x2 = v.sobol2(room.seed, v.mixed2(me, 17))
+    let tx: f32x4 = v.side_of(h)
+    let ty: f32x4 = v.vcross(h, tx)
+    let wo: f32x4 = v.v3(v.vdot(to_eye, tx), v.vdot(to_eye, ty), fmax(v.vdot(to_eye, h), 0.0001))
+    let a: f32 = rough * rough
+    // The outermost tenth of the lobe is left out: single far rays make dots.
+    let f: f32x4 = s.facet_seen(wo, a, a, u.x, u.y * 0.9)
+    h = v.vunit(v.vadd(v.vtimes(tx, f.x), v.vadd(v.vtimes(ty, f.y), v.vtimes(h, f.z))))
+  }
+  let d: f32x4 = v.vunit(v.vsub(v.vtimes(h, 2.0 * v.vdot(h, to_eye)), to_eye))
+  if v.vdot(d, ng) <= 0.0 or (not smooth_one and v.vdot(d, middle) <= 0.0) {
+    // Into the surface: it stands for light that is held back, and counts as none.
+    if not smooth_one { dim[quarter] = f32x4(0.0, 0.0, 0.0, 2.0) }
+    return
+  }
+  if not smooth_one {
+    // What this ray's own facet mirrors, against what the surface mirrors in all: the share the picture is multiplied with later.
+    let a: f32 = rough * rough
+    let c: f32 = v.vdot(d, middle)
+    let c0: f32 = fmax(v.vdot(to_eye, middle), 0.0001)
+    let lo: f32 = s.shadowed(v.v3(sqrt(fmax(1.0 - c0 * c0, 0.0)), 0.0, c0), a, a)
+    let li: f32 = s.shadowed(v.v3(sqrt(fmax(1.0 - c * c, 0.0)), 0.0, c), a, a)
+    let passes: f32 = (1.0 + lo) / (1.0 + lo + li)
+    let coated: bool = m[12] > 0.2 and m[13] < n.w
+    let index: f32 = select(coated, m[14], m[6])
+    if metal_of(g) > 0.5 and not coated { weight = passes / fmax(s.returned(tables, 0, c0, rough, 1.0), 0.05) } else {
+      if index > 1.0 { weight = passes * t.fresnel(fmax(v.vdot(to_eye, h), 0.0), index) / fmax(s.returned(tables, 1, c0, rough, index), 0.001) }
+    }
+    weight = fmin(weight, 4.0)
+  }
+  let slot: u32 = atomic_add(counter[0], u32(1))
+  queue[slot] = select(smooth_one, me, quarter | 2147483648)
+  rays[u64(slot) * 2] = f32x4(g[4].x, g[4].y, g[4].z, 1.0e30)
+  rays[u64(slot) * 2 + 1] = f32x4(d.x, d.y, d.z, weight)
+}
+// What those rays found, to where the picture looks for it; w: how far away it is.
+pub kernel fn mirror_found(count: u32, counter: cptr<u32>, queue: cptr<u32>, rays: cptr<f32x4>, from: cptr<f32x4>, shine: ptr<f32x4>, dim: ptr<f32x4>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  if me >= min(count, counter[0]) { return }
+  let far: f32 = fabs(from[u64(me) * 2].w)
+  let got: f32x4 = v.vtimes(from[u64(me) * 2 + 1], rays[u64(me) * 2 + 1].w)
+  let where_: u32 = queue[me]
+  if (where_ & 2147483648) != 0 { dim[where_ & 2147483647] = f32x4(got.x, got.y, got.z, far) } else { shine[where_] = f32x4(got.x, got.y, got.z, far) }
+}
+
+// ---- The whole picture ------------------------------------------------------------------------------------------------------
+
+// How much of what a quarter pixel knows holds for a surface: the same plane and the same way it faces.
+device fn alike(g: cptr<f32x4>, h: cptr<f32x4>, wide: f32) -> f32 effects {gpu} {
+  if f32_bits(h[0].w) == 4294967295 { return 0.0 }
+  // By the shape or by the bumps on it, whichever agree better: a groove in a floor still gets the floor's light.
+  let turned: f32 = fmax(fmax(v.vdot(g[1], h[1]), v.vdot(g[3], h[3])), 0.0)
+  let lift: f32 = v.vdot(v.vsub(h[0], g[0]), g[3]) / wide
+  let two: f32 = turned * turned
+  // Another surface that only faces the same way knows a little: a thin ledge gets the light of the floor below it.
+  two * two * (exp(-lift * lift) + 0.01 / (1.0 + 0.001 * lift * lift)) + 0.000001
+}
+
+// The light one surface sends to the eye. Items are the pixels and after them their other surfaces, of which counter[0] exist.
+pub kernel fn shade(view: Picture, room: Room, first: u32, count: u32, extra: u32, blockers: u32, taps: u32, show: u32, counter: cptr<u32>, others: cptr<u32x4>, eye: cptr<f32x4>,
+    ground: cptr<f32x4>, materials: cptr<f32>, tables: cptr<f32>, sky: cptr<f32x4>, spots: cptr<f32x4>, map: cptr<u64>, panes: cptr<u64>,
+    pane_info: cptr<u32>, copies: cptr<f32x4>, veil: cptr<f32x4>, close_: cptr<f32x4>, given: cptr<f32x4>, shine: cptr<f32x4>, dim: cptr<f32x4>, clouds: cptr<f32x4>, fog: cptr<f32x4>, maps: cptr<f32x4>, sky_sh: cptr<f32x4>, windows: cptr<f32x4>, probes: cptr<f32x4>,
+    moments: cptr<f32x2>, out: ptr<f32x4>) effects {gpu} {
+  let me: u32 = first + block_idx.x * block_dim.x + thread_idx.x
+  let pixels: u32 = view.width * view.height
+  if me >= first + count { return }
+  if me >= pixels + min(counter[0], extra) { return }
+  let g: cptr<f32x4> = ground + u64(me) * 5
+  var pixel: u32 = me
+  var share_of: f32 = 1.0
+  if me >= pixels {
+    let it: u32x4 = others[me - pixels]
+    pixel = it.w
+    share_of = f32_from_bits(it.z)
+  }
+  if f32_bits(g[0].w) == 4294967295 {
+    let d: f32x4 = g[1]
+    var c: f32x4 = v.v3(0.0, 0.0, 0.0)
+    if room.sky != 0 { c = sky_light(room, sky, d) }
+    if room.disc > 0.0 and d.x * room.sun_x + d.y * room.sun_y + d.z * room.sun_z > 1.0 - room.disc { c = v.v3(c.x + room.face_r, c.y + room.face_g, c.z + room.face_b) }
+    out[me] = f32x4(c.x, c.y, c.z, share_of)
+    return
+  }
+  let hair: bool = is_strand(g)
+  let m: cptr<f32> = materials + select(hair, u64(0), u64(f32_bits(g[2].w))) * 48
+  let ng: f32x4 = v.v3(g[3].x, g[3].y, g[3].z)
+  let p: f32x4 = v.v3(g[0].x, g[0].y, g[0].z)
+  let to_eye: f32x4 = back_to_eye(view, eye, g)
+  let rough: f32 = select(hair, 0.5, g[1].w)
+  let n: f32x4 = path.tilted(v.v3(g[1].x, g[1].y, g[1].z), ng, to_eye)
+  let base: f32x4 = v.v3(g[2].x, g[2].y, g[2].z)
+  let tx: f32x4 = v.side_of(n)
+  let ty: f32x4 = v.vcross(n, tx)
+  let wo: f32x4 = v.v3(v.vdot(to_eye, tx), v.vdot(to_eye, ty), fmax(v.vdot(to_eye, n), fmax(0.6 * v.vdot(to_eye, ng), 0.0001)))
+  local k: [32]f32
+  // Lights here are points; the widths they really have are given to the shine instead.
+  s.prepare(k, tables, wo, base, fmax(rough, 0.09), m[7], metal_of(g), m[5], m[6], m[12], fmax(m[13], 0.09), m[14], 0.0, v.v3(m[36], m[37], m[38]), m[39], false)
+  let matte: f32x4 = v.v3(k[13], k[14], k[15])
+
+  // ---- What the quarter picture knows, from the four places around that lie on this surface.
+  let across: u32 = (view.width + 1) / 2
+  let down: u32 = (view.height + 1) / 2
+  let px: u32 = pixel % view.width
+  let py: u32 = pixel / view.width
+  let wide: f32 = view.cone * select(view.flat == 0, g[3].w, 1.0) * 3.0 + 0.0002
+  var open: f32x4 = f32x4(0.0, 0.0, 0.0, 0.0)
+  var straight: f32x4 = f32x4(0.0, 0.0, 0.0, 0.0)
+  var bounced: f32x4 = f32x4(0.0, 0.0, 0.0, 0.0)
+  var seen: f32x4 = f32x4(0.0, 0.0, 0.0, 0.0)
+  var rays: f32x4 = f32x4(0.0, 0.0, 0.0, 0.0)
+  var ray_weight: f32 = 0.0
+  var all: f32 = 0.0
+  var beside_lit: f32x4 = v.v3(0.0, 0.0, 0.0)
+  var beside_all: f32 = 0.0
+  // Where none of the four does, as beside thin things, the twelve around them are asked too.
+  var c: u32 = 0
+  loop {
+    if c >= 16 or (c == 4 and all > 0.05) { break }
+    let ox: i32 = select(c < 4, i32(c & 1), select(c < 8, i32(c - 4) - 1, select(c < 12, i32(c - 8) - 1, select((c & 1) == 0, i32(-1), i32(2)))))
+    let oy: i32 = select(c < 4, i32(c >> 1), select(c < 8, i32(-1), select(c < 12, i32(2), i32((c - 12) >> 1))))
+    c += 1
+    let qx: i32 = i32(px / 2) + i32(px & 1) - 1 + ox
+    let qy: i32 = i32(py / 2) + i32(py & 1) - 1 + oy
+    if qx >= 0 and qy >= 0 and qx < i32(across) and qy < i32(down) {
+      let q: u64 = u64(u32(qy)) * u64(across) + u64(u32(qx))
+      let h: cptr<f32x4> = ground + u64(chosen(u32(qx), u32(qy), view.width, view.height)) * 5
+      let near: f32 = select(u32(qx) == px / 2, 0.75, 0.25) * select(u32(qy) == py / 2, 0.75, 0.25)
+      let w: f32 = near * alike(g, h, wide)
+      if w <= 0.0 and all <= 0.0 and v.light_of(given[q * 3]) > 0.0 {
+        // Shadows on other surfaces, should nobody know this one. Only of those that light could reach: the rest have nothing to tell.
+        let o: f32 = near * (0.02 + fmax(v.vdot(n, h[1]), 0.0))
+        beside_lit = v.vadd(beside_lit, v.vtimes(veil[q], o))
+        beside_all += o
+      }
+      if w > 0.0 {
+        let a: f32x4 = veil[q]
+        let b: f32x4 = given[q * 3]
+        let e: f32x4 = given[q * 3 + 1]
+        let f: f32x4 = given[q * 3 + 2]
+        // Bumps the quarter picture does not have: the light turns with them as far as it has a direction.
+        let turned: f32 = 1.0 + 1.2 * (b.w * (n.x - h[1].x) + e.w * (n.y - h[1].y) + f.w * (n.z - h[1].z))
+        let k_: f32 = w * fmin(fmax(turned, 0.4), 1.4)
+        straight = v.v3(straight.x + b.x * a.x * k_, straight.y + b.y * a.y * k_, straight.z + b.z * a.z * k_)
+        bounced = v.vadd(bounced, v.vtimes(e, w))
+        if room.close != 0 { bounced = v.vadd(bounced, v.vtimes(close_[q], w)) }
+        seen = v.vadd(seen, v.vtimes(f, w))
+        open = f32x4(0.0, 0.0, 0.0, open.w + a.w * w)
+        let r: f32x4 = dim[q]
+        if r.w >= 0.0 {
+          rays = v.vadd(rays, v.vtimes(r, w))
+          ray_weight += w
+        }
+        all += w
+      }
+    }
+  }
+  if all > 0.0 {
+    let one: f32 = 1.0 / all
+    straight = v.vtimes(straight, one)
+    bounced = v.vtimes(bounced, one)
+    bounced = v.v3(fmax(bounced.x, 0.0), fmax(bounced.y, 0.0), fmax(bounced.z, 0.0))
+    seen = v.vtimes(seen, one)
+    open = f32x4(0.0, 0.0, 0.0, open.w * one)
+  } else { open = f32x4(0.0, 0.0, 0.0, 1.0) }
+  if all < 0.02 {
+    // Nobody near knows this surface, as with a thin ledge: it is worked out here, its shadows taken from beside it.
+    local sh: [9]f32x4
+    let free: f32 = openness(room, around(room, probes, moments, p, n, f32x4(to_eye.x, to_eye.y, to_eye.z, g[3].w), 0, sh))
+    bounced = on_matte(sh, n)
+    local mean: [4]f32
+    let whole: f32x4 = if_open(room, maps, sky_sh, windows, spots, p, n, free, mean)
+    let lit: f32x4 = v.vtimes(beside_lit, 1.0 / fmax(beside_all, 0.000001))
+    straight = v.v3(whole.x * lit.x, whole.y * lit.y, whole.z * lit.z)
+    let _o: f32 = around(room, probes, moments, p, n, f32x4(to_eye.x, to_eye.y, to_eye.z, g[3].w), 9, sh)
+    seen = from_way(sh, mirrored(n, to_eye), rough)
+    ray_weight = 0.0
+  }
+  let corner: f32 = open.w
+  // What is close has been asked for its light; without that, corners are darkened by rule.
+  let dimmed: f32 = select(room.close != 0, 1.0, corner)
+  let spin: f32 = sixteenth(px, py) * 6.2831853
+  if show != 0 {
+    // One part of the light alone, on white: 1 windows, sky and lamps, 2 light from surfaces, 3 how open the corner is, 4 what it mirrors.
+    var part: f32x4 = straight
+    if show == 2 { part = bounced }
+    if show == 3 { part = v.v3(corner * 600.0, corner * 600.0, corner * 600.0) }
+    if show == 4 {
+      part = v.vtimes(seen, 3.14159265)
+      if ray_weight > 0.0 { part = v.vtimes(rays, 3.14159265 / ray_weight) }
+    }
+    part = v.vtimes(part, 0.318309886)
+    out[me] = f32x4(part.x, part.y, part.z, share_of)
+    return
+  }
+  if hair {
+    // Matte along the whole round of a strand, and two shines, the light's colour from its skin and its own from within (Kajiya and
+    // Kay 1989; Scheuermann, "Practical real-time hair rendering and shading", 2004).
+    let line: f32x4 = path.unpacked(f32_bits(g[1].w), n)
+    let around_: f32x4 = v.vadd(straight, v.vtimes(bounced, dimmed))
+    var lock: f32x4 = v.vtimes(v.vadd(v.vmul(base, around_), v.vtimes(seen, 0.09 * corner)), 0.318309886)
+    let sun: f32x4 = v.v3(room.sun_x, room.sun_y, room.sun_z)
+    if room.map != 0 {
+      var lit: f32x4 = sunlit(room, map, panes, pane_info, copies, p, v.vunit(v.vadd(ng, sun)), blockers, taps, spin)
+      if room.volumes > 0 and v.most(lit) > 0.0 { lit = v.vtimes(lit, through_haze(room, clouds, fog, p, sun)) }
+      if v.most(lit) > 0.0 {
+        let tl: f32 = v.vdot(line, sun)
+        let te: f32 = v.vdot(line, to_eye)
+        let across_l: f32 = sqrt(fmax(1.0 - tl * tl, 0.0))
+        // The side turned to the light sends more of it.
+        let faces: f32 = 0.45 + 0.55 * fmax(v.vdot(n, sun), 0.0)
+        let aim: f32 = across_l * sqrt(fmax(1.0 - te * te, 0.0)) - tl * te
+        let first_shine: f32 = 0.05 * pow(fmax(aim, 0.0001), 60.0) * 9.0
+        let second: f32 = 0.35 * pow(fmax(aim, 0.0001), 14.0) * 2.4
+        let k_: f32 = across_l * faces
+        lock = v.v3(lock.x + lit.x * room.sun_r * k_ * 0.318309886 * (base.x + first_shine + second * base.x), lock.y + lit.y * room.sun_g * k_ * 0.318309886 * (base.y + first_shine + second * base.y),
+          lock.z + lit.z * room.sun_b * k_ * 0.318309886 * (base.z + first_shine + second * base.z))
+      }
+    }
+    out[me] = f32x4(lock.x, lock.y, lock.z, share_of)
+    return
+  }
+
+  // ---- Matte light, and the sun with its shine.
+  let around_: f32x4 = v.vadd(straight, v.vtimes(bounced, dimmed))
+  var sum: f32x4 = v.vtimes(v.vmul(matte, around_), 0.318309886)
+  let sun: f32x4 = v.v3(room.sun_x, room.sun_y, room.sun_z)
+  // Light on a round surface ends where that surface turns away and not its triangles (path_air_kernels.scatter); it is looked for from the round
+  // surface, along whose normal the map's own triangles are stepped over.
+  let round: bool = g[4].w >= 2.0 and v.vdot(ng, sun) <= 0.0
+  if room.map != 0 and (v.vdot(ng, sun) > 0.0 or round) and v.vdot(n, sun) > 0.0 {
+    var lit: f32x4 = v.v3(0.0, 0.0, 0.0)
+    let from_: f32x4 = v.v3(select(round, g[4].x, p.x), select(round, g[4].y, p.y), select(round, g[4].z, p.z))
+    let faces_: f32x4 = v.v3(select(round, n.x, ng.x), select(round, n.y, ng.y), select(round, n.z, ng.z))
+    lit = sunlit(room, map, panes, pane_info, copies, from_, faces_, blockers, taps, spin)
+    if room.volumes > 0 and v.most(lit) > 0.0 { lit = v.vtimes(lit, through_haze(room, clouds, fog, p, sun)) }
+    if v.most(lit) > 0.0 {
+      let f: f32x4 = s.weigh(k, wo, v.v3(v.vdot(sun, tx), v.vdot(sun, ty), v.vdot(sun, n)))
+      sum = v.v3(sum.x + f.x * lit.x * room.sun_r, sum.y + f.y * lit.y * room.sun_g, sum.z + f.z * lit.z * room.sun_b)
+    }
+  }
+  // The shine of lamps; how much of their light gets here is taken from the matte part.
+  var i: u32 = 0
+  loop {
+    if i >= room.spots { break }
+    let spot: cptr<f32x4> = spots + u64(i) * 4
+    if spot[1].w > 0.5 {
+      let got: f32x4 = spot_light(spot, p, n)
+      if v.most(got) > 0.0 {
+        let to: f32x4 = v.vunit(v.vsub(spot[0], p))
+        let wi: f32x4 = v.v3(v.vdot(to, tx), v.vdot(to, ty), v.vdot(to, n))
+        let f: f32x4 = s.weigh(k, wo, wi)
+        let flat: f32 = wi.z * 0.318309886
+        let share: f32 = fmin(v.light_of(straight) / fmax(v.light_of(got), 0.000000001), 1.0) / fmax(wi.z, 0.05)
+        sum = v.v3(sum.x + fmax(f.x - k[13] * flat, 0.0) * got.x * share, sum.y + fmax(f.y - k[14] * flat, 0.0) * got.y * share, sum.z + fmax(f.z - k[15] * flat, 0.0) * got.z * share)
+      }
+    }
+    i += 1
+  }
+
+  // ---- What it mirrors.
+  local coat: [1]f32
+  let under: f32x4 = shine_of(m, metal_of(g), tables, wo.z, rough, base, coat)
+  var sharp: f32x4 = seen
+  if me < pixels {
+    let own_ray: f32x4 = shine[me]
+    if own_ray.w >= 0.0 {
+      // One ray stands for the whole pixel. Where a groove turns it to a window by chance it would leave a bright dot:
+      // no pixel mirrors much more than the brightest beside it.
+      var brightest: f32 = 0.0
+      var others_there: u32 = 0
+      comptime for beside in range(0, 8) {
+        let at: u32 = select(beside < 4, beside, beside + 1)
+        let x: i32 = i32(px) + i32(at % 3) - 1
+        let y: i32 = i32(py) + i32(at / 3) - 1
+        if x >= 0 and y >= 0 and x < i32(view.width) and y < i32(view.height) {
+          let value: f32x4 = shine[u64(u32(y)) * u64(view.width) + u64(u32(x))]
+          if value.w >= 0.0 {
+            brightest = fmax(brightest, v.light_of(value))
+            others_there += 1
+          }
+        }
+      }
+      let bright: f32 = v.light_of(own_ray)
+      sharp = own_ray
+      // Smooth by itself among rougher ones: the rougher ones know better.
+      if others_there < 4 and ray_weight > 0.0 { sharp = v.vtimes(rays, 1.0 / ray_weight) }
+      if others_there >= 4 and bright > brightest * 1.2 and brightest > 0.0 { sharp = v.vtimes(own_ray, brightest * 1.2 / bright) }
+    } else { if ray_weight > 0.0 { sharp = v.vtimes(rays, 1.0 / ray_weight) } else { sharp = v.vtimes(seen, corner) } }
+  } else {
+    // Another surface of the pixel has no ray of its own; a neighbour's may do.
+    var got: f32x4 = v.v3(0.0, 0.0, 0.0)
+    var weight: f32 = 0.0
+    comptime for beside in range(0, 9) {
+      let x: i32 = i32(px) + i32(beside % 3) - 1
+      let y: i32 = i32(py) + i32(beside / 3) - 1
+      if x >= 0 and y >= 0 and x < i32(view.width) and y < i32(view.height) {
+        let q: u64 = u64(u32(y)) * u64(view.width) + u64(u32(x))
+        let value: f32x4 = shine[q]
+        if value.w >= 0.0 {
+          let w: f32 = alike(g, ground + q * 5, wide)
+          got = v.vadd(got, v.vtimes(value, w))
+          weight += w
+        }
+      }
+    }
+    if weight > 0.01 { sharp = v.vtimes(got, 1.0 / weight) } else { if ray_weight > 0.0 { sharp = v.vtimes(rays, 1.0 / ray_weight) } else { sharp = v.vtimes(seen, corner) } }
+  }
+  if m[12] > 0.2 {
+    // The ray went for the coat; the layer under it mirrors more softly.
+    sum = v.vadd(sum, v.vadd(v.vtimes(sharp, coat[0]), v.vmul(v.vtimes(seen, corner), under)))
+  } else {
+    sum = v.vadd(sum, v.vadd(v.vtimes(seen, coat[0] * corner), v.vmul(sharp, under)))
+  }
+  // Glass that ends up here is seen from within or is the last of too many layers: what lies that way, roughly.
+  if m[5] > 0.0 { sum = v.vadd(sum, v.vtimes(v.vmul(base, seen), m[5] * (1.0 - metal_of(g)) * 0.9)) }
+  let fuzz: f32x4 = v.v3(k[25], k[26], k[27])
+  if v.most(fuzz) > 0.0 { sum = v.vadd(sum, v.vtimes(v.vmul(fuzz, around_), s.sheen_returned(tables, wo.z, m[39]) * 0.318309886)) }
+  if g[4].w >= 0.0 { sum = v.v3(sum.x + m[16], sum.y + m[17], sum.z + m[18]) }
+  out[me] = f32x4(sum.x, sum.y, sum.z, share_of)
+}
+
+// Every pixel from its surfaces, each by its share. scale: the exposure. Beside a window a hundred times brighter than white,
+// a ninth of a pixel of it would already make the pixel white, and its edge a staircase: shares are taken of what the
+// eye will see, x / (1 + x), and turned back.
+device fn squeezed(c: f32x4, scale: f32) -> f32x4 effects {gpu} { v.vtimes(c, scale / (1.0 + scale * v.most(c))) }
+pub kernel fn join(view: Picture, scale: f32, parts: cptr<u32x4>, items: cptr<f32x4>, out: ptr<f32x4>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  let pixels: u32 = view.width * view.height
+  if me >= pixels { return }
+  let part: u32x4 = parts[me]
+  if part.y == 0 {
+    out[me] = f32x4(items[me].x, items[me].y, items[me].z, 1.0)
+    return
+  }
+  var sum: f32x4 = v.vtimes(squeezed(items[me], scale), f32_from_bits(part.z))
+  var i: u32 = 0
+  loop {
+    if i >= part.y { break }
+    let one: f32x4 = items[u64(pixels + part.x + i)]
+    sum = v.vadd(sum, v.vtimes(squeezed(one, scale), one.w))
+    i += 1
+  }
+  let k: f32 = 1.0 / (scale * fmax(1.0 - v.most(sum), 0.0001))
+  out[me] = f32x4(sum.x * k, sum.y * k, sum.z * k, 1.0)
+}
+
+// ---- Glass ------------------------------------------------------------------------------------------------------------------
+
+// Pixels that show glass in front of everything else, and a ray through each. glass: the visibility of glass alone, at the
+// picture's points. queue: the pixel; cover: how much of it.
+pub kernel fn glass_rays(view: Picture, eye: cptr<f32x4>, visible: cptr<u64>, glass: cptr<u64>, counter: ptr<u32>, queue: ptr<u32x4>, rays: ptr<f32x4>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  if me >= view.width * view.height { return }
+  let n: u32 = view.points
+  let x: u32 = (me % view.width) * n
+  let y: u32 = (me / view.width) * n
+  let line: u64 = u64(view.width * n)
+  var many: u32 = 0
+  var chosen_one: u32 = 0
+  var i: u32 = 0
+  loop {
+    if i >= n * n { break }
+    let k: u32 = select(i == 0, (n * n) / 2, select(i <= (n * n) / 2, i - 1, i))
+    let at: u64 = u64(y + k / n) * line + u64(x + k % n)
+    if u32(glass[at] >> 32) < u32(visible[at] >> 32) {
+      if many == 0 { chosen_one = k }
+      many += 1
+    }
+    i += 1
+  }
+  if many == 0 { return }
+  let slot: u32 = atomic_add(counter[0], u32(1))
+  let cx: u32 = x + chosen_one % n
+  let cy: u32 = y + chosen_one / n
+  let key: u64 = visible[u64(cy) * line + u64(cx)]
+  local from: [3]f32
+  let along: f32x4 = ray_of(view, eye, (f32(cx) + 0.5) / f32(n), (f32(cy) + 0.5) / f32(n), from)
+  let long: f32 = sqrt(v.vdot(along, along))
+  var far: f32 = 1.0e30
+  if key != ~u64(0) {
+    let front: u32 = u32(key >> 32)
+    far = select(view.flat == 0, 1.0 / f32_from_bits(4294967295 - front), f32_from_bits(front)) * long * 0.99995
+  }
+  queue[slot] = u32x4(me, many, f32_bits(f32(many) / f32(n * n)), 0)
+  rays[u64(slot) * 2] = f32x4(from[0], from[1], from[2], far)
+  rays[u64(slot) * 2 + 1] = v.vtimes(along, 1.0 / long)
+}
+// The ray that the nearest glass mirrors.
+device fn glass_normal(hit: f32x4, copy: cptr<f32x4>, tris: cptr<f32x4>, normals: cptr<u32x4>, d: f32x4) -> f32x4 effects {gpu} {
+  let tri: u32 = f32_bits(hit.w)
+  let turned: f32 = select((f32_bits(copy[9].w) & 2) != 0, -1.0, 1.0)
+  let ca: f32x4 = v.vtimes(v.vcross(copy[1], copy[2]), turned)
+  let cb: f32x4 = v.vtimes(v.vcross(copy[2], copy[0]), turned)
+  let cc: f32x4 = v.vtimes(v.vcross(copy[0], copy[1]), turned)
+  let flat: f32x4 = v.vcross(v.vsub(tris[u64(tri) * 3 + 1], tris[u64(tri) * 3]), v.vsub(tris[u64(tri) * 3 + 2], tris[u64(tri) * 3]))
+  let packed: u32x4 = normals[tri]
+  let n0: f32x4 = path.unpacked(packed.x, flat)
+  let n1: f32x4 = path.unpacked(packed.y, flat)
+  let n2: f32x4 = path.unpacked(packed.z, flat)
+  let w0: f32 = 1.0 - hit.y - hit.z
+  let n: f32x4 = v.vunit(v.along_by(ca, cb, cc, v.v3(w0 * n0.x + hit.y * n1.x + hit.z * n2.x, w0 * n0.y + hit.y * n1.y + hit.z * n2.y, w0 * n0.z + hit.y * n1.z + hit.z * n2.z)))
+  // w: 1 when the ray comes from inside.
+  let back: bool = v.vdot(n, d) > 0.0
+  f32x4(select(back, -n.x, n.x), select(back, -n.y, n.y), select(back, -n.z, n.z), select(back, 1.0, 0.0))
+}
+pub kernel fn glass_mirrors(count: u32, counter: cptr<u32>, rays: cptr<f32x4>, layers: cptr<f32x4>, owners: cptr<u32>, copies: cptr<f32x4>, tris: cptr<f32x4>,
+    normals: cptr<u32x4>, out: ptr<f32x4>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  if me >= min(count, counter[0]) { return }
+  out[u64(me) * 2] = f32x4(0.0, 0.0, 0.0, 0.0)
+  out[u64(me) * 2 + 1] = f32x4(0.0, 1.0, 0.0, 0.0)
+  let owner: u32 = owners[u64(me) * 6]
+  if owner == 4294967295 { return }
+  let hit: f32x4 = layers[u64(me) * 6]
+  let d: f32x4 = rays[u64(me) * 2 + 1]
+  let n: f32x4 = glass_normal(hit, copies + u64(owner) * 16, tris, normals, d)
+  let to: f32x4 = v.vunit(v.vsub(d, v.vtimes(n, 2.0 * v.vdot(n, d))))
+  let p: f32x4 = v.vadd(v.vadd(rays[u64(me) * 2], v.vtimes(d, hit.x)), v.vtimes(n, 0.0002 + hit.x * 0.00001))
+  out[u64(me) * 2] = f32x4(p.x, p.y, p.z, 1.0e30)
+  out[u64(me) * 2 + 1] = to
+}
+// Lays the glass over the picture, nearest first: each layer adds what it mirrors and lets the rest through, coloured.
+// Rays go straight on: things behind thick glass are not bent. Only water (flag 64) bends them, or clear water could not be seen: the ray is turned
+// where it goes in and what is there is looked up in `behind`, the picture without glass. bends: 1 when there is water; ground: for how far each pixel is.
+device fn bent(view: Picture, eye: cptr<f32x4>, ground: cptr<f32x4>, behind: cptr<f32x4>, me: u32, p: f32x4, n: f32x4, d: f32x4, deep: f32, index: f32) -> f32x4 effects {gpu} {
+  let c: f32 = fmax(fabs(v.vdot(n, d)), 0.001)
+  let e: f32 = 1.0 / fmax(index, 1.0)
+  let under: f32 = sqrt(fmax(1.0 - e * e * (1.0 - c * c), 0.0001))
+  let r: f32x4 = v.vadd(v.vtimes(d, e), v.vtimes(n, e * c - under))
+  // As deep below the surface as the straight ray gets.
+  let there: f32x4 = v.vadd(p, v.vtimes(r, deep * c / under))
+  let straight: f32x4 = v.vadd(p, v.vtimes(d, deep))
+  let nearest: f32 = sqrt(v.vdot(p, p)) * 0.998
+  var share: f32 = 1.0
+  var i: u32 = 0
+  loop {
+    if i == 4 { break }
+    let q: f32x4 = v.vadd(straight, v.vtimes(v.vsub(there, straight), share))
+    let cx: f32 = eye[0].x * q.x + eye[1].x * q.y + eye[2].x * q.z
+    let cy: f32 = eye[0].y * q.x + eye[1].y * q.y + eye[2].y * q.z
+    let cz: f32 = -(eye[0].z * q.x + eye[1].z * q.y + eye[2].z * q.z)
+    if view.flat == 1 or cz > 0.0001 {
+      let over: f32 = select(view.flat == 1, 1.0, cz)
+      let fx: f32 = (cx / (over * view.ax) + 1.0) * 0.5 * f32(view.width) - 0.5
+      let fy: f32 = (1.0 - cy / (over * view.ay)) * 0.5 * f32(view.height) - 0.5
+      if fx >= 0.0 and fy >= 0.0 and fx < f32(view.width - 1) and fy < f32(view.height - 1) {
+        let x: u32 = u32(fx)
+        let y: u32 = u32(fy)
+        let at: u32 = y * view.width + x
+        let far_enough: bool = view.flat == 1 or (ground[u64(at) * 5 + 3].w > nearest and ground[u64(at + 1) * 5 + 3].w > nearest and
+          ground[u64(at + view.width) * 5 + 3].w > nearest and ground[u64(at + view.width + 1) * 5 + 3].w > nearest)
+        if far_enough {
+          let top: f32x4 = v.vmix(behind[at], behind[at + 1], fx - f32(x))
+          let low: f32x4 = v.vmix(behind[at + view.width], behind[at + view.width + 1], fx - f32(x))
+          return v.vmix(top, low, fy - f32(y))
+        }
+      }
+    }
+    share = share * 0.5
+    i += 1
+  }
+  behind[me]
+}
+pub kernel fn glass_over(count: u32, bends: u32, view: Picture, eye: cptr<f32x4>, ground: cptr<f32x4>, behind: cptr<f32x4>, room: Room, counter: cptr<u32>, queue: cptr<u32x4>, rays: cptr<f32x4>, layers: cptr<f32x4>, owners: cptr<u32>, copies: cptr<f32x4>, tris: cptr<f32x4>,
+    normals: cptr<u32x4>, materials: cptr<f32>, mirrors: cptr<f32x4>, probes: cptr<f32x4>, moments: cptr<f32x2>, map: cptr<u64>, panes: cptr<u64>, pane_info: cptr<u32>,
+    picture: ptr<f32x4>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  if me >= min(count, counter[0]) { return }
+  let it: u32x4 = queue[me]
+  let d: f32x4 = rays[u64(me) * 2 + 1]
+  var left: f32x4 = v.v3(1.0, 1.0, 1.0)
+  var sum: f32x4 = v.v3(0.0, 0.0, 0.0)
+  var entered: f32 = -1.0
+  // Where the ray goes into water, whose it is, and where it comes out.
+  var wet: u32 = 4294967295
+  var wet_at: f32 = 0.0
+  var wet_out: f32 = -1.0
+  var wet_index: f32 = 1.0
+  var wet_n: f32x4 = v.v3(0.0, 0.0, 0.0)
+  var takes: f32x4 = v.v3(0.0, 0.0, 0.0)
+  comptime for i in range(0, 6) {
+    let owner: u32 = owners[u64(me) * 6 + u64(i)]
+    if owner != 4294967295 {
+      let hit: f32x4 = layers[u64(me) * 6 + u64(i)]
+      let copy: cptr<f32x4> = copies + u64(owner) * 16
+      let m: cptr<f32> = materials + u64(f32_bits(copy[9].y)) * 48
+      let n: f32x4 = glass_normal(hit, copy, tris, normals, d)
+      let c: f32 = fabs(v.vdot(n, d))
+      let thin: bool = (f32_bits(copy[9].w) & 4) != 0
+      var back: f32 = 0.0
+      if thin { back = t.sheet(c, m[6]) } else { back = t.fresnel(c, fmax(m[6], 1.0)) }
+      // What is thrown back inside comes out somewhere else; as nobody follows it there, it is let out here.
+      if not thin and n.w > 0.5 { back = 0.0 }
+      // A stream turns what is behind it round and shows other things at its edge, which is how one sees it; here its edge mirrors more.
+      if bends != 0 and (f32_bits(copy[9].w) & 64) != 0 and n.w == 0.0 {
+        let next: u32 = select(i < 5, owners[u64(me) * 6 + u64(min(u32(i) + 1, 5))], 4294967295)
+        if next == owner { back = back + (1.0 - back) * 0.45 * (1.0 - c) * (1.0 - c) }
+      }
+      if n.w == 0.0 or thin {
+        var seen: f32x4 = v.v3(0.0, 0.0, 0.0)
+        if i == 0 { seen = mirrors[u64(me) * 2 + 1] } else {
+          local sh: [9]f32x4
+          let p: f32x4 = v.vadd(rays[u64(me) * 2], v.vtimes(d, hit.x))
+          let _o: f32 = around(room, probes, moments, p, v.v3(n.x, n.y, n.z), f32x4(-d.x, -d.y, -d.z, hit.x), 9, sh)
+          seen = from_way(sh, v.vunit(v.vsub(d, v.vtimes(n, 2.0 * v.vdot(n, d)))), 0.3)
+        }
+        // The sun in it.
+        let to: f32x4 = v.v3(room.sun_x, room.sun_y, room.sun_z)
+        let high: f32 = v.vdot(n, to)
+        if high > 0.0 and room.map != 0 {
+          let h: f32x4 = v.vunit(v.vsub(to, d))
+          let dn: f32 = s.facets(v.v3(sqrt(fmax(1.0 - v.vdot(h, n) * v.vdot(h, n), 0.0)), 0.0, v.vdot(h, n)), 0.0025, 0.0025)
+          if dn > 0.01 {
+            let got: f32x4 = sunlit(room, map, panes, pane_info, copies, v.vadd(rays[u64(me) * 2], v.vtimes(d, hit.x)), v.v3(n.x, n.y, n.z), 0, 0, 0.0)
+            let k: f32 = dn / (4.0 * fmax(c, 0.05))
+            seen = v.v3(seen.x + got.x * room.sun_r * k, seen.y + got.y * room.sun_g * k, seen.z + got.z * room.sun_b * k)
+          }
+        }
+        sum = v.vadd(sum, v.vtimes(v.vmul(left, seen), back))
+      }
+      left = v.vtimes(left, 1.0 - back)
+      if bends != 0 and (f32_bits(copy[9].w) & 64) != 0 and not thin {
+        if wet == 4294967295 and n.w == 0.0 {
+          wet = owner
+          wet_at = hit.x
+          wet_index = m[6]
+          wet_n = n
+          takes = v.v3(m[8], m[9], m[10])
+        } else {
+          if wet == owner and n.w > 0.5 and wet_out < 0.0 { wet_out = hit.x }
+        }
+      }
+      if thin { left = v.vmul(left, v.v3(m[0], m[1], m[2])) } else {
+        if n.w == 0.0 { entered = hit.x } else {
+          if entered >= 0.0 {
+            let inside: f32 = hit.x - entered
+            left = v.vmul(left, v.v3(exp(-m[8] * inside), exp(-m[9] * inside), exp(-m[10] * inside)))
+            entered = -1.0
+          }
+        }
+      }
+    }
+  }
+  let had: f32x4 = picture[it.x]
+  let cover: f32 = f32_from_bits(it.z)
+  var through: f32x4 = had
+  if wet != 4294967295 {
+    let far: f32 = rays[u64(me) * 2].w
+    let deep: f32 = fmax(select(wet_out < 0.0, far, wet_out) - wet_at, 0.0)
+    if deep < 1.0e6 {
+      let rim: f32 = 1.0 - fabs(v.vdot(wet_n, d))
+      through = bent(view, eye, ground, behind, it.x, v.vadd(rays[u64(me) * 2], v.vtimes(d, wet_at)), wet_n, d, deep, wet_index)
+      // It ends at a wall under water: what the way there takes is not counted yet.
+      if wet_out < 0.0 { left = v.vmul(left, v.v3(exp(-takes.x * deep), exp(-takes.y * deep), exp(-takes.z * deep))) } else { through = v.vtimes(through, 1.0 - 0.5 * rim * rim) }
+    }
+  }
+  let new_one: f32x4 = v.vadd(sum, v.vmul(left, through))
+  picture[it.x] = v.vmix(had, new_one, cover)
+}
+
+// ---- Smoke over the picture ---------------------------------------------------------------------------------------------------
+
+// The colour and brightness of something black that is `kelvin` hot, in candela per square metre: Planck's law, its
+// brightness by a line through log10 of it against 1 / T that is within a tenth from 1200 to 3000 K.
+device fn glowing(kelvin: f32) -> f32x4 effects {gpu} {
+  if kelvin < 800.0 { return v.v3(0.0, 0.0, 0.0) }
+  let light: f32 = pow(10.0, 11.17 - 11010.0 / kelvin)
+  // Red, green and blue at 610, 550 and 465 nm against red.
+  let green: f32 = exp(-14388000.0 / kelvin * (1.0 / 550.0 - 1.0 / 610.0)) * 1.68
+  let blue: f32 = exp(-14388000.0 / kelvin * (1.0 / 465.0 - 1.0 / 610.0)) * 3.88
+  let c: f32x4 = v.v3(1.0, green, blue)
+  v.vtimes(c, light / v.light_of(c))
+}
+// For one pixel in four, what the smoke before its surface adds (rgb) and lets through (w).
+pub kernel fn smoke(view: Picture, room: Room, eye: cptr<f32x4>, ground: cptr<f32x4>, clouds: cptr<f32x4>, fog: cptr<f32x4>, spots: cptr<f32x4>, probes: cptr<f32x4>, moments: cptr<f32x2>,
+    map: cptr<u64>, panes: cptr<u64>, pane_info: cptr<u32>, copies: cptr<f32x4>, out: ptr<f32x4>) effects {gpu} {
+  let across: u32 = (view.width + 1) / 2
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  if me >= across * ((view.height + 1) / 2) { return }
+  out[me] = f32x4(0.0, 0.0, 0.0, 1.0)
+  let pixel: u32 = chosen(me % across, me / across, view.width, view.height)
+  local from: [3]f32
+  let along: f32x4 = ray_of(view, eye, f32(pixel % view.width) + 0.5, f32(pixel / view.width) + 0.5, from)
+  let d: f32x4 = v.vunit(along)
+  let p: f32x4 = v.v3(from[0], from[1], from[2])
+  let far: f32 = ground[u64(pixel) * 5 + 3].w
+  var first: f32 = 1.0e30
+  var last: f32 = 0.0
+  var i: u32 = 0
+  loop {
+    if i >= room.volumes { break }
+    let part: f32x2 = box_part(room, clouds + u64(i) * 3, p, d)
+    if part.y > part.x and part.x < far {
+      first = fmin(first, part.x)
+      last = fmax(last, fmin(part.y, far))
+    }
+    i += 1
+  }
+  if not (first < last) { return }
+  let step: f32 = (last - first) / 48.0
+  let start: f32 = first + step * sixteenth(me % across, me / across)
+  let sun: f32x4 = v.v3(room.sun_x, room.sun_y, room.sun_z)
+  // Smoke sends light on mostly forward (Henyey and Greenstein 1941).
+  let c: f32 = v.vdot(d, sun)
+  let phase: f32 = 0.0795774715 * (1.0 - 0.16) / pow(fmax(1.16 - 0.8 * c, 0.001), 1.5)
+  local sh: [9]f32x4
+  let _o: f32 = around(room, probes, moments, v.vadd(p, v.vtimes(d, (first + last) * 0.5)), v.vtimes(d, -1.0), f32x4(-d.x, -d.y, -d.z, (first + last) * 0.5), 9, sh)
+  let everywhere: f32x4 = v.vtimes(sh[0], 0.28209479)
+  var left: f32 = 1.0
+  var sum: f32x4 = v.v3(0.0, 0.0, 0.0)
+  var k: u32 = 0
+  loop {
+    if k >= 48 or left < 0.003 { break }
+    let q: f32x4 = v.vadd(p, v.vtimes(d, start + f32(k) * step))
+    var density: f32 = 0.0
+    var glow_: f32x4 = v.v3(0.0, 0.0, 0.0)
+    var shaded: f32 = 1.0
+    i = 0
+    loop {
+      if i >= room.volumes { break }
+      let cloud: cptr<f32x4> = clouds + u64(i) * 3
+      let here: f32x4 = haze_at(room, cloud, fog, q)
+      density += here.x
+      shaded *= here.z
+      if cloud[2].x > 0.5 and here.y > 500.0 {
+        // Flames are thin: hot gas counts as a little soot even where there is no smoke yet.
+        let soot: f32 = fmax(here.x, cloud[2].y * v.between(500.0, 900.0, here.y))
+        density += soot - here.x
+        glow_ = v.vadd(glow_, v.vtimes(glowing(here.y + 295.0), soot))
+      }
+      i += 1
+    }
+    if density > 0.0001 {
+      let stays: f32 = exp(-density * step)
+      var light: f32x4 = everywhere
+      if room.map != 0 {
+        let lit: f32x4 = sunlit(room, map, panes, pane_info, copies, q, sun, 0, 0, 0.0)
+        let much: f32 = phase * shaded
+        light = v.v3(light.x + lit.x * room.sun_r * much, light.y + lit.y * room.sun_g * much, light.z + lit.z * room.sun_b * much)
+      }
+      i = 0
+      loop {
+        if i >= room.spots { break }
+        // A fire does not light its own flames: what they give is counted where they are.
+        let burns: f32 = select(spots[u64(i) * 4 + 3].w > 0.5, 0.0, 1.0)
+        let line: f32x4 = v.vsub(spots[u64(i) * 4], q)
+        let square: f32 = v.vdot(line, line) + spots[u64(i) * 4].w * spots[u64(i) * 4].w + 0.01
+        // Flat lamps shine one way; the others all round.
+        let front: f32 = select(spots[u64(i) * 4 + 2].w > 0.5, fmax(-v.vdot(v.vunit(line), spots[u64(i) * 4 + 2]), 0.0), 1.0)
+        light = v.vadd(light, v.vtimes(spots[u64(i) * 4 + 1], 0.0795774715 * burns * front / square))
+        i += 1
+      }
+      // Nine tenths of what smoke stops it sends on; and what glows adds its own.
+      let gives: f32x4 = v.vadd(v.vtimes(light, 0.9), v.vtimes(glow_, 1.0 / density))
+      sum = v.vadd(sum, v.vtimes(gives, left * (1.0 - stays)))
+      left *= stays
+    }
+    k += 1
+  }
+  out[me] = f32x4(sum.x, sum.y, sum.z, left)
+}
+pub kernel fn smoke_over(view: Picture, ground: cptr<f32x4>, smoke_: cptr<f32x4>, picture: ptr<f32x4>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  if me >= view.width * view.height { return }
+  let across: u32 = (view.width + 1) / 2
+  let down: u32 = (view.height + 1) / 2
+  let px: u32 = me % view.width
+  let py: u32 = me / view.width
+  let far: f32 = fmin(ground[u64(me) * 5 + 3].w, 1000.0)
+  var sum: f32x4 = f32x4(0.0, 0.0, 0.0, 0.0)
+  var all: f32 = 0.0
+  comptime for c in range(0, 9) {
+    let qx: i32 = i32(px / 2) + i32(c % 3) - 1
+    let qy: i32 = i32(py / 2) + i32(c / 3) - 1
+    if qx >= 0 and qy >= 0 and qx < i32(across) and qy < i32(down) {
+      let there: f32 = fmin(ground[u64(chosen(u32(qx), u32(qy), view.width, view.height)) * 5 + 3].w, 1000.0)
+      let apart: f32 = fabs(there - far) / (0.02 * far + 0.02)
+      let w: f32 = select(c % 3 == 1, 2.0, 1.0) * select(c / 3 == 1, 2.0, 1.0) / (1.0 + apart * apart) + 0.0001
+      let a: f32x4 = smoke_[u64(u32(qy)) * u64(across) + u64(u32(qx))]
+      sum = f32x4(sum.x + a.x * w, sum.y + a.y * w, sum.z + a.z * w, sum.w + a.w * w)
+      all += w
+    }
+  }
+  let k: f32 = 1.0 / all
+  let had: f32x4 = picture[me]
+  picture[me] = f32x4(had.x * sum.w * k + sum.x * k, had.y * sum.w * k + sum.y * k, had.z * sum.w * k + sum.z * k, 1.0)
+}
+
+// ---- The lens ---------------------------------------------------------------------------------------------------------------------
+// What is not at the distance the lens is set to spreads over a disc. For every pixel the discs of its neighbours that reach it are added
+// up, each thinned by its size. A disc behind a nearer surface cannot reach over it: seen from a sharp face, the soft wall behind stays
+// behind, and seen from the wall, the face does not smear into it. Something soft in front does lie over what is behind it.
+
+// spot: the radius of the disc, in pixels, far away for ever: half of k times the longer side. most: no disc is wider.
+// cap: light above it counts as that much, or a window would eat its frame.
+pub type Lens = struct { width: u32, height: u32, focus: f32, spot: f32, most: f32, cap: f32 }
+
+device fn capped(c: f32x4, cap: f32) -> f32x4 effects {gpu} { v.vtimes(c, fmin(1.0, cap / fmax(v.most(c), 0.000000001))) }
+device fn disc_of(lens: Lens, metres: f32) -> f32 effects {gpu} {
+  // 0 stands for nothing there, which is endlessly far.
+  fmin(select(metres > 0.0, lens.spot * fabs(metres - lens.focus) / fmax(metres, 0.000001), lens.spot), lens.most)
+}
+// Every pixel's disc. A pixel on the edge of something sharp has some of its light but the depth of what is behind: spread as far as that,
+// it would be a haze around the sharp thing. So a pixel spreads no farther than the nearer ones beside it.
+pub kernel fn discs(lens: Lens, distance: cptr<f32>, out: ptr<f32>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  if me >= lens.width * lens.height { return }
+  let raw: f32 = distance[me]
+  let here: f32 = select(raw > 0.0, raw, 1.0e30)
+  var least: f32 = disc_of(lens, raw)
+  let x: i32 = i32(me % lens.width)
+  let y: i32 = i32(me / lens.width)
+  comptime for i in range(0, 9) {
+    let qx: i32 = x + i32(i % 3) - 1
+    let qy: i32 = y + i32(i / 3) - 1
+    if qx >= 0 and qy >= 0 and qx < i32(lens.width) and qy < i32(lens.height) {
+      let there: f32 = distance[u64(u32(qy)) * u64(lens.width) + u64(u32(qx))]
+      if there > 0.0 and there < here * 0.98 { least = fmin(least, disc_of(lens, there)) }
+    }
+  }
+  out[me] = least
+}
+// The widest disc in every square of 16 x 16 pixels.
+pub kernel fn widest(lens: Lens, disc_at: cptr<f32>, tiles_: ptr<f32>) effects {gpu} {
+  let across: u32 = (lens.width + 15) / 16
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  if me >= across * ((lens.height + 15) / 16) { return }
+  var most: f32 = 0.0
+  comptime for i in range(0, 256) {
+    let x: u32 = me % across * 16 + (i & 15)
+    let y: u32 = me / across * 16 + (i >> 4)
+    if x < lens.width and y < lens.height { most = fmax(most, disc_at[u64(y) * u64(lens.width) + u64(x)]) }
+  }
+  tiles_[me] = most
+}
+pub kernel fn soften(lens: Lens, distance: cptr<f32>, disc_at: cptr<f32>, tiles_: cptr<f32>, light: cptr<f32x4>, out: ptr<f32x4>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  if me >= lens.width * lens.height { return }
+  let px: i32 = i32(me % lens.width)
+  let py: i32 = i32(me / lens.width)
+  let across: i32 = i32((lens.width + 15) / 16)
+  let down: i32 = i32((lens.height + 15) / 16)
+  let own_disc: f32 = disc_at[me]
+  // How far away a disc may stand that reaches here.
+  var reach: f32 = own_disc
+  let far_tiles: i32 = i32(ceil(lens.most / 16.0))
+  var ty: i32 = max(py / 16 - far_tiles, i32(0))
+  loop {
+    if ty > min(py / 16 + far_tiles, down - 1) { break }
+    var tx: i32 = max(px / 16 - far_tiles, i32(0))
+    loop {
+      if tx > min(px / 16 + far_tiles, across - 1) { break }
+      let wide: f32 = tiles_[u64(u32(ty)) * u64(u32(across)) + u64(u32(tx))]
+      // Between this pixel and the nearest side of that square.
+      let dx: f32 = fmax(fmax(f32(tx * 16 - px), f32(px - tx * 16 - 15)), 0.0)
+      let dy: f32 = fmax(fmax(f32(ty * 16 - py), f32(py - ty * 16 - 15)), 0.0)
+      if dx * dx + dy * dy <= wide * wide { reach = fmax(reach, wide) }
+      tx += 1
+    }
+    ty += 1
+  }
+  let mine: f32x4 = light[me]
+  if reach < 0.6 {
+    out[me] = mine
+    return
+  }
+  let here: f32 = select(distance[me] > 0.0, distance[me], 1.0e30)
+  let first: f32 = 1.0 / fmax(own_disc * own_disc, 0.35)
+  var sum: f32x4 = v.vtimes(capped(mine, lens.cap), first)
+  var all: f32 = first
+  let turn: f32 = sixteenth(me % lens.width, me / lens.width) * 6.2831853
+  // So many that a small light does not fall between them; what is left of the grain goes in `settle`.
+  let many: u32 = min(max(u32(reach * reach * 1.5), 48), 192)
+  var i: u32 = 0
+  loop {
+    if i >= many { break }
+    let at: f32x2 = leaf(i, many, turn)
+    i += 1
+    let x: i32 = px + i32(rint(at.x * reach))
+    let y: i32 = py + i32(rint(at.y * reach))
+    if x >= 0 and y >= 0 and x < i32(lens.width) and y < i32(lens.height) and not (x == px and y == py) {
+      let q: u64 = u64(u32(y)) * u64(lens.width) + u64(u32(x))
+      let raw: f32 = distance[q]
+      let there: f32 = select(raw > 0.0, raw, 1.0e30)
+      var disc: f32 = disc_at[q]
+      // Farther than this pixel, by more than a surface leans: it is seen here only as far as this pixel itself is soft.
+      if there > here * 1.02 { disc = fmin(disc, own_disc) }
+      let dx: f32 = f32(x - px)
+      let dy: f32 = f32(y - py)
+      let away: f32 = sqrt(dx * dx + dy * dy)
+      let cover: f32 = v.unit_range(disc - away + 0.5)
+      // Each point stands for its part of the disc looked at, each disc spreads its light over itself.
+      let w: f32 = cover / fmax(disc * disc, 0.35) * reach * reach / f32(many)
+      sum = v.vadd(sum, v.vtimes(capped(light[q], lens.cap), w))
+      all += w
+    }
+  }
+  out[me] = f32x4(sum.x / all, sum.y / all, sum.z / all, 1.0)
+}
+// The grain of a soft place evened out over its nearest neighbours that are as soft. Every pixel looked at its discs turned another way,
+// so together they have looked at many times as many places.
+pub kernel fn settle(lens: Lens, disc_at: cptr<f32>, from: cptr<f32x4>, out: ptr<f32x4>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  if me >= lens.width * lens.height { return }
+  let mine: f32x4 = from[me]
+  let disc: f32 = disc_at[me]
+  if disc < 3.0 {
+    out[me] = mine
+    return
+  }
+  // A small disc is evened out over its direct neighbours only, or it would grow.
+  let step: i32 = select(disc > 16.0, i32(2), i32(1))
+  let reach: i32 = select(disc > 8.0, i32(2), i32(1))
+  let x: i32 = i32(me % lens.width)
+  let y: i32 = i32(me / lens.width)
+  // Neighbours count in opposite pairs. A hole within a disc has light on both sides and is filled; beside its edge there is light on one
+  // side only, and that must not seep out: a bright spot would grow by it.
+  var sum: f32x4 = mine
+  var all: f32 = 1.0
+  comptime for i in range(0, 12) {
+    let dx: i32 = i32(i % 5) - 2
+    let dy: i32 = i32(i / 5) - 2
+    if dx * dx <= reach * reach and dy * dy <= reach * reach {
+      let ax: i32 = x + dx * step
+      let ay: i32 = y + dy * step
+      let bx: i32 = x - dx * step
+      let by: i32 = y - dy * step
+      if ax >= 0 and ay >= 0 and bx >= 0 and by >= 0 and ax < i32(lens.width) and ay < i32(lens.height) and bx < i32(lens.width) and by < i32(lens.height) {
+        let q: u64 = u64(u32(ay)) * u64(lens.width) + u64(u32(ax))
+        let r: u64 = u64(u32(by)) * u64(lens.width) + u64(u32(bx))
+        let one: f32 = v.light_of(from[q])
+        let two: f32 = v.light_of(from[r])
+        if fabs(disc_at[q] - disc) < disc * 0.4 and fabs(disc_at[r] - disc) < disc * 0.4 and fmin(one, two) * 2.0 >= fmax(one, two) {
+          sum = v.vadd(sum, v.vadd(from[q], from[r]))
+          all += 2.0
+        }
+      }
+    }
+  }
+  out[me] = f32x4(sum.x / all, sum.y / all, sum.z / all, 1.0)
+}

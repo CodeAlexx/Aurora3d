@@ -1,0 +1,593 @@
+// Looks, panoramas, the sky and the finer shapes, on the processor alone. look_test KITCHEN.json KITCHEN.look.json
+module toolkit.scene3d.studio.tests.look_test
+import std.codec as codec
+import std.files as files
+import std.float as fl
+import std.math as math
+import "../../clip.ai" as clips
+import "../../file.ai" as file
+import "../../frame.ai" as frame
+import "../../scene.ai" as scene
+import "../../shapes.ai" as shapes
+import "../../space.ai" as space
+import "../film.ai" as film
+import "../fine.ai" as fine
+import "../lights.ai" as lights
+import "../look.ai" as look
+import "../sky.ai" as sky
+import "bench.ai" as b
+
+fn says(words: str) -> string effects {alloc} {
+  match look.read(words) {
+    ok(_) => string.new(),
+    err(problem) => {
+      var held: codec.Error = problem
+      codec.message(held)
+    },
+  }
+}
+fn refuses(t: ref<b.Tally>, words: str, part: str, name: str) -> unit effects {alloc, io.write} {
+  let got: string = says(words)
+  b.check(t, option.is_some(str.find(str.view(got), part)), name)
+  b.say("     ")
+  b.say(str.view(got))
+  b.say("\n")
+}
+
+fn stirred(h: u64) -> u64 effects {} {
+  let a: u64 = mul.wrap(h ^ (h >> 32), 0xD6E8FEB86659FD93)
+  a ^ (a >> 29)
+}
+fn place(p: view<f32>, n: u32) -> u64 effects {} {
+  let at: u64 = cast.wrap(n)
+  var h: u64 = 7
+  var k: u64 = 0
+  loop {
+    if k == 3 { break }
+    // + 0 makes minus zero plain zero.
+    let v: u32 = cast.bits(view.get(p, at * 3 + k) + 0.0)
+    h = stirred(add.wrap(mul.wrap(h, 31), cast.wrap(v)))
+    k = k + 1
+  }
+  h
+}
+// Every side of a triangle is met, from one bit-exact corner to the other, by its neighbour's going the other way: the
+// sums of a number made from each side, read forwards and backwards, agree only then.
+fn meets(m: ref<frame.Mesh>) -> bool effects {} {
+  let p: view<f32> = array.view(struct.borrow(m, field=positions))
+  let v: view<u32> = array.view(struct.borrow(m, field=indices))
+  var there: u64 = 0
+  var back: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i == view.len(v) { break }
+    var k: u64 = 0
+    loop {
+      if k == 3 { break }
+      let a: u64 = place(p, view.get(v, i + k))
+      let c: u64 = place(p, view.get(v, i + (k + 1) % 3))
+      if a != c {
+        there = add.wrap(there, stirred(add.wrap(mul.wrap(a, 3), c)))
+        back = add.wrap(back, stirred(add.wrap(mul.wrap(c, 3), a)))
+      }
+      k = k + 1
+    }
+    i = i + 3
+  }
+  there == back
+}
+fn volume(m: ref<frame.Mesh>) -> f64 effects {} {
+  let p: view<f32> = array.view(struct.borrow(m, field=positions))
+  let v: view<u32> = array.view(struct.borrow(m, field=indices))
+  var sum: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == view.len(v) { break }
+    let a: space.Vec = corner(p, view.get(v, i))
+    let c: space.Vec = corner(p, view.get(v, i + 1))
+    let d: space.Vec = corner(p, view.get(v, i + 2))
+    sum = sum + space.dot(a, space.cross(c, d)) / 6.0
+    i = i + 3
+  }
+  sum
+}
+fn corner(p: view<f32>, n: u32) -> space.Vec effects {} {
+  let at: u64 = cast.wrap(n)
+  space.vec(cast.float(view.get(p, at * 3)), cast.float(view.get(p, at * 3 + 1)), cast.float(view.get(p, at * 3 + 2)))
+}
+// The sum of all triangles' areas as vectors is 0 for a closed mesh.
+fn open_by(m: ref<frame.Mesh>) -> f64 effects {} {
+  let p: view<f32> = array.view(struct.borrow(m, field=positions))
+  let v: view<u32> = array.view(struct.borrow(m, field=indices))
+  var sum: space.Vec = space.zero()
+  var i: u64 = 0
+  loop {
+    if i == view.len(v) { break }
+    let a: space.Vec = corner(p, view.get(v, i))
+    sum = space.plus(sum, space.cross(space.minus(corner(p, view.get(v, i + 1)), a), space.minus(corner(p, view.get(v, i + 2)), a)))
+    i = i + 3
+  }
+  space.length(sum)
+}
+
+fn hides(world: ref<scene.Scene>, want: array<u64> own) -> bool effects {} {
+  let list: ref<array<u64>> = struct.borrow(array.borrow(struct.borrow(world, field=shots), 0), field=hide)
+  if array.len(list) != array.len(want) { return false }
+  var i: u64 = 0
+  loop {
+    if i == array.len(want) { break }
+    if array.get(list, i) != array.get(want, i) { return false }
+    i = i + 1
+  }
+  true
+}
+fn files_there(path: str) -> bool effects {alloc, fs.meta} { match files.metadata(path) { ok(_) => true, err(_) => false, } }
+
+fn first_of_mark() -> u8 effects {} { 239 }
+fn second_of_mark() -> u8 effects {} { 187 }
+fn third_of_mark() -> u8 effects {} { 191 }
+// lights.gain without its short cut: every light by itself.
+fn gain_exact(boxes: view<f32>, ways: view<f64>, glowing: u64, things: view<f32>) -> f64 effects {} {
+  let count: u64 = view.len(boxes) / 6
+  let many: u64 = view.len(things) / 6
+  if count < 2 or many == 0 { return 1.0 }
+  var all: f64 = 0.0
+  var low: space.Vec = space.vec(1.0e30, 1.0e30, 1.0e30)
+  var high: space.Vec = space.vec(-1.0e30, -1.0e30, -1.0e30)
+  var i: u64 = 0
+  loop {
+    if i == count { break }
+    if i < glowing { all = all + view.get(ways, i * lights.WAYS + 3) }
+    let a: space.Vec = corner_of(boxes, i * 6)
+    let b: space.Vec = corner_of(boxes, i * 6 + 3)
+    low = space.vec(math.min(low.x, a.x), math.min(low.y, a.y), math.min(low.z, a.z))
+    high = space.vec(math.max(high.x, b.x), math.max(high.y, b.y), math.max(high.z, b.z))
+    i = i + 1
+  }
+  // Two metres around them is where they matter most.
+  let around: space.Vec = space.vec(2.0, 2.0, 2.0)
+  low = space.minus(low, around)
+  high = space.plus(high, around)
+  let share: f64 = if glowing > 0 and glowing < count { 0.5 } else { 1.0 }
+  let lamp: f64 = share / cast.float(if count > glowing { count - glowing } else { 1 })
+  // At most 256 things, fewer when there are very many lights.
+  let most: u64 = if count > 65536 { 16 } else if count > 8192 { 64 } else { 256 }
+  let step: u64 = if many > most { many / most } else { 1 }
+  var logs: f64 = 0.0
+  var places: u64 = 0
+  var thing: u64 = 0
+  loop {
+    if thing >= many { break }
+    let a: space.Vec = corner_of(things, thing * 6)
+    let b: space.Vec = corner_of(things, thing * 6 + 3)
+    let from: space.Vec = space.vec(math.max(a.x, low.x), math.max(a.y, low.y), math.max(a.z, low.z))
+    let to: space.Vec = space.vec(math.min(b.x, high.x), math.min(b.y, high.y), math.min(b.z, high.z))
+    if from.x <= to.x and from.y <= to.y and from.z <= to.z {
+      // Three places in what is left of its box.
+      var k: u64 = 0
+      loop {
+        if k == 3 { break }
+        let p: space.Vec = if k == 0 { between_(from, to, 0.25, 0.75, 0.5) } else if k == 1 { between_(from, to, 0.5, 0.25, 0.75) } else { between_(from, to, 0.75, 0.5, 0.25) }
+        var sum: f64 = 0.0
+        var squares: f64 = 0.0
+        i = 0
+        loop {
+          if i == count { break }
+          let c: space.Vec = corner_of(boxes, i * 6)
+          let d: space.Vec = corner_of(boxes, i * 6 + 3)
+          let x: f64 = (c.x + d.x) * 0.5 - p.x
+          let y: f64 = (c.y + d.y) * 0.5 - p.y
+          let z: f64 = (c.z + d.z) * 0.5 - p.z
+          let strength: f64 = view.get(ways, i * lights.WAYS + 3)
+          if strength > 0.0 {
+            // Nearer than 20 cm counts as 20 cm.
+            let e: f64 = strength / math.max(x * x + y * y + z * z, 0.04)
+            sum = sum + e
+            squares = squares + e * e / (if i < glowing { share * strength / all } else { lamp })
+          }
+          i = i + 1
+        }
+        if sum > 0.0 {
+          logs = logs + math.log(math.max(squares / (sum * sum), 1.0))
+          places = places + 1
+        }
+        k = k + 1
+      }
+    }
+    thing = thing + step
+  }
+  if places == 0 { 1.0 } else { math.exp(logs / cast.float(places)) }
+}
+fn corner_of(boxes: view<f32>, at: u64) -> space.Vec effects {} { space.vec(cast.float(view.get(boxes, at)), cast.float(view.get(boxes, at + 1)), cast.float(view.get(boxes, at + 2))) }
+fn between_(a: space.Vec, b: space.Vec, x: f64, y: f64, z: f64) -> space.Vec effects {} { space.vec(a.x + (b.x - a.x) * x, a.y + (b.y - a.y) * y, a.z + (b.z - a.z) * z) }
+// The tree over many lights: every light is reached from the root, and each node's ball and cone hold all that is below it.
+fn light_tree(t: ref<b.Tally>) -> unit effects {alloc, io.write, thread} {
+  let count: u64 = 1000
+  var boxes: array<f32> = array.new()
+  var ways: array<f64> = array.new()
+  var all: f64 = 0.0
+  var h: u64 = 99
+  var i: u64 = 0
+  loop {
+    if i == count { break }
+    var n: array<f64> = array.new()
+    loop {
+      if array.len(n) == 8 { break }
+      h = stirred(h + 0x9E3779B9)
+      array.push(n, cast.float(h % 100000) / 100000.0)
+    }
+    // Every tenth in the same place as others.
+    let x: f64 = if i % 10 == 0 { 0.5 } else { array.get(n, 0) * 30.0 }
+    let y: f64 = if i % 10 == 0 { 0.5 } else { array.get(n, 1) * 5.0 }
+    let z: f64 = if i % 10 == 0 { 0.5 } else { array.get(n, 2) * 20.0 }
+    let list: array<f64> = [x, y, z, x + 0.1, y + array.get(n, 3), z + 0.2]
+    var c: u64 = 0
+    loop {
+      if c == 6 { break }
+      array.push(boxes, cast.float(array.get(list, c)))
+      c = c + 1
+    }
+    let to: space.Vec = space.unit_or(space.vec(array.get(n, 4) - 0.5, array.get(n, 5) - (if i < 500 { 0.5 } else { 3.0 }), array.get(n, 6) - 0.5), space.vec(0.0, 1.0, 0.0))
+    array.push(ways, to.x)
+    array.push(ways, to.y)
+    array.push(ways, to.z)
+    array.push(ways, array.get(n, 7) * 100.0)
+    array.push(ways, if i % 7 == 0 { 0.3 } else { 0.0 })
+    array.push(ways, 1.5)
+    all = all + array.get(n, 7) * 100.0
+    i = i + 1
+  }
+  var tree: array<f32> = lights.tree(array.view(boxes), array.view(ways))
+  b.check(t, array.len(tree) == (count * 2 - 1) * lights.NODE + count, "a tree over a thousand lights has one leaf for each")
+  b.near(t, cast.float(array.get(tree, 7)), all, 0.00001, "    its root is as strong as all of them")
+  var reached: bool = true
+  var fell_out: u64 = 0
+  var turned_out: u64 = 0
+  i = 0
+  loop {
+    if i == count { break }
+    var node: u32 = cast.bits(array.get(tree, (count * 2 - 1) * lights.NODE + i))
+    let mine: u64 = long(node) * lights.NODE
+    let link: u32 = cast.bits(array.get(tree, mine + 10))
+    if link != 2147483648 + short(i) { reached = false }
+    var steps: u64 = 0
+    loop {
+      let at: u64 = long(node) * lights.NODE
+      // Corners of the light's box in the ball.
+      var c: u64 = 0
+      loop {
+        if c == 8 { break }
+        let x: f64 = cast.float(array.get(boxes, i * 6 + (if c % 2 == 0 { 0 } else { 3 })))
+        let y: f64 = cast.float(array.get(boxes, i * 6 + (if c / 2 % 2 == 0 { 1 } else { 4 })))
+        let z: f64 = cast.float(array.get(boxes, i * 6 + (if c / 4 == 0 { 2 } else { 5 })))
+        let middle: space.Vec = three(tree, at)
+        if space.length(space.minus(space.vec(x, y, z), middle)) > cast.float(array.get(tree, at + 3)) + 0.0001 { fell_out = fell_out + 1 }
+        c = c + 1
+      }
+      // Its direction and spread in the cone.
+      let way: space.Vec = space.vec(array.get(ways, i * 6), array.get(ways, i * 6 + 1), array.get(ways, i * 6 + 2))
+      let off: f64 = math.min(3.14159265, fl.acos(space.clamp(space.dot(way, three(tree, at + 4)), -1.0, 1.0)) + array.get(ways, i * 6 + 4))
+      if off > fl.acos(space.clamp(cast.float(array.get(tree, at + 8)), -1.0, 1.0)) + 0.002 { turned_out = turned_out + 1 }
+      if node == 0 or steps > 100 { break }
+      let up: u32 = cast.bits(array.get(tree, at + 11))
+      let first: u32 = cast.bits(array.get(tree, long(up) * lights.NODE + 10))
+      if first != node and first + 1 != node { reached = false }
+      node = up
+      steps = steps + 1
+    }
+    if steps > 100 { reached = false }
+    i = i + 1
+  }
+  b.check(t, reached, "    from every leaf the way up ends at the root")
+  b.check(t, fell_out == 0, "    every node's ball holds all lights below it")
+  b.check(t, turned_out == 0, "    and its cone every way they shine")
+  // When the tree is worth its time: not for one bulb of many triangles, nor far from everything; but for a street of lamps.
+  var floor: array<f32> = [-10.0, -0.1, -10.0, 10.0, 0.0, 10.0, -3.0, 0.0, -3.0, -2.0, 1.0, -2.0, 2.0, 0.0, 1.0, 3.0, 2.0, 2.0]
+  var bulb: array<f32> = array.new()
+  var bulb_ways: array<f64> = array.new()
+  var row: array<f32> = array.new()
+  var row_ways: array<f64> = array.new()
+  i = 0
+  loop {
+    if i == 100 { break }
+    let turn: f64 = cast.float(i) * 2.4
+    let up: f64 = 1.0 - (cast.float(i) + 0.5) / 50.0
+    let round: f64 = fl.sqrt(1.0 - up * up)
+    spot(bulb, bulb_ways, 0.05 * round * fl.cos(turn), 1.8 + 0.05 * up, 0.05 * round * fl.sin(turn), 5.0)
+    spot(row, row_ways, cast.float(i % 10) * 2.0 - 9.0, 1.0, cast.float(i / 10) * 2.0 - 9.0, 1.0 + cast.float(i % 3))
+    i = i + 1
+  }
+  let one_bulb: f64 = lights.gain(array.view(bulb), array.view(bulb_ways), 100, array.view(floor))
+  let street: f64 = lights.gain(array.view(row), array.view(row_ways), 100, array.view(floor))
+  let lamps_: f64 = lights.gain(array.view(row), array.view(row_ways), 0, array.view(floor))
+  b.say("     picking by nearness, times fewer samples: one bulb ")
+  b.number(one_bulb)
+  b.say(", a hundred signs ")
+  b.number(street)
+  b.say(", a hundred lamps ")
+  b.number(lamps_)
+  b.say("\n")
+  b.check(t, one_bulb < 1.1 and street > 3.0 and lamps_ > 3.0, "the tree is for many lights in many places, not for one lamp of many triangles")
+  // Eight bulbs of 1500 triangles each about a room, two of them close to a wall: the short cut against every triangle by itself.
+  var bulbs: array<f32> = array.new()
+  var bulb_ways2: array<f64> = array.new()
+  i = 0
+  loop {
+    if i == 12000 { break }
+    let turn: f64 = cast.float(i % 1500) * 2.4
+    let up: f64 = 1.0 - (cast.float(i % 1500) + 0.5) / 750.0
+    let round: f64 = fl.sqrt(1.0 - up * up)
+    let which: f64 = cast.float(i / 1500)
+    spot(bulbs, bulb_ways2, which * 0.9 - 2.9 + 0.06 * round * fl.cos(turn), 2.2 - 0.2 * which + 0.06 * up, fl.sin(which * 2.0) * 2.0 + 0.06 * round * fl.sin(turn), 1.0 + which)
+    i = i + 1
+  }
+  let room_: f64 = lights.gain(array.view(bulbs), array.view(bulb_ways2), 12000, array.view(floor))
+  let room_exact: f64 = gain_exact(array.view(bulbs), array.view(bulb_ways2), 12000, array.view(floor))
+  let street_exact: f64 = gain_exact(array.view(row), array.view(row_ways), 100, array.view(floor))
+  let lamps_exact: f64 = gain_exact(array.view(row), array.view(row_ways), 30, array.view(floor))
+  let lamps_mixed: f64 = lights.gain(array.view(row), array.view(row_ways), 30, array.view(floor))
+  b.near(t, room_ / room_exact, 1.0, 0.05, "neighbouring triangles counted together say the same: eight bulbs in a room")
+  b.near(t, street / street_exact, 1.0, 0.05, "    a hundred signs")
+  b.near(t, lamps_mixed / lamps_exact, 1.0, 0.05, "    thirty signs and seventy lamps")
+  let nothing: array<f32> = []
+  let no_ways: array<f64> = []
+  b.check(t, array.len(lights.tree(array.view(nothing), array.view(no_ways))) == lights.NODE, "    and no lights at all are a tree too")
+}
+fn spot(boxes: ref<array<f32>>, ways: ref<array<f64>>, x: f64, y: f64, z: f64, strength: f64) -> unit effects {alloc} {
+  let list: array<f64> = [x - 0.01, y - 0.01, z - 0.01, x + 0.01, y + 0.01, z + 0.01]
+  let way: array<f64> = [0.0, 1.0, 0.0, strength, 3.14159, 1.57]
+  var c: u64 = 0
+  loop {
+    if c == 6 { break }
+    array.push(boxes, cast.float(array.get(list, c)))
+    array.push(ways, array.get(way, c))
+    c = c + 1
+  }
+}
+fn long(x: u32) -> u64 effects {} { cast.wrap(x) }
+fn short(x: u64) -> u32 effects {} { cast.wrap(x) }
+fn three(from: ref<array<f32>>, at: u64) -> space.Vec effects {} { space.vec(cast.float(array.get(from, at)), cast.float(array.get(from, at + 1)), cast.float(array.get(from, at + 2))) }
+pub fn main(args: view<str>) -> i32 effects {alloc, fs.meta, fs.read, io.write, thread} {
+  var t: b.Tally = b.Tally { passed: 0, failed: 0 }
+  b.check(t, str.len(str.view(says("{}"))) == 0 and str.len(str.view(says("{ }"))) == 0 and str.len(str.view(says("{\"sky\": {}}"))) == 0, "an empty look is a look")
+  refuses(t, "{\"materials\": [{\"name\": \"a\", \"rougness\": 1}]}", "rougness", "a misspelt field is refused by name")
+  refuses(t, "{\"materials\": [{\"name\": \"a\", \"roughness\": 2}]}", "roughness", "a number out of range is refused")
+  refuses(t, "{\"materials\": [{\"name\": \"a\", \"colour\": \"red\"}]}", "colour", "a colour that is not one is refused")
+  refuses(t, "{\"materials\": [{\"name\": \"a\", \"base\": \"b\"}, {\"name\": \"b\", \"base\": \"a\"}]}", "base", "materials that stand on each other in a ring are refused")
+  refuses(t, "{\"objects\": [{\"object\": \"x\", \"material\": \"unobtainium\"}]}", "unobtainium", "a material nobody knows is refused")
+  refuses(t, "{\"version\": 2}", "version", "a newer look is refused")
+  refuses(t, "{\"camera\": {\"exposure\": \"bright\"}}", "exposure", "an exposure that is not one is refused")
+  refuses(t, "{\"sky\": 3}", "sky", "a part of the wrong kind is refused")
+  refuses(t, "{\"lamps\": [", "JSON", "half a file is refused")
+  // Words in any script are read or refused, never fatal: colours of seven bytes, names of files and folders, a mark at the beginning.
+  refuses(t, "{\"materials\": [{\"name\": \"a\", \"colour\": \"éabcde\"}]}", "colour", "seven bytes that are no colour are refused")
+  refuses(t, "é", "JSON", "a file that is no look is refused")
+  var foreign: look.Look = match look.read("{\"materials\": [{\"name\": \"a\", \"picture\": \"über.png\", \"bump_picture\": \"é\"}]}") { ok(v) => v, err(_) => { panic "a look with names in another script" }, }
+  look.beside(foreign, "größe/küche.look.json")
+  look.beside(foreign, "küche")
+  look.beside(foreign, "厨房\\ß.json")
+  b.check(t, str.eq(str.view(struct.borrow(array.borrow(struct.borrow(foreign, field=materials), 0), field=picture)), "über.png"), "names of files in any script")
+  var marked: array<byte> = [cast.bits(first_of_mark()), cast.bits(second_of_mark()), cast.bits(third_of_mark())]
+  var rest: bytes = bytes.from_array(marked)
+  bytes.append(rest, b"{\"version\": 1}")
+  match str.from_bytes(bytes.view(rest)) {
+    some(words) => b.check(t, str.len(str.view(says(words))) == 0, "a mark at the beginning of the file is passed over"),
+    none => b.check(t, false, "the mark is text"),
+  }
+  light_tree(t)
+  // Every built-in material is complete, and bases are followed.
+  var plain: look.Look = look.plain()
+  var list: array<look.Material> = look.library()
+  var i: u64 = 0
+  var good: bool = true
+  loop {
+    if i == array.len(list) { break }
+    match look.solid(plain, str.view(struct.borrow(array.borrow(list, i), field=name))) { ok(_) => {}, err(_) => { good = false }, }
+    i = i + 1
+  }
+  b.check(t, good and i > 20, "every built-in material is complete")
+  var one: look.Look = match look.read("{\"materials\": [{\"name\": \"oak\", \"base\": \"oak\", \"roughness\": 0.9}, {\"name\": \"top\", \"base\": \"oak\", \"coat\": 0.5}]}") { ok(v) => v, err(_) => { panic "a good look" }, }
+  match look.solid(one, "top") {
+    ok(m) => b.check(t, m.roughness == 0.9 and m.coat == 0.5 and m.pattern == 1, "a look may change a built-in material, and stand others on it"),
+    err(_) => b.check(t, false, "a look may change a built-in material, and stand others on it"),
+  }
+  // Materials that stand on each other ten deep.
+  var tower: string = string.copy("{\"materials\": [{\"name\": \"m0\", \"base\": \"oak\", \"roughness\": 0.875}")
+  var deep: u64 = 1
+  loop {
+    if deep == 10 { break }
+    string.append(tower, ", {\"name\": \"m")
+    string.append(tower, str.view(string.from_int(deep)))
+    string.append(tower, "\", \"base\": \"m")
+    string.append(tower, str.view(string.from_int(deep - 1)))
+    string.append(tower, "\"}")
+    deep = deep + 1
+  }
+  string.append(tower, "]}")
+  var stacked: look.Look = match look.read(str.view(tower)) { ok(v) => v, err(_) => { panic "materials ten deep" }, }
+  match look.solid(stacked, "m9") { ok(m) => b.check(t, m.roughness == 0.875, "ten materials on each other"), err(_) => b.check(t, false, "ten materials on each other"), }
+  // Colours of glowing bodies against the tables of the Planckian locus (6504 K is nearly the screen's white).
+  let white: look.Tone = look.warmth(6504.0)
+  b.check(t, white.r > 0.95 and white.g > 0.93 and white.b > 0.93, "6500 K is about white")
+  let bulb: look.Tone = look.warmth(2700.0)
+  b.check(t, bulb.r == 1.0 and bulb.g > 0.3 and bulb.g < 0.5 and bulb.b < 0.15, "2700 K is orange")
+  // Finer shapes: closed, facing out, and as large as they should be.
+  var box: frame.Mesh = fine.soft_box(space.vec(1.0, 2.0, 0.5), 0.02)
+  // A box with round edges: the inner box, its sides, quarter cylinders and one ball.
+  let a: f64 = 0.96
+  let c: f64 = 1.96
+  let d: f64 = 0.46
+  let r: f64 = 0.02
+  let whole: f64 = a * c * d + 2.0 * r * (a * c + c * d + a * d) + 3.141592653589793 * r * r * (a + c + d) + 4.0 / 3.0 * 3.141592653589793 * r * r * r
+  b.near(t, volume(box), whole, 0.0003, "a box with round edges has the right volume")
+  b.near(t, open_by(box), 0.0, 0.000001, "    and is closed")
+  var i5: u64 = 0
+  loop {
+    if i5 == 9 { break }
+    let e: f64 = if i5 % 3 == 0 { 0.05 } else if i5 % 3 == 1 { 0.003 } else { 0.0127 }
+    let size: space.Vec = if i5 % 2 == 0 { space.vec(2.0, 2.5, 1.7) } else { space.vec(0.31, 0.07, 1.13) }
+    var m: frame.Mesh = if i5 < 3 { fine.soft_box(size, e) } else if i5 < 6 { fine.soft_cylinder(size.x, size.y, e) } else if i5 == 6 { fine.tumbler(0.075, 0.13) }
+      else if i5 == 7 { shapes.sphere(2.0, 96) } else { shapes.capsule(2.0, 2.5, 96) }
+    b.check(t, meets(m), if i5 < 3 { "a soft box meets itself bit for bit at every edge" } else if i5 < 6 { "    a soft cylinder" } else if i5 == 6 { "    a drinking glass" } else if i5 == 7 { "    a ball" } else { "    a capsule" })
+    i5 = i5 + 1
+  }
+  var plain_cylinder: frame.Mesh = shapes.cylinder(0.085, 0.1, 24)
+  match fine.better(plain_cylinder, "", 0.002) {
+    some(m) => {
+      var held: frame.Mesh = m
+      b.near(t, volume(held), 3.141592653589793 * 0.0425 * 0.0425 * 0.1, 0.01, "a plain cylinder is known and made rounder")
+      b.near(t, open_by(held), 0.0, 0.000001, "    and is closed")
+    },
+    none => b.check(t, false, "a plain cylinder is known"),
+  }
+  var mug: frame.Mesh = fine.mug(0.085, 0.1)
+  // The handle's two ends are open, inside the wall where nobody sees them; so closure is asked of the plain glass.
+  var glass: frame.Mesh = fine.tumbler(0.075, 0.13)
+  b.near(t, open_by(glass), 0.0, 0.000001, "a drinking glass is closed")
+  b.check(t, volume(mug) > 0.00003 and volume(mug) < 0.0003 and volume(glass) > 0.00002 and volume(glass) < 0.0002, "    and it and a mug are hollow, their walls facing out")
+  // Panoramas: damaged ones are refused, never fatal.
+  let head: str = "#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 2 +X 8\n"
+  var data: array<byte> = array.new()
+  i = 0
+  loop {
+    if i == str.len(head) { break }
+    array.push(data, view.get(str.bytes(head), i))
+    i = i + 1
+  }
+  let start: u64 = array.len(data)
+  i = 0
+  loop {
+    if i == 2 { break }
+    // One row packed as runs, value 128 + exponent 129: 1 in every channel, a little more by rounding to the middle.
+    let row: array<u8> = [2, 2, 0, 8, 136, 128, 136, 64, 136, 32, 136, 129]
+    var k: u64 = 0
+    loop {
+      if k == 12 { break }
+      array.push(data, cast.bits(array.get(row, k)))
+      k = k + 1
+    }
+    i = i + 1
+  }
+  match sky.decode_hdr(array.view(data)) {
+    ok(p) => {
+      let red: f64 = cast.float(array.get(p.rgb, 0))
+      let blue: f64 = cast.float(array.get(p.rgb, 47))
+      b.check(t, p.width == 8 and p.height == 2 and array.len(p.rgb) == 48 and red == 128.5 / 128.0 and blue == 32.5 / 128.0, "a packed panorama reads")
+    },
+    err(_) => b.check(t, false, "a packed panorama reads"),
+  }
+  var kept: u64 = 0
+  var seed: u64 = 77
+  i = 0
+  loop {
+    if i == 20000 { break }
+    seed = mul.wrap(seed ^ (seed >> 29), 0x9E3779B97F4A7C15) + 1
+    let cut: u64 = if i % 2 == 0 { array.len(data) } else { seed % (array.len(data) + 1) }
+    var hurt: array<byte> = array.copy(view.slice(array.view(data), 0, cut))
+    if cut > 0 {
+      let v: u8 = cast.wrap(seed >> 40)
+      array.set(hurt, (seed >> 8) % cut, cast.bits(v))
+    }
+    match sky.decode_hdr(array.view(hurt)) { ok(_) => { kept = kept + 1 }, err(_) => {}, }
+    i = i + 1
+  }
+  b.check(t, kept < 20000 and start > 0, "twenty thousand damaged panoramas are read or refused, none is fatal")
+  // Remarks in the head of a panorama may be in any script.
+  let remark: str = "#?RADIANCE\n# Büro\nßßßß=x\nFORMAT=32-bit_rle_rgbe\n\n-Y 2 +X 8\n"
+  match sky.decode_hdr(str.bytes(remark)) { ok(_) => b.check(t, false, "a panorama without pixels is refused"), err(words) => b.check(t, str.len(str.view(words)) > 0, "a panorama without pixels is refused, its remarks passed over"), }
+  // Frame rates as fractions, to the last digit a video file can hold.
+  let rates: array<f64> = [24.0, 23.976, 23.976023976023978, 29.97, 59.94, 12.5, 23.5, 25.0, 1.0, 240.0, 7.333]
+  let above: array<u64> = [24, 24000, 24000, 30000, 60000, 12500, 23500, 25, 1, 240, 7333]
+  let below: array<u64> = [1, 1001, 1001, 1001, 1001, 1000, 1000, 1, 1, 1, 1000]
+  i = 0
+  loop {
+    if i == array.len(rates) { break }
+    var wanted: clips.Settings = clips.settings(16, 16, 24, 1)
+    clips.set_rate(wanted, array.get(rates, i))
+    b.check(t, wanted.fps_num == array.get(above, i) and wanted.fps_den == array.get(below, i), "a frame rate as a fraction")
+    i = i + 1
+  }
+  // The computed sky: blue above, red low sun, darker at dusk.
+  let ground: look.Tone = look.Tone { r: 0.2, g: 0.2, b: 0.2 }
+  var noon: sky.Sunlit = sky.physical(0.0, 0.9, 0.4358898943540674, 1.0, 1.0, ground)
+  var dusk: sky.Sunlit = sky.physical(0.0, 0.03, 0.9995498987, 1.0, 1.0, ground)
+  let top: view<f32> = array.view(struct.borrow(struct.borrow(noon, field=map), field=texels))
+  let zr: f64 = cast.float(view.get(top, 0))
+  let zg: f64 = cast.float(view.get(top, 1))
+  let zb: f64 = cast.float(view.get(top, 2))
+  b.say("     straight up at noon: ")
+  b.number(zr)
+  b.say(" ")
+  b.number(zg)
+  b.say(" ")
+  b.number(zb)
+  b.say("; the sun, lux: ")
+  b.number(noon.sun.r)
+  b.say(" ")
+  b.number(noon.sun.g)
+  b.say(" ")
+  b.number(noon.sun.b)
+  b.say(", at dusk ")
+  b.number(dusk.sun.r)
+  b.say(" ")
+  b.number(dusk.sun.g)
+  b.say(" ")
+  b.number(dusk.sun.b)
+  b.say("\n")
+  // Below the horizon: one colour, unless the look asks for land that goes over into the air.
+  var hazy: sky.Sunlit = sky.physical_over(0.0, 0.9, 0.4358898943540674, 1.0, 1.0, ground, 3.0)
+  let sharp_: view<f32> = array.view(struct.borrow(struct.borrow(noon, field=map), field=texels))
+  let hazy_: view<f32> = array.view(struct.borrow(struct.borrow(hazy, field=map), field=texels))
+  let wide: u64 = noon.map.width * 4
+  let half: u64 = noon.map.height / 2
+  let edge: f64 = cast.float(view.get(sharp_, (half - 1) * wide + 2))
+  let land: f64 = cast.float(view.get(sharp_, half * wide + 2))
+  let low: f64 = cast.float(view.get(sharp_, (half * 2 - 1) * wide + 2))
+  let first: f64 = cast.float(view.get(hazy_, half * wide + 2))
+  let down: f64 = cast.float(view.get(hazy_, (half * 2 - 1) * wide + 2))
+  // The first row lies 0.703 degrees down: e^(-0.703 / 3) = 0.791 of the air.
+  b.check(t, land == low and edge != land, "without land_haze the land is one colour up to the horizon")
+  // A look file from before there was such a number. (Against the released 5c5dee020, 24 skies gave the same bits: 2026-12-22.)
+  let older: look.Look = match look.read("{\"sky\": {\"haze\": 1.5}, \"sun\": {\"height\": 30}}") { ok(v) => v, err(_) => { panic "a good look" }, }
+  b.check(t, older.sky.land_haze == 0.0, "    and a look that does not name it has none")
+  b.near(t, (first - land) / (edge - land), 0.791, 0.002, "    with 3 degrees of it the first row below is mostly air")
+  b.near(t, down, land, 0.000001, "    and straight down there is only land")
+  b.check(t, zb > 1.5 * zr and zg > 1000.0 and zg < 10000.0, "the sky above is blue and a few thousand candela per square metre")
+  b.check(t, noon.sun.g > 80000.0 and noon.sun.g < 120000.0 and dusk.sun.r > 3.0 * dusk.sun.b, "the high sun gives about 100000 lux, the low one red light")
+  if view.len(args) > 2 {
+    var world: scene.Scene = match file.load(view.get(args, 1)) { ok(v) => v, err(_) => { panic "the kitchen does not load" }, }
+    var its: look.Look = match look.load(view.get(args, 2)) { ok(v) => v, err(problem) => {
+      var held: codec.Error = problem
+      b.say(str.view(codec.message(held)))
+      panic "the kitchen's look does not load" }, }
+    match film.fit(world, its) {
+      ok(windows) => b.check(t, array.len(windows) == 1 and array.len(struct.borrow(its, field=objects)) > 60, "a look's names become ids, groups become what is in them"),
+      err(problem) => {
+        b.say(str.view(problem))
+        b.check(t, false, "a look's names become ids")
+      },
+    }
+    // Walls left out only for the camera (note "wild") go into the frame while it is made, and the shot has its own list again after.
+    let shot_id: u64 = array.borrow(struct.borrow(world, field=shots), 0).id
+    let first_id: u64 = array.borrow(struct.borrow(world, field=objects), 0).id
+    let other_id: u64 = array.borrow(struct.borrow(world, field=objects), 1).id
+    let hidden: array<u64> = [first_id, 999999, other_id]
+    let _ = ref.swap(struct.borrow(array.borrow(struct.borrow(world, field=shots), 0), field=hide), hidden)
+    var note: string = string.copy("hide|")
+    string.append(note, str.view(string.from_int(first_id)))
+    match scene.set_note(world, shot_id, "wild", str.view(note)) { ok(_) => {}, err(_) => { panic "a note" }, }
+    var aside: film.Aside = film.put_back(world, 0)
+    let during: bool = hides(world, [999999, other_id])
+    var ids: array<u64> = film.take_away(world, 0, aside)
+    b.check(t, during and hides(world, [first_id, 999999, other_id]) and array.len(ids) == 1 and array.get(ids, 0) == first_id,
+      "a wall left out for the camera is put back into the frame, and the scene is as before afterwards")
+    // The kitchen's own files stand in for pictures: one is beside the look, one is nowhere, one is named in full.
+    var l: look.Look = match look.read("{\"materials\": [{\"name\": \"a\", \"picture\": \"kitchen.json\", \"bump_picture\": \"not there.png\", \"roughness_picture\": \"C:/x/kitchen.json\"}]}") { ok(v) => v, err(_) => { panic "a good look" }, }
+    look.beside(l, view.get(args, 2))
+    let m: ref<look.Material> = array.borrow(struct.borrow(l, field=materials), 0)
+    b.check(t, str.len(str.view(struct.borrow(m, field=picture))) > str.len("kitchen.json") and files_there(str.view(struct.borrow(m, field=picture))),
+      "a picture named without a folder is found beside the look")
+    b.check(t, str.eq(str.view(struct.borrow(m, field=bump_picture)), "not there.png") and str.eq(str.view(struct.borrow(m, field=roughness_picture)), "C:/x/kitchen.json"), "    other names stay as they are")
+  }
+  b.finish(t)
+}

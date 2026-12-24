@@ -1,0 +1,817 @@
+// Water on the graphics card: it falls, fills, splashes and comes to rest, and none of it is lost.
+//
+//   var w: water.Water = try water.open(context, water.Settings {nx: 64, ny: 64, nz: 64, cell: 0.01})
+//   try water.set_walls(context, w, walls, moving)               // before water is put in; again whenever something moves
+//   try water.pour(context, w, water.box(0.1, 0.1, 0.1, 0.1, 0.1, 0.1))
+//   try water.tap(w, water.Tap {x: 0.3, y: 0.6, z: 0.3, radius: 0.02, litres: 0.2})
+//   try water.go(context, w, 1.0 / 24.0)                         // one kept picture on, in as many steps as the speeds ask for
+//
+// Metres, seconds, litres; Y is up. The same settings on the same card give the same bits, also when it was stopped and went on (`state`).
+// Not in it: how water clings to things and to itself, so drops and thin films are too lively; what is thinner than two cells falls apart.
+module toolkit.scene3d.fluids.water
+import "card.ai" as card
+import "gas_air_kernels.ai" as gs
+import "../space.ai" as space
+import std.float as fl
+import std.gpu as agpu
+import std.math as math
+
+const WHO: str = "water"
+// x, y, z: the low corner. open: the sides water may leave by, as in gas.Settings; 59 all but the floor, 0 a closed tub. most: particles there is
+// room for, 0: for a grid that is full. reach: how many cells the fastest water may go in a step. exact: the share of a cell that a step may leave
+// uneven. farther: over how many faces the speed of the water is known beyond it. evens: how much of a crowd is spread in a step, 0 to 1.
+pub type Settings = struct { nx: u32, ny: u32, nz: u32, cell: f64, x: f64 = 0.0, y: f64 = 0.0, z: f64 = 0.0, open: u32 = 0, pull: f64 = 9.81, most: u64 = 0, reach: f64 = 2.7, exact: f64 = 0.001, farther: u32 = 5, evens: f64 = 0.5 }
+// kind: 0 a box, 1 a ball, 2 an upright cylinder; its middle and how far it reaches from there.
+pub type Shape = struct { kind: u32, x: f64, y: f64, z: f64, half_x: f64, half_y: f64, half_z: f64 }
+// A round mouth, x, y, z its middle, that lets `litres` a second fall straight down; until 0: to the end.
+pub type Tap = struct { x: f64, y: f64, z: f64, radius: f64, litres: f64, from_: f64 = 0.0, until: f64 = 0.0, given: u64 = 0 }
+
+const PLACE: u64 = 0
+const MOVE: u64 = 1
+const SUMS: u64 = 2
+const SPEED: u64 = 3
+const SPARE: u64 = 4
+const KNOWN: u64 = 5
+const KNOWN_SPARE: u64 = 6
+const WALLS: u64 = 7
+const MOVING: u64 = 8
+const WET: u64 = 9
+const SWELL: u64 = 10
+const ANSWER: u64 = 11
+const WAY: u64 = 12
+const FELT: u64 = 13
+const NUMBERS: u64 = 14
+const FAR: u64 = 15
+const HOW_MANY: u64 = 16
+// Not in `lists`: these and the number of a grid, 0 the finest.
+const JOINTS: u64 = 100
+const WANTED: u64 = 200
+const PRESS: u64 = 300
+const LEFT: u64 = 400
+
+pub type Water = struct { set: Settings, card: card.Card, lists: array<GpuMemory>, grids: array<gs.Grid>, joints: array<GpuMemory>, wanted: array<GpuMemory>, press: array<GpuMemory>, left: array<GpuMemory>,
+  taps: array<Tap>, walls: array<u32>, far: array<f32>, places: u64, room: u64, count: u64, time: f64, steps: u64, last: f64, fast: f64, wall_fast: f64, rounds: u64 }
+
+fn wrong(words: str) -> string effects {alloc} { card.wrong(WHO, words) }
+fn long(x: u32) -> u64 effects {} { cast.wrap(x) }
+fn short(x: u64) -> u32 effects {} { cast.wrap(x) }
+fn narrow(x: f64) -> f32 effects {} { cast.float(x) }
+fn num(x: u64) -> f64 effects {} { cast.float(x) }
+fn whole(x: f64) -> i64 effects {} { cast.sat(fl.floor(x)) }
+fn raw_f32(values: view<f32>) -> option<view<byte>> from values effects {} { view.cast(values) }
+fn raw_u32(values: view<u32>) -> option<view<byte>> from values effects {} { view.cast(values) }
+fn within(x: f64, low: f64, high: f64) -> bool effects {} { fl.is_finite(x) and x >= low and x <= high }
+fn places_of(g: gs.Grid) -> u64 effects {} { long(g.nx + 1) * long(g.ny + 1) * long(g.nz + 1) }
+fn grid(w: ref<Water>, i: u64) -> gs.Grid effects {} { array.get(struct.borrow(w, field=grids), i) }
+fn swap(w: ref<Water>, i: u64, j: u64) -> unit effects {} { array.swap(struct.borrow(w, field=lists), i, j) }
+
+fn problem_of(s: ref<Settings>) -> result<unit, string> effects {alloc} {
+  if s.nx < 4 or s.ny < 4 or s.nz < 4 or s.nx > 1024 or s.ny > 1024 or s.nz > 1024 { return result.err(wrong("a grid needs 4 to 1024 cells along each side")) }
+  if long(s.nx + 1) * long(s.ny + 1) * long(s.nz + 1) > 134217728 { return result.err(wrong("the grid has more than 134217728 cells")) }
+  if not within(s.cell, 0.0001, 1000.0) { return result.err(wrong("the cells' side must be 0.0001 to 1000 metres")) }
+  if not (within(s.x, -1.0e6, 1.0e6) and within(s.y, -1.0e6, 1.0e6) and within(s.z, -1.0e6, 1.0e6)) { return result.err(wrong("the grid stands nowhere")) }
+  if s.open > 63 { return result.err(wrong("open sides go from 0 to 63")) }
+  if not (within(s.pull, 0.0, 1000.0) and within(s.reach, 0.05, 8.0) and within(s.exact, 0.000001, 0.1) and within(s.evens, 0.0, 1.0)) or s.farther < 2 or s.farther > 16 {
+    return result.err(wrong("pull must be 0 to 1000, reach 0.05 to 8, exact 0.000001 to 0.1, evens 0 to 1 and farther 2 to 16"))
+  }
+  if room_of(s) > 268435456 { return result.err(wrong("there is no room for more than 268435456 particles")) }
+  result.ok(())
+}
+fn room_of(s: ref<Settings>) -> u64 effects {} { if s.most > 0 { s.most } else { long(s.nx) * long(s.ny) * long(s.nz) * 8 } }
+/// How many bytes on the card these settings take.
+pub fn bytes_of(set: Settings) -> u64 effects {} {
+  var s: Settings = set
+  let places: u64 = long(s.nx + 1) * long(s.ny + 1) * long(s.nz + 1)
+  // On the grid 48 + 3 * 16 + 5 * 4 + 3 * 4, and 28 for the pressure, which the coarser grids make a good seventh more.
+  room_of(s) * 64 + places * 128 + places * 32 + long(s.nx + 6) * long(s.ny + 6) * long(s.nz + 6) * 4
+}
+
+pub fn open(context: ref<GpuContext>, s: Settings) -> result<Water, string> effects {alloc, gpu} {
+  var set: Settings = s
+  try problem_of(set)
+  let kernels: GpuModule = try card.checked(WHO, "compiling the kernels", agpu.compile(context, kernel.unit(gs.water_give(contract=true), gs.water_wet(contract=true), gs.water_faces(contract=true), gs.water_farther(contract=true),
+    gs.water_join(contract=true), gs.water_halve(contract=true), gs.water_hand(contract=true), gs.water_felt(contract=true), gs.water_add(contract=true), gs.water_times(contract=true), gs.water_settle(contract=true),
+    gs.water_crowd(contract=true), gs.water_over(contract=true), gs.water_take(contract=true), gs.water_shift(contract=true), gs.pile(contract=true), gs.relax(contract=true), gs.rest(contract=true),
+    gs.gather(contract=true), gs.sums(contract=true)), "air_scene3d_water"))
+  let stream: GpuStream = try card.checked(WHO, "a queue", agpu.compute_stream(context))
+  let first: gs.Grid = gs.Grid {nx: s.nx, ny: s.ny, nz: s.nz, open: s.open, cell: narrow(s.cell), dt: 0.0, wind_x: 0.0, wind_y: 0.0, wind_z: 0.0}
+  let places: u64 = places_of(first)
+  let room: u64 = room_of(set)
+  var w: Water = Water {set: s, card: card.Card {who: string.copy(WHO), kernels: kernels, stream: stream}, lists: array.new(), grids: array.new(), joints: array.new(), wanted: array.new(), press: array.new(), left: array.new(),
+    taps: array.new(), walls: array.repeat(0, places), far: array.new(), places: places, room: room, count: 0, time: 0.0, steps: 0, last: 0.0, fast: 0.0, wall_fast: 0.0, rounds: 0}
+  var i: u64 = 0
+  loop {
+    if i == HOW_MANY { break }
+    let size: u64 = if i == PLACE { room * 16 } else if i == MOVE { room * 48 } else if i == SUMS { places * 48 } else if i == SPEED or i == SPARE or i == MOVING { places * 16 } else if i == FAR { long(s.nx + 6) * long(s.ny + 6) * long(s.nz + 6) * 4 } else if i == NUMBERS { (places / 256 + 1) * 16 } else { places * 4 }
+    let made: GpuMemory = try card.list(context, struct.borrow(w, field=card), size)
+    array.push(struct.borrow(w, field=lists), made)
+    i = i + 1
+  }
+  var g: gs.Grid = first
+  loop {
+    let n: u64 = places_of(g)
+    array.push(struct.borrow(w, field=grids), g)
+    let a: GpuMemory = try card.list(context, struct.borrow(w, field=card), n * 16)
+    array.push(struct.borrow(w, field=joints), a)
+    let b: GpuMemory = try card.list(context, struct.borrow(w, field=card), n * 4)
+    array.push(struct.borrow(w, field=wanted), b)
+    let c: GpuMemory = try card.list(context, struct.borrow(w, field=card), n * 4)
+    array.push(struct.borrow(w, field=press), c)
+    let d: GpuMemory = try card.list(context, struct.borrow(w, field=card), n * 4)
+    array.push(struct.borrow(w, field=left), d)
+    if g.nx <= 2 and g.ny <= 2 and g.nz <= 2 { break }
+    g.nx = (g.nx + 1) / 2
+    g.ny = (g.ny + 1) / 2
+    g.nz = (g.nz + 1) / 2
+  }
+  result.ok(w)
+}
+fn list(w: ref<Water>, i: u64) -> ref<GpuMemory> from w effects {} {
+  if i >= LEFT { return array.borrow(struct.borrow(w, field=left), i - LEFT) }
+  if i >= PRESS { return array.borrow(struct.borrow(w, field=press), i - PRESS) }
+  if i >= WANTED { return array.borrow(struct.borrow(w, field=wanted), i - WANTED) }
+  if i >= JOINTS { return array.borrow(struct.borrow(w, field=joints), i - JOINTS) }
+  array.borrow(struct.borrow(w, field=lists), i)
+}
+fn put(w: ref<Water>, a: ref<GpuArgs>, i: u64) -> result<unit, string> effects {alloc, gpu} { card.put(WHO, a, list(w, i)) }
+fn say<T>(w: ref<Water>, a: ref<GpuArgs>, value: T) -> result<unit, string> effects {alloc, gpu} { card.say(WHO, a, value) }
+fn begin(context: ref<GpuContext>, w: ref<Water>) -> result<GpuArgs, string> effects {alloc, gpu} { card.begin(context, struct.borrow(w, field=card)) }
+fn run(w: ref<Water>, a: GpuArgs own, entry: str, count: u64) -> result<unit, string> effects {alloc, gpu} { card.run(struct.borrow(w, field=card), a, entry, count) }
+fn clear(w: ref<Water>, i: u64, size: u64) -> result<unit, string> effects {alloc, gpu} {
+  if i == PRESS { return card.clear(struct.borrow(w, field=card), array.borrow(struct.borrow(w, field=press), 0), size) }
+  card.clear(struct.borrow(w, field=card), array.borrow(struct.borrow(w, field=lists), i), size)
+}
+
+// ---- What is in the way, and what is put in ---------------------------------------------------------------------------------
+
+pub fn places(w: ref<Water>) -> u64 effects {} { w.places }
+/// As gas.set_walls: 1 for every cell something fills, and four numbers each for how fast it moves; an empty list when all stands still. What
+/// moves must be given again before it has gone a cell on.
+pub fn set_walls(context: ref<GpuContext>, w: ref<Water>, walls: view<u32>, moving: view<f32>) -> result<unit, string> effects {alloc, gpu} {
+  if view.len(walls) != w.places or (view.len(moving) != 0 and view.len(moving) != w.places * 4) { return result.err(wrong("walls need one number for every place, and their speeds four")) }
+  match raw_u32(walls) { some(data) => { let _ = try card.send(context, struct.borrow(w, field=card), array.borrow(struct.borrow(w, field=lists), WALLS), 0, data) }, none => {}, }
+  w.wall_fast = 0.0
+  if view.len(moving) == 0 { let _ = try clear(w, MOVING, w.places * 16) } else {
+    match raw_f32(moving) { some(data) => { let _ = try card.send(context, struct.borrow(w, field=card), array.borrow(struct.borrow(w, field=lists), MOVING), 0, data) }, none => {}, }
+    var i: u64 = 0
+    loop {
+      if i == w.places * 4 { break }
+      let s: f64 = fl.abs(cast.float(view.get(moving, i)))
+      if s > w.wall_fast { w.wall_fast = s }
+      i = i + 1
+    }
+  }
+  var i: u64 = 0
+  loop {
+    if i == w.places { break }
+    array.set(struct.borrow(w, field=walls), i, view.get(walls, i))
+    i = i + 1
+  }
+  result.ok(())
+}
+pub fn box(x: f64, y: f64, z: f64, half_x: f64, half_y: f64, half_z: f64) -> Shape effects {} { Shape {kind: 0, x: x, y: y, z: z, half_x: half_x, half_y: half_y, half_z: half_z} }
+pub fn ball(x: f64, y: f64, z: f64, radius: f64) -> Shape effects {} { Shape {kind: 1, x: x, y: y, z: z, half_x: radius, half_y: radius, half_z: radius} }
+pub fn tube(x: f64, y: f64, z: f64, radius: f64, half_high: f64) -> Shape effects {} { Shape {kind: 2, x: x, y: y, z: z, half_x: radius, half_y: half_high, half_z: radius} }
+fn holds(s: ref<Shape>, x: f64, y: f64, z: f64) -> bool effects {} {
+  let a: f64 = (x - s.x) / s.half_x
+  let b: f64 = (y - s.y) / s.half_y
+  let c: f64 = (z - s.z) / s.half_z
+  if s.kind == 1 { return a * a + b * b + c * c <= 1.0 }
+  if s.kind == 2 { return a * a + c * c <= 1.0 and fl.abs(b) <= 1.0 }
+  fl.abs(a) <= 1.0 and fl.abs(b) <= 1.0 and fl.abs(c) <= 1.0
+}
+// 0 to 1, the same every time.
+fn chance(n: u64, which: u64) -> f64 effects {} {
+  // Steps of the plastic number's powers fill a space evenly (Roberts 2018).
+  let a: f64 = num(n + 1) * (if which == 0 { 0.8191725133961645 } else if which == 1 { 0.6710436067037893 } else { 0.5497004779019703 })
+  a - fl.floor(a)
+}
+fn cell_of(x: f64, low: f64, cell: f64, most: u32) -> option<u64> effects {} {
+  let i: i64 = whole((x - low) / cell)
+  let top: i64 = cast.wrap(most)
+  if i < 0 or i >= top { return option.none() }
+  option.some(cast.wrap(i))
+}
+fn at(w: ref<Water>, i: u64, j: u64, k: u64) -> u64 effects {} { i + long(w.set.nx + 1) * (j + long(w.set.ny + 1) * k) }
+// How many free cells lie side by side through cell (i, j, k) along x or z.
+fn free_run(w: ref<Water>, i: u64, j: u64, k: u64, along_z: bool) -> u64 effects {} {
+  let most: u64 = if along_z { long(w.set.nz) } else { long(w.set.nx) }
+  let me: u64 = if along_z { k } else { i }
+  var low: u64 = me
+  loop {
+    if low == 0 { break }
+    let n: u64 = if along_z { at(w, i, j, low - 1) } else { at(w, low - 1, j, k) }
+    if array.get(struct.borrow(w, field=walls), n) != 0 { break }
+    low = low - 1
+  }
+  var high: u64 = me
+  loop {
+    if high + 1 == most { break }
+    let n: u64 = if along_z { at(w, i, j, high + 1) } else { at(w, high + 1, j, k) }
+    if array.get(struct.borrow(w, field=walls), n) != 0 { break }
+    high = high + 1
+  }
+  high - low + 1
+}
+const LEAST: u64 = 6
+// A length in millimetres with one digit after the point; rounded down it is never too long.
+fn mm(metres: f64, up: f64) -> string effects {alloc} {
+  let tenths: u64 = cast.sat(fl.floor(metres * 10000.0 + up))
+  var out: string = string.from_int(tenths / 10)
+  string.append(out, ".")
+  string.append(out, str.view(string.from_int(tenths % 10)))
+  out
+}
+fn too_coarse(w: ref<Water>, what: str, has: f64) -> string effects {alloc} {
+  var out: string = wrong(what)
+  string.append(out, " is only ")
+  let cells: u64 = cast.sat(has)
+  string.append(out, str.view(string.from_int(cells)))
+  string.append(out, " cells wide and needs ")
+  string.append(out, str.view(string.from_int(LEAST)))
+  string.append(out, ". Make the cells ")
+  string.append(out, str.view(mm(has * w.set.cell / num(LEAST), 0.000001)))
+  string.append(out, " mm or smaller; they are ")
+  string.append(out, str.view(mm(w.set.cell, 0.5)))
+  string.append(out, " mm")
+  out
+}
+// Is what lies straight below (x, y, z) wide enough for water in these cells?
+fn room_below(w: ref<Water>, x: f64, y: f64, z: f64) -> result<unit, string> effects {alloc} {
+  let s: Settings = w.set
+  let i: u64 = match cell_of(x, s.x, s.cell, s.nx) { some(v) => v, none => { return result.err(wrong("water begins outside its box")) }, }
+  let k: u64 = match cell_of(z, s.z, s.cell, s.nz) { some(v) => v, none => { return result.err(wrong("water begins outside its box")) }, }
+  var j: u64 = match cell_of(y, s.y, s.cell, s.ny) { some(v) => v, none => { return result.err(wrong("water begins outside its box")) }, }
+  if array.get(struct.borrow(w, field=walls), at(w, i, j, k)) != 0 { return result.err(wrong("water begins inside a thing")) }
+  var least: u64 = 1000000
+  loop {
+    if array.get(struct.borrow(w, field=walls), at(w, i, j, k)) != 0 { break }
+    let a: u64 = free_run(w, i, j, k, false)
+    let b: u64 = free_run(w, i, j, k, true)
+    if a < least { least = a }
+    if b < least { least = b }
+    if j == 0 { break }
+    j = j - 1
+  }
+  if least < LEAST { return result.err(too_coarse(w, "what the water falls into", num(least))) }
+  result.ok(())
+}
+/// How many places set_shape wants a number for.
+pub fn shape_places(w: ref<Water>) -> u64 effects {} { long(w.set.nx + 6) * long(w.set.ny + 6) * long(w.set.nz + 6) }
+pub fn shape_list(w: ref<Water>) -> ref<GpuMemory> from w effects {} { array.borrow(struct.borrow(w, field=lists), FAR) }
+pub fn shaped(w: ref<Water>) -> u32 effects {} { if array.len(struct.borrow(w, field=far)) > 0 { 1 } else { 0 } }
+/// The real shape of the walls, beside set_walls and before `pour`: what surface.set_shape takes, closed sides of the box included. The water then
+/// slides along that instead of along whole cells, and keeps its volume where walls move. A wall must be 1.6 cells thick, and what moves
+/// must be given again, walls and shape, before it has gone half a cell.
+pub fn set_shape(context: ref<GpuContext>, w: ref<Water>, far: view<f32>) -> result<unit, string> effects {alloc, gpu} {
+  if view.len(far) != shape_places(w) { return result.err(wrong("the shape needs one number for the middle of every cell and of three more beyond each side")) }
+  var cells: array<f32> = array.new()
+  array.reserve(cells, view.len(far))
+  var i: u64 = 0
+  loop {
+    if i == view.len(far) { break }
+    let d: f64 = cast.float(view.get(far, i))
+    array.push(cells, narrow(d / w.set.cell))
+    i = i + 1
+  }
+  match raw_f32(array.view(cells)) { some(data) => { let _ = try card.send(context, struct.borrow(w, field=card), array.borrow(struct.borrow(w, field=lists), FAR), 0, data) }, none => {}, }
+  let _ = ref.swap(struct.borrow(w, field=far), cells)
+  result.ok(())
+}
+// The same reckoning as on the card (gas_air_kernels.far_at), for a place within the box, in cells.
+fn far_at(w: ref<Water>, x: f64, y: f64, z: f64) -> f64 effects {} {
+  let row: u64 = long(w.set.nx + 6)
+  let sheet: u64 = row * long(w.set.ny + 6)
+  let i: f64 = fl.floor(x - 0.5)
+  let j: f64 = fl.floor(y - 0.5)
+  let k: f64 = fl.floor(z - 0.5)
+  let at: u64 = cast.wrap(whole(i + 3.0) + whole(j + 3.0) * cast.wrap(row) + whole(k + 3.0) * cast.wrap(sheet))
+  var sum: f64 = 0.0
+  var c: u64 = 0
+  loop {
+    if c == 8 { break }
+    let a: f64 = if c % 2 == 1 { x - 0.5 - i } else { 0.5 - x + i + 1.0 }
+    let b: f64 = if c / 2 % 2 == 1 { y - 0.5 - j } else { 0.5 - y + j + 1.0 }
+    let d: f64 = if c / 4 == 1 { z - 0.5 - k } else { 0.5 - z + k + 1.0 }
+    let v: f64 = cast.float(array.get(struct.borrow(w, field=far), at + c % 2 + c / 2 % 2 * row + c / 4 * sheet))
+    sum = sum + a * b * d * v
+    c = c + 1
+  }
+  sum
+}
+/// Water at rest where the shape is and nothing stands. What it falls into, and the shape itself, must be wide enough for the cells. How many particles.
+pub fn pour(context: ref<GpuContext>, w: ref<Water>, shape: Shape) -> result<u64, string> effects {alloc, gpu} { pour_in(context, w, shape, option.none()) }
+/// The same for a shape that is turned: `undo` brings a place in the world into the cube from -1 to 1 it fills. `shape` says its kind, its middle and
+/// about how far it reaches.
+pub fn pour_turned(context: ref<GpuContext>, w: ref<Water>, shape: Shape, undo: space.Place) -> result<u64, string> effects {alloc, gpu} { pour_in(context, w, shape, option.some(undo)) }
+fn pour_in(context: ref<GpuContext>, w: ref<Water>, shape: Shape, undo: option<space.Place>) -> result<u64, string> effects {alloc, gpu} {
+  var cube: Shape = Shape {kind: shape.kind, x: 0.0, y: 0.0, z: 0.0, half_x: 1.0, half_y: 1.0, half_z: 1.0}
+  var s: Shape = shape
+  let set: Settings = w.set
+  if s.kind > 2 or not (within(s.half_x, 1.0e-6, 1.0e6) and within(s.half_y, 1.0e-6, 1.0e6) and within(s.half_z, 1.0e-6, 1.0e6)) { return result.err(wrong("water needs a shape with a size")) }
+  try room_below(w, s.x, s.y, s.z)
+  if s.kind == 1 and s.half_x * 2.0 < num(LEAST) * set.cell { return result.err(too_coarse(w, "this ball of water", s.half_x * 2.0 / set.cell)) }
+  var rows: array<f32> = array.new()
+  var k: u64 = 0
+  loop {
+    if k == long(set.nz) { break }
+    var j: u64 = 0
+    loop {
+      if j == long(set.ny) { break }
+      var i: u64 = 0
+      loop {
+        if i == long(set.nx) { break }
+        let n: u64 = at(w, i, j, k)
+        if shaped(w) == 1 or array.get(struct.borrow(w, field=walls), n) == 0 {
+          var c: u64 = 0
+          loop {
+            if c == 8 { break }
+            // One in each eighth of the cell, off its middle by up to a fifth of a cell.
+            let x: f64 = num(i) + 0.25 + 0.5 * num(c % 2) + 0.4 * (chance(n * 8 + c, 0) - 0.5)
+            let y: f64 = num(j) + 0.25 + 0.5 * num(c / 2 % 2) + 0.4 * (chance(n * 8 + c, 1) - 0.5)
+            let z: f64 = num(k) + 0.25 + 0.5 * num(c / 4) + 0.4 * (chance(n * 8 + c, 2) - 0.5)
+            let there: space.Vec = space.vec(set.x + x * set.cell, set.y + y * set.cell, set.z + z * set.cell)
+            let is_in: bool = match undo {
+              some(back) => {
+                let p: space.Vec = space.point(back, there)
+                holds(cube, p.x, p.y, p.z)
+              },
+              none => holds(s, there.x, there.y, there.z),
+            }
+            if is_in and (shaped(w) == 0 or far_at(w, x, y, z) > 0.0) {
+              array.push(rows, narrow(x))
+              array.push(rows, narrow(y))
+              array.push(rows, narrow(z))
+              array.push(rows, 1.0)
+            }
+            c = c + 1
+          }
+        }
+        i = i + 1
+      }
+      j = j + 1
+    }
+    k = k + 1
+  }
+  let made: u64 = array.len(rows) / 4
+  if made == 0 { return result.err(wrong("there is no room for water where it was put")) }
+  try more(context, w, array.view(rows), 0.0)
+  result.ok(made)
+}
+// Particles at these places, all falling with `down` metres a second.
+fn more(context: ref<GpuContext>, w: ref<Water>, rows: view<f32>, down: f64) -> result<unit, string> effects {alloc, gpu} {
+  let made: u64 = view.len(rows) / 4
+  if w.count + made > w.room { return result.err(wrong("there is more water than room was made for")) }
+  match raw_f32(rows) { some(data) => { let _ = try card.send(context, struct.borrow(w, field=card), array.borrow(struct.borrow(w, field=lists), PLACE), w.count * 16, data) }, none => {}, }
+  var moves: array<f32> = array.repeat(0.0, made * 12)
+  var i: u64 = 0
+  loop {
+    if i == made { break }
+    array.set(moves, i * 12 + 7, narrow(-down))
+    i = i + 1
+  }
+  match raw_f32(array.view(moves)) { some(data) => { let _ = try card.send(context, struct.borrow(w, field=card), array.borrow(struct.borrow(w, field=lists), MOVE), w.count * 48, data) }, none => {}, }
+  w.count = w.count + made
+  result.ok(())
+}
+fn tap_speed(t: Tap) -> f64 effects {} { t.litres * 0.001 / (3.141592653589793 * t.radius * t.radius) }
+/// Refuses a mouth narrower than three cells, and one above something too narrow for the cells.
+pub fn tap(w: ref<Water>, t: Tap) -> result<unit, string> effects {alloc} {
+  if not (within(t.radius, 1.0e-6, 1000.0) and within(t.litres, 1.0e-6, 1.0e6) and within(t.from_, 0.0, 1.0e6) and within(t.until, 0.0, 1.0e6)) { return result.err(wrong("a tap needs a radius and litres a second")) }
+  if tap_speed(t) > 100.0 { return result.err(wrong("so much water does not come out of so small a tap")) }
+  if t.radius * 2.0 < 3.0 * w.set.cell {
+    var out: string = wrong("the mouth of the tap is narrower than three cells. Make the cells ")
+    string.append(out, str.view(mm(t.radius * 2.0 / 3.0, 0.000001)))
+    string.append(out, " mm or smaller")
+    return result.err(out)
+  }
+  try room_below(w, t.x, t.y, t.z)
+  var given: Tap = t
+  given.given = 0
+  array.push(struct.borrow(w, field=taps), given)
+  result.ok(())
+}
+/// The mouth of tap `n` is somewhere else now.
+pub fn move_tap(w: ref<Water>, n: u64, x: f64, y: f64, z: f64) -> unit effects {} {
+  var t: Tap = array.get(struct.borrow(w, field=taps), n)
+  t.x = x
+  t.y = y
+  t.z = z
+  array.set(struct.borrow(w, field=taps), n, t)
+}
+// What the taps gave in the step that ends at `now`; each particle has fallen since the moment it came out.
+fn run_taps(context: ref<GpuContext>, w: ref<Water>, now: f64) -> result<unit, string> effects {alloc, gpu} {
+  var n: u64 = 0
+  loop {
+    if n == array.len(struct.borrow(w, field=taps)) { break }
+    var t: Tap = array.get(struct.borrow(w, field=taps), n)
+    let end: f64 = if t.until > 0.0 and t.until < now { t.until } else { now }
+    if end > t.from_ {
+      let rate: f64 = t.litres * 0.001 * 8.0 / (w.set.cell * w.set.cell * w.set.cell)
+      let all: u64 = cast.wrap(whole((end - t.from_) * rate))
+      let speed: f64 = tap_speed(t)
+      var rows: array<f32> = array.new()
+      loop {
+        if t.given >= all { break }
+        let turn: f64 = 6.283185307179586 * chance(t.given, 0)
+        let far: f64 = t.radius * fl.sqrt(chance(t.given, 1))
+        let fallen: f64 = speed * (now - t.from_ - (num(t.given) + 0.5) / rate)
+        array.push(rows, narrow((t.x + far * math.cos(turn) - w.set.x) / w.set.cell))
+        array.push(rows, narrow((t.y - (if fallen > 0.0 { fallen } else { 0.0 }) - w.set.y) / w.set.cell))
+        array.push(rows, narrow((t.z + far * math.sin(turn) - w.set.z) / w.set.cell))
+        array.push(rows, 1.0)
+        t.given = t.given + 1
+      }
+      try more(context, w, array.view(rows), speed)
+      array.set(struct.borrow(w, field=taps), n, t)
+    }
+    n = n + 1
+  }
+  result.ok(())
+}
+
+// ---- Pressure ---------------------------------------------------------------------------------------------------------------
+
+fn relax(context: ref<GpuContext>, w: ref<Water>, i: u64, colour: u32) -> result<unit, string> effects {alloc, gpu} {
+  var a: GpuArgs = try begin(context, w)
+  try say(w, a, grid(w, i))
+  try say(w, a, colour)
+  try put(w, a, JOINTS + i)
+  try put(w, a, WANTED + i)
+  try put(w, a, PRESS + i)
+  run(w, a, kernel.entry(gs.relax, contract=true), places_of(grid(w, i)))
+}
+// From what is wanted on the finest grid to a first guess at the pressure. The way down and the way up mirror each other, as conjugate gradients ask.
+fn guess(context: ref<GpuContext>, w: ref<Water>) -> result<unit, string> effects {alloc, gpu} {
+  let last: u64 = array.len(struct.borrow(w, field=grids)) - 1
+  try clear(w, PRESS, w.places * 4)
+  var i: u64 = 0
+  loop {
+    if i == last { break }
+    try relax(context, w, i, 0)
+    try relax(context, w, i, 1)
+    var r: GpuArgs = try begin(context, w)
+    try say(w, r, grid(w, i))
+    try put(w, r, JOINTS + i)
+    try put(w, r, WANTED + i)
+    try put(w, r, PRESS + i)
+    try put(w, r, LEFT + i)
+    try run(w, r, kernel.entry(gs.rest, contract=true), places_of(grid(w, i)))
+    var a: GpuArgs = try begin(context, w)
+    try say(w, a, grid(w, i))
+    try say(w, a, grid(w, i + 1))
+    try put(w, a, LEFT + i)
+    try put(w, a, WANTED + i + 1)
+    try put(w, a, PRESS + i + 1)
+    try run(w, a, kernel.entry(gs.gather, contract=true), places_of(grid(w, i + 1)))
+    i = i + 1
+  }
+  var n: u64 = 0
+  loop {
+    if n == 4 { break }
+    try relax(context, w, last, 0)
+    try relax(context, w, last, 1)
+    n = n + 1
+  }
+  loop {
+    if n == 0 { break }
+    try relax(context, w, last, 1)
+    try relax(context, w, last, 0)
+    n = n - 1
+  }
+  loop {
+    if i == 0 { break }
+    i = i - 1
+    var a: GpuArgs = try begin(context, w)
+    try say(w, a, grid(w, i))
+    try say(w, a, grid(w, i + 1))
+    try put(w, a, PRESS + i + 1)
+    try put(w, a, JOINTS + i)
+    try put(w, a, PRESS + i)
+    try run(w, a, kernel.entry(gs.water_hand, contract=true), places_of(grid(w, i)))
+    try relax(context, w, i, 1)
+    let _ = try relax(context, w, i, 0)
+  }
+  result.ok(())
+}
+fn times(context: ref<GpuContext>, w: ref<Water>, one: u64, two: u64) -> result<card.Totals, string> effects {alloc, gpu} {
+  let parts: u64 = (w.places + 255) / 256
+  var a: GpuArgs = try begin(context, w)
+  try say(w, a, short(w.places))
+  try put(w, a, one)
+  try put(w, a, two)
+  try put(w, a, NUMBERS)
+  try run(w, a, kernel.entry(gs.water_times, contract=true), parts)
+  card.totals(context, struct.borrow(w, field=card), array.borrow(struct.borrow(w, field=lists), NUMBERS), parts)
+}
+fn add_on(context: ref<GpuContext>, w: ref<Water>, keep: f64, share: f64, more: u64, to: u64) -> result<unit, string> effects {alloc, gpu} {
+  var a: GpuArgs = try begin(context, w)
+  try say(w, a, short(w.places))
+  try say(w, a, narrow(keep))
+  try say(w, a, narrow(share))
+  try put(w, a, more)
+  try put(w, a, to)
+  run(w, a, kernel.entry(gs.water_add, contract=true), w.places)
+}
+// The pressure for what is wanted, into ANSWER, until no cell lacks more than `enough`.
+fn solve(context: ref<GpuContext>, w: ref<Water>, enough: f64) -> result<unit, string> effects {alloc, gpu} {
+  try clear(w, ANSWER, w.places * 4)
+  var had: card.Totals = try times(context, w, WANTED, WANTED)
+  if had.most <= enough { return result.ok(()) }
+  var before: f64 = 0.0
+  var n: u64 = 0
+  loop {
+    if n == 200 { break }
+    try guess(context, w)
+    let fits: card.Totals = try times(context, w, WANTED, PRESS)
+    if not (fits.sum > 0.0) { break }
+    try add_on(context, w, if n == 0 { 0.0 } else { fits.sum / before }, 1.0, PRESS, WAY)
+    before = fits.sum
+    var f: GpuArgs = try begin(context, w)
+    try say(w, f, grid(w, 0))
+    try put(w, f, JOINTS)
+    try put(w, f, WAY)
+    try put(w, f, FELT)
+    try run(w, f, kernel.entry(gs.water_felt, contract=true), w.places)
+    let takes: card.Totals = try times(context, w, WAY, FELT)
+    // Water that fills a closed vessel to the lid leaves nothing to push against.
+    if not (takes.sum > 0.0) { break }
+    let far: f64 = fits.sum / takes.sum
+    try add_on(context, w, 1.0, far, WAY, ANSWER)
+    try add_on(context, w, 1.0, -far, FELT, WANTED)
+    had = try times(context, w, WANTED, WANTED)
+    n = n + 1
+    if had.most <= enough { break }
+  }
+  w.rounds = w.rounds + n
+  result.ok(())
+}
+fn join(context: ref<GpuContext>, w: ref<Water>) -> result<unit, string> effects {alloc, gpu} {
+  var a: GpuArgs = try begin(context, w)
+  try say(w, a, grid(w, 0))
+  try put(w, a, WALLS)
+  try put(w, a, WET)
+  try put(w, a, JOINTS)
+  try run(w, a, kernel.entry(gs.water_join, contract=true), w.places)
+  var i: u64 = 1
+  loop {
+    if i == array.len(struct.borrow(w, field=grids)) { break }
+    var b: GpuArgs = try begin(context, w)
+    try say(w, b, grid(w, i - 1))
+    try say(w, b, grid(w, i))
+    try put(w, b, JOINTS + i - 1)
+    try put(w, b, JOINTS + i)
+    try run(w, b, kernel.entry(gs.water_halve, contract=true), places_of(grid(w, i)))
+    i = i + 1
+  }
+  result.ok(())
+}
+fn settle(context: ref<GpuContext>, w: ref<Water>, far: f64, which: u64) -> result<unit, string> effects {alloc, gpu} {
+  var a: GpuArgs = try begin(context, w)
+  try say(w, a, grid(w, 0))
+  try say(w, a, narrow(far))
+  try put(w, a, WALLS)
+  try put(w, a, WET)
+  try put(w, a, ANSWER)
+  try put(w, a, which)
+  run(w, a, kernel.entry(gs.water_settle, contract=true), w.places)
+}
+
+// ---- Steps ------------------------------------------------------------------------------------------------------------------
+
+fn wet(context: ref<GpuContext>, w: ref<Water>) -> result<unit, string> effects {alloc, gpu} {
+  try clear(w, WET, w.places * 4)
+  var a: GpuArgs = try begin(context, w)
+  try say(w, a, grid(w, 0))
+  try say(w, a, short(w.count))
+  try put(w, a, PLACE)
+  try put(w, a, WALLS)
+  try put(w, a, WET)
+  try run(w, a, kernel.entry(gs.water_wet, contract=true), w.count)
+  join(context, w)
+}
+fn move_on(context: ref<GpuContext>, w: ref<Water>, dt: f64) -> result<unit, string> effects {alloc, gpu} {
+  var g: gs.Grid = grid(w, 0)
+  g.dt = narrow(dt)
+  try wet(context, w)
+  try clear(w, SUMS, w.places * 48)
+  var a: GpuArgs = try begin(context, w)
+  try say(w, a, g)
+  try say(w, a, short(w.count))
+  try put(w, a, PLACE)
+  try put(w, a, MOVE)
+  try put(w, a, SUMS)
+  try run(w, a, kernel.entry(gs.water_give, contract=true), w.count)
+  var b: GpuArgs = try begin(context, w)
+  try say(w, b, g)
+  // The speeds are those of the middle of each step, so what falls falls right.
+  try say(w, b, narrow(-w.set.pull * 0.5 * (w.last + dt)))
+  try put(w, b, WALLS)
+  try put(w, b, MOVING)
+  try put(w, b, WET)
+  try put(w, b, SUMS)
+  try put(w, b, SPEED)
+  try put(w, b, KNOWN)
+  try run(w, b, kernel.entry(gs.water_faces, contract=true), w.places)
+  try pile(context, w)
+  try solve(context, w, w.set.exact / dt)
+  try settle(context, w, w.set.cell, SPEED)
+  var n: u32 = 0
+  loop {
+    if n == w.set.farther { break }
+    var f: GpuArgs = try begin(context, w)
+    try say(w, f, g)
+    try put(w, f, SPEED)
+    try put(w, f, KNOWN)
+    try put(w, f, SPARE)
+    try put(w, f, KNOWN_SPARE)
+    try run(w, f, kernel.entry(gs.water_farther, contract=true), w.places)
+    swap(w, SPEED, SPARE)
+    swap(w, KNOWN, KNOWN_SPARE)
+    n = n + 1
+  }
+  let pieces: f64 = fl.ceil(w.set.reach / 0.9)
+  let parts: u32 = cast.sat(pieces)
+  g.dt = narrow(dt / pieces)
+  var t: GpuArgs = try begin(context, w)
+  try say(w, t, g)
+  try say(w, t, short(w.count))
+  try say(w, t, parts)
+  try say(w, t, shaped(w))
+  try put(w, t, WALLS)
+  try put(w, t, FAR)
+  try put(w, t, SPEED)
+  try put(w, t, PLACE)
+  try put(w, t, MOVE)
+  run(w, t, kernel.entry(gs.water_take, contract=true), w.count)
+}
+fn pile(context: ref<GpuContext>, w: ref<Water>) -> result<unit, string> effects {alloc, gpu} {
+  var p: GpuArgs = try begin(context, w)
+  try say(w, p, grid(w, 0))
+  try put(w, p, JOINTS)
+  try put(w, p, SPEED)
+  try put(w, p, SWELL)
+  try put(w, p, WANTED)
+  run(w, p, kernel.entry(gs.pile, contract=true), w.places)
+}
+fn spread_crowds(context: ref<GpuContext>, w: ref<Water>) -> result<unit, string> effects {alloc, gpu} {
+  let g: gs.Grid = grid(w, 0)
+  try wet(context, w)
+  try clear(w, SUMS, w.places * 8)
+  var a: GpuArgs = try begin(context, w)
+  try say(w, a, g)
+  try say(w, a, short(w.count))
+  try put(w, a, PLACE)
+  try put(w, a, SUMS)
+  try run(w, a, kernel.entry(gs.water_crowd, contract=true), w.count)
+  var b: GpuArgs = try begin(context, w)
+  try say(w, b, g)
+  try say(w, b, narrow(w.set.evens))
+  try say(w, b, shaped(w))
+  try put(w, b, WALLS)
+  try put(w, b, WET)
+  try put(w, b, SUMS)
+  try put(w, b, FAR)
+  try put(w, b, WANTED)
+  try run(w, b, kernel.entry(gs.water_over, contract=true), w.places)
+  try solve(context, w, w.set.exact * 5.0)
+  try clear(w, SPARE, w.places * 16)
+  try settle(context, w, 1.0, SPARE)
+  var c: GpuArgs = try begin(context, w)
+  try say(w, c, g)
+  try say(w, c, short(w.count))
+  try say(w, c, shaped(w))
+  try put(w, c, WALLS)
+  try put(w, c, FAR)
+  try put(w, c, SPARE)
+  try put(w, c, PLACE)
+  run(w, c, kernel.entry(gs.water_shift, contract=true), w.count)
+}
+fn fastest(context: ref<GpuContext>, w: ref<Water>) -> result<f64, string> effects {alloc, gpu} {
+  let parts: u64 = (w.places + 255) / 256
+  var most: f64 = 0.0
+  var i: u32 = 0
+  loop {
+    if i == 3 { break }
+    let stride: u32 = 4
+    var a: GpuArgs = try begin(context, w)
+    try say(w, a, short(w.places))
+    try say(w, a, stride)
+    try say(w, a, i)
+    try put(w, a, SPEED)
+    try put(w, a, NUMBERS)
+    try run(w, a, kernel.entry(gs.sums, contract=true), parts)
+    let t: card.Totals = try card.totals(context, struct.borrow(w, field=card), array.borrow(struct.borrow(w, field=lists), NUMBERS), parts)
+    if t.most > most { most = t.most }
+    i = i + 1
+  }
+  result.ok(most)
+}
+/// One step of dt seconds, whatever the speeds are.
+pub fn step(context: ref<GpuContext>, w: ref<Water>, dt: f64) -> result<unit, string> effects {alloc, gpu} {
+  if not (within(dt, 0.0, 10.0) and dt > 0.0) { return result.err(wrong("a step must be above 0 and at most 10 seconds")) }
+  if w.count > 0 {
+    try move_on(context, w, dt)
+    w.fast = try fastest(context, w)
+  }
+  try run_taps(context, w, w.time + dt)
+  if w.count > 0 and w.set.evens > 0.0 { let _ = try spread_crowds(context, w) }
+  w.time = w.time + dt
+  w.last = dt
+  w.steps = w.steps + 1
+  card.sync(struct.borrow(w, field=card))
+}
+/// On by dt seconds, in as many equal steps as the fastest water, tap or wall asks for.
+pub fn go(context: ref<GpuContext>, w: ref<Water>, dt: f64) -> result<u64, string> effects {alloc, gpu} {
+  if not (within(dt, 0.0, 10.0) and dt > 0.0) { return result.err(wrong("a picture must last above 0 and at most 10 seconds")) }
+  var gone: f64 = 0.0
+  var made: u64 = 0
+  loop {
+    var fast: f64 = if w.wall_fast > w.fast { w.wall_fast } else { w.fast }
+    var i: u64 = 0
+    loop {
+      if i == array.len(struct.borrow(w, field=taps)) { break }
+      let s: f64 = tap_speed(array.get(struct.borrow(w, field=taps), i))
+      if s > fast { fast = s }
+      i = i + 1
+    }
+    // And what falling adds within a cell.
+    fast = fast + fl.sqrt(w.set.pull * w.set.cell)
+    let left: f64 = dt - gone
+    let parts: f64 = if fast > 0.0 { fl.ceil(left * fast / (w.set.reach * w.set.cell)) } else { 1.0 }
+    if made == 2000 { return result.err(wrong("this is too fast for such small cells")) }
+    made = made + 1
+    if parts <= 1.0 {
+      try step(context, w, left)
+      return result.ok(made)
+    }
+    try step(context, w, left / parts)
+    gone = gone + left / parts
+    if gone >= dt { break }
+  }
+  result.ok(made)
+}
+
+// ---- What came of it --------------------------------------------------------------------------------------------------------
+
+/// Where the particles are, in cells from the low corner: x, y, z and 1, or 0 for one that has left.
+pub fn particles(context: ref<GpuContext>, w: ref<Water>) -> result<array<f32>, string> effects {alloc, gpu} { card.fetch(context, struct.borrow(w, field=card), array.borrow(struct.borrow(w, field=lists), PLACE), w.count * 4) }
+/// Twelve for each particle: along x, y and z how that speed changes over a cell in x, y and z, and the speed.
+pub fn moves(context: ref<GpuContext>, w: ref<Water>) -> result<array<f32>, string> effects {alloc, gpu} { card.fetch(context, struct.borrow(w, field=card), array.borrow(struct.borrow(w, field=lists), MOVE), w.count * 12) }
+/// For surface.ai: wait for the card, and the lists of the particles and of the walls.
+pub fn settled(w: ref<Water>) -> result<unit, string> effects {alloc, gpu} { card.sync(struct.borrow(w, field=card)) }
+pub fn places_list(w: ref<Water>) -> ref<GpuMemory> from w effects {} { array.borrow(struct.borrow(w, field=lists), PLACE) }
+pub fn walls_list(w: ref<Water>) -> ref<GpuMemory> from w effects {} { array.borrow(struct.borrow(w, field=lists), WALLS) }
+/// The litres of all water that has not left.
+pub fn litres(w: ref<Water>, place: ref<array<f32>>) -> f64 effects {} {
+  var n: u64 = 0
+  var i: u64 = 3
+  loop {
+    if i >= array.len(place) { break }
+    if array.get(place, i) != 0.0 { n = n + 1 }
+    i = i + 4
+  }
+  num(n) * w.set.cell * w.set.cell * w.set.cell / 8.0 * 1000.0
+}
+// All that the next steps depend on, but for walls and the taps' settings.
+pub type State = struct { place: array<f32>, move: array<f32>, time: f64, last: f64, fast: f64, steps: u64, given: array<u64> }
+pub fn state(context: ref<GpuContext>, w: ref<Water>) -> result<State, string> effects {alloc, gpu} {
+  let place: array<f32> = try particles(context, w)
+  let move_: array<f32> = try moves(context, w)
+  var given: array<u64> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(w, field=taps)) { break }
+    let t: Tap = array.get(struct.borrow(w, field=taps), i)
+    array.push(given, t.given)
+    i = i + 1
+  }
+  result.ok(State {place: place, move: move_, time: w.time, last: w.last, fast: w.fast, steps: w.steps, given: given})
+}
+/// Into a water of the same settings, walls and taps: it goes on as if it had never stopped.
+pub fn set_state(context: ref<GpuContext>, w: ref<Water>, s: ref<State>) -> result<unit, string> effects {alloc, gpu} {
+  let count: u64 = array.len(struct.borrow(s, field=place)) / 4
+  if array.len(struct.borrow(s, field=place)) != count * 4 or array.len(struct.borrow(s, field=move)) != count * 12 or array.len(struct.borrow(s, field=given)) != array.len(struct.borrow(w, field=taps)) or count > w.room {
+    return result.err(wrong("this state belongs to other water"))
+  }
+  match raw_f32(array.view(struct.borrow(s, field=place))) { some(data) => { let _ = try card.send(context, struct.borrow(w, field=card), array.borrow(struct.borrow(w, field=lists), PLACE), 0, data) }, none => {}, }
+  match raw_f32(array.view(struct.borrow(s, field=move))) { some(data) => { let _ = try card.send(context, struct.borrow(w, field=card), array.borrow(struct.borrow(w, field=lists), MOVE), 0, data) }, none => {}, }
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(w, field=taps)) { break }
+    var t: Tap = array.get(struct.borrow(w, field=taps), i)
+    t.given = array.get(struct.borrow(s, field=given), i)
+    array.set(struct.borrow(w, field=taps), i, t)
+    i = i + 1
+  }
+  w.count = count
+  w.time = s.time
+  w.last = s.last
+  w.fast = s.fast
+  w.steps = s.steps
+  result.ok(())
+}
+pub fn close(given: Water own) -> result<unit, string> effects {alloc, gpu} {
+  var w: Water = given
+  card.sync(struct.borrow(w, field=card))
+}

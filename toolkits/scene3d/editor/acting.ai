@@ -1,0 +1,464 @@
+// Whole actions for the Pose and Act menus: somebody walks to a chair and sits down, two people hug, a cup is taken and
+// handed over. library/acts.ai works them out; here they become one step to undo, begin at the marker of the time line, and
+// move the marker to their end, so that the next one simply follows.
+//
+// Who does it is the first person chosen; the other thing or person is chosen with Shift.
+module toolkit.scene3d.editor.acting
+import "../movers/aboard.ai" as aboard
+import "../actor.ai" as actor
+import "../library/acts.ai" as acts
+import "../library/catalog.ai" as catalog
+import "../library/held.ai" as held
+import "../library/use.ai" as library_use
+import "../motion.ai" as motion
+import "../place.ai" as rules
+import "../scene.ai" as scene
+import "../space.ai" as space
+import "commands.ai" as commands
+import "document.ai" as document
+import "edits.ai" as edits
+import "keys.ai" as keys
+import "props.ai" as props
+import "session.ai" as session
+import "../shaking.ai" as shaking
+import std.codec as codec
+import std.float as fl
+import std.text as text
+
+fn no(expected: str, actual: str) -> codec.Error effects {alloc} { codec.error(codec.Code.Invalid, "", expected, actual) }
+fn slot_of(world: ref<scene.Scene>, list: u64, id: u64) -> result<u64, codec.Error> effects {alloc} {
+  match scene.slot_of(world, list, id) { some(slot) => result.ok(slot), none => result.err(no("something that is in the scene", "nothing")), }
+}
+// The seat nearest to somebody that nobody else sits on. A plain chair has one without a name of its own.
+pub fn free_seat(world: ref<scene.Scene>, who: u64, thing: u64, time: f64) -> string effects {alloc} {
+  let slot: u64 = match scene.slot_of(world, scene.ACTORS, who) { some(value) => value, none => { return string.copy("seat") }, }
+  let from: space.Vec = acts.stand_of(world, slot, time).at
+  var names: array<string> = library_use.spots(world, thing)
+  var best: string = string.copy("seat")
+  var nearest: f64 = 1.0e9
+  var i: u64 = 0
+  loop {
+    if i == array.len(names) { break }
+    let name: string = string.copy(str.view(array.borrow(names, i)))
+    i = i + 1
+    if not str.starts_with(name, "seat") { continue }
+    match rules.anchor(world, thing, name, time) {
+      ok(spot) => {
+        var taken: bool = false
+        var other: u64 = 0
+        loop {
+          if other == scene.count(world, scene.ACTORS) { break }
+          if other != slot and space.length(space.flat(space.minus(acts.stand_of(world, other, time).at, spot.at))) < 0.45 { taken = true }
+          other = other + 1
+        }
+        let far: f64 = space.length(space.flat(space.minus(from, spot.at))) + (if taken { 1000.0 } else { 0.0 })
+        if far < nearest {
+          nearest = far
+          best = name
+        } },
+      err(_) => {},
+    }
+  }
+  best
+}
+// The point of a thing's outline that is nearest to a place, `out` metres away from it (or inside it, when negative).
+fn beside(world: ref<scene.Scene>, thing: u64, from: space.Vec, out: f64, time: f64) -> result<space.Vec, codec.Error> effects {alloc} {
+  let slot: u64 = try slot_of(world, scene.OBJECTS, thing)
+  let place: space.Place = motion.object_place(world, slot, time)
+  let undo: space.Place = match space.inverse(place) { some(value) => value, none => { return result.err(no("a thing that is not squashed flat", "one that is")) }, }
+  let b: rules.Bounds = match rules.bounds(world, slot, time) { some(value) => value, none => { return result.err(no("a thing with a size", "an empty group")) }, }
+  let here: space.Vec = space.point(undo, from)
+  let half_x: f64 = (b.high.x - b.low.x) * 0.5
+  let half_z: f64 = (b.high.z - b.low.z) * 0.5
+  let in_x: f64 = if out < 0.0 { if -out < half_x { -out } else { half_x } } else { 0.0 }
+  let in_z: f64 = if out < 0.0 { if -out < half_z { -out } else { half_z } } else { 0.0 }
+  let edge: space.Vec = space.vec(space.clamp(here.x, b.low.x + in_x, b.high.x - in_x), here.y, space.clamp(here.z, b.low.z + in_z, b.high.z - in_z))
+  let at: space.Vec = space.point(place, edge)
+  if out <= 0.0 { return result.ok(at) }
+  let away: space.Vec = space.flat(space.minus(from, at))
+  if space.length(away) < 0.001 { return result.ok(from) }
+  result.ok(space.plus(at, space.times(space.unit_or(away, space.vec(0.0, 0.0, 1.0)), out)))
+}
+// Walk up to a thing or a person and face them.
+fn walk_over(world: ref<scene.Scene>, who: u64, other: u64, start: f64, close: f64, run: bool) -> result<f64, codec.Error> effects {alloc} {
+  let mine: space.Vec = acts.stand_of(world, try slot_of(world, scene.ACTORS, who), start).at
+  let nothing: array<u64> = array.new()
+  match scene.slot_of(world, scene.ACTORS, other) {
+    some(slot) => {
+      let there: space.Vec = acts.stand_of(world, slot, start).at
+      let away: space.Vec = space.unit_or(space.flat(space.minus(mine, there)), space.vec(0.0, 0.0, 1.0))
+      return acts.go(world, who, acts.Goal {at: space.plus(there, space.times(away, 0.95)), face: option.some(acts.yaw_of(space.times(away, -1.0))), rise: 0.0}, start, run, 0.0, nothing) },
+    none => {},
+  }
+  let goal: space.Vec = try beside(world, other, mine, close, start)
+  let middle: space.Vec = try beside(world, other, mine, 0.0, start)
+  let toward: space.Vec = space.flat(space.minus(middle, goal))
+  acts.go(world, who, acts.Goal {at: goal, face: if space.length(toward) < 0.001 { option.none() } else { option.some(acts.yaw_of(toward)) }, rise: 0.0}, start, run, 0.0, nothing)
+}
+fn thing_in_hand(world: ref<scene.Scene>, who: u64, time: f64) -> u64 effects {alloc} {
+  var i: u64 = 0
+  var found: u64 = 0
+  loop {
+    if i == scene.count(world, scene.OBJECTS) or found != 0 { break }
+    let id: u64 = scene.id_at(world, scene.OBJECTS, i)
+    if option.is_some(acts.is_held_by(world, id, who, time)) { found = id }
+    i = i + 1
+  }
+  found
+}
+// Go somewhere from where a thing can be reached and do something with it: the nearest place that is free and close enough.
+// A cup in the middle of a table is not reached from every side.
+fn within_reach(world: ref<scene.Scene>, what: str, who: u64, thing: u64, start: f64, last: f64) -> result<f64, codec.Error> effects {alloc} {
+  let mine: space.Vec = acts.stand_of(world, try slot_of(world, scene.ACTORS, who), start).at
+  let edge: space.Vec = try beside(world, thing, mine, 0.0, start)
+  let slot: u64 = try slot_of(world, scene.OBJECTS, thing)
+  let heart: space.Vec = motion.object_place(world, slot, start).at
+  let first: f64 = acts.yaw_of(space.unit_or(space.flat(space.minus(mine, heart)), space.vec(0.0, 0.0, 1.0)))
+  var nothing: array<u64> = array.new()
+  var trouble: codec.Error = no("a free place beside it", "none")
+  var before: scene.Scene = scene.copy(world)
+  var ring: u64 = 0
+  loop {
+    if ring == 5 { break }
+    let far: f64 = 0.35 + cast.float(ring) * 0.15
+    var turn: u64 = 0
+    loop {
+      if turn == 12 { break }
+      let step: f64 = cast.float((turn + 1) / 2) * 30.0
+      let yaw: f64 = first + (if turn % 2 == 1 { step } else { -step })
+      let way_out: space.Vec = space.turned(space.yaw(yaw), space.vec(0.0, 0.0, 1.0))
+      // Of a small thing the middle counts, of a table its edge.
+      let from: space.Vec = if str.eq(what, "take") { heart } else if turn == 0 { edge } else { try beside(world, thing, space.plus(heart, space.times(way_out, 100.0)), 0.0, start) }
+      let goal: space.Vec = space.plus(from, space.times(way_out, far))
+      match acts.go(world, who, acts.Goal {at: goal, face: option.some(acts.yaw_of(space.flat(space.minus(from, goal)))), rise: 0.0}, start, false, 0.0, nothing) {
+        ok(there) => {
+          let done: result<f64, codec.Error> = if str.eq(what, "take") { acts.take(world, thing, who, held.RIGHT, there, if last - there > 1.0 { last - there } else { 1.0 }) } else { put_there(world, thing_in_hand(world, who, start), who, thing, there) }
+          match done { ok(end) => { return result.ok(end) }, err(problem) => { trouble = problem }, } },
+        err(problem) => { trouble = problem },
+      }
+      let _ = ref.swap(world, scene.copy(before))
+      turn = turn + 1
+    }
+    ring = ring + 1
+  }
+  result.err(trouble)
+}
+fn put_there(world: ref<scene.Scene>, thing: u64, who: u64, on: u64, start: f64) -> result<f64, codec.Error> effects {alloc} {
+  let mine: space.Vec = acts.stand_of(world, try slot_of(world, scene.ACTORS, who), start).at
+  let top: rules.Spot = try rules.anchor(world, on, "top", start)
+  let at: space.Vec = try beside(world, on, mine, -0.14, start)
+  acts.put(world, thing, who, space.vec(at.x, top.at.y, at.z), on, start + 0.8)
+}
+// Somebody who walks to a table first may get there after the end of the scene, where a hold ends too: until it is put down it stays in the hand.
+fn keep_on(world: ref<scene.Scene>, thing: u64, who: u64, start: f64) -> result<unit, codec.Error> effects {alloc} {
+  var h: held.Hold = match acts.is_held_by(world, thing, who, start) { some(value) => value, none => { return result.ok(()) }, }
+  let long: f64 = space.clamp(start - h.start + 60.0, h.duration, 600.0)
+  if long <= h.duration { return result.ok(()) }
+  if str.len(str.view(struct.borrow(h, field=grip))) == 0 { return held.hold(world, thing, who, h.hand, h.start, long, str.view(struct.borrow(h, field=by)), h.level) }
+  var how: held.How = held.how_of(h)
+  held.hold_as(world, thing, who, h.hand, h.start, long, how)
+}
+// What two people do together happens as soon as they can be with each other.
+fn together(world: ref<scene.Scene>, what: str, who: u64, other: u64, start: f64, last: f64) -> result<f64, codec.Error> effects {alloc} {
+  var turn: u64 = 0
+  var trouble: codec.Error = no("two people who can get to each other", "a way that is too long")
+  loop {
+    if turn == 61 { break }
+    let when: f64 = start + cast.float(turn) * 0.25
+    let outcome: result<f64, codec.Error> = if str.eq(what, "hug") { acts.hug(world, who, other, when, 1.6, false) }
+      else if str.eq(what, "shake hands") { acts.shake_hands(world, who, other, when, 1.2) }
+      else {
+        let thing: u64 = thing_in_hand(world, who, start)
+        if thing == 0 { return result.err(no("somebody who has a thing in the hand (Take first)", "empty hands")) }
+        acts.hand_over(world, thing, who, other, when, if last - when > 2.0 { last - when } else { 2.0 }) }
+    match outcome {
+      ok(end) => { return result.ok(end) },
+      err(problem) => { trouble = problem },
+    }
+    turn = turn + 1
+  }
+  result.err(trouble)
+}
+// One action on the scene. The answer is when it ends. last: the end of the last shot, for what goes on until then.
+pub fn act(world: ref<scene.Scene>, what: str, who: u64, other: u64, start: f64, last: f64) -> result<f64, codec.Error> effects {alloc} {
+  let rest: f64 = if last - start > 1.0 { last - start } else { 1.0 }
+  if str.eq(what, "go to") { return walk_over(world, who, other, start, 0.4, false) }
+  if str.eq(what, "run to") { return walk_over(world, who, other, start, 0.4, true) }
+  if str.eq(what, "sit down") { return aboard.joined(world, who, acts.sit_down(world, who, other, free_seat(world, who, other, start), start)) }
+  if str.eq(what, "lie on") {
+    try acts.lie_on(world, who, other, 0.0)
+    return result.ok(start)
+  }
+  if str.eq(what, "get up") { return acts.get_up(world, who, other, start, true) }
+  if str.eq(what, "get in") { return aboard.joined(world, who, acts.get_in(world, who, other, free_seat(world, who, other, start), start, true)) }
+  if str.eq(what, "get out") { return acts.get_out(world, who, other, nearest_seat(world, who, other, start), start, true) }
+  if str.eq(what, "ride") {
+    let _ = try acts.ride(world, who, other, start, rest)
+    return result.ok(start)
+  }
+  if str.eq(what, "write") { return acts.write(world, who, other, start, 3.0) }
+  if str.eq(what, "take") {
+    match acts.take(world, other, who, held.RIGHT, start, rest) { ok(end) => { return result.ok(end) }, err(_) => {}, }
+    return within_reach(world, what, who, other, start, last)
+  }
+  if str.eq(what, "put down") {
+    let thing: u64 = thing_in_hand(world, who, start)
+    if thing == 0 { return result.err(no("somebody who has a thing in the hand (Take first)", "empty hands")) }
+    match put_there(world, thing, who, other, start) { ok(end) => { return result.ok(end) }, err(_) => {}, }
+    try keep_on(world, thing, who, start)
+    return within_reach(world, what, who, other, start, last)
+  }
+  together(world, what, who, other, start, last)
+}
+// The seat somebody is on.
+fn nearest_seat(world: ref<scene.Scene>, who: u64, thing: u64, time: f64) -> string effects {alloc} {
+  let slot: u64 = match scene.slot_of(world, scene.ACTORS, who) { some(value) => value, none => { return string.copy("seat") }, }
+  let from: space.Vec = acts.stand_of(world, slot, time).at
+  var names: array<string> = library_use.spots(world, thing)
+  var best: string = string.copy("seat")
+  var nearest: f64 = 1.0e9
+  var i: u64 = 0
+  loop {
+    if i == array.len(names) { break }
+    let name: string = string.copy(str.view(array.borrow(names, i)))
+    i = i + 1
+    if not str.starts_with(name, "seat") { continue }
+    match rules.anchor(world, thing, name, time) { ok(spot) => {
+        let far: f64 = space.length(space.flat(space.minus(from, spot.at)))
+        if far < nearest {
+          nearest = far
+          best = name
+        } }, err(_) => {}, }
+  }
+  best
+}
+fn last_end(world: ref<scene.Scene>) -> f64 effects {} {
+  var out: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == scene.count(world, scene.SHOTS) { break }
+    let one: ref<scene.Shot> = array.borrow(struct.borrow(world, field=shots), i)
+    if one.start + one.duration > out { out = one.start + one.duration }
+    i = i + 1
+  }
+  if out > 0.0 { out } else { 5.0 }
+}
+// Somebody who chose the bonnet, or a leg of the chair, means the car and the chair: the nearest thing of the library that holds this one, else the
+// outermost short of the room. What one takes in the hand is taken as chosen.
+pub fn meant(world: ref<scene.Scene>, what: str, id: u64) -> u64 effects {alloc} {
+  if str.eq(what, "take") or str.eq(what, "put down") { return id }
+  var at: u64 = id
+  var last: u64 = id
+  var steps: u64 = 0
+  loop {
+    let slot: u64 = match scene.slot_of(world, scene.OBJECTS, at) { some(value) => value, none => { return last }, }
+    if str.eq(str.view(struct.borrow(array.borrow(struct.borrow(world, field=objects), slot), field=kind)), "room") { return last }
+    if option.is_some(catalog.made_from(world, at)) { return at }
+    last = at
+    at = struct.get(array.borrow(struct.borrow(world, field=objects), slot), field=parent)
+    steps = steps + 1
+    if at == 0 or steps > 1000 { return last }
+  }
+  last
+}
+// The same as one step to undo; nothing is changed when it cannot be done.
+pub fn perform(doc: ref<document.Document>, what: str, who: u64, other: u64, start: f64, title: str) -> result<f64, string> effects {alloc} {
+  let before: scene.Scene = document.begin(doc)
+  let last: f64 = last_end(struct.borrow(doc, field=world))
+  let whole: u64 = meant(struct.borrow(doc, field=world), what, other)
+  match act(struct.borrow(doc, field=world), what, who, whole, start, last) {
+    ok(end) => {
+      try document.finish(doc, before, title, "")
+      document.settle(doc)
+      result.ok(end) },
+    err(problem) => {
+      document.give_up(doc, before)
+      result.err(document.plain(problem)) },
+  }
+}
+
+// ---------------------------------------------------------------- the commands
+// mine: the first person chosen. target: the last other thing or person chosen.
+type Pair = struct { mine: u64, target: u64 }
+fn pair(s: ref<session.Session>) -> Pair effects {} {
+  var out: Pair = Pair {mine: 0, target: 0}
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(s, field=chosen)) { break }
+    let id: u64 = array.get(struct.borrow(s, field=chosen), i)
+    match scene.find(session.world(s), id) { some(found) => {
+        let person: u64 = if keys.is_event(found.list) { keys.event_actor(session.world(s), found.list, found.slot) } else if (found.list == scene.ACTORS) { id } else { 0 }
+        if person != 0 and out.mine == 0 { out.mine = person }
+        else if (found.list == scene.OBJECTS) or (found.list == scene.ACTORS) { out.target = id } }, none => {}, }
+    i = i + 1
+  }
+  out
+}
+fn name_of(s: ref<session.Session>, id: u64) -> string effects {alloc} {
+  match scene.find(session.world(s), id) { some(found) => scene.name_at(session.world(s), found.list, found.slot), none => string.new(), }
+}
+fn says(s: ref<session.Session>, what: str, who: u64, end: f64) -> unit effects {alloc} {
+  var words: string = name_of(s, who)
+  string.append(words, ": ")
+  string.append(words, what)
+  let span: keys.Span = session.shot_span(s)
+  if end > s.time + 0.01 {
+    string.append(words, ", until ")
+    string.append(words, props.short(fl.round((end - span.start) * 10.0) / 10.0))
+    string.append(words, " s. ")
+    string.append(words, if end > span.start + span.duration + 0.01 { "That is after the shot ends: press Make the shot long enough on the page First shot, or begin earlier." } else { "What you choose next follows." })
+  } else { string.append(words, ".") }
+  session.say(s, words)
+}
+// Why an action cannot be, in words for a person at the window: the reasons are written for the command line as well.
+pub fn reason(problem: str) -> string effects {alloc} {
+  match str.find(problem, "a free way there") {
+    some(_) => {
+      var out: string = string.copy("They cannot get there")
+      match str.find(problem, "but found ") {
+        some(at) => if not str.starts_with(str.slice(problem, at + 10, str.len(problem)), "nothing") {
+          string.append(out, ": ")
+          string.append(out, str.slice(problem, at + 10, str.len(problem))) },
+        none => {}, }
+      string.append(out, ". Move it aside, open the door first, or place the people where nothing is between them.")
+      return out },
+    none => {},
+  }
+  match str.find(problem, "needs ") { some(at) => { if at == 0 { return text.concat("It ", problem) } }, none => {}, }
+  string.copy(problem)
+}
+fn go(s: ref<session.Session>, what: str, title: str, people: bool, ask: str) -> unit effects {alloc} {
+  let p: Pair = pair(s)
+  let is_person: bool = option.is_some(scene.slot_of(session.world(s), scene.ACTORS, p.target))
+  let either: bool = str.eq(what, "go to") or str.eq(what, "run to")
+  if p.mine == 0 or p.target == 0 or (not either and is_person != people) {
+    session.complain(s, ask)
+    return
+  }
+  match perform(session.doc(s), what, p.mine, p.target, s.time, title) {
+    ok(end) => {
+      session.settle(s)
+      says(s, title, p.mine, end)
+      if end > s.time { session.go_to(s, end) } },
+    err(problem) => { session.complain(s, str.view(reason(problem))) },
+  }
+  ()
+}
+const THING: str = "Choose a person, then hold Shift and choose the thing."
+fn go_to(s: ref<session.Session>) -> unit effects {alloc} { go(s, "go to", "Walk there", false, "Choose a person, then hold Shift and choose where they go: a thing or somebody.") }
+fn run_to(s: ref<session.Session>) -> unit effects {alloc} { go(s, "run to", "Run there", false, "Choose a person, then hold Shift and choose where they run: a thing or somebody.") }
+fn sit_down(s: ref<session.Session>) -> unit effects {alloc} { go(s, "sit down", "Go and sit down", false, "Choose a person, then hold Shift and choose the chair, sofa or bench.") }
+fn lie_on(s: ref<session.Session>) -> unit effects {alloc} { go(s, "lie on", "Lies there from the start", false, "Choose a person, then hold Shift and choose the bed.") }
+fn get_up(s: ref<session.Session>) -> unit effects {alloc} { go(s, "get up", "Get up from the bed", false, "Choose somebody who lies on a bed, then hold Shift and choose the bed.") }
+fn get_in(s: ref<session.Session>) -> unit effects {alloc} { go(s, "get in", "Get in", false, "Choose a person, then hold Shift and choose the car.") }
+fn get_out(s: ref<session.Session>) -> unit effects {alloc} { go(s, "get out", "Get out", false, "Choose somebody who sits in a car, then hold Shift and choose the car.") }
+fn ride(s: ref<session.Session>) -> unit effects {alloc} { go(s, "ride", "Rides along from here on", false, "Choose somebody in a car or on a thing that moves, then hold Shift and choose it.") }
+fn take(s: ref<session.Session>) -> unit effects {alloc} { go(s, "take", "Take it", false, THING) }
+fn put_down(s: ref<session.Session>) -> unit effects {alloc} { go(s, "put down", "Put it down", false, "Choose the person who holds a thing, then hold Shift and choose the table or shelf.") }
+fn write(s: ref<session.Session>) -> unit effects {alloc} { go(s, "write", "Go and write on it", false, "Choose a person, then hold Shift and choose the board or wall.") }
+const TWO: str = "Choose two people, with Shift held for the second. The first one goes to the other."
+pub fn hug(s: ref<session.Session>) -> unit effects {alloc} { go(s, "hug", "Hug", true, TWO) }
+pub fn shake(s: ref<session.Session>) -> unit effects {alloc} { go(s, "shake hands", "Shake hands", true, TWO) }
+fn hand_over(s: ref<session.Session>) -> unit effects {alloc} { go(s, "hand over", "Hand it over", true, "Choose the person who holds a thing, then hold Shift and choose who gets it.") }
+
+fn pose(s: ref<session.Session>, name: str) -> unit effects {alloc} {
+  let who: u64 = pair(s).mine
+  if who == 0 {
+    session.complain(s, "Choose a person first.")
+    return
+  }
+  let when: keys.Moment = session.moment(s)
+  match edits.add_pose(session.doc(s), who, name, when) {
+    ok(id) => {
+      session.settle(s)
+      session.choose(s, id) },
+    err(problem) => { session.complain(s, problem) },
+  }
+}
+fn p_kneel(s: ref<session.Session>) -> unit effects {alloc} { pose(s, "kneel") }
+fn p_idle(s: ref<session.Session>) -> unit effects {alloc} { pose(s, "idle") }
+fn p_talk(s: ref<session.Session>) -> unit effects {alloc} { pose(s, "talk") }
+fn p_listen(s: ref<session.Session>) -> unit effects {alloc} { pose(s, "listen") }
+fn p_nod(s: ref<session.Session>) -> unit effects {alloc} { pose(s, "nod") }
+fn p_shake_head(s: ref<session.Session>) -> unit effects {alloc} { pose(s, "shake head") }
+fn p_drink(s: ref<session.Session>) -> unit effects {alloc} { pose(s, "drink") }
+fn p_type(s: ref<session.Session>) -> unit effects {alloc} { pose(s, "type") }
+fn p_dance(s: ref<session.Session>) -> unit effects {alloc} { pose(s, "dance") }
+fn p_pick_up(s: ref<session.Session>) -> unit effects {alloc} { pose(s, "pick up") }
+fn p_put_down(s: ref<session.Session>) -> unit effects {alloc} { pose(s, "put down") }
+fn p_open_door(s: ref<session.Session>) -> unit effects {alloc} { pose(s, "open door") }
+fn p_crouch(s: ref<session.Session>) -> unit effects {alloc} { pose(s, "crouch") }
+fn p_lie(s: ref<session.Session>) -> unit effects {alloc} { pose(s, "lie") }
+fn p_sit_up(s: ref<session.Session>) -> unit effects {alloc} { pose(s, "sit-up") }
+pub fn p_hand_up(s: ref<session.Session>) -> unit effects {alloc} { pose(s, "hand-up") }
+fn p_hands_up(s: ref<session.Session>) -> unit effects {alloc} { pose(s, "hands-up") }
+fn p_phone(s: ref<session.Session>) -> unit effects {alloc} { pose(s, "phone") }
+fn p_carry(s: ref<session.Session>) -> unit effects {alloc} { pose(s, "carry") }
+fn p_crossed(s: ref<session.Session>) -> unit effects {alloc} { pose(s, "arms-crossed") }
+fn p_hips(s: ref<session.Session>) -> unit effects {alloc} { pose(s, "hands-on-hips") }
+fn p_hug(s: ref<session.Session>) -> unit effects {alloc} { pose(s, "hug") }
+fn p_down(s: ref<session.Session>) -> unit effects {alloc} { pose(s, "arms-down") }
+// Whoever is under strain is shaken by the moving thing they are in, when there is one.
+fn strained(s: ref<session.Session>, name: str) -> unit effects {alloc} {
+  let who: u64 = session.active(s)
+  let time: f64 = s.time
+  let before: scene.Scene = document.begin(session.doc(s))
+  match shaking.say(session.world(s), who, name, 0, time) { ok(_) => {}, err(_) => {}, }
+  let _ = session.took(s, document.finish(session.doc(s), before, "What shakes them", ""))
+  pose(s, name)
+}
+fn p_brace(s: ref<session.Session>) -> unit effects {alloc} { strained(s, "brace") }
+fn p_wrestle_controls(s: ref<session.Session>) -> unit effects {alloc} { strained(s, "wrestle controls") }
+fn p_flinch(s: ref<session.Session>) -> unit effects {alloc} { strained(s, "flinch") }
+fn p_cower(s: ref<session.Session>) -> unit effects {alloc} { strained(s, "cower") }
+fn p_shield_eyes(s: ref<session.Session>) -> unit effects {alloc} { strained(s, "shield eyes") }
+fn p_stagger(s: ref<session.Session>) -> unit effects {alloc} { strained(s, "stagger") }
+
+// The poses commands.ai does not have; the arms alone go on top of sitting or kneeling.
+pub fn put_poses(out: ref<array<commands.Command>>) -> unit effects {alloc} {
+  commands.put(out, "pose kneel", "Pose", "Kneel", "", p_kneel)
+  commands.put(out, "pose crouch", "Pose", "Crouch", "", p_crouch)
+  commands.put(out, "pose lie", "Pose", "Lie", "", p_lie)
+  commands.put(out, "pose sit-up", "Pose", "Sit up with the legs out", "", p_sit_up)
+  commands.put(out, "pose hand-up", "Pose", "Arms: one hand up", "", p_hand_up)
+  commands.put(out, "pose hands-up", "Pose", "Arms: both hands up", "", p_hands_up)
+  commands.put(out, "pose phone", "Pose", "Arms: on the phone", "", p_phone)
+  commands.put(out, "pose carry", "Pose", "Arms: carry in front", "", p_carry)
+  commands.put(out, "pose arms-crossed", "Pose", "Arms: crossed", "", p_crossed)
+  commands.put(out, "pose hands-on-hips", "Pose", "Arms: hands on the hips", "", p_hips)
+  commands.put(out, "pose hug", "Pose", "Arms: as in a hug", "", p_hug)
+  commands.put(out, "pose arms-down", "Pose", "Arms: down again", "", p_down)
+  commands.put(out, "pose idle", "Pose", "Meanwhile: wait, shifting weight", "", p_idle)
+  commands.put(out, "pose talk", "Pose", "Meanwhile: talk", "", p_talk)
+  commands.put(out, "pose listen", "Pose", "Meanwhile: listen", "", p_listen)
+  commands.put(out, "pose nod", "Pose", "Meanwhile: nod", "", p_nod)
+  commands.put(out, "pose shake head", "Pose", "Meanwhile: shake the head", "", p_shake_head)
+  commands.put(out, "pose drink", "Pose", "Meanwhile: drink", "", p_drink)
+  commands.put(out, "pose type", "Pose", "Meanwhile: type", "", p_type)
+  commands.put(out, "pose dance", "Pose", "Meanwhile: dance", "", p_dance)
+  commands.put(out, "pose brace", "Pose", "Under strain: hold on and be thrown about", "", p_brace)
+  commands.put(out, "pose wrestle controls", "Pose", "Under strain: fight the controls", "", p_wrestle_controls)
+  commands.put(out, "pose flinch", "Pose", "Under strain: flinch", "", p_flinch)
+  commands.put(out, "pose cower", "Pose", "Under strain: cower", "", p_cower)
+  commands.put(out, "pose shield eyes", "Pose", "Under strain: shield the eyes", "", p_shield_eyes)
+  commands.put(out, "pose stagger", "Pose", "Under strain: stagger", "", p_stagger)
+  commands.put(out, "pose pick up", "Pose", "Bend down and pick something up", "", p_pick_up)
+  commands.put(out, "pose put down", "Pose", "Bend down and put something down", "", p_put_down)
+  commands.put(out, "pose open door", "Pose", "Open a door", "", p_open_door)
+}
+pub fn put_acts(out: ref<array<commands.Command>>) -> unit effects {alloc} {
+  commands.put(out, "act go to", "Act", "Walk to the chosen thing or person", "", go_to)
+  commands.put(out, "act run to", "Act", "Run to the chosen thing or person", "", run_to)
+  commands.put(out, "act sit down", "Act", "Go to the chosen seat and sit down", "", sit_down)
+  commands.put(out, "act take", "Act", "Go and take the chosen thing", "", take)
+  commands.put(out, "act put down", "Act", "Put it down on the chosen thing", "", put_down)
+  commands.put(out, "act hand over", "Act", "Hand it to the other person", "", hand_over)
+  commands.put(out, "act hug", "Act", "Hug the other person", "", hug)
+  commands.put(out, "act shake hands", "Act", "Shake hands", "", shake)
+  commands.put(out, "act get in", "Act", "Get into the chosen car", "", get_in)
+  commands.put(out, "act get out", "Act", "Get out of the car", "", get_out)
+  commands.put(out, "act ride", "Act", "Ride along with the chosen thing", "", ride)
+  commands.put(out, "act lie on", "Act", "Lie on the chosen bed from the start", "", lie_on)
+  commands.put(out, "act get up", "Act", "Get up from the chosen bed", "", get_up)
+  commands.put(out, "act write", "Act", "Go and write on the chosen board", "", write)
+}

@@ -1,0 +1,804 @@
+// What a pointer means among many things: the nearest point, edge or face that can be seen there. For snapping while something is dragged.
+//
+// `add_body`, `add_mesh` and `add_thing` fill a field once, when a drag begins, `ready` ends that; then `find` answers for every step of
+// the pointer without looking at all of it. Points come back as the scene has them, not rounded on the way.
+//
+// Nothing here knows windows or scenes. Pixels come in as three plain sums (Sight): u / w and v / w are how many pixels right and down of
+// the pointer a place is seen, and `deep` how many metres in front of the eye.
+module toolkit.scene3d.model.snap
+import "../space.ai" as space
+import "body.ai" as body
+import "show.ai" as show
+import "tree.ai" as tree
+import std.float as fl
+
+pub const NOTHING: u64 = 0
+pub const POINT: u64 = 1
+pub const EDGE_MIDDLE: u64 = 2
+pub const EDGE: u64 = 3
+pub const FACE_MIDDLE: u64 = 4
+pub const FACE: u64 = 5
+
+// x * p.x + y * p.y + z * p.z + c
+pub type Sum = struct { x: f64, y: f64, z: f64, c: f64 }
+pub fn sum(way: space.Vec, c: f64) -> Sum effects {} { Sum {x: way.x, y: way.y, z: way.z, c: c} }
+fn at_sum(s: Sum, p: space.Vec) -> f64 effects {} { s.x * p.x + s.y * p.y + s.z * p.z + s.c }
+// The same sum for places given in the space of `m`.
+fn inside_of(s: Sum, m: space.Place) -> Sum effects {} {
+  let way: space.Vec = space.vec(s.x, s.y, s.z)
+  Sum {x: space.dot(way, m.x), y: space.dot(way, m.y), z: space.dot(way, m.z), c: space.dot(way, m.at) + s.c}
+}
+// ray: from the eye through the pointer. level: lines of sight are parallel, all along `ray.along`; else they come from ray.from_point.
+pub type Sight = struct { u: Sum, v: Sum, w: Sum, deep: Sum, ray: space.Ray, level: bool }
+// Seen from `eye` (it looks along its own -Z) in a picture of width by height pixels, with the pointer at x, y from its top left corner.
+// flat: metres the picture is high when there is no perspective, else 0.
+pub fn sight(eye: space.Place, fov_y: f64, width: f64, height: f64, flat: f64, x: f64, y: f64) -> Sight effects {} {
+  let k: f64 = if flat > 0.0 { height / flat } else { height * 0.5 / fl.tan(fov_y * 0.5) }
+  let right: f64 = width * 0.5 - x
+  let down: f64 = height * 0.5 - y
+  let deep: Sum = sum(space.times(eye.z, -1.0), space.dot(eye.z, eye.at))
+  let across: Sum = sum(space.times(eye.x, k), -k * space.dot(eye.x, eye.at))
+  let under: Sum = sum(space.times(eye.y, -k), k * space.dot(eye.y, eye.at))
+  if flat > 0.0 {
+    let from_here: space.Vec = space.plus(eye.at, space.plus(space.times(eye.x, -right / k), space.times(eye.y, down / k)))
+    return Sight {u: Sum {x: across.x, y: across.y, z: across.z, c: across.c + right}, v: Sum {x: under.x, y: under.y, z: under.z, c: under.c + down},
+      w: sum(space.zero(), 1.0), deep: deep, ray: space.Ray {from_point: from_here, along: space.times(eye.z, -1.0)}, level: true}
+  }
+  let along: space.Vec = space.minus(space.plus(space.times(eye.x, -right / k), space.times(eye.y, down / k)), eye.z)
+  Sight {u: plus_of(across, deep, right), v: plus_of(under, deep, down), w: deep, deep: deep, ray: space.Ray {from_point: eye.at, along: space.unit_or(along, space.times(eye.z, -1.0))}, level: false}
+}
+fn plus_of(a: Sum, b: Sum, k: f64) -> Sum effects {} { Sum {x: a.x + b.x * k, y: a.y + b.y * k, z: a.z + b.z * k, c: a.c + b.c * k} }
+// How many pixels from the pointer a place is seen; very many when it is behind the eye.
+pub fn pixels_off(g: Sight, p: space.Vec) -> f64 effects {} { off_of(Local {u: g.u, v: g.v, w: g.w, deep: g.deep}, p) }
+// How many pixels a metre across the line of sight is at a place in front of the eye, and how many metres in front that is.
+pub fn pixels_a_metre(g: Sight, p: space.Vec) -> f64 effects {} {
+  let k: f64 = space.length(space.cross(space.vec(g.u.x, g.u.y, g.u.z), space.vec(g.deep.x, g.deep.y, g.deep.z)))
+  let w: f64 = at_sum(g.w, p)
+  if w > 1.0e-9 { k / w } else { 0.0 }
+}
+pub fn depth(g: Sight, p: space.Vec) -> f64 effects {} { at_sum(g.deep, p) }
+// What may be found, and how many pixels from the pointer.
+pub type Wish = struct { points: bool, edges: bool, edge_middles: bool, faces: bool, face_middles: bool, reach: f64 }
+
+// One surface in its own space. face: which face a triangle is of; empty for a drawing mesh, where flat pieces are found when they are
+// asked for. first, ring: the corners of the faces. fine: what counts as nothing there, in its own metres.
+type Shape = struct { at: array<space.Vec>, tris: array<u32>, face: array<u32>, first: array<u32>, ring: array<u32>, t: tree.Tree, fine: f64 }
+type Thing = struct { shape: u64, id: u64, place: space.Place, back: space.Place }
+// The flat piece found last: nearly every step of the pointer asks for the same one again.
+type Piece = struct { thing: u64, tris: array<u32> }
+pub type Field = struct { shapes: array<Shape>, things: array<Thing>, low: array<space.Vec>, high: array<space.Vec>, top: tree.Tree, piece: Piece, looked: u64, tried: u64 }
+
+// kind: what it is. at: the place to go to. way: straight out of the face, or of the face it belongs to, toward the eye. lines: what to show
+// of it, two places for each line. thing: whose it is.
+pub type Found = struct { kind: u64, id: u64, at: space.Vec, way: space.Vec, lines: array<space.Vec>, far: f64 }
+
+fn no_tree() -> tree.Tree effects {alloc} { tree.build(array.new(), array.new()) }
+pub fn empty() -> Field effects {alloc} {
+  Field {shapes: array.new(), things: array.new(), low: array.new(), high: array.new(), top: no_tree(), piece: Piece {thing: 0, tris: array.new()}, looked: 0, tried: 0}
+}
+
+// ---------------------------------------------------------------- filling it
+fn corner_at(at: ref<array<space.Vec>>, tris: ref<array<u32>>, i: u64) -> space.Vec effects {} { array.get(at, body.at32(tris, i)) }
+fn tree_of(at: ref<array<space.Vec>>, tris: ref<array<u32>>) -> tree.Tree effects {alloc} {
+  let many: u64 = array.len(tris) / 3
+  var low: array<space.Vec> = array.new()
+  var high: array<space.Vec> = array.new()
+  array.reserve(low, many)
+  array.reserve(high, many)
+  var i: u64 = 0
+  loop {
+    if i == many { break }
+    let a: space.Vec = corner_at(at, tris, i * 3)
+    let b: space.Vec = corner_at(at, tris, i * 3 + 1)
+    let c: space.Vec = corner_at(at, tris, i * 3 + 2)
+    array.push(low, body.low_of(a, body.low_of(b, c)))
+    array.push(high, body.high_of(a, body.high_of(b, c)))
+    i += 1
+  }
+  tree.build(low, high)
+}
+fn put_shape(f: ref<Field>, at: array<space.Vec> own, tris: array<u32> own, face: array<u32> own, first: array<u32> own, ring: array<u32> own) -> u64 effects {alloc} {
+  var points: array<space.Vec> = at
+  var corners: array<u32> = tris
+  let t: tree.Tree = tree_of(points, corners)
+  var long: f64 = 0.0
+  if array.len(corners) > 0 {
+    let size: space.Vec = space.minus(array.get(t.node_high, 1), array.get(t.node_low, 1))
+    long = body.greater(size.x, body.greater(size.y, size.z))
+  }
+  array.push(f.shapes, Shape {at: points, tris: corners, face: face, first: first, ring: ring, t: t, fine: long * 1.0e-6})
+  array.len(f.shapes) - 1
+}
+// A body with its own faces. The answer is the number `add_thing` wants.
+pub fn add_body(f: ref<Field>, b: ref<body.Body>) -> u64 effects {alloc} {
+  var cut: show.Triangles = show.triangles(b)
+  var first: array<u32> = array.new()
+  var ring: array<u32> = array.new()
+  let faces: u64 = body.face_count(b)
+  array.reserve(first, faces + 1)
+  array.reserve(ring, body.corner_count(b))
+  var i: u64 = 0
+  loop {
+    if i == faces { break }
+    array.push(first, body.slim(array.len(ring)))
+    let from_here: u64 = body.first(b, i)
+    let many: u64 = body.sides(b, i)
+    var k: u64 = 0
+    loop {
+      if k == many { break }
+      array.push(ring, body.slim(body.vert_of(b, from_here + k)))
+      k += 1
+    }
+    i += 1
+  }
+  array.push(first, body.slim(array.len(ring)))
+  put_shape(f, array.copy(array.view(b.at)), struct.replace(cut, array.new(), field=verts), struct.replace(cut, array.new(), field=faces), first, ring)
+}
+// Triangles as they are drawn: three numbers for each vertex, three vertices for each triangle. A list that points beside the vertices is left out.
+pub fn add_mesh(f: ref<Field>, positions: ref<array<f32>>, indices: ref<array<u32>>) -> u64 effects {alloc} {
+  var at: array<space.Vec> = array.new()
+  let many: u64 = array.len(positions) / 3
+  array.reserve(at, many)
+  var i: u64 = 0
+  loop {
+    if i == many { break }
+    array.push(at, space.vec(cast.float(array.get(positions, i * 3)), cast.float(array.get(positions, i * 3 + 1)), cast.float(array.get(positions, i * 3 + 2))))
+    i += 1
+  }
+  var tris: array<u32> = array.new()
+  array.reserve(tris, array.len(indices))
+  i = 0
+  loop {
+    if i + 2 >= array.len(indices) { break }
+    let a: u32 = array.get(indices, i)
+    let b: u32 = array.get(indices, i + 1)
+    let c: u32 = array.get(indices, i + 2)
+    if body.wide(a) < many and body.wide(b) < many and body.wide(c) < many {
+      array.push(tris, a)
+      array.push(tris, b)
+      array.push(tris, c)
+    }
+    i += 3
+  }
+  put_shape(f, at, tris, array.new(), array.new(), array.new())
+}
+// Put a surface somewhere; the same one may be put in many places. One that is squashed flat or has no triangles is left out.
+pub fn add_thing(f: ref<Field>, shape: u64, id: u64, place: space.Place) -> unit effects {alloc} {
+  if shape >= array.len(f.shapes) { return () }
+  let s: ref<Shape> = array.borrow(f.shapes, shape)
+  if array.len(s.tris) == 0 { return () }
+  let back: space.Place = match space.inverse(place) { some(value) => value, none => { return () }, }
+  let low: space.Vec = array.get(s.t.node_low, 1)
+  let high: space.Vec = array.get(s.t.node_high, 1)
+  let middle: space.Vec = space.point(place, space.between(low, high, 0.5))
+  let half: space.Vec = space.times(space.minus(high, low), 0.5)
+  let wide: space.Vec = space.vec(fl.abs(place.x.x) * half.x + fl.abs(place.y.x) * half.y + fl.abs(place.z.x) * half.z,
+    fl.abs(place.x.y) * half.x + fl.abs(place.y.y) * half.y + fl.abs(place.z.y) * half.z, fl.abs(place.x.z) * half.x + fl.abs(place.y.z) * half.y + fl.abs(place.z.z) * half.z)
+  if not space.finite(middle) or not space.finite(wide) { return () }
+  array.push(f.low, space.minus(middle, wide))
+  array.push(f.high, space.plus(middle, wide))
+  array.push(f.things, Thing {shape: shape, id: id, place: place, back: back})
+}
+pub fn ready(f: ref<Field>) -> unit effects {alloc} { f.top = tree.build(array.copy(array.view(f.low)), array.copy(array.view(f.high))) }
+pub fn triangles(f: ref<Field>) -> u64 effects {} {
+  var out: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i == array.len(f.things) { break }
+    out += array.len(array.borrow(f.shapes, array.borrow(f.things, i).shape).tris) / 3
+    i += 1
+  }
+  out
+}
+// Every point of everything, in the scene.
+pub fn all_points(f: ref<Field>) -> array<space.Vec> effects {alloc} {
+  var out: array<space.Vec> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(f.things) { break }
+    let one: Thing = array.get(f.things, i)
+    let s: ref<Shape> = array.borrow(f.shapes, one.shape)
+    var k: u64 = 0
+    loop {
+      if k == array.len(s.at) { break }
+      array.push(out, space.point(one.place, array.get(s.at, k)))
+      k += 1
+    }
+    i += 1
+  }
+  out
+}
+
+// The points of the only thing there, in its own space, in the order of `all_points`.
+pub fn own_points(f: ref<Field>) -> array<space.Vec> effects {alloc} {
+  if array.len(f.things) != 1 { return array.new() }
+  array.copy(array.view(array.borrow(f.shapes, array.borrow(f.things, 0).shape).at))
+}
+
+// ---------------------------------------------------------------- lines of sight
+// Where a line enters a box, in lengths of `along`; less than 0 when it passes by or enters after `most`.
+fn enters(r: space.Ray, low: space.Vec, high: space.Vec, most: f64) -> f64 effects {} {
+  if low.x > high.x { return -1.0 }
+  var a: f64 = 0.0
+  var b: f64 = most
+  var axis: u64 = 0
+  loop {
+    if axis == 3 { break }
+    let o: f64 = body.axis_of(r.from_point, axis)
+    let d: f64 = body.axis_of(r.along, axis)
+    let l: f64 = body.axis_of(low, axis)
+    let h: f64 = body.axis_of(high, axis)
+    let slack: f64 = (fl.abs(l) + fl.abs(h) + fl.abs(o)) * 1.0e-14
+    if d == 0.0 {
+      if o < l - slack or o > h + slack { return -1.0 }
+    } else {
+      let k: f64 = 1.0 / d
+      let p: f64 = (l - slack - o) * k
+      let q: f64 = (h + slack - o) * k
+      a = body.greater(a, body.lesser(p, q))
+      b = body.lesser(b, body.greater(p, q))
+      if a > b { return -1.0 }
+    }
+    axis += 1
+  }
+  a
+}
+type Met = struct { thing: u64, tri: u64, far: f64 }
+type Step = struct { node: u32, far: f64 }
+fn meet_shape(s: ref<Shape>, r: space.Ray, most: f64, enough: bool) -> option<Met> effects {alloc} {
+  var best: option<Met> = option.none()
+  var least: f64 = most
+  var todo: array<Step> = array.new()
+  let start: f64 = enters(r, array.get(s.t.node_low, 1), array.get(s.t.node_high, 1), least)
+  if start < 0.0 { return best }
+  array.push(todo, Step {node: 1, far: start})
+  loop {
+    let here: Step = match array.pop(todo) { some(value) => value, none => { break }, }
+    if here.far > least { continue }
+    let node: u64 = body.wide(here.node)
+    if node >= s.t.leaves {
+      var i: u64 = (node - s.t.leaves) * tree.HOLD
+      let stop: u64 = if i + tree.HOLD < tree.size(s.t) { i + tree.HOLD } else { tree.size(s.t) }
+      loop {
+        if i >= stop { break }
+        let tri: u64 = tree.item_at(s.t, i)
+        match space.ray_triangle(r, corner_at(s.at, s.tris, tri * 3), corner_at(s.at, s.tris, tri * 3 + 1), corner_at(s.at, s.tris, tri * 3 + 2)) {
+          some(far) => { if far < least {
+              least = far
+              best = option.some(Met {thing: 0, tri: tri, far: far})
+            } },
+          none => {},
+        }
+        i += 1
+      }
+      if enough and option.is_some(best) { return best }
+      continue
+    }
+    let a: f64 = enters(r, array.get(s.t.node_low, node * 2), array.get(s.t.node_high, node * 2), least)
+    let b: f64 = enters(r, array.get(s.t.node_low, node * 2 + 1), array.get(s.t.node_high, node * 2 + 1), least)
+    // The nearer one is looked at first, so it goes on last.
+    let one: Step = Step {node: body.slim(node * 2), far: a}
+    let two: Step = Step {node: body.slim(node * 2 + 1), far: b}
+    if a >= 0.0 and b >= 0.0 {
+      array.push(todo, if a <= b { two } else { one })
+      array.push(todo, if a <= b { one } else { two })
+    } else if a >= 0.0 { array.push(todo, one) } else if b >= 0.0 { array.push(todo, two) }
+  }
+  best
+}
+// What a line of sight meets first before `most` lengths of `along`; with `enough` anything that is in the way.
+fn meet(f: ref<Field>, r: space.Ray, most: f64, enough: bool) -> option<Met> effects {alloc} {
+  var best: option<Met> = option.none()
+  var least: f64 = most
+  if array.len(f.things) == 0 { return best }
+  var todo: array<Step> = array.new()
+  let start: f64 = enters(r, array.get(f.top.node_low, 1), array.get(f.top.node_high, 1), least)
+  if start < 0.0 { return best }
+  array.push(todo, Step {node: 1, far: start})
+  loop {
+    let here: Step = match array.pop(todo) { some(value) => value, none => { break }, }
+    if here.far > least { continue }
+    let node: u64 = body.wide(here.node)
+    if node >= f.top.leaves {
+      var i: u64 = (node - f.top.leaves) * tree.HOLD
+      let stop: u64 = if i + tree.HOLD < tree.size(f.top) { i + tree.HOLD } else { tree.size(f.top) }
+      loop {
+        if i >= stop { break }
+        let which: u64 = tree.item_at(f.top, i)
+        i += 1
+        if enters(r, array.get(f.low, which), array.get(f.high, which), least) < 0.0 { continue }
+        let one: Thing = array.get(f.things, which)
+        let line: space.Ray = space.Ray {from_point: space.point(one.back, r.from_point), along: space.along(one.back, r.along)}
+        match meet_shape(array.borrow(f.shapes, one.shape), line, least, enough) {
+          some(m) => {
+            least = m.far
+            best = option.some(Met {thing: which, tri: m.tri, far: m.far}) },
+          none => {},
+        }
+        if enough and option.is_some(best) { return best }
+      }
+      continue
+    }
+    let a: f64 = enters(r, array.get(f.top.node_low, node * 2), array.get(f.top.node_high, node * 2), least)
+    let b: f64 = enters(r, array.get(f.top.node_low, node * 2 + 1), array.get(f.top.node_high, node * 2 + 1), least)
+    let one: Step = Step {node: body.slim(node * 2), far: a}
+    let two: Step = Step {node: body.slim(node * 2 + 1), far: b}
+    if a >= 0.0 and b >= 0.0 {
+      array.push(todo, if a <= b { two } else { one })
+      array.push(todo, if a <= b { one } else { two })
+    } else if a >= 0.0 { array.push(todo, one) } else if b >= 0.0 { array.push(todo, two) }
+  }
+  best
+}
+// So many looks at whether something is hidden are enough for one step of the pointer.
+const MOST_LOOKS: u64 = 400
+// And so many triangles near it. Where more than that lie within reach of the pointer, they are far smaller than a pixel; the best so far is taken.
+const MOST_TRIED: u64 = 12000
+// Is nothing in front of a place? What it lies on itself does not count.
+fn is_seen(f: ref<Field>, g: Sight, p: space.Vec) -> bool effects {alloc} {
+  if f.looked >= MOST_LOOKS { return false }
+  f.looked += 1
+  let line: space.Ray = if g.level { space.Ray {from_point: space.minus(p, space.times(g.ray.along, at_sum(g.deep, p))), along: space.times(g.ray.along, at_sum(g.deep, p))} }
+    else { space.Ray {from_point: g.ray.from_point, along: space.minus(p, g.ray.from_point)} }
+  not option.is_some(meet(f, line, 1.0 - 1.0e-5, true))
+}
+
+// ---------------------------------------------------------------- faces
+fn point_in(f: ref<Field>, one: Thing, tri: u64, k: u64) -> space.Vec effects {} {
+  let s: ref<Shape> = array.borrow(f.shapes, one.shape)
+  space.point(one.place, corner_at(s.at, s.tris, tri * 3 + k))
+}
+fn same_place(a: space.Vec, b: space.Vec, fine: f64) -> bool effects {} { fl.abs(a.x - b.x) <= fine and fl.abs(a.y - b.y) <= fine and fl.abs(a.z - b.z) <= fine }
+// The triangle on the other side of side k (from corner k to the next) of a drawing mesh, when both lie in one plane.
+fn flat_neighbour(s: ref<Shape>, tri: u64, k: u64, near: ref<array<u32>>) -> option<u64> effects {alloc} {
+  let p: space.Vec = corner_at(s.at, s.tris, tri * 3)
+  let q: space.Vec = corner_at(s.at, s.tris, tri * 3 + 1)
+  let r: space.Vec = corner_at(s.at, s.tris, tri * 3 + 2)
+  let a: space.Vec = if k == 0 { p } else if k == 1 { q } else { r }
+  let b: space.Vec = if k == 0 { q } else if k == 1 { r } else { p }
+  let out: space.Vec = body.direction(space.cross(space.minus(q, p), space.minus(r, p)), space.zero())
+  let room: space.Vec = space.vec(s.fine, s.fine, s.fine)
+  // How far beside the plane still counts: rounding, and a ten thousandth of the side.
+  let slack: f64 = s.fine * 2.0 + space.distance(a, b) * 1.0e-4
+  body.shorten(near, 0)
+  tree.touching(s.t, space.minus(a, room), space.plus(a, room), near)
+  var i: u64 = 0
+  loop {
+    if i == array.len(near) { break }
+    let other: u64 = body.at32(near, i)
+    i += 1
+    if other == tri { continue }
+    var has_a: bool = false
+    var has_b: bool = false
+    var third: space.Vec = a
+    var n: u64 = 0
+    loop {
+      if n == 3 { break }
+      let c: space.Vec = corner_at(s.at, s.tris, other * 3 + n)
+      if same_place(c, a, s.fine) { has_a = true } else if same_place(c, b, s.fine) { has_b = true } else { third = c }
+      n += 1
+    }
+    if has_a and has_b and fl.abs(space.dot(space.minus(third, a), out)) <= slack {
+      let way: space.Vec = space.cross(space.minus(corner_at(s.at, s.tris, other * 3 + 1), corner_at(s.at, s.tris, other * 3)), space.minus(corner_at(s.at, s.tris, other * 3 + 2), corner_at(s.at, s.tris, other * 3)))
+      if space.dot(way, out) > 0.0 { return option.some(other) }
+    }
+  }
+  option.none()
+}
+// Is side k of a triangle an edge of the shape, and not only a cut through one of its faces?
+fn is_edge(s: ref<Shape>, tri: u64, k: u64, near: ref<array<u32>>) -> bool effects {alloc} {
+  if array.len(s.face) == 0 { return not option.is_some(flat_neighbour(s, tri, k, near)) }
+  let a: u32 = array.get(s.tris, tri * 3 + k)
+  let b: u32 = array.get(s.tris, tri * 3 + (k + 1) % 3)
+  let face: u64 = body.at32(s.face, tri)
+  let from_here: u64 = body.at32(s.first, face)
+  let stop: u64 = body.at32(s.first, face + 1)
+  var i: u64 = from_here
+  loop {
+    if i >= stop { break }
+    let c: u32 = array.get(s.ring, i)
+    let d: u32 = array.get(s.ring, if i + 1 == stop { from_here } else { i + 1 })
+    if (c == a and d == b) or (c == b and d == a) { return true }
+    i += 1
+  }
+  false
+}
+// A flat piece of a drawing mesh with more triangles than this counts by its single triangles.
+const MOST_FLAT: u64 = 1000
+// The triangles of the face a triangle is of.
+fn piece_of(s: ref<Shape>, tri: u64) -> array<u32> effects {alloc} {
+  var out: array<u32> = array.new()
+  if array.len(s.face) > 0 {
+    // The triangles of a face follow each other.
+    let face: u32 = array.get(s.face, tri)
+    var i: u64 = tri
+    loop {
+      if i == 0 { break }
+      if (array.get(s.face, i - 1) != face) { break }
+      i -= 1
+    }
+    loop {
+      if i == array.len(s.face) { break }
+      if (array.get(s.face, i) != face) { break }
+      array.push(out, body.slim(i))
+      i += 1
+    }
+    return out
+  }
+  var near: array<u32> = array.new()
+  var known: body.Pairs = body.pairs(64)
+  array.push(out, body.slim(tri))
+  body.put_key(known, tri, 1)
+  var i: u64 = 0
+  loop {
+    if i == array.len(out) { break }
+    if array.len(out) > MOST_FLAT { return [body.slim(tri)] }
+    let one: u64 = body.at32(out, i)
+    var k: u64 = 0
+    loop {
+      if k == 3 { break }
+      match flat_neighbour(s, one, k, near) {
+        some(next) => { if not option.is_some(body.find_key(known, next)) {
+            body.put_key(known, next, 1)
+            array.push(out, body.slim(next))
+          } },
+        none => {},
+      }
+      k += 1
+    }
+    i += 1
+  }
+  out
+}
+fn holds(xs: ref<array<u32>>, x: u64) -> bool effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(xs) { return false }
+    if body.at32(xs, i) == x { return true }
+    i += 1
+  }
+  false
+}
+fn take_piece(f: ref<Field>, thing: u64, tri: u64) -> unit effects {alloc} {
+  if array.len(f.piece.tris) > 0 and f.piece.thing == thing and holds(f.piece.tris, tri) { return () }
+  let found: array<u32> = piece_of(array.borrow(f.shapes, array.borrow(f.things, thing).shape), tri)
+  f.piece = Piece {thing: thing, tris: found}
+}
+type Side = struct { middle: space.Vec, way: space.Vec }
+// The middle and direction of the piece taken last. Three or four corners have their plain middle, everything else that of its area.
+fn side_of(f: ref<Field>) -> Side effects {alloc} {
+  let one: Thing = array.get(f.things, f.piece.thing)
+  let start: space.Vec = point_in(f, one, body.at32(f.piece.tris, 0), 0)
+  var all: space.Vec = space.zero()
+  var heavy: space.Vec = space.zero()
+  var size: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == array.len(f.piece.tris) { break }
+    let tri: u64 = body.at32(f.piece.tris, i)
+    let a: space.Vec = space.minus(point_in(f, one, tri, 0), start)
+    let b: space.Vec = space.minus(point_in(f, one, tri, 1), start)
+    let c: space.Vec = space.minus(point_in(f, one, tri, 2), start)
+    let area: space.Vec = space.cross(space.minus(b, a), space.minus(c, a))
+    let much: f64 = space.length(area)
+    all = space.plus(all, area)
+    heavy = space.plus(heavy, space.times(space.plus(a, space.plus(b, c)), much / 3.0))
+    size += much
+    i += 1
+  }
+  var middle: space.Vec = if size > 0.0 { space.plus(start, space.times(heavy, 1.0 / size)) } else { start }
+  // Two triangles that make a parallelogram: half way between two corners across from each other has no rounding to speak of.
+  match across(f, one) { some(value) => { middle = value }, none => {}, }
+  Side {middle: middle, way: body.direction(all, space.vec(0.0, 1.0, 0.0))}
+}
+fn across(f: ref<Field>, one: Thing) -> option<space.Vec> effects {alloc} {
+  if array.len(f.piece.tris) != 2 { return option.none() }
+  let s: ref<Shape> = array.borrow(f.shapes, one.shape)
+  let first: u64 = body.at32(f.piece.tris, 0)
+  let second: u64 = body.at32(f.piece.tris, 1)
+  var k: u64 = 0
+  loop {
+    if k == 3 { break }
+    let a: space.Vec = corner_at(s.at, s.tris, first * 3 + k)
+    let b: space.Vec = corner_at(s.at, s.tris, first * 3 + (k + 1) % 3)
+    let c: space.Vec = corner_at(s.at, s.tris, first * 3 + (k + 2) % 3)
+    // c is alone when a and b are both of the other triangle; its partner is the one there that is neither.
+    var shared: u64 = 0
+    var d: space.Vec = c
+    var n: u64 = 0
+    loop {
+      if n == 3 { break }
+      let p: space.Vec = corner_at(s.at, s.tris, second * 3 + n)
+      if same_place(p, a, s.fine) or same_place(p, b, s.fine) { shared += 1 } else { d = p }
+      n += 1
+    }
+    if shared == 2 {
+      let half: space.Vec = space.times(space.plus(a, b), 0.5)
+      let other: space.Vec = space.times(space.plus(c, d), 0.5)
+      return if space.distance(half, other) <= 1.0e-6 * space.distance(a, b) { option.some(space.point(one.place, half)) } else { option.none() }
+    }
+    k += 1
+  }
+  option.none()
+}
+// The rim of the piece taken last; of one with very many corners only so much.
+fn rim(f: ref<Field>) -> array<space.Vec> effects {alloc} {
+  var out: array<space.Vec> = array.new()
+  let one: Thing = array.get(f.things, f.piece.thing)
+  let s: ref<Shape> = array.borrow(f.shapes, one.shape)
+  if array.len(s.face) > 0 {
+    let face: u64 = body.at32(s.face, body.at32(f.piece.tris, 0))
+    let from_here: u64 = body.at32(s.first, face)
+    let stop: u64 = body.at32(s.first, face + 1)
+    var i: u64 = from_here
+    loop {
+      if i >= stop or i > from_here + 400 { break }
+      array.push(out, space.point(one.place, array.get(s.at, body.at32(s.ring, i))))
+      array.push(out, space.point(one.place, array.get(s.at, body.at32(s.ring, if i + 1 == stop { from_here } else { i + 1 }))))
+      i += 1
+    }
+    return out
+  }
+  var near: array<u32> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(f.piece.tris) or i > 200 { break }
+    let tri: u64 = body.at32(f.piece.tris, i)
+    var k: u64 = 0
+    loop {
+      if k == 3 { break }
+      if is_edge(s, tri, k, near) {
+        array.push(out, space.point(one.place, corner_at(s.at, s.tris, tri * 3 + k)))
+        array.push(out, space.point(one.place, corner_at(s.at, s.tris, tri * 3 + (k + 1) % 3)))
+      }
+      k += 1
+    }
+    i += 1
+  }
+  out
+}
+
+// ---------------------------------------------------------------- near the pointer
+// Sums for one thing, in its own space.
+type Local = struct { u: Sum, v: Sum, w: Sum, deep: Sum }
+fn middle_and_reach(s: Sum, middle: space.Vec, half: space.Vec) -> space.Vec effects {} {
+  // x: the least the sum is in a box, y: the most.
+  let m: f64 = at_sum(s, middle)
+  let r: f64 = fl.abs(s.x) * half.x + fl.abs(s.y) * half.y + fl.abs(s.z) * half.z
+  space.vec(m - r, m + r, 0.0)
+}
+fn least_size(span: space.Vec) -> f64 effects {} { if span.x > 0.0 { span.x } else if span.y < 0.0 { -span.y } else { 0.0 } }
+// No place in a box is seen nearer to the pointer than this many pixels.
+fn pixels_to(l: Local, low: space.Vec, high: space.Vec) -> f64 effects {} {
+  if low.x > high.x { return 1.0e300 }
+  let middle: space.Vec = space.times(space.plus(low, high), 0.5)
+  let half: space.Vec = space.times(space.minus(high, low), 0.5)
+  let w: space.Vec = middle_and_reach(l.w, middle, half)
+  if w.y <= 0.0 { return 1.0e300 }
+  let u: f64 = least_size(middle_and_reach(l.u, middle, half))
+  let v: f64 = least_size(middle_and_reach(l.v, middle, half))
+  // A little less, so that rounding never loses what lies on the rim.
+  fl.sqrt(u * u + v * v) / w.y * (1.0 - 1.0e-9)
+}
+// point: the best point or middle so far; edge: the best edge.
+type Best = struct { kind: u64, thing: u64, tri: u64, side: u64, at: space.Vec, off: f64 }
+fn no_best(reach: f64) -> Best effects {} { Best {kind: NOTHING, thing: 0, tri: 0, side: 0, at: space.zero(), off: reach} }
+type Search = struct { point: Best, edge: Best, near: array<u32> }
+fn off_of(l: Local, p: space.Vec) -> f64 effects {} {
+  let w: f64 = at_sum(l.w, p)
+  if w <= 1.0e-9 or at_sum(l.deep, p) <= 1.0e-9 { return 1.0e300 }
+  let u: f64 = at_sum(l.u, p) / w
+  let v: f64 = at_sum(l.v, p) / w
+  fl.sqrt(u * u + v * v)
+}
+// Where along a side, 0 to 1, it is seen nearest to the pointer.
+fn along_side(l: Local, a: space.Vec, b: space.Vec) -> option<f64> effects {} {
+  var from_here: f64 = 0.0
+  var to: f64 = 1.0
+  let wa: f64 = at_sum(l.w, a)
+  let wb: f64 = at_sum(l.w, b)
+  let da: f64 = at_sum(l.deep, a)
+  let db: f64 = at_sum(l.deep, b)
+  let least: f64 = 1.0e-4
+  if da < least and db < least { return option.none() }
+  // The part behind the eye is cut off.
+  if da < least { from_here = (least - da) / (db - da) }
+  if db < least { to = (least - da) / (db - da) }
+  let w0: f64 = space.mix(wa, wb, from_here)
+  let w1: f64 = space.mix(wa, wb, to)
+  let x0: f64 = space.mix(at_sum(l.u, a), at_sum(l.u, b), from_here) / w0
+  let y0: f64 = space.mix(at_sum(l.v, a), at_sum(l.v, b), from_here) / w0
+  let x1: f64 = space.mix(at_sum(l.u, a), at_sum(l.u, b), to) / w1
+  let y1: f64 = space.mix(at_sum(l.v, a), at_sum(l.v, b), to) / w1
+  let long: f64 = (x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0)
+  let seen: f64 = if long < 1.0e-12 { 0.0 } else { space.clamp(-(x0 * (x1 - x0) + y0 * (y1 - y0)) / long, 0.0, 1.0) }
+  // Half way in the picture is not half way in the room.
+  let t: f64 = seen * w0 / ((1.0 - seen) * w1 + seen * w0)
+  option.some(space.mix(from_here, to, t))
+}
+fn try_triangle(f: ref<Field>, g: Sight, wish: Wish, l: Local, which: u64, tri: u64, q: ref<Search>) -> unit effects {alloc} {
+  let one: Thing = array.get(f.things, which)
+  let shape: u64 = one.shape
+  var k: u64 = 0
+  loop {
+    if k == 3 { break }
+    let a: space.Vec = corner_at(array.borrow(f.shapes, shape).at, array.borrow(f.shapes, shape).tris, tri * 3 + k)
+    if wish.points {
+      let off: f64 = off_of(l, a)
+      if off < q.point.off {
+        let p: space.Vec = space.point(one.place, a)
+        if is_seen(f, g, p) { q.point = Best {kind: POINT, thing: which, tri: tri, side: k, at: p, off: off} }
+      }
+    }
+    if wish.edges or wish.edge_middles {
+      let b: space.Vec = corner_at(array.borrow(f.shapes, shape).at, array.borrow(f.shapes, shape).tris, tri * 3 + (k + 1) % 3)
+      let middle: space.Vec = space.times(space.plus(a, b), 0.5)
+      if wish.edge_middles {
+        let off: f64 = off_of(l, middle)
+        if off < q.point.off and is_edge(array.borrow(f.shapes, shape), tri, k, struct.borrow(q, field=near)) {
+          let p: space.Vec = space.point(one.place, middle)
+          if is_seen(f, g, p) { q.point = Best {kind: EDGE_MIDDLE, thing: which, tri: tri, side: k, at: p, off: off} }
+        }
+      }
+      if q.point.kind == NOTHING {
+        match along_side(l, a, b) {
+          some(t) => {
+            let there: space.Vec = space.between(a, b, t)
+            let off: f64 = off_of(l, there)
+            if off < q.edge.off and is_edge(array.borrow(f.shapes, shape), tri, k, struct.borrow(q, field=near)) {
+              let p: space.Vec = space.between(space.point(one.place, a), space.point(one.place, b), t)
+              if is_seen(f, g, p) { q.edge = Best {kind: EDGE, thing: which, tri: tri, side: k, at: p, off: off} }
+            }
+          },
+          none => {},
+        }
+      }
+    }
+    k += 1
+  }
+}
+// Nothing farther from the pointer than this can change the answer any more.
+fn limit(wish: Wish, q: ref<Search>) -> f64 effects {} {
+  if q.point.kind != NOTHING { return q.point.off }
+  if wish.points or wish.edge_middles { wish.reach } else { q.edge.off }
+}
+fn search_thing(f: ref<Field>, g: Sight, wish: Wish, which: u64, q: ref<Search>) -> unit effects {alloc} {
+  let one: Thing = array.get(f.things, which)
+  let l: Local = Local {u: inside_of(g.u, one.place), v: inside_of(g.v, one.place), w: inside_of(g.w, one.place), deep: inside_of(g.deep, one.place)}
+  var todo: array<Step> = array.new()
+  array.push(todo, Step {node: 1, far: 0.0})
+  loop {
+    let here: Step = match array.pop(todo) { some(value) => value, none => { break }, }
+    if f.tried >= MOST_TRIED or f.looked >= MOST_LOOKS { break }
+    if here.far >= limit(wish, q) { continue }
+    let node: u64 = body.wide(here.node)
+    let leaves: u64 = array.borrow(f.shapes, one.shape).t.leaves
+    if node >= leaves {
+      var i: u64 = (node - leaves) * tree.HOLD
+      let all: u64 = tree.size(array.borrow(f.shapes, one.shape).t)
+      let stop: u64 = if i + tree.HOLD < all { i + tree.HOLD } else { all }
+      loop {
+        if i >= stop { break }
+        try_triangle(f, g, wish, l, which, tree.item_at(array.borrow(f.shapes, one.shape).t, i), q)
+        f.tried += 1
+        i += 1
+      }
+      continue
+    }
+    let t: ref<tree.Tree> = struct.borrow(array.borrow(f.shapes, one.shape), field=t)
+    let most: f64 = limit(wish, q)
+    let a: f64 = pixels_to(l, array.get(t.node_low, node * 2), array.get(t.node_high, node * 2))
+    let b: f64 = pixels_to(l, array.get(t.node_low, node * 2 + 1), array.get(t.node_high, node * 2 + 1))
+    let first: Step = Step {node: body.slim(node * 2), far: a}
+    let second: Step = Step {node: body.slim(node * 2 + 1), far: b}
+    if a < most and b < most {
+      // The one nearer to the eye first: what it finds is seen, and hides most of the other.
+      let da: f64 = at_sum(l.deep, space.times(space.plus(array.get(t.node_low, node * 2), array.get(t.node_high, node * 2)), 0.5))
+      let db: f64 = at_sum(l.deep, space.times(space.plus(array.get(t.node_low, node * 2 + 1), array.get(t.node_high, node * 2 + 1)), 0.5))
+      array.push(todo, if da <= db { second } else { first })
+      array.push(todo, if da <= db { first } else { second })
+    } else if a < most { array.push(todo, first) } else if b < most { array.push(todo, second) }
+  }
+}
+fn search(f: ref<Field>, g: Sight, wish: Wish, q: ref<Search>) -> unit effects {alloc} {
+  let l: Local = Local {u: g.u, v: g.v, w: g.w, deep: g.deep}
+  // The things the pointer is near, from the front to the back.
+  var things: array<Step> = array.new()
+  var todo: array<u32> = array.new()
+  if array.len(f.things) > 0 { array.push(todo, 1) }
+  loop {
+    let node: u64 = match array.pop(todo) { some(value) => body.wide(value), none => { break }, }
+    if pixels_to(l, array.get(f.top.node_low, node), array.get(f.top.node_high, node)) >= wish.reach { continue }
+    if node < f.top.leaves {
+      array.push(todo, body.slim(node * 2 + 1))
+      array.push(todo, body.slim(node * 2))
+      continue
+    }
+    var i: u64 = (node - f.top.leaves) * tree.HOLD
+    let stop: u64 = if i + tree.HOLD < tree.size(f.top) { i + tree.HOLD } else { tree.size(f.top) }
+    loop {
+      if i >= stop { break }
+      let which: u64 = tree.item_at(f.top, i)
+      let low: space.Vec = array.get(f.low, which)
+      let high: space.Vec = array.get(f.high, which)
+      if pixels_to(l, low, high) < wish.reach { array.push(things, Step {node: body.slim(which), far: middle_and_reach(g.deep, space.times(space.plus(low, high), 0.5), space.times(space.minus(high, low), 0.5)).x}) }
+      i += 1
+    }
+  }
+  loop {
+    // The nearest of those left.
+    var best: u64 = 0
+    var i: u64 = 1
+    loop {
+      if i >= array.len(things) { break }
+      if array.get(things, i).far < array.get(things, best).far { best = i }
+      i += 1
+    }
+    if array.len(things) == 0 { break }
+    let which: u64 = body.wide(array.get(things, best).node)
+    array.swap(things, best, array.len(things) - 1)
+    let _ = array.pop(things)
+    if pixels_to(l, array.get(f.low, which), array.get(f.high, which)) < limit(wish, q) { search_thing(f, g, wish, which, q) }
+  }
+}
+
+// ---------------------------------------------------------------- the answer
+fn toward_eye(g: Sight, at: space.Vec, way: space.Vec) -> space.Vec effects {} {
+  let look: space.Vec = if g.level { g.ray.along } else { space.minus(at, g.ray.from_point) }
+  if space.dot(way, look) > 0.0 { space.times(way, -1.0) } else { way }
+}
+fn found(f: ref<Field>, g: Sight, b: Best) -> Found effects {alloc} {
+  let one: Thing = array.get(f.things, b.thing)
+  let p: space.Vec = point_in(f, one, b.tri, 0)
+  let way: space.Vec = body.direction(space.cross(space.minus(point_in(f, one, b.tri, 1), p), space.minus(point_in(f, one, b.tri, 2), p)), space.vec(0.0, 1.0, 0.0))
+  var lines: array<space.Vec> = array.new()
+  if b.kind != POINT {
+    array.push(lines, point_in(f, one, b.tri, b.side))
+    array.push(lines, point_in(f, one, b.tri, (b.side + 1) % 3))
+  }
+  Found {kind: b.kind, id: one.id, at: b.at, way: toward_eye(g, b.at, way), lines: lines, far: at_sum(g.deep, b.at)}
+}
+// What the pointer means. Points and middles within reach go before edges, those before faces. When only the middles of edges, or of
+// faces, are wished for, an edge or a face gives its middle wherever it is pointed at.
+pub fn find(f: ref<Field>, g: Sight, wish: Wish) -> option<Found> effects {alloc} {
+  f.looked = 0
+  f.tried = 0
+  var q: Search = Search {point: no_best(wish.reach), edge: no_best(wish.reach), near: array.new()}
+  var side: option<Side> = option.none()
+  var hit: option<Met> = option.none()
+  if wish.faces or wish.face_middles {
+    hit = meet(f, g.ray, 1.0e300, false)
+    match hit {
+      some(m) => {
+        take_piece(f, m.thing, m.tri)
+        let s: Side = side_of(f)
+        side = option.some(s)
+        if wish.face_middles {
+          let off: f64 = off_of(Local {u: g.u, v: g.v, w: g.w, deep: g.deep}, s.middle)
+          if off < wish.reach { q.point = Best {kind: FACE_MIDDLE, thing: m.thing, tri: m.tri, side: 0, at: s.middle, off: off} }
+        } },
+      none => {},
+    }
+  }
+  if wish.points or wish.edges or wish.edge_middles { search(f, g, wish, q) }
+  if q.point.kind != NOTHING and q.point.kind != FACE_MIDDLE { return option.some(found(f, g, q.point)) }
+  if q.point.kind == NOTHING and q.edge.kind != NOTHING {
+    var e: Best = q.edge
+    if not wish.edges {
+      let one: Thing = array.get(f.things, e.thing)
+      let s: ref<Shape> = array.borrow(f.shapes, one.shape)
+      e.kind = EDGE_MIDDLE
+      e.at = space.point(one.place, space.times(space.plus(corner_at(s.at, s.tris, e.tri * 3 + e.side), corner_at(s.at, s.tris, e.tri * 3 + (e.side + 1) % 3)), 0.5))
+    }
+    return option.some(found(f, g, e))
+  }
+  match hit {
+    some(m) => match side {
+      some(s) => {
+        let middle: bool = q.point.kind == FACE_MIDDLE or not wish.faces
+        let at: space.Vec = if middle { s.middle } else { space.plus(g.ray.from_point, space.times(g.ray.along, m.far)) }
+        option.some(Found {kind: if middle { FACE_MIDDLE } else { FACE }, id: array.borrow(f.things, m.thing).id, at: at, way: toward_eye(g, at, s.way), lines: rim(f), far: at_sum(g.deep, at)}) },
+      none => option.none(), },
+    none => option.none(),
+  }
+}

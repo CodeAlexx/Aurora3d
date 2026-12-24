@@ -1,0 +1,336 @@
+// A scene that grows while somebody watches: another program, such as an assistant, changes the file of the scene that is open here, and
+// the window takes each change in by itself. View, shot, time and playing stay; what is new appears one after another, is outlined for
+// a moment and told in the status line, and the view turns gently to it. Every change can be undone here.
+//
+// It happens only while "Follow changes from outside" is on (Session.follows) and nothing is unsaved here: work is never written over.
+//
+// Beside SCENE.json the other program may leave SCENE.live.json, to direct the window (mcp/):
+//   {"schema":"air.scene3d.live","number":3,"view":"lit","shot":"The room","camera":"yes","play":"yes","all":"yes","words":"..."}
+// number is another one every time; the rest is as wished, and what is left out stays.
+module toolkit.scene3d.editor.live
+import "../scene.ai" as scene
+import "../file.ai" as file
+import "../space.ai" as space
+import "app.ai" as app
+import "commands.ai" as commands
+import "document.ai" as document
+import "gestures.ai" as gestures
+import "keys.ai" as keys
+import "live_state.ai" as state
+import "navigate.ai" as navigate
+import "pick.ai" as pick
+import "rows.ai" as rows
+import "session.ai" as session
+import std.files as files
+import std.json as json
+import std.text as text
+
+const LOOK_NS: u64 = 100000000
+const OUTLINED_NS: u64 = 1100000000
+const GLIDE_NS: u64 = 900000000
+
+fn print_of(place: str) -> string effects {alloc, fs.meta} {
+  match files.metadata(place) {
+    ok(info) => text.concat(text.concat(str.view(string.from_int(info.size)), ":"), str.view(string.from_int(info.mtime_ns))),
+    err(_) => string.new(),
+  }
+}
+pub fn beside(place: str) -> string effects {alloc} {
+  if text.ends_with(place, ".json") { text.concat(str.slice(place, 0, str.len(place) - 5), ".live.json") } else { text.concat(place, ".live.json") }
+}
+
+// ---------------------------------------------------------------- what is new
+// One more; the answer is how many there are now. Only the first four are named.
+fn listed(out: ref<string>, before: u64, words: str) -> u64 effects {alloc} {
+  if before < 4 {
+    if before > 0 { string.append(out, ", ") }
+    string.append(out, words)
+  }
+  before + 1
+}
+type News = struct { things: array<u64>, words: string }
+// things: new things that stand by themselves, and people, in the order of the file; what belongs to a new thing comes with it.
+fn news(old: ref<scene.Scene>, now: ref<scene.Scene>) -> News effects {alloc} {
+  var out: News = News {things: array.new(), words: string.new()}
+  var words: string = string.new()
+  var count: u64 = 0
+  var list: u64 = 0
+  loop {
+    if (list == scene.TRACKS) { break }
+    var slot: u64 = 0
+    loop {
+      if slot == scene.count(now, list) { break }
+      let id: u64 = scene.id_at(now, list, slot)
+      if not option.is_some(scene.slot_of(old, list, id)) {
+        if keys.is_event(list) {
+          let who: u64 = keys.event_actor(now, list, slot)
+          var one: string = match scene.slot_of(now, scene.ACTORS, who) { some(at) => scene.name_at(now, scene.ACTORS, at), none => string.new(), }
+          string.append(one, ": ")
+          string.append(one, str.view(text.lower_ascii(str.view(rows.action_label(now, list, slot)))))
+          count = listed(words, count, str.view(one))
+        } else {
+          var alone: bool = true
+          if (list == scene.OBJECTS) {
+            let parent: u64 = struct.get(array.borrow(struct.borrow(now, field=objects), slot), field=parent)
+            // In a new room each thing is a piece of news of its own; the walls and the legs of a table are not.
+            if parent != 0 and not option.is_some(scene.slot_of(old, scene.OBJECTS, parent)) { alone = is_room(now, parent) and has_parts(now, id) }
+          }
+          if alone {
+            if (list == scene.OBJECTS or list == scene.ACTORS) { array.push(struct.borrow(out, field=things), id) }
+            count = listed(words, count, str.view(scene.name_at(now, list, slot)))
+          }
+        }
+      }
+      slot = slot + 1
+    }
+    list = list + 1
+  }
+  if count > 4 {
+    string.append(words, " and ")
+    string.append(words, str.view(string.from_int(count - 4)))
+    string.append(words, " more")
+  }
+  if count == 0 {
+    // Nothing came: what went, or only that something is different.
+    let gone: u64 = scene.count(old, scene.OBJECTS) + scene.count(old, scene.ACTORS)
+    let left: u64 = scene.count(now, scene.OBJECTS) + scene.count(now, scene.ACTORS)
+    words = string.copy(if left < gone { "Taken away" } else { "Changed" })
+  }
+  let _ = struct.replace(out, words, field=words)
+  out
+}
+fn is_room(world: ref<scene.Scene>, id: u64) -> bool effects {} {
+  match scene.slot_of(world, scene.OBJECTS, id) { some(slot) => str.eq(str.view(struct.borrow(array.borrow(struct.borrow(world, field=objects), slot), field=kind)), "room"), none => false, }
+}
+fn has_parts(world: ref<scene.Scene>, id: u64) -> bool effects {} {
+  var i: u64 = 0
+  var found: bool = false
+  loop {
+    if i == scene.count(world, scene.OBJECTS) or found { break }
+    if struct.get(array.borrow(struct.borrow(world, field=objects), i), field=parent) == id { found = true }
+    i = i + 1
+  }
+  found
+}
+// Hide or show one thing or person; false when it is hidden already, or gone.
+fn hide(world: ref<scene.Scene>, id: u64, hidden: bool) -> bool effects {} {
+  match scene.slot_of(world, scene.OBJECTS, id) {
+    some(slot) => {
+      let one: ref<scene.Object> = array.borrow(struct.borrow(world, field=objects), slot)
+      if one.hidden == hidden { return false }
+      one.hidden = hidden
+      return true },
+    none => {},
+  }
+  match scene.slot_of(world, scene.ACTORS, id) {
+    some(slot) => {
+      let one: ref<scene.Actor> = array.borrow(struct.borrow(world, field=actors), slot)
+      if one.hidden == hidden { return false }
+      one.hidden = hidden
+      true },
+    none => false,
+  }
+}
+
+// ---------------------------------------------------------------- the view
+fn mixed(a: f64, b: f64, part: f64) -> f64 effects {} { a + (b - a) * part }
+fn glide_to(s: ref<session.Session>, l: ref<state.State>, middle: space.Vec, radius: f64, now: u64) -> unit effects {alloc} {
+  if s.through != 0 or s.orbit.flat != 0 { return }
+  l.from = s.orbit
+  l.to = navigate.frame(s.orbit, middle, radius, s.view_aspect)
+  l.began = now
+  l.gliding = true
+}
+fn whole_view(s: ref<session.Session>, l: ref<state.State>, now: u64) -> unit effects {alloc} {
+  var none_of: array<u64> = array.new()
+  let all: pick.Ball = pick.ball(session.world(s), none_of, s.time)
+  if all.any { glide_to(s, l, all.middle, all.radius * 0.8, now) }
+}
+fn move_view(s: ref<session.Session>, l: ref<state.State>, now: u64) -> unit effects {} {
+  if not l.gliding { return }
+  if s.through != 0 or now < l.began {
+    l.gliding = false
+    return
+  }
+  let gone: f64 = cast.float(now - l.began)
+  let line: f64 = space.clamp(gone / 900000000.0, 0.0, 1.0)
+  // Begins and ends softly.
+  let part: f64 = line * line * (3.0 - 2.0 * line)
+  s.orbit = navigate.Orbit {target: space.plus(l.from.target, space.times(space.minus(l.to.target, l.from.target), part)), yaw: mixed(l.from.yaw, l.to.yaw, part), pitch: mixed(l.from.pitch, l.to.pitch, part),
+    distance: mixed(l.from.distance, l.to.distance, part), fov_y: l.to.fov_y, flat: l.to.flat}
+  s.changes = s.changes + 1
+  if line >= 1.0 { l.gliding = false }
+}
+fn outline(a: ref<app.App>, id: u64, now: u64) -> unit effects {alloc} {
+  let s: ref<session.Session> = app.ses(a)
+  session.choose(s, id)
+  struct.set(struct.borrow(a, field=live), id, field=shown)
+  struct.set(struct.borrow(a, field=live), now + OUTLINED_NS, field=until)
+}
+
+// ---------------------------------------------------------------- appearing
+// Everything that has not appeared yet is there at once: before the scene is saved, and when somebody begins to work in it.
+pub fn all_there(a: ref<app.App>) -> unit effects {alloc} {
+  if array.len(struct.borrow(struct.borrow(a, field=live), field=coming)) == 0 { return }
+  loop {
+    match array.pop(struct.borrow(struct.borrow(a, field=live), field=coming)) { some(id) => { let _ = hide(app.world(a), id, false) }, none => { break }, }
+  }
+  let s: ref<session.Session> = app.ses(a)
+  s.changes = s.changes + 1
+  a.stale = true
+}
+fn appear(a: ref<app.App>, now: u64) -> unit effects {alloc} {
+  if now < struct.borrow(a, field=live).next { return }
+  let id: u64 = match array.pop(struct.borrow(struct.borrow(a, field=live), field=coming)) { some(value) => value, none => { return }, }
+  struct.set(struct.borrow(a, field=live), now + struct.borrow(a, field=live).apart, field=next)
+  if not hide(app.world(a), id, false) { return }
+  outline(a, id, now)
+  let s: ref<session.Session> = app.ses(a)
+  s.changes = s.changes + 1
+  a.stale = true
+}
+
+// ---------------------------------------------------------------- the file
+fn take(a: ref<app.App>, now: u64) -> bool effects {alloc, fs.meta, fs.read} {
+  let place: string = string.copy(str.view(struct.borrow(session.doc(app.ses(a)), field=path)))
+  let print: string = print_of(str.view(place))
+  if str.len(str.view(print)) == 0 or str.eq(str.view(print), str.view(struct.borrow(struct.borrow(a, field=live), field=seen))) { return false }
+  let hash: string = document.seen_on_disk(str.view(place))
+  if str.eq(str.view(hash), str.view(struct.borrow(session.doc(app.ses(a)), field=on_disk))) {
+    let _ = struct.replace(struct.borrow(a, field=live), print, field=seen)
+    return false
+  }
+  // Half written, or no scene any more: looked at again the next time.
+  var world: scene.Scene = match file.load(str.view(place)) { ok(value) => value, err(_) => { return false }, }
+  // Written once more meanwhile: that one is taken at the next look.
+  if not str.eq(str.view(print), str.view(print_of(str.view(place)))) { return false }
+  var fresh: News = news(app.world(a), world)
+  var waiting: array<u64> = array.new()
+  let many: u64 = array.len(struct.borrow(fresh, field=things))
+  var i: u64 = many
+  loop {
+    if i == 0 { break }
+    i = i - 1
+    let id: u64 = array.get(struct.borrow(fresh, field=things), i)
+    if hide(world, id, true) { array.push(waiting, id) }
+  }
+  let ball: pick.Ball = pick.ball(world, struct.borrow(fresh, field=things), struct.borrow(a, field=s).time)
+  let words: string = string.copy(str.view(struct.borrow(fresh, field=words)))
+  let had_any: bool = scene.count(app.world(a), scene.OBJECTS) > 0
+  document.take_in(session.doc(app.ses(a)), world, str.view(hash), str.view(words))
+  session.settle(app.ses(a))
+  let l: ref<state.State> = struct.borrow(a, field=live)
+  let _ = struct.replace(l, print, field=seen)
+  let _ = struct.replace(l, waiting, field=coming)
+  // All within three seconds, however many there are; a few of them slowly enough to be seen.
+  let each: u64 = if many == 0 { 0 } else { 3000000000 / many }
+  l.apart = if each > 260000000 { 260000000 } else { each }
+  l.next = now
+  if many > 0 and ball.any and not struct.borrow(a, field=s).playing {
+    // Not nearer than a room can be seen around it.
+    let wide: f64 = if had_any and ball.radius < 2.4 { 2.4 } else { ball.radius * 0.85 }
+    glide_to(struct.borrow(a, field=s), struct.borrow(a, field=live), ball.middle, wide, now)
+  }
+  app.say(a, str.view(words))
+  a.stale = true
+  true
+}
+
+// ---------------------------------------------------------------- directed from outside
+fn told(d: ref<json.Document>, name: str) -> string effects {alloc} {
+  match json.get(d, 0, name) { some(at) => match json.as_string(d, at) { some(value) => value, none => string.new(), }, none => string.new(), }
+}
+fn direct(a: ref<app.App>, now: u64) -> unit effects {alloc, fs.meta, fs.read} {
+  let place: string = beside(str.view(struct.borrow(session.doc(app.ses(a)), field=path)))
+  let print: string = print_of(str.view(place))
+  if str.len(str.view(print)) == 0 or str.eq(str.view(print), str.view(struct.borrow(struct.borrow(a, field=live), field=told))) { return }
+  let words: string = match files.read_text(str.view(place)) { ok(value) => value, err(_) => { return }, }
+  var d: json.Document = match json.parse(str.view(words)) { ok(value) => value, err(_) => { return }, }
+  let _ = struct.replace(struct.borrow(a, field=live), print, field=told)
+  let s: ref<session.Session> = app.ses(a)
+  let view: string = told(d, "view")
+  if str.eq(str.view(view), "blocks") or str.eq(str.view(view), "lit") or str.eq(str.view(view), "realistic") {
+    if not commands.is_on(s, str.view(view)) { let _ = commands.run(struct.borrow(a, field=table), struct.borrow(a, field=s), str.view(view)) }
+  }
+  let shot: string = told(d, "shot")
+  if str.len(str.view(shot)) > 0 {
+    var i: u64 = 0
+    loop {
+      if i == scene.count(session.world(app.ses(a)), scene.SHOTS) { break }
+      if str.eq(str.view(scene.name_at(session.world(app.ses(a)), scene.SHOTS, i)), str.view(shot)) {
+        let id: u64 = scene.id_at(session.world(app.ses(a)), scene.SHOTS, i)
+        session.choose_shot(app.ses(a), id)
+        break
+      }
+      i = i + 1
+    }
+  }
+  let camera: string = told(d, "camera")
+  if str.eq(str.view(camera), "yes") {
+    let one: u64 = session.shot_camera(app.ses(a))
+    struct.set(struct.borrow(a, field=s), one, field=through)
+  } else if str.eq(str.view(camera), "no") { struct.set(struct.borrow(a, field=s), 0, field=through) }
+  if str.eq(str.view(told(d, "all")), "yes") {
+    struct.set(struct.borrow(a, field=s), 0, field=through)
+    whole_view(struct.borrow(a, field=s), struct.borrow(a, field=live), now)
+  }
+  let play: string = told(d, "play")
+  if str.eq(str.view(play), "yes") {
+    session.choose_none(app.ses(a))
+    let start: f64 = session.shot_span(app.ses(a)).start
+    struct.set(struct.borrow(a, field=s), start, field=time)
+    struct.set(struct.borrow(a, field=s), true, field=playing)
+  } else if str.eq(str.view(play), "no") { struct.set(struct.borrow(a, field=s), false, field=playing) }
+  let line: string = told(d, "words")
+  if str.len(str.view(line)) > 0 { app.say(a, str.view(line)) }
+  let changes: u64 = struct.borrow(a, field=s).changes + 1
+  struct.set(struct.borrow(a, field=s), changes, field=changes)
+  a.stale = true
+}
+
+// At every tick. True when a changed scene was taken in; whoever draws then gathers its models. busy: a clip is being made, or
+// somebody drags or types.
+pub fn tick(a: ref<app.App>, now: u64, busy: bool) -> bool effects {alloc, fs.meta, fs.read} {
+  if struct.borrow(a, field=live).docs != app.ses(a).docs {
+    var fresh: state.State = state.create()
+    fresh.docs = app.ses(a).docs
+    fresh.at_once = struct.borrow(a, field=live).at_once
+    let _ = struct.replace(a, fresh, field=live)
+  }
+  if gestures.busy(struct.borrow(a, field=g)) { struct.set(struct.borrow(a, field=live), false, field=gliding) }
+  move_view(struct.borrow(a, field=s), struct.borrow(a, field=live), now)
+  let until: u64 = struct.borrow(a, field=live).until
+  if until != 0 and now >= until {
+    struct.set(struct.borrow(a, field=live), 0, field=until)
+    // Unless somebody has chosen something else meanwhile.
+    if array.len(struct.borrow(app.ses(a), field=chosen)) == 1 and session.active(app.ses(a)) == struct.borrow(a, field=live).shown {
+      session.choose_none(app.ses(a))
+      a.stale = true
+    }
+  }
+  if array.len(struct.borrow(struct.borrow(a, field=live), field=coming)) > 0 {
+    if document.unsaved(session.doc(app.ses(a))) { all_there(a) } else { appear(a, now) }
+    return false
+  }
+  if not app.ses(a).follows { struct.set(struct.borrow(a, field=live), false, field=on) }
+  if not app.ses(a).follows or busy or str.len(str.view(struct.borrow(session.doc(app.ses(a)), field=path))) == 0 { return false }
+  if now >= struct.borrow(a, field=live).looked and now - struct.borrow(a, field=live).looked < LOOK_NS { return false }
+  struct.set(struct.borrow(a, field=live), now, field=looked)
+  if not struct.borrow(a, field=live).on {
+    struct.set(struct.borrow(a, field=live), true, field=on)
+    if not struct.borrow(a, field=live).at_once {
+      let old: string = print_of(str.view(beside(str.view(struct.borrow(session.doc(app.ses(a)), field=path)))))
+      let _ = struct.replace(struct.borrow(a, field=live), old, field=told)
+    }
+    struct.set(struct.borrow(a, field=live), false, field=at_once)
+  }
+  if document.unsaved(session.doc(app.ses(a))) { return false }
+  let came: bool = take(a, now)
+  // What is wished for is done when the scene it was wished for is there.
+  if not came { direct(a, now) }
+  came
+}
+// Has the window something to do for this very soon?
+pub fn moving(a: ref<app.App>) -> bool effects {alloc} {
+  struct.borrow(a, field=live).gliding or struct.borrow(a, field=live).until != 0 or array.len(struct.borrow(struct.borrow(a, field=live), field=coming)) > 0
+}

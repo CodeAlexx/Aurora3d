@@ -1,0 +1,878 @@
+// A painting being worked on: the body it is for, its layers, what they come to, and undo.
+//
+//     var e: easel.Easel = try easel.start(b, unwrapping, 1024, 4, 0xC0C0C0)
+//     let id: u64 = try easel.add(e, "paint", "Rust")
+//     ... brush.ai and spread.ai put paint on it ...
+//     let _ = easel.freshen(e)                           // works out what changed, tile by tile
+//     let ink: u32 = easel.shown(e, layers.COLOUR, x, y)
+//     let _ = easel.undo(e)
+//
+// Every change goes through `begin` and `finish`, or a call that does so itself, and is one step of undo. A step holds the tiles as
+// they were and nothing else of the picture; undoing swaps them with the ones that are there, so going back and forth is exact.
+module toolkit.scene3d.paint.easel
+import "../space.ai" as space
+import "../model/body.ai" as body
+import "layers.ai" as layers
+import "picture.ai" as picture
+import "recipe.ai" as recipe
+import "sheet.ai" as sheet
+import "surface.ai" as surface
+import "unwrap.ai" as unwrap
+import std.float as fl
+import std.parallel as parallel
+import std.tasks as tasks
+import std.text as text
+
+// Numbers a recipe gave, kept until the shape changes. known: which tiles are worked out.
+type Kept = struct { words: string, ready: frozen<recipe.Ready>, sheet: sheet.Sheet, known: array<bool> }
+// A tile as it was. sheet: a channel, or layers.MASK. data: empty when there was none.
+pub type Was = struct { layer: u64, sheet: u64, tile: u64, data: array<u32> }
+// Everything, for steps that change the unwrapping, the body or the size.
+type Whole = struct { doc: layers.Doc, stock: array<layers.Pixels>, map: unwrap.Unwrap, shape: body.Body, tones: array<u32>, floor: surface.Surface }
+// words: the document as it was, "" when it stays the same.
+pub type Step = struct { what: string, words: string, tiles: array<Was>, whole: option<Whole> }
+
+pub type Stored = struct { layer: u64, sheet: u64, turn: u64, name: string }
+// doc: what is painted, in words. stock: the texels of every layer, of removed ones too while a step may bring them back. map, shape,
+// tones: the unwrapping, the body it is for and the ink of each of its corners. floor: that body on the picture. out: what the layers
+// come to, a sheet a channel, opacity always full. stale: tiles whose `out` is not right any more. fresh: tiles that changed since
+// somebody last asked (hand.ai). done: how many of the steps are done; gone: how many older ones were let go, so gone + done never means two
+// states of one line of steps. most_steps, most_bytes: how much is kept for undo. names: files that hold a sheet as it is now (store.ai).
+// turns: for each tile how often it was worked out, so that whoever keeps something made from `out` knows what is old. laid: grows whenever the body or its places on the picture change.
+pub type Easel = struct { doc: layers.Doc, stock: array<layers.Pixels>, pictures: picture.Rack, map: unwrap.Unwrap, shape: body.Body, tones: array<u32>, floor: surface.Surface,
+  curve: sheet.Curve, kept: array<Kept>, out: array<sheet.Sheet>, stale: array<bool>, fresh: array<bool>, steps: array<Step>, done: u64, gone: u64, most_steps: u64, most_bytes: u64, version: u64, todo: array<u32>, names: array<Stored>, shape_name: string, laid: u64, turns: array<u32> }
+
+// The ink each corner of a body shows: its own colour, or 0xRRGGBB of the object where it has none.
+pub fn tones_of(b: ref<body.Body>, object_ink: u32) -> array<u32> effects {alloc} {
+  var out: array<u32> = array.copy(array.view(b.inks))
+  var i: u64 = 0
+  loop {
+    if i == array.len(out) { break }
+    if array.get(out, i) == 0 { array.set(out, i, object_ink | 4278190080) }
+    i += 1
+  }
+  out
+}
+pub fn start(b: ref<body.Body>, map: unwrap.Unwrap own, size: u64, margin: u64, object_ink: u32) -> result<Easel, string> effects {alloc} {
+  var held: layers.Doc = layers.doc(size, margin)
+  held.base.ink = body.wide(object_ink & 16777215)
+  open(b, map, held, array.new(), picture.rack(), object_ink)
+}
+// From the parts that are kept in files (store.ai).
+pub fn open(b: ref<body.Body>, map: unwrap.Unwrap own, doc: layers.Doc own, stock: array<layers.Pixels> own, pictures: picture.Rack own, object_ink: u32) -> result<Easel, string> effects {alloc} {
+  var held: layers.Doc = doc
+  var m: unwrap.Unwrap = map
+  try layers.problem(held)
+  let floor: surface.Surface = try surface.make(b, struct.borrow(m, field=uvs), held.size, held.margin)
+  open_on(floor, b, m, held, stock, pictures, object_ink)
+}
+fn open_on(floor: surface.Surface own, b: ref<body.Body>, map: unwrap.Unwrap own, doc: layers.Doc own, stock: array<layers.Pixels> own, pictures: picture.Rack own, object_ink: u32) -> result<Easel, string> effects {alloc} {
+  var held: layers.Doc = doc
+  let m: unwrap.Unwrap = map
+  let size: u64 = held.size
+  var e: Easel = Easel {doc: held, stock: stock, pictures: pictures, map: m, shape: body.copy(b), tones: tones_of(b, object_ink), floor: floor, curve: sheet.curve(), kept: array.new(),
+    out: array.new(), stale: array.new(), fresh: array.new(), steps: array.new(), done: 0, gone: 0, most_steps: 100, most_bytes: 1000000000, version: 0, todo: array.new(), names: array.new(), shape_name: string.new(), laid: 0, turns: array.new()}
+  new_out(e)
+  // Every layer has texels, also one that has none yet.
+  var i: u64 = 0
+  loop {
+    if i == array.len(e.doc.layers) { break }
+    let id: u64 = layer_at(e, i).id
+    if stock_of(e, id) == array.len(e.stock) { array.push(e.stock, layers.pixels(id, size)) }
+    i += 1
+  }
+  result.ok(e)
+}
+fn new_out(e: ref<Easel>) -> unit effects {alloc} {
+  let size: u64 = e.doc.size
+  let count: u64 = (size / surface.TILE) * (size / surface.TILE)
+  var out: array<sheet.Sheet> = array.new()
+  loop {
+    if (array.len(out) == layers.CHANNELS) { break }
+    array.push(out, sheet.empty(size))
+  }
+  e.out = out
+  e.stale = array.repeat(true, count)
+  e.turns = array.repeat(0, count)
+  e.fresh = array.repeat(true, count)
+  e.kept = array.new()
+  e.laid += 1
+  e.version += 1
+}
+// The place of a layer's texels in the stock; the length of the stock when it has none.
+pub fn stock_of(e: ref<Easel>, id: u64) -> u64 effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(e.stock) { break }
+    if array.borrow(e.stock, i).id == id { break }
+    i += 1
+  }
+  i
+}
+pub fn sheet_of(e: ref<Easel>, id: u64, which: u64) -> ref<sheet.Sheet> from e effects {} {
+  let slot: u64 = stock_of(e, id)
+  array.borrow(struct.borrow(array.borrow(struct.borrow(e, field=stock), slot), field=sheets), which)
+}
+pub fn layer_at(e: ref<Easel>, slot: u64) -> ref<layers.Layer> from e effects {} { array.borrow(struct.borrow(struct.borrow(e, field=doc), field=layers), slot) }
+pub fn mark(e: ref<Easel>, tile: u64) -> unit effects {} {
+  array.set(e.stale, tile, true)
+  array.set(e.fresh, tile, true)
+  e.version += 1
+}
+pub fn mark_all(e: ref<Easel>) -> unit effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(e.stale) { break }
+    array.set(e.stale, i, true)
+    array.set(e.fresh, i, true)
+    i += 1
+  }
+  e.version += 1
+}
+
+// ---------------------------------------------------------------- recipes, worked out once
+const MOST_KEPT: u64 = 400
+fn kept_of(e: ref<Easel>, words: str) -> u64 effects {alloc} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(e.kept) { break }
+    if str.eq(str.view(struct.borrow(array.borrow(e.kept, i), field=words)), words) { return i }
+    i += 1
+  }
+  // The document was checked, so the recipe reads.
+  let list: array<recipe.Recipe> = match recipe.read(words) { ok(value) => value, err(_) => array.new(), }
+  let ready: frozen<recipe.Ready> = frozen.new(recipe.ready(list, struct.borrow(e, field=floor)))
+  array.push(e.kept, Kept {words: string.copy(words), ready: ready, sheet: sheet.empty(e.doc.size), known: array.repeat(false, array.len(e.stale))})
+  i
+}
+type Places = struct { at: array<space.Vec>, normal: array<space.Vec>, texel: array<u32> }
+fn places(f: ref<surface.Surface>, tile: u64) -> Places effects {alloc} {
+  var out: Places = Places {at: array.new(), normal: array.new(), texel: array.new()}
+  if (array.get(f.tile_at, tile) == surface.NONE) { return out }
+  let x0: u64 = tile % f.across * surface.TILE
+  let y0: u64 = tile / f.across * surface.TILE
+  var i: u64 = 0
+  loop {
+    if (i == surface.TEXELS) { break }
+    let p: surface.Point = surface.point(f, x0 + i % surface.TILE, y0 + i / surface.TILE)
+    if p.there {
+      array.push(out.at, p.at)
+      array.push(out.normal, p.normal)
+      array.push(out.texel, body.slim(i))
+    }
+    i += 1
+  }
+  out
+}
+fn worth(ready: frozen<recipe.Ready> own, p: Places own) -> array<u32> effects {alloc} {
+  var held: Places = p
+  frozen.with(ready, held, fn=worth_in)
+}
+fn worth_in(r: ref<recipe.Ready>, p: ref<Places>) -> array<u32> effects {alloc} {
+  if array.len(p.at) == 0 { return array.new() }
+  var out: array<u32> = array.repeat(0, surface.TEXELS)
+  var i: u64 = 0
+  loop {
+    if i == array.len(p.at) { break }
+    array.set(out, body.at32(p.texel, i), sheet.number_with(recipe.value(r, array.get(p.at, i), array.get(p.normal, i)), 1.0))
+    i += 1
+  }
+  out
+}
+// At most this many tasks at a time: the machine is not ours alone.
+pub const JOBS: u64 = 8
+// One after another, in this thread.
+fn know_here(e: ref<Easel>, which: u64, wanted: ref<array<u32>>) -> unit effects {alloc} {
+  let k: ref<Kept> = array.borrow(struct.borrow(e, field=kept), which)
+  let f: ref<surface.Surface> = struct.borrow(e, field=floor)
+  var i: u64 = 0
+  loop {
+    if i == array.len(wanted) { break }
+    let tile: u64 = body.at32(wanted, i)
+    i += 1
+    if array.get(k.known, tile) { continue }
+    var data: array<u32> = worth(frozen.share(struct.borrow(k, field=ready)), places(f, tile))
+    sheet.put_tile(struct.borrow(k, field=sheet), tile, data)
+    array.set(k.known, tile, true)
+  }
+}
+fn know(e: ref<Easel>, which: u64, wanted: ref<array<u32>>) -> unit effects {alloc, thread} {
+  var list: array<u32> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(wanted) { break }
+    if not array.get(array.borrow(e.kept, which).known, body.at32(wanted, i)) { array.push(list, array.get(wanted, i)) }
+    i += 1
+  }
+  if array.len(list) < 4 {
+    know_here(e, which, list)
+    return ()
+  }
+  let k: ref<Kept> = array.borrow(struct.borrow(e, field=kept), which)
+  let f: ref<surface.Surface> = struct.borrow(e, field=floor)
+  let jobs: u64 = if parallel.default_jobs() < JOBS { parallel.default_jobs() } else { JOBS }
+  task.scope {
+    var handles: array<task<array<u32>>> = array.new()
+    var tags: array<u64> = array.new()
+    var window: parallel.JobWindow = parallel.window(array.len(list), jobs, jobs * 2)
+    var slots: parallel.Slots<array<u32>> = parallel.slots<array<u32>>(array.len(list))
+    var n: u64 = 0
+    loop {
+      if n >= array.len(list) { break }
+      loop {
+        match parallel.next_start(window, n) {
+          some(at) => {
+            array.push(handles, task.spawn(frozen.share(struct.borrow(k, field=ready)), places(f, body.at32(list, at)), fn=worth))
+            array.push(tags, at) },
+          none => { break },
+        }
+      }
+      if not parallel.fill_until<array<u32>>(handles, tags, slots, window, n) { break }
+      var data: array<u32> = option.unwrap(parallel.take<array<u32>>(slots, n))
+      let tile: u64 = body.at32(list, n)
+      sheet.put_tile(struct.borrow(k, field=sheet), tile, data)
+      array.set(k.known, tile, true)
+      n += 1
+    }
+    let _ = tasks.reclaim<array<u32>>(handles)
+  }
+}
+
+// ---------------------------------------------------------------- what the layers come to
+// Work out every tile that is not right any more. Returns how many.
+pub fn freshen(e: ref<Easel>) -> u64 effects {alloc, thread} {
+  var all: array<bool> = array.repeat(true, array.len(e.stale))
+  freshen_some(e, all)
+}
+// The same for some tiles only: a view of a large painting needs no more than it shows.
+pub fn freshen_some(e: ref<Easel>, wanted: ref<array<bool>>) -> u64 effects {alloc, thread} {
+  var list: array<u32> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(e.stale) { break }
+    if array.get(e.stale, i) and array.get(wanted, i) { array.push(list, body.slim(i)) }
+    i += 1
+  }
+  if array.len(list) == 0 { return 0 }
+  if array.len(e.kept) > MOST_KEPT { e.kept = array.new() }
+  var used: array<u32> = needs(e)
+  i = 0
+  loop {
+    if i == array.len(used) { break }
+    if (array.get(used, i) != body.NONE) { know(e, body.at32(used, i), list) }
+    i += 1
+  }
+  compose_all(e, list, used)
+}
+// The same without other threads, at most so many tiles: for a brush that touches a few. The answer is how many tiles of these are still old.
+pub fn freshen_here(e: ref<Easel>, wanted: ref<array<bool>>, most: u64) -> u64 effects {alloc} {
+  var list: array<u32> = array.new()
+  var left: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i == array.len(e.stale) { break }
+    if array.get(e.stale, i) and array.get(wanted, i) { if array.len(list) < most { array.push(list, body.slim(i)) } else { left += 1 } }
+    i += 1
+  }
+  if array.len(list) == 0 { return left }
+  if array.len(e.kept) > MOST_KEPT { e.kept = array.new() }
+  var used: array<u32> = needs(e)
+  i = 0
+  loop {
+    if i == array.len(used) { break }
+    if (array.get(used, i) != body.NONE) { know_here(e, body.at32(used, i), list) }
+    i += 1
+  }
+  let _ = compose_all(e, list, used)
+  left
+}
+fn compose_all(e: ref<Easel>, list: ref<array<u32>>, used: ref<array<u32>>) -> u64 effects {alloc} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { break }
+    compose(e, body.at32(list, i), used)
+    array.set(e.turns, body.at32(list, i), array.get(e.turns, body.at32(list, i)) + 1)
+    array.set(e.stale, body.at32(list, i), false)
+    i += 1
+  }
+  array.len(list)
+}
+// The recipes the shown layers need, two for each layer: of the pattern, then of the mask; NONE for none.
+fn needs(e: ref<Easel>) -> array<u32> effects {alloc} {
+  var out: array<u32> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(e.doc.layers) { break }
+    let l: ref<layers.Layer> = layer_at(e, i)
+    let on: bool = l.shown and l.opacity > 0.0
+    let pattern: string = if on and str.eq(str.view(l.kind), "pattern") { string.copy(l.recipe) } else { string.new() }
+    let mask: string = if on { string.copy(l.mask) } else { string.new() }
+    array.push(out, if str.len(pattern) > 0 { body.slim(kept_of(e, pattern)) } else { body.NONE })
+    array.push(out, if str.len(mask) > 0 { body.slim(kept_of(e, mask)) } else { body.NONE })
+    i += 1
+  }
+  out
+}
+type Sum = struct { colour: sheet.Tone, rough: f64, metal: f64, height: f64, glow: sheet.Tone }
+fn black() -> sheet.Tone effects {} { sheet.Tone {r: 0.0, g: 0.0, b: 0.0} }
+fn base_at(e: ref<Easel>, tri: u64, w: surface.Share) -> sheet.Tone effects {} {
+  let curve: ref<sheet.Curve> = struct.borrow(e, field=curve)
+  if not e.doc.base.of_body { return sheet.light_of(curve, cast.wrap(e.doc.base.ink)) }
+  let a: u32 = array.get(e.tones, body.at32(e.floor.corners, tri * 3))
+  let b: u32 = array.get(e.tones, body.at32(e.floor.corners, tri * 3 + 1))
+  let c: u32 = array.get(e.tones, body.at32(e.floor.corners, tri * 3 + 2))
+  let x: sheet.Tone = sheet.light_of(curve, a)
+  if a == b and b == c { return x }
+  let y: sheet.Tone = sheet.light_of(curve, b)
+  let z: sheet.Tone = sheet.light_of(curve, c)
+  sheet.Tone {r: x.r * w.a + y.r * w.b + z.r * w.c, g: x.g * w.a + y.g * w.b + z.g * w.c, b: x.b * w.a + y.b * w.b + z.b * w.c}
+}
+const PAINT: u64 = 0
+const FILL: u64 = 1
+const PATTERN: u64 = 2
+const PICTURE: u64 = 3
+fn kind_of(name: str) -> u64 effects {} { if str.eq(name, "paint") { PAINT } else if str.eq(name, "fill") { FILL } else if str.eq(name, "pattern") { PATTERN } else { PICTURE } }
+// One shown layer, looked up once for a tile. pixels: its place in the stock.
+type Plan = struct { slot: u64, pixels: u64, kind: u64, pattern: u32, mask: u32, ways: array<u64>, first: array<sheet.Tone>, second: array<sheet.Tone>, laid: option<picture.Laid> }
+fn as_tone(c: ref<sheet.Curve>, channel: u64, ink: u64, value: f64) -> sheet.Tone effects {} {
+  if layers.is_colour(channel) { sheet.light_of(c, cast.wrap(ink)) } else { sheet.Tone {r: value, g: 0.0, b: 0.0} }
+}
+fn plan(e: ref<Easel>, slot: u64, used: ref<array<u32>>) -> Plan effects {alloc} {
+  let l: ref<layers.Layer> = layer_at(e, slot)
+  let curve: ref<sheet.Curve> = struct.borrow(e, field=curve)
+  var out: Plan = Plan {slot: slot, pixels: stock_of(e, l.id), kind: kind_of(l.kind), pattern: array.get(used, slot * 2), mask: array.get(used, slot * 2 + 1), ways: array.new(), first: array.new(),
+    second: array.new(), laid: option.none()}
+  var c: u64 = 0
+  loop {
+    if (c == layers.CHANNELS) { break }
+    let u: ref<layers.Use> = array.borrow(struct.borrow(l, field=uses), c)
+    array.push(out.ways, match layers.blend_of(u.blend) { some(way) => way, none => layers.MIX, })
+    array.push(out.first, as_tone(curve, c, u.ink, u.value))
+    array.push(out.second, as_tone(curve, c, u.second_ink, u.second_value))
+    c += 1
+  }
+  if (out.kind == PICTURE) {
+    out.laid = option.some(picture.laid(struct.borrow(e, field=pictures), l.picture, struct.borrow(l, field=lay), e.floor.per_metre))
+  }
+  out
+}
+fn compose(e: ref<Easel>, tile: u64, used: ref<array<u32>>) -> unit effects {alloc} {
+  let across: u64 = e.floor.across
+  var nothing: array<u32> = array.new()
+  var c: u64 = 0
+  if (array.get(e.floor.tile_at, tile) == surface.NONE) {
+    loop {
+      if (c == layers.CHANNELS) { break }
+      sheet.put_tile(array.borrow(struct.borrow(e, field=out), c), tile, nothing)
+      c += 1
+    }
+    return ()
+  }
+  var plans: array<Plan> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(e.doc.layers) { break }
+    if layer_at(e, i).shown and layer_at(e, i).opacity > 0.0 { array.push(plans, plan(e, i, used)) }
+    i += 1
+  }
+  var made: array<array<u32>> = array.new()
+  c = 0
+  loop {
+    if (c == layers.CHANNELS) { break }
+    array.push(made, array.repeat(0, surface.TEXELS))
+    c += 1
+  }
+  let x0: u64 = tile % across * surface.TILE
+  let y0: u64 = tile / across * surface.TILE
+  i = 0
+  loop {
+    if (i == surface.TEXELS) { break }
+    let p: surface.Point = surface.point(struct.borrow(e, field=floor), x0 + i % surface.TILE, y0 + i / surface.TILE)
+    if p.there {
+      var sum: Sum = Sum {colour: base_at(e, p.tri, p.share), rough: e.doc.base.rough, metal: e.doc.base.metal, height: 0.0, glow: black()}
+      var k: u64 = 0
+      loop {
+        if k == array.len(plans) { break }
+        lay_on(e, array.borrow(plans, k), tile, i, p, sum)
+        k += 1
+      }
+      array.set(array.borrow(made, 0), i, 4278190080 | sheet.ink_of(struct.borrow(e, field=curve), sum.colour))
+      array.set(array.borrow(made, 1), i, sheet.number_with(sum.rough, 1.0))
+      array.set(array.borrow(made, 2), i, sheet.number_with(sum.metal, 1.0))
+      array.set(array.borrow(made, 3), i, sheet.number_with(sum.height * 0.5 + 0.5, 1.0))
+      array.set(array.borrow(made, 4), i, 4278190080 | sheet.ink_of(struct.borrow(e, field=curve), sum.glow))
+    }
+    i += 1
+  }
+  c = 0
+  loop {
+    if (c == layers.CHANNELS) { break }
+    sheet.put_tile(array.borrow(struct.borrow(e, field=out), c), tile, array.borrow(made, c))
+    c += 1
+  }
+}
+fn kept_value(e: ref<Easel>, which: u32, tile: u64, i: u64) -> f64 effects {} {
+  sheet.value_of(sheet.get(struct.borrow(array.borrow(struct.borrow(e, field=kept), body.wide(which)), field=sheet), tile, i))
+}
+fn lay_on(e: ref<Easel>, plan: ref<Plan>, tile: u64, i: u64, p: surface.Point, sum: ref<Sum>) -> unit effects {} {
+  let l: ref<layers.Layer> = layer_at(e, plan.slot)
+  let sheets: ref<array<sheet.Sheet>> = struct.borrow(array.borrow(struct.borrow(e, field=stock), plan.pixels), field=sheets)
+  var cover: f64 = l.mask_start
+  let on_mask: u32 = sheet.get(array.borrow(sheets, layers.MASK), tile, i)
+  if on_mask != 0 { cover = space.mix(cover, sheet.value_of(on_mask), sheet.opacity_of(on_mask)) }
+  if (plan.mask != body.NONE) { cover = cover * kept_value(e, plan.mask, tile, i) }
+  if l.mask_invert { cover = 1.0 - cover }
+  cover = cover * l.opacity
+  if cover <= 0.0 { return () }
+  let share: f64 = if (plan.pattern != body.NONE) { kept_value(e, plan.pattern, tile, i) } else { 1.0 }
+  let seen: sheet.Dab = match struct.borrow(plan, field=laid) {
+    some(at) => picture.look(struct.borrow(e, field=pictures), at, p, struct.borrow(e, field=floor)),
+    none => sheet.Dab {tone: black(), opacity: 1.0},
+  }
+  var c: u64 = 0
+  loop {
+    if (c == layers.CHANNELS) { break }
+    let u: ref<layers.Use> = array.borrow(struct.borrow(l, field=uses), c)
+    if u.on and u.opacity > 0.0 {
+      var over: sheet.Tone = array.get(plan.first, c)
+      var part: f64 = cover * u.opacity
+      if (plan.kind == PAINT) {
+        let v: u32 = sheet.get(array.borrow(sheets, c), tile, i)
+        if layers.is_colour(c) {
+          part = part * sheet.opacity_of_ink(v)
+          if v != 0 { over = sheet.light_of(struct.borrow(e, field=curve), v) }
+        } else {
+          part = part * sheet.opacity_of(v)
+          over = sheet.Tone {r: if (c == layers.HEIGHT) { sheet.value_of(v) * 2.0 - 1.0 } else { sheet.value_of(v) }, g: 0.0, b: 0.0}
+        }
+      } else if (plan.kind == PATTERN) {
+        if l.one_way { part = part * share } else { over = sheet.mix_tone(array.get(plan.second, c), over, share) }
+      } else if (plan.kind == PICTURE) {
+        part = part * seen.opacity
+        over = seen.tone
+        // For numbers a picture counts as grey, from second_value where it is black to value where it is white.
+        if not layers.is_colour(c) {
+          let grey: f64 = sheet.to_screen(space.clamp(0.2126 * seen.tone.r + 0.7152 * seen.tone.g + 0.0722 * seen.tone.b, 0.0, 1.0))
+          over = sheet.mix_tone(array.get(plan.second, c), array.get(plan.first, c), grey)
+        }
+      }
+      if part > 0.0 {
+        let how: u64 = array.get(plan.ways, c)
+        if (c == layers.COLOUR) { sum.colour = layers.met_tone(how, sum.colour, over, part) } else if (c == layers.GLOW) { sum.glow = layers.met_tone(how, sum.glow, over, part) } else if (c == layers.ROUGH) {
+          sum.rough = layers.met_value(how, sum.rough, over.r, part, 0.0)
+        } else if (c == layers.METAL) { sum.metal = layers.met_value(how, sum.metal, over.r, part, 0.0) } else { sum.height = layers.met_value(how, sum.height, over.r, part, -1.0) }
+      }
+    }
+    c += 1
+  }
+}
+// A texel of what the layers come to. Ask after `freshen`.
+pub fn shown(e: ref<Easel>, channel: u64, x: u64, y: u64) -> u32 effects {} { sheet.at_texel(array.borrow(struct.borrow(e, field=out), channel), x, y) }
+
+// ---------------------------------------------------------------- undo
+pub fn step(what: str) -> Step effects {alloc} { Step {what: string.copy(what), words: string.new(), tiles: array.new(), whole: option.none()} }
+// Before a change of the document: remember what it says.
+pub fn begin(e: ref<Easel>, what: str) -> result<Step, string> effects {alloc} {
+  var s: Step = step(what)
+  s.words = try layers.written(struct.borrow(e, field=doc))
+  result.ok(s)
+}
+pub fn keep(e: ref<Easel>, s: Step own) -> unit effects {alloc} {
+  loop {
+    if array.len(e.steps) <= e.done { break }
+    let _ = array.pop(e.steps)
+  }
+  array.push(e.steps, s)
+  var heavy: u64 = weight(e)
+  loop {
+    if array.len(e.steps) <= e.most_steps and (heavy <= e.most_bytes or array.len(e.steps) == 1) { break }
+    var i: u64 = 1
+    loop {
+      if i == array.len(e.steps) { break }
+      array.swap(e.steps, i, i - 1)
+      i += 1
+    }
+    match array.pop(e.steps) { some(old) => {
+      var held: Step = old
+      heavy = less_of(heavy, step_weight(held)) }, none => {}, }
+    e.gone += 1
+  }
+  e.done = array.len(e.steps)
+  forget(e)
+}
+// Let go of the texels of layers that neither the document nor any step names.
+fn forget(e: ref<Easel>) -> unit effects {alloc} {
+  // An id may come again after undo, with other texels.
+  if array.len(e.names) > 0 and changes_layers(e) { e.names = array.new() }
+  if array.len(e.stock) <= array.len(e.doc.layers) { return () }
+  var used: array<bool> = array.repeat(false, array.len(e.stock))
+  var i: u64 = 0
+  loop {
+    if i == array.len(e.stock) { break }
+    array.set(used, i, option.is_some(layers.slot_of(struct.borrow(e, field=doc), array.borrow(e.stock, i).id)))
+    i += 1
+  }
+  var k: u64 = 0
+  loop {
+    if k == array.len(e.steps) { break }
+    let words: string = string.copy(array.borrow(e.steps, k).words)
+    if str.len(words) > 0 {
+      match layers.read(words) {
+        ok(value) => {
+          var d: layers.Doc = value
+          i = 0
+          loop {
+            if i == array.len(e.stock) { break }
+            if option.is_some(layers.slot_of(d, array.borrow(e.stock, i).id)) { array.set(used, i, true) }
+            i += 1
+          } },
+        err(_) => { return () },
+      }
+    }
+    k += 1
+  }
+  i = array.len(e.stock)
+  loop {
+    if i == 0 { break }
+    i -= 1
+    if not array.get(used, i) {
+      array.swap(e.stock, i, array.len(e.stock) - 1)
+      let _ = array.pop(e.stock)
+    }
+  }
+}
+// Finish a change of the document that `begin` started: refused, and put back, when it makes no sense.
+pub fn finish(e: ref<Easel>, s: Step own) -> result<unit, string> effects {alloc} {
+  var held: Step = s
+  match layers.problem(struct.borrow(e, field=doc)) {
+    ok(_) => {},
+    err(words) => {
+      match layers.read(held.words) { ok(old) => { e.doc = old }, err(_) => {}, }
+      return result.err(words) },
+  }
+  let now: string = try layers.written(struct.borrow(e, field=doc))
+  if str.eq(str.view(now), str.view(held.words)) { return result.ok(()) }
+  mark_all(e)
+  keep(e, held)
+  result.ok(())
+}
+fn swap_step(e: ref<Easel>, which: u64) -> string effects {alloc} {
+  var s: Step = ref.swap(array.borrow(e.steps, which), step(""))
+  let what: string = string.copy(s.what)
+  let other: option<Whole> = struct.replace(s, option.none(), field=whole)
+  match other { some(value) => { s.whole = option.some(turn_whole(e, value)) }, none => {}, }
+  if str.len(s.words) > 0 {
+    let now: string = match layers.written(struct.borrow(e, field=doc)) { ok(words) => words, err(_) => string.new(), }
+    match layers.read(s.words) { ok(old) => { e.doc = old }, err(_) => {}, }
+    s.words = now
+    mark_all(e)
+  }
+  var i: u64 = 0
+  loop {
+    if i == array.len(s.tiles) { break }
+    let was: ref<Was> = array.borrow(s.tiles, i)
+    let to: ref<sheet.Sheet> = sheet_of(e, was.layer, was.sheet)
+    let now: array<u32> = sheet.copy_tile(to, was.tile)
+    sheet.put_tile(to, was.tile, struct.borrow(was, field=data))
+    was.data = now
+    mark(e, was.tile)
+    i += 1
+  }
+  let _ = ref.swap(array.borrow(e.steps, which), s)
+  what
+}
+// What was undone or done again; none when there is nothing left.
+pub fn undo(e: ref<Easel>) -> option<string> effects {alloc} {
+  if e.done == 0 { return option.none() }
+  e.done -= 1
+  option.some(swap_step(e, e.done))
+}
+pub fn redo(e: ref<Easel>) -> option<string> effects {alloc} {
+  if e.done == array.len(e.steps) { return option.none() }
+  e.done += 1
+  option.some(swap_step(e, e.done - 1))
+}
+fn stock_weight(stock: ref<array<layers.Pixels>>) -> u64 effects {} {
+  var sum: u64 = 0
+  var k: u64 = 0
+  loop {
+    if k == array.len(stock) { break }
+    let p: ref<layers.Pixels> = array.borrow(stock, k)
+    var c: u64 = 0
+    loop {
+      if c == array.len(p.sheets) { break }
+      sum += array.len(array.borrow(p.sheets, c).texels) * 4
+      c += 1
+    }
+    k += 1
+  }
+  sum
+}
+// About how much memory the steps take, in bytes.
+pub fn weight(e: ref<Easel>) -> u64 effects {} {
+  var sum: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i == array.len(e.steps) { break }
+    sum += step_weight(array.borrow(e.steps, i))
+    i += 1
+  }
+  sum
+}
+fn step_weight(s: ref<Step>) -> u64 effects {} {
+  var sum: u64 = str.len(s.words)
+  var k: u64 = 0
+  loop {
+    if k == array.len(s.tiles) { break }
+    sum += array.len(array.borrow(s.tiles, k).data) * 4 + 32
+    k += 1
+  }
+  match struct.borrow(s, field=whole) { some(w) => { sum += stock_weight(struct.borrow(w, field=stock)) + array.len(w.floor.owner) * 4 }, none => {}, }
+  sum
+}
+fn less_of(a: u64, b: u64) -> u64 effects {} { if a > b { a - b } else { 0 } }
+// Whether the last step was one of words: layers may have come or gone.
+fn changes_layers(e: ref<Easel>) -> bool effects {} {
+  if array.len(e.steps) == 0 { return true }
+  let last: ref<Step> = array.borrow(e.steps, array.len(e.steps) - 1)
+  if str.len(last.words) > 0 { return true }
+  match struct.borrow(last, field=whole) { some(_) => true, none => false, }
+}
+// The same painting once more, without its steps: for a copy of the thing it is on.
+pub fn twin(e: ref<Easel>) -> result<Easel, string> effects {alloc} { copy_with(e, surface.copy_of(struct.borrow(e, field=floor))) }
+fn copy_with(e: ref<Easel>, floor: surface.Surface own) -> result<Easel, string> effects {alloc} {
+  var doc: layers.Doc = try layers.read(try layers.written(struct.borrow(e, field=doc)))
+  var stock: array<layers.Pixels> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(e.stock) { break }
+    let one: ref<layers.Pixels> = array.borrow(e.stock, i)
+    var sheets: array<sheet.Sheet> = array.new()
+    var c: u64 = 0
+    loop {
+      if c == array.len(one.sheets) { break }
+      array.push(sheets, sheet.copy(array.borrow(one.sheets, c)))
+      c += 1
+    }
+    array.push(stock, layers.Pixels {id: one.id, sheets: sheets})
+    i += 1
+  }
+  var rack: picture.Rack = picture.rack()
+  i = 0
+  loop {
+    if i == array.len(e.pictures.held) { break }
+    let _ = try picture.put(rack, bytes.view(struct.borrow(array.borrow(struct.borrow(struct.borrow(e, field=pictures), field=held), i), field=data)))
+    i += 1
+  }
+  let map: unwrap.Unwrap = copy_map(struct.borrow(e, field=map))
+  var out: Easel = try open_on(floor, struct.borrow(e, field=shape), map, doc, stock, rack, 0)
+  out.tones = array.copy(array.view(e.tones))
+  result.ok(out)
+}
+// The same with only what goes into files; it cannot be painted on.
+pub fn for_files(e: ref<Easel>) -> result<Easel, string> effects {alloc} { copy_with(e, surface.nothing()) }
+pub fn copy_map(m: ref<unwrap.Unwrap>) -> unwrap.Unwrap effects {alloc} {
+  unwrap.Unwrap {uvs: array.copy(array.view(m.uvs)), seams: array.copy(array.view(m.seams)), shape: string.copy(m.shape), charts: m.charts}
+}
+// Give the easel another document, texels, unwrapping and body at once; what was there comes back.
+fn turn_whole(e: ref<Easel>, w: Whole own) -> Whole effects {alloc} {
+  var n: Whole = w
+  e.names = array.new()
+  e.shape_name = string.new()
+  let doc: layers.Doc = struct.replace(e, struct.replace(n, layers.doc(64, 1), field=doc), field=doc)
+  let stock: array<layers.Pixels> = struct.replace(e, struct.replace(n, array.new(), field=stock), field=stock)
+  let map: unwrap.Unwrap = struct.replace(e, struct.replace(n, no_map(), field=map), field=map)
+  let shape: body.Body = struct.replace(e, struct.replace(n, body.empty(), field=shape), field=shape)
+  let tones: array<u32> = struct.replace(e, struct.replace(n, array.new(), field=tones), field=tones)
+  let floor: surface.Surface = struct.replace(e, struct.replace(n, surface.nothing(), field=floor), field=floor)
+  new_out(e)
+  Whole {doc: doc, stock: stock, map: map, shape: shape, tones: tones, floor: floor}
+}
+fn no_map() -> unwrap.Unwrap effects {alloc} { unwrap.Unwrap {uvs: array.new(), seams: array.new(), shape: string.new(), charts: 0} }
+
+// ---------------------------------------------------------------- layers
+fn about(what: str, l: ref<layers.Layer>) -> string effects {alloc} { text.concat(what, l.name) }
+// A new layer on top of all others. Returns its id.
+pub fn add(e: ref<Easel>, kind: str, name: str) -> result<u64, string> effects {alloc} { add_made(e, layers.layer(0, name, kind)) }
+// The layer as given, with an id of its own: the way for patterns and pictures, which need their recipe or picture at once.
+pub fn add_made(e: ref<Easel>, made: layers.Layer own) -> result<u64, string> effects {alloc} {
+  var l: layers.Layer = made
+  let id: u64 = e.doc.next
+  l.id = id
+  let s: Step = try begin(e, about("Add ", l))
+  e.doc.next = id + 1
+  array.push(e.doc.layers, l)
+  try finish(e, s)
+  array.push(e.stock, layers.pixels(id, e.doc.size))
+  result.ok(id)
+}
+pub fn remove(e: ref<Easel>, slot: u64) -> result<unit, string> effects {alloc} {
+  if slot >= array.len(e.doc.layers) { return result.err("there is no such layer") }
+  let s: Step = try begin(e, about("Remove ", layer_at(e, slot)))
+  var i: u64 = slot + 1
+  loop {
+    if i == array.len(e.doc.layers) { break }
+    array.swap(e.doc.layers, i, i - 1)
+    i += 1
+  }
+  let _ = array.pop(e.doc.layers)
+  finish(e, s)
+}
+fn shift(e: ref<Easel>, slot: u64, to: u64) -> unit effects {} {
+  var i: u64 = slot
+  loop {
+    if i == to { break }
+    let next: u64 = if to > i { i + 1 } else { i - 1 }
+    array.swap(e.doc.layers, i, next)
+    i = next
+  }
+}
+// Move a layer to another place in the order, 0 the lowest.
+pub fn reorder(e: ref<Easel>, slot: u64, to: u64) -> result<unit, string> effects {alloc} {
+  if slot >= array.len(e.doc.layers) or to >= array.len(e.doc.layers) { return result.err("there is no such place") }
+  let s: Step = try begin(e, about("Move ", layer_at(e, slot)))
+  shift(e, slot, to)
+  finish(e, s)
+}
+// A second copy right above, texels and all.
+pub fn duplicate(e: ref<Easel>, slot: u64) -> result<u64, string> effects {alloc} {
+  if slot >= array.len(e.doc.layers) { return result.err("there is no such layer") }
+  let source: u64 = layer_at(e, slot).id
+  var l: layers.Layer = layers.copy_layer(layer_at(e, slot))
+  let id: u64 = e.doc.next
+  l.id = id
+  string.append(struct.borrow(l, field=name), " copy")
+  let s: Step = try begin(e, about("Copy ", layer_at(e, slot)))
+  e.doc.next = id + 1
+  array.push(e.doc.layers, l)
+  shift(e, array.len(e.doc.layers) - 1, slot + 1)
+  try finish(e, s)
+  var p: layers.Pixels = layers.Pixels {id: id, sheets: array.new()}
+  var c: u64 = 0
+  loop {
+    if (c > layers.CHANNELS) { break }
+    array.push(p.sheets, sheet.copy(sheet_of(e, source, c)))
+    c += 1
+  }
+  array.push(e.stock, p)
+  result.ok(id)
+}
+// What all layers come to now as one paint layer on top. The others stay below, hidden.
+pub fn flatten(e: ref<Easel>, name: str) -> result<u64, string> effects {alloc, thread} {
+  let _ = freshen(e)
+  let id: u64 = e.doc.next
+  var made: layers.Pixels = layers.pixels(id, e.doc.size)
+  var c: u64 = 0
+  loop {
+    if (c == layers.CHANNELS) { break }
+    let _ = ref.swap(array.borrow(made.sheets, c), sheet.copy(array.borrow(struct.borrow(e, field=out), c)))
+    c += 1
+  }
+  let s: Step = try begin(e, "Flatten")
+  var i: u64 = 0
+  loop {
+    if i == array.len(e.doc.layers) { break }
+    let l: ref<layers.Layer> = layer_at(e, i)
+    l.shown = false
+    i += 1
+  }
+  e.doc.next = id + 1
+  var top: layers.Layer = layers.layer(id, name, "paint")
+  // Heights are to be what they were, not added.
+  let high: ref<layers.Use> = array.borrow(top.uses, layers.HEIGHT)
+  high.blend = string.copy("mix")
+  array.push(e.doc.layers, top)
+  try finish(e, s)
+  array.push(e.stock, made)
+  result.ok(id)
+}
+
+// ---------------------------------------------------------------- another body, another size
+// The same layers on another unwrapping, size or body. Paint is carried over from where it was on the body; `within` metres is how far the
+// surface may have moved. Places farther off are left empty. One step of undo that holds the whole old picture.
+pub fn refit(e: ref<Easel>, b: ref<body.Body>, map: unwrap.Unwrap own, size: u64, margin: u64, object_ink: u32, within: f64) -> result<unit, string> effects {alloc} {
+  if not (within > 0.0) or not fl.is_finite(within) { return result.err("the distance must be more than 0 metres") }
+  var m: unwrap.Unwrap = map
+  var d: layers.Doc = try layers.read(try layers.written(struct.borrow(e, field=doc)))
+  d.size = size
+  d.margin = margin
+  try layers.problem(d)
+  let made: surface.Surface = try surface.make(b, struct.borrow(m, field=uvs), size, margin)
+  // The same faces: a texel goes to where it was in its triangle, however far that has moved.
+  let alike: bool = str.eq(unwrap.shape_of(b), str.view(e.map.shape)) and array.len(made.corners) == array.len(e.floor.corners)
+  var w: Whole = Whole {doc: d, stock: array.new(), map: m, shape: body.copy(b), tones: tones_of(b, object_ink), floor: made}
+  var i: u64 = 0
+  loop {
+    if i == array.len(e.doc.layers) { break }
+    array.push(w.stock, layers.pixels(layer_at(e, i).id, size))
+    i += 1
+  }
+  let across: u64 = size / surface.TILE
+  let f: ref<surface.Surface> = struct.borrow(w, field=floor)
+  var todo: array<u32> = array.new()
+  var tile: u64 = 0
+  loop {
+    if tile == across * across { break }
+    if (array.get(f.tile_at, tile) != surface.NONE) {
+      i = 0
+      loop {
+        if (i == surface.TEXELS) { break }
+        let p: surface.Point = surface.point(f, tile % across * surface.TILE + i % surface.TILE, tile / across * surface.TILE + i / surface.TILE)
+        if p.there {
+          if alike and same_corners(f, struct.borrow(e, field=floor), p.tri) {
+            let at: surface.Spot = surface.spot(struct.borrow(e, field=floor), p.tri, p.share)
+            carry_texel(e, struct.borrow(w, field=stock), tile, i, at)
+          } else {
+            match surface.nearest(struct.borrow(e, field=floor), p.at, array.get(f.flat, p.tri), within, todo) {
+              some(hit) => {
+                let at: surface.Spot = surface.spot(struct.borrow(e, field=floor), hit.tri, hit.share)
+                carry_texel(e, struct.borrow(w, field=stock), tile, i, at) },
+              none => {},
+            }
+          }
+        }
+        i += 1
+      }
+    }
+    tile += 1
+  }
+  var s: Step = step("Refit")
+  s.whole = option.some(turn_whole(e, w))
+  keep(e, s)
+  result.ok(())
+}
+// What was made of a twin of this painting (`refit` in another thread) becomes this painting's, as one step.
+pub fn take_over(e: ref<Easel>, other: Easel own) -> unit effects {alloc} {
+  var o: Easel = other
+  let doc: layers.Doc = struct.replace(o, layers.doc(64, 1), field=doc)
+  let stock: array<layers.Pixels> = struct.replace(o, array.new(), field=stock)
+  let map: unwrap.Unwrap = struct.replace(o, no_map(), field=map)
+  let shape: body.Body = struct.replace(o, body.empty(), field=shape)
+  let tones: array<u32> = struct.replace(o, array.new(), field=tones)
+  let floor: surface.Surface = struct.replace(o, surface.nothing(), field=floor)
+  var s: Step = step("Refit")
+  s.whole = option.some(turn_whole(e, Whole {doc: doc, stock: stock, map: map, shape: shape, tones: tones, floor: floor}))
+  keep(e, s)
+}
+fn same_corners(a: ref<surface.Surface>, b: ref<surface.Surface>, t: u64) -> bool effects {} {
+  array.get(a.corners, t * 3) == array.get(b.corners, t * 3) and array.get(a.corners, t * 3 + 1) == array.get(b.corners, t * 3 + 1) and array.get(a.corners, t * 3 + 2) == array.get(b.corners, t * 3 + 2)
+}
+fn carry_texel(e: ref<Easel>, stock: ref<array<layers.Pixels>>, tile: u64, i: u64, at: surface.Spot) -> unit effects {alloc} {
+  var k: u64 = 0
+  loop {
+    if k == array.len(stock) { break }
+    let id: u64 = array.borrow(stock, k).id
+    var c: u64 = 0
+    loop {
+      if (c > layers.CHANNELS) { break }
+      let slot: u64 = stock_of(e, id)
+      if sheet.held(array.borrow(struct.borrow(array.borrow(struct.borrow(e, field=stock), slot), field=sheets), c)) > 0 {
+        let d: sheet.Dab = sheet.between(array.borrow(struct.borrow(array.borrow(struct.borrow(e, field=stock), slot), field=sheets), c), struct.borrow(e, field=floor), struct.borrow(e, field=curve), layers.is_colour(c), at.x, at.y)
+        let v: u32 = if layers.is_colour(c) { sheet.ink_with(struct.borrow(e, field=curve), d.tone, d.opacity) } else { sheet.number_with(d.tone.r, d.opacity) }
+        if v != 0 { sheet.set(array.borrow(struct.borrow(array.borrow(stock, k), field=sheets), c), tile, i, v) }
+      }
+      c += 1
+    }
+    k += 1
+  }
+}

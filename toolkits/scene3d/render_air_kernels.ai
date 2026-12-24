@@ -1,0 +1,544 @@
+// The GPU side of toolkit.scene3d.render: four kernels that draw a whole frame of triangles, and
+// `overlay` (at the end) for an editor's lines.
+//
+//   clear     empties the visibility buffer
+//   setup     one thread per triangle: camera space, near-plane bounds, edge and depth coefficients; a
+//             triangle whose bounds hold few samples is drawn here, a larger one is queued as tiles
+//   tiles     draws the queue: groups of one thread per sample of a tile, each group a run of tiles
+//   resolve   one thread per output pixel: shading, linear-light average, object id and depth
+//
+// Visibility is one u64 per sample: (inverted bits of 1/distance) << 32 | triangle number, kept with
+// atomic_min. The nearest surface wins whatever order threads run in and an exact tie goes to the triangle
+// listed first, so a frame is the same bytes every time.
+//
+// Coverage is evaluated in homogeneous form: the edge through camera-space points P and Q is the plane
+// P x Q through the eye, so a triangle that reaches behind the camera needs no new vertices, and near and
+// far are tested on every sample's own distance. Two triangles that share an edge compute exactly opposite
+// coefficients (the cross product is antisymmetric in IEEE arithmetic, and these kernels are not
+// contracted), which with the ownership rule in `inside` gives every sample on the edge to exactly one.
+module toolkit.scene3d.render_air_kernels
+
+// kx, ky: view-plane units per sample at distance 1 (parallel view: at any distance). ax, ay: the view plane's half width and half height.
+// near_key, far_key: the limits as `mark` tests them. flat: 1 for a parallel view.
+// columns, rows: samples, not output pixels. small: largest bounding box, in samples, drawn by `setup`.
+pub type View = struct { kx: f64, ky: f64, ax: f64, ay: f64, near: f64, near_key: f32, far_key: f32,
+  columns: u32, rows: u32, small: u32, instances: u32, flat: u32 }
+
+// light: unit vector toward the light. background: linear light. samples: per axis, odd.
+pub type Shade = struct { light_x: f32, light_y: f32, light_z: f32, ambient: f32, background_r: f32, background_g: f32,
+  background_b: f32, width: u32, height: u32, samples: u32 }
+
+// A parallel view differs in two places only. Its rays all run along the camera, so each vertex takes part in
+// the edges as if at distance 1; and what is linear across the picture is the distance itself, not 1/distance.
+
+// Per triangle, 18 words: three edges (a, b, c), the depth plane (a, b, value at the anchor), three edge
+// scales, the instance number with bit 31 set when the back is seen, and the anchor sample (x, y).
+// Per instance: 12 f64 (model to camera), 12 f32 (normal matrix, linear colour), 8 u32 (first triangle; where
+// its mesh's indices, positions and normals start, in words of the mesh buffer; object id; 1 lit + 2 mirrored;
+// where the mesh's inks start, 0 for none; one unused, the place for a material number).
+
+pub const CLEARED: u64 = 16
+pub kernel fn clear(visible: ptr<u64>, counter: ptr<u64>, count: u64) effects {gpu} {
+  let i: u64 = u64(block_idx.x) * u64(block_dim.x) + u64(thread_idx.x)
+  if i == 0 { counter[0] = 0 }
+  // CLEARED points each: starting a thread costs more than what it writes.
+  comptime for k in range(0, 16) {
+    let at: u64 = i * 16 + u64(k)
+    if at < count { visible[at] = ~u64(0) }
+  }
+}
+
+// The last instance whose first triangle is at or before t (instances without triangles are not uploaded).
+pub device fn instance_of(info: cptr<u32>, count: u32, t: u32) -> u32 effects {gpu} {
+  var low: u32 = 0
+  var high: u32 = count
+  loop {
+    if high - low <= 1 { break }
+    let middle: u32 = low + (high - low) / 2
+    if info[u64(middle) * 8] <= t { low = middle } else { high = middle }
+  }
+  low
+}
+
+pub device fn row(m: cptr<f64>, x: f64, y: f64, z: f64) -> f64 effects {gpu} {
+  m[0] * x + m[1] * y + m[2] * z + m[3]
+}
+
+device fn largest(a: f64, b: f64, c: f64) -> f64 effects {gpu} { fmax(fabs(a), fmax(fabs(b), fabs(c))) }
+
+// A sample exactly on an edge belongs to the triangle on one fixed side of it.
+device fn inside(a: f32, b: f32, e: f32) -> bool effects {gpu} {
+  e > 0.0 or (e == 0.0 and (a > 0.0 or (a == 0.0 and b > 0.0)))
+}
+
+pub device fn at(plane: cptr<f32>, x: f32, y: f32) -> f32 effects {gpu} { plane[0] * x + plane[1] * y + plane[2] }
+
+device fn mark(visible: ptr<u64>, view: View, tri: cptr<f32>, t: u32, x: u32, y: u32) effects {gpu} {
+  let fx: f32 = f32(x)
+  let fy: f32 = f32(y)
+  if not inside(tri[0], tri[1], at(tri, fx, fy)) { return }
+  if not inside(tri[3], tri[4], at(tri + 3, fx, fy)) { return }
+  if not inside(tri[6], tri[7], at(tri + 6, fx, fy)) { return }
+  let depth: f32 = tri[9] * f32(i32(x) - i32(f32_bits(tri[16]))) + tri[10] * f32(i32(y) - i32(f32_bits(tri[17]))) + tri[11]
+  // `depth` is 1/distance, or the distance in a parallel view. Either way the smaller key is the nearer.
+  var front: u32 = 0
+  if view.flat == 0 {
+    if not (depth <= view.near_key and depth >= view.far_key) { return }
+    front = 4294967295 - f32_bits(depth)
+  } else {
+    if not (depth >= view.near_key and depth <= view.far_key) { return }
+    front = f32_bits(depth)
+  }
+  let place: ptr<u64> = visible + (u64(y) * u64(view.columns) + u64(x))
+  // Something strictly nearer is there already. Its half of the word only ever gets smaller, so an old value
+  // read here costs no more than the atomic it fails to save.
+  if ptr_cast<u32>(place)[1] < front { return }
+  atomic_min(place[0], (u64(front) << 32) | u64(t))
+}
+
+// Triangles base .. base + count. The queue holds one batch, so its slots and tile numbers cannot overflow.
+pub kernel fn setup<TILE: u32>(view: View, base: u32, count: u32, meshes: cptr<f32>, transforms: cptr<f64>, info: cptr<u32>,
+    tris: ptr<f32>, visible: ptr<u64>, counter: ptr<u64>, starts: ptr<u64>, entries: ptr<u32x4>) effects {gpu} {
+  let own_number: u32 = block_idx.x * block_dim.x + thread_idx.x
+  if own_number >= count { return }
+  let t: u32 = base + own_number
+  let indices: cptr<u32> = ptr_cast<u32>(meshes)
+  let which: u32 = instance_of(info, view.instances, t)
+  let mine: cptr<u32> = info + u64(which) * 8
+  let m: cptr<f64> = transforms + u64(which) * 12
+  let first: u64 = u64(mine[1]) + u64(t - mine[0]) * 3
+  local c: [9]f64
+  comptime for i in range(0, 3) {
+    let p: u64 = u64(mine[2]) + u64(indices[first + u64(i)]) * 3
+    let x: f64 = f64(meshes[p])
+    let y: f64 = f64(meshes[p + 1])
+    let z: f64 = f64(meshes[p + 2])
+    c[i * 3] = row(m, x, y, z)
+    c[i * 3 + 1] = row(m + 4, x, y, z)
+    c[i * 3 + 2] = -row(m + 8, x, y, z)
+  }
+  place_triangle<TILE>(view, t, which, 0, c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], tris, visible, counter, starts, entries)
+}
+
+// The rest of `setup`, for any kernel that has a triangle's corners in camera space (x, y and the distance along the
+// camera): writes its record `tris[t]`, then draws it or puts it in the queue. `which` goes into the record.
+// hidden: 1 leaves out triangles whose back is seen, 2 those whose front is, 0 none.
+pub device fn place_triangle<TILE: u32>(view: View, t: u32, which: u32, hidden: u32, x0_: f64, y0_: f64, d0_: f64, x1_: f64, y1_: f64, d1_: f64, x2_: f64, y2_: f64,
+    d2_: f64, tris: ptr<f32>, visible: ptr<u64>, counter: ptr<u64>, starts: ptr<u64>, entries: ptr<u32x4>) effects {gpu} {
+  local vx: [3]f64
+  local vy: [3]f64
+  local vd: [3]f64
+  // What x and y are divided by on their way to the picture, and the third number of the edge products.
+  local vw: [3]f64
+  vx[0] = x0_
+  vx[1] = x1_
+  vx[2] = x2_
+  vy[0] = y0_
+  vy[1] = y1_
+  vy[2] = y2_
+  vd[0] = d0_
+  vd[1] = d1_
+  vd[2] = d2_
+  comptime for i in range(0, 3) { vw[i] = select(view.flat != 0, 1.0, vd[i]) }
+  // Bounds in samples of the part in front of the near plane.
+  var x0: f64 = 1.0e30
+  var x1: f64 = -1.0e30
+  var y0: f64 = 1.0e30
+  var y1: f64 = -1.0e30
+  comptime for i in range(0, 3) {
+    if vd[i] >= view.near {
+      let sx: f64 = (vx[i] / vw[i] + view.ax) / view.kx
+      let sy: f64 = (view.ay - vy[i] / vw[i]) / view.ky
+      x0 = fmin(x0, sx)
+      x1 = fmax(x1, sx)
+      y0 = fmin(y0, sy)
+      y1 = fmax(y1, sy)
+    }
+    let here: bool = vd[i] >= view.near
+    let there: bool = vd[(i + 1) % 3] >= view.near
+    if (here and not there) or (there and not here) {
+      let s: f64 = (view.near - vd[i]) / (vd[(i + 1) % 3] - vd[i])
+      let cx: f64 = vx[i] + s * (vx[(i + 1) % 3] - vx[i])
+      let cy: f64 = vy[i] + s * (vy[(i + 1) % 3] - vy[i])
+      let across_near: f64 = select(view.flat != 0, 1.0, view.near)
+      let sx: f64 = (cx / across_near + view.ax) / view.kx
+      let sy: f64 = (view.ay - cy / across_near) / view.ky
+      x0 = fmin(x0, sx)
+      x1 = fmax(x1, sx)
+      y0 = fmin(y0, sy)
+      y1 = fmax(y1, sy)
+    }
+  }
+  if x1 < x0 { return }
+  // Samples sit at i + 0.5. `inside` decides, in f32: its error grows with the sample numbers, and a sample it
+  // gives to this triangle must not be left out here, or it would go to no triangle at all.
+  let extent: f64 = f64(max(view.columns, view.rows))
+  let slack: f64 = 0.002 + extent * 0.0000005
+  let left: f64 = fmax(ceil(x0 - 0.5 - slack), 0.0)
+  let right: f64 = fmin(floor(x1 - 0.5 + slack) + 1.0, f64(view.columns))
+  let top: f64 = fmax(ceil(y0 - 0.5 - slack), 0.0)
+  let bottom: f64 = fmin(floor(y1 - 0.5 + slack) + 1.0, f64(view.rows))
+  if not (left < right and top < bottom) { return }
+
+  // Edge i is opposite vertex i. With the ray d = (X, Y, -1): value = V_j x V_k . d.
+  let tri: ptr<f32> = tris + u64(t) * 18
+  local ea: [3]f64
+  local eb: [3]f64
+  local ec: [3]f64
+  comptime for i in range(0, 3) {
+    let j: u32 = (i + 1) % 3
+    let k: u32 = (i + 2) % 3
+    // vw is -z, so z = -vw in these products.
+    let nx: f64 = vw[j] * vy[k] - vy[j] * vw[k]
+    let ny: f64 = vx[j] * vw[k] - vw[j] * vx[k]
+    let nz: f64 = vx[j] * vy[k] - vy[j] * vx[k]
+    ea[i] = nx * view.kx
+    eb[i] = -(ny * view.ky)
+    ec[i] = (ny * view.ay - nx * view.ax) - nz + (ea[i] + eb[i]) * 0.5
+  }
+  let det: f64 = vx[0] * (vw[1] * vy[2] - vy[1] * vw[2]) + vy[0] * (vx[1] * vw[2] - vw[1] * vx[2]) -
+    vw[0] * (vx[1] * vy[2] - vy[1] * vx[2])
+  if det == 0.0 or not isfinite(det) { return }
+  if (hidden == 1 and det > 0.0) or (hidden == 2 and det < 0.0) { return }
+  let turn: f64 = select(det < 0.0, -1.0, 1.0)
+  local size: [3]f64
+  comptime for i in range(0, 3) {
+    size[i] = largest(ea[i], eb[i], ec[i] / extent)
+    if size[i] == 0.0 { return }
+  }
+  let most: f64 = fmax(size[0], fmax(size[1], size[2]))
+  comptime for i in range(0, 3) {
+    tri[i * 3] = f32(ea[i] / size[i] * turn)
+    tri[i * 3 + 1] = f32(eb[i] / size[i] * turn)
+    tri[i * 3 + 2] = f32(ec[i] / size[i] * turn)
+    tri[12 + i] = f32(size[i] / most)
+  }
+  // Counter-clockwise from outside: the eye is in front when det is negative.
+  tri[15] = f32_from_bits(which | select(det > 0.0, u32(2147483648), u32(0)))
+
+  let ix0: u32 = u32(left)
+  let ix1: u32 = u32(right)
+  let iy0: u32 = u32(top)
+  let iy1: u32 = u32(bottom)
+  // The depth plane counts from the corner of the bounds where its value is smallest. From there both steps
+  // add to it, so nothing cancels: measured from sample (0, 0), a rug just above a floor would show
+  // the floor through it near the horizon.
+  // The edge values are the vertices' weights: summed they give 1/distance, summed with the distances the distance.
+  var da: f64 = (ea[0] + ea[1] + ea[2]) / det
+  var db: f64 = (eb[0] + eb[1] + eb[2]) / det
+  var dc: f64 = (ec[0] + ec[1] + ec[2]) / det
+  if view.flat != 0 {
+    da = (ea[0] * vd[0] + ea[1] * vd[1] + ea[2] * vd[2]) / det
+    db = (eb[0] * vd[0] + eb[1] * vd[1] + eb[2] * vd[2]) / det
+    dc = (ec[0] * vd[0] + ec[1] * vd[1] + ec[2] * vd[2]) / det
+  }
+  let anchor_x: u32 = select(da >= 0.0, ix0, ix1 - 1)
+  let anchor_y: u32 = select(db >= 0.0, iy0, iy1 - 1)
+  tri[9] = f32(da)
+  tri[10] = f32(db)
+  tri[11] = f32((dc + db * f64(anchor_y)) + da * f64(anchor_x))
+  tri[16] = f32_from_bits(anchor_x)
+  tri[17] = f32_from_bits(anchor_y)
+  if u64(ix1 - ix0) * u64(iy1 - iy0) <= u64(view.small) {
+    var y: u32 = iy0
+    loop {
+      if y >= iy1 { break }
+      var x: u32 = ix0
+      loop {
+        if x >= ix1 { break }
+        mark(visible, view, tri, t, x, y)
+        x += 1
+      }
+      y += 1
+    }
+    return
+  }
+  let bx: u32 = ix0 / TILE
+  let by: u32 = iy0 / TILE
+  let across: u32 = (ix1 - 1) / TILE - bx + 1
+  let down: u32 = (iy1 - 1) / TILE - by + 1
+  // One atomic hands out the queue slot (upper 26 bits) and the first tile number (lower 38), so tile
+  // numbers rise with slots and `tiles` can search them.
+  let taken: u64 = atomic_add(counter[0], (u64(1) << 38) | (u64(across) * u64(down)))
+  let slot: u64 = taken >> 38
+  starts[slot] = taken & ((u64(1) << 38) - 1)
+  entries[slot] = u32x4(t, bx, by, across)
+}
+
+// `setup` for a renderer that keeps its triangles as three f32x4 each (shaded/): no indices.
+// info, 8 u32 per drawn copy: its first triangle in this list, its first in the studio's, the copy's number, what is hidden (place_triangle).
+// transforms: 12 f64 each, mesh to camera.
+pub kernel fn setup_listed<TILE: u32>(view: View, base: u32, count: u32, corners: cptr<f32x4>, transforms: cptr<f64>, info: cptr<u32>,
+    tris: ptr<f32>, visible: ptr<u64>, counter: ptr<u64>, starts: ptr<u64>, entries: ptr<u32x4>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  if me >= count { return }
+  let number: u32 = base + me
+  let which: u32 = instance_of(info, view.instances, number)
+  let mine: cptr<u32> = info + u64(which) * 8
+  let m: cptr<f64> = transforms + u64(which) * 12
+  let first: u64 = (u64(mine[1]) + u64(number - mine[0])) * 3
+  local c: [9]f64
+  comptime for i in range(0, 3) {
+    let p: f32x4 = corners[first + u64(i)]
+    let x: f64 = f64(p.x)
+    let y: f64 = f64(p.y)
+    let z: f64 = f64(p.z)
+    c[i * 3] = row(m, x, y, z)
+    c[i * 3 + 1] = row(m + 4, x, y, z)
+    c[i * 3 + 2] = -row(m + 8, x, y, z)
+  }
+  place_triangle<TILE>(view, number, which, mine[3], c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], tris, visible, counter, starts, entries)
+}
+
+// Each group draws RUN tiles one after the other: starting a group costs more than drawing a tile.
+pub kernel fn tiles<TILE: u32, RUN: u32>(view: View, tris: cptr<f32>, visible: ptr<u64>, starts: cptr<u64>, entries: cptr<u32x4>,
+    count: u32, base: u64, total: u64) effects {gpu} {
+  let first: u64 = base + u64(block_idx.x) * u64(RUN)
+  if first >= total { return }
+  var low: u32 = 0
+  var high: u32 = count
+  loop {
+    if high - low <= 1 { break }
+    let middle: u32 = low + (high - low) / 2
+    if starts[middle] <= first { low = middle } else { high = middle }
+  }
+  var k: u32 = 0
+  loop {
+    let number: u64 = first + u64(k)
+    if k >= RUN or number >= total { break }
+    // Every entry has at least one tile, so the next tile is in this entry or the next one.
+    if low + 1 < count { if starts[low + 1] <= number { low += 1 } }
+    let entry: u32x4 = entries[low]
+    let index: u32 = u32(number - starts[low])
+    let x: u32 = (entry.y + index % entry.w) * TILE + thread_idx.x % TILE
+    let y: u32 = (entry.z + index / entry.w) * TILE + thread_idx.x / TILE
+    if x < view.columns and y < view.rows { mark(visible, view, tris + u64(entry.x) * 18, entry.x, x, y) }
+    k += 1
+  }
+}
+
+// The largest byte whose lower bound is at or below v. bounds[i] is the linear light of (i - 0.5) / 255, so
+// a flat colour comes back as exactly the byte it was given, without a power function on the GPU.
+pub device fn encode(bounds: cptr<f32>, v: f32) -> u8 effects {gpu} {
+  var low: u32 = 0
+  var high: u32 = 256
+  loop {
+    if high - low <= 1 { break }
+    let middle: u32 = (low + high) / 2
+    if bounds[middle] <= v { low = middle } else { high = middle }
+  }
+  u8(low)
+}
+
+pub kernel fn resolve(view: View, shade: Shade, tris: cptr<f32>, visible: cptr<u64>, meshes: cptr<f32>,
+    looks: cptr<f32>, info: cptr<u32>, bounds: cptr<f32>, rgba: ptr<u8>, bgr: ptr<u8>, ids: ptr<u32>, distance: ptr<f32>)
+    effects {gpu} {
+  let pixel: u64 = u64(block_idx.x) * u64(block_dim.x) + u64(thread_idx.x)
+  if pixel >= u64(shade.width) * u64(shade.height) { return }
+  let px: u32 = u32(pixel % u64(shade.width))
+  let py: u32 = u32(pixel / u64(shade.width))
+  let n: u32 = shade.samples
+  let indices: cptr<u32> = ptr_cast<u32>(meshes)
+  var r: f32 = 0.0
+  var g: f32 = 0.0
+  var b: f32 = 0.0
+  var s: u32 = 0
+  loop {
+    if s >= n * n { break }
+    let x: u32 = px * n + s % n
+    let y: u32 = py * n + s / n
+    let key: u64 = visible[u64(y) * u64(view.columns) + u64(x)]
+    let centre: bool = s == (n * n) / 2
+    if key == ~u64(0) {
+      r += shade.background_r
+      g += shade.background_g
+      b += shade.background_b
+      if centre {
+        ids[pixel] = 0
+        distance[pixel] = 0.0
+      }
+    } else {
+      let t: u32 = u32(key & 4294967295)
+      let tri: cptr<f32> = tris + u64(t) * 18
+      let word: u32 = f32_bits(tri[15])
+      let which: u32 = word & 2147483647
+      let mine: cptr<u32> = info + u64(which) * 8
+      let look: cptr<f32> = looks + u64(which) * 12
+      var level: f32 = 1.0
+      if (mine[5] & 1) != 0 {
+        // Edge values times their scales are the perspective-correct vertex weights, up to a common factor.
+        let fx: f32 = f32(x)
+        let fy: f32 = f32(y)
+        let first: u64 = u64(mine[1]) + u64(t - mine[0]) * 3
+        var mx: f32 = 0.0
+        var my: f32 = 0.0
+        var mz: f32 = 0.0
+        comptime for i in range(0, 3) {
+          let w: f32 = at(tri + i * 3, fx, fy) * tri[12 + i]
+          let q: u64 = u64(mine[3]) + u64(indices[first + u64(i)]) * 3
+          mx += w * meshes[q]
+          my += w * meshes[q + 1]
+          mz += w * meshes[q + 2]
+        }
+        if mx * mx + my * my + mz * mz <= 0.0 {
+          // No normals, or normals that cancel: the triangle's own.
+          let o: u64 = u64(mine[2]) + u64(indices[first]) * 3
+          let p: u64 = u64(mine[2]) + u64(indices[first + 1]) * 3
+          let q: u64 = u64(mine[2]) + u64(indices[first + 2]) * 3
+          let ax: f64 = f64(meshes[p]) - f64(meshes[o])
+          let ay: f64 = f64(meshes[p + 1]) - f64(meshes[o + 1])
+          let az: f64 = f64(meshes[p + 2]) - f64(meshes[o + 2])
+          let bx: f64 = f64(meshes[q]) - f64(meshes[o])
+          let by: f64 = f64(meshes[q + 1]) - f64(meshes[o + 1])
+          let bz: f64 = f64(meshes[q + 2]) - f64(meshes[o + 2])
+          let nx: f64 = ay * bz - az * by
+          let ny: f64 = az * bx - ax * bz
+          let nz: f64 = ax * by - ay * bx
+          let most: f64 = largest(nx, ny, nz)
+          if most > 0.0 {
+            mx = f32(nx / most)
+            my = f32(ny / most)
+            mz = f32(nz / most)
+          }
+        }
+        let wx: f32 = look[0] * mx + look[1] * my + look[2] * mz
+        let wy: f32 = look[3] * mx + look[4] * my + look[5] * mz
+        let wz: f32 = look[6] * mx + look[7] * my + look[8] * mz
+        let square: f32 = wx * wx + wy * wy + wz * wz
+        var facing: f32 = 0.0
+        if square > 0.0 { facing = (wx * shade.light_x + wy * shade.light_y + wz * shade.light_z) / sqrt(square) }
+        // A mirroring model's winding reads the other way round.
+        if ((word >> 31) ^ (mine[5] >> 1)) != 0 { facing = -facing }
+        level = shade.ambient + (1.0 - shade.ambient) * fmin(fmax(facing, 0.0), 1.0)
+      }
+      if mine[6] == 0 {
+        r += look[9] * level
+        g += look[10] * level
+        b += look[11] * level
+      } else {
+        // A colour at each corner, 0 the instance's own, blended in linear light (bounds + 256: that of each byte).
+        let corner: u64 = u64(mine[1]) + u64(t - mine[0]) * 3
+        var ink_r: f32 = 0.0
+        var ink_g: f32 = 0.0
+        var ink_b: f32 = 0.0
+        var whole: f32 = 0.0
+        comptime for i in range(0, 3) {
+          let w: f32 = fmax(at(tri + i * 3, f32(x), f32(y)) * tri[12 + i], 0.0)
+          let ink: u32 = indices[u64(mine[6]) + u64(indices[corner + u64(i)])]
+          ink_r += w * select(ink == 0, look[9], bounds[256 + ((ink >> 16) & 255)])
+          ink_g += w * select(ink == 0, look[10], bounds[256 + ((ink >> 8) & 255)])
+          ink_b += w * select(ink == 0, look[11], bounds[256 + (ink & 255)])
+          whole += w
+        }
+        let share: f32 = level / fmax(whole, 0.000000000000000000000000000001)
+        r += ink_r * share
+        g += ink_g * share
+        b += ink_b * share
+      }
+      if centre {
+        ids[pixel] = mine[4]
+        if view.flat == 0 { distance[pixel] = 1.0 / f32_from_bits(4294967295 - u32(key >> 32)) } else { distance[pixel] = f32_from_bits(u32(key >> 32)) }
+      }
+    }
+    s += 1
+  }
+  let samples: f32 = f32(n * n)
+  let red: u8 = encode(bounds, r / samples)
+  let green: u8 = encode(bounds, g / samples)
+  let blue: u8 = encode(bounds, b / samples)
+  rgba[pixel * 4] = red
+  rgba[pixel * 4 + 1] = green
+  rgba[pixel * 4 + 2] = blue
+  rgba[pixel * 4 + 3] = 255
+  bgr[pixel * 3] = blue
+  bgr[pixel * 3 + 1] = green
+  bgr[pixel * 3 + 2] = red
+}
+
+// ---- Overlay lines over the finished colours ------------------------------------------------------------------------
+//
+// One group per 16 x 16 pixel tile, 256 threads. Together they mark, in shared memory, which of up to 8192
+// lines come near the tile; then each thread blends the marked lines over its own pixel in list order.
+// Per line, 12 f32: x0, y0, x1, y1 in pixels, at each end what is linear along the line on screen (1/distance,
+// or the distance in a parallel view), half
+// width in pixels, 1 for a line nothing hides, linear colour, opacity.
+
+// Where on the segment, 0 to 1, the point nearest (x, y) lies; `away` is the distance to it.
+device fn along(line: cptr<f32>, x: f32, y: f32) -> f32 effects {gpu} {
+  let dx: f32 = line[2] - line[0]
+  let dy: f32 = line[3] - line[1]
+  let square: f32 = dx * dx + dy * dy
+  if square <= 0.0 { return 0.0 }
+  fmin(fmax(((x - line[0]) * dx + (y - line[1]) * dy) / square, 0.0), 1.0)
+}
+
+device fn away(line: cptr<f32>, s: f32, x: f32, y: f32) -> f32 effects {gpu} {
+  let ex: f32 = x - (line[0] + (line[2] - line[0]) * s)
+  let ey: f32 = y - (line[1] + (line[3] - line[1]) * s)
+  sqrt(ex * ex + ey * ey)
+}
+
+pub kernel fn overlay(width: u32, height: u32, lines: cptr<f32>, first: u32, count: u32, linear: cptr<f32>, bounds: cptr<f32>,
+    distance: cptr<f32>, rgba: ptr<u8>, flat: u32) effects {gpu} {
+  shared near_tile: [256]u32
+  let me: u32 = thread_idx.x
+  let tx: u32 = block_idx.x * 16
+  let ty: u32 = block_idx.y * 16
+  near_tile[me] = 0
+  barrier()
+  let mx: f32 = f32(tx) + 8.0
+  let my: f32 = f32(ty) + 8.0
+  var i: u32 = me
+  loop {
+    if i >= count { break }
+    let line: cptr<f32> = lines + u64(first + i) * 12
+    // 11.5: from the tile's middle to its corner, and a little.
+    if away(line, along(line, mx, my), mx, my) <= line[6] + 12.0 { atomic_or(near_tile[i / 32], u32(1) << (i % 32)) }
+    i += 256
+  }
+  barrier()
+  let x: u32 = tx + me % 16
+  let y: u32 = ty + me / 16
+  if x >= width or y >= height { return }
+  let pixel: u64 = u64(y) * u64(width) + u64(x)
+  let px: f32 = f32(x) + 0.5
+  let py: f32 = f32(y) + 0.5
+  let behind: f32 = distance[pixel]
+  var r: f32 = linear[rgba[pixel * 4]]
+  var g: f32 = linear[rgba[pixel * 4 + 1]]
+  var b: f32 = linear[rgba[pixel * 4 + 2]]
+  var touched: bool = false
+  var w: u32 = 0
+  loop {
+    if w * 32 >= count { break }
+    let bits: u32 = near_tile[w]
+    if bits != 0 {
+      var k: u32 = 0
+      loop {
+        if k >= 32 { break }
+        if ((bits >> k) & 1) != 0 {
+          let line: cptr<f32> = lines + u64(first + w * 32 + k) * 12
+          let s: f32 = along(line, px, py)
+          let cover: f32 = fmin(fmax(line[6] + 0.5 - away(line, s, px, py), 0.0), 1.0) * line[11]
+          // A line on a surface must win over it: half a percent of the distance is allowed for that.
+          let depth: f32 = line[4] + (line[5] - line[4]) * s
+          let ahead: bool = (flat == 0 and depth * behind * 1.005 >= 1.0) or (flat != 0 and depth <= behind * 1.005)
+          let shown: bool = line[7] != 0.0 or behind == 0.0 or ahead
+          if shown and cover > 0.0 {
+            r += (line[8] - r) * cover
+            g += (line[9] - g) * cover
+            b += (line[10] - b) * cover
+            touched = true
+          }
+        }
+        k += 1
+      }
+    }
+    w += 1
+  }
+  if touched {
+    rgba[pixel * 4] = encode(bounds, r)
+    rgba[pixel * 4 + 1] = encode(bounds, g)
+    rgba[pixel * 4 + 2] = encode(bounds, b)
+  }
+}

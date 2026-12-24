@@ -1,0 +1,1151 @@
+// The mix against known answers: levels at known distances, the side a sound is on, timing to the sample, the pitch of what moves, walls, rooms, loops,
+// fades, cuts, silence, damaged input, and that it is the same every time. No sound file is needed: the test tones are made here.
+//   airc run toolkits/scene3d/sound/tests/mix_test.ai --mode release -- [SECONDS]      how long the long mix is, 600 when left out
+module toolkit.scene3d.sound.mix_test
+import "../../file.ai" as file
+import "../../gltf/store.ai" as assets
+import "../../motion.ai" as motion
+import "../../scene.ai" as scene
+import "../../space.ai" as space
+import "../data.ai" as data
+import "../mix.ai" as mix
+import "../room.ai" as room
+import "../store.ai" as store
+import "../tap.ai" as tap
+import "../track.ai" as track
+import "../wave.ai" as wave
+import std.codec as codec
+import std.files as files
+import std.float as fl
+import std.path as path
+import std.testing as t
+import std.text as text
+
+const TONE: str = "00000000000000000000000000000001"
+const LOW: str = "00000000000000000000000000000002"
+const HIGH: str = "00000000000000000000000000000003"
+const CLICK: str = "00000000000000000000000000000004"
+const SONG: str = "00000000000000000000000000000005"
+const ROUND: str = "00000000000000000000000000000006"
+const LOUD: str = "00000000000000000000000000000007"
+const RATE: u64 = 48000
+
+fn v(x: f64, y: f64, z: f64) -> space.Vec effects {} { space.vec(x, y, z) }
+fn must<T>(outcome: result<T, codec.Error> own) -> T effects {alloc, io.write} {
+  match outcome { ok(value) => value, err(why) => {
+    io.write(codec.describe(why))
+    panic "a step of the test was refused" }, }
+}
+fn have<T>(outcome: result<T, string> own) -> T effects {alloc, io.write} {
+  match outcome { ok(value) => value, err(why) => {
+    io.write(str.view(why))
+    panic "a step of the test was refused" }, }
+}
+fn sine(hertz: f64, size: f64, seconds: f64, rate: u32) -> store.Wave effects {alloc} {
+  var out: array<f32> = array.new()
+  let count: u64 = cast.sat(fl.round(seconds * cast.float(rate)))
+  var i: u64 = 0
+  loop {
+    if i == count { break }
+    array.push(out, cast.float(size * fl.sin(6.283185307179586 * hertz * cast.float(i) / cast.float(rate))))
+    i += 1
+  }
+  store.Wave {rate: rate, channels: 1, samples: out}
+}
+fn tones() -> mix.Bank effects {alloc} {
+  var b: mix.Bank = mix.bank()
+  var one: store.Wave = sine(1000.0, 0.5, 6.0, 48000)
+  mix.load(b, TONE, one, RATE)
+  one = sine(250.0, 0.5, 6.0, 48000)
+  mix.load(b, LOW, one, RATE)
+  one = sine(4000.0, 0.5, 6.0, 48000)
+  mix.load(b, HIGH, one, RATE)
+  one = store.Wave {rate: 48000, channels: 1, samples: [0.5, 0.0, 0.0]}
+  mix.load(b, CLICK, one, RATE)
+  // Exactly ten waves, so that it goes round without a seam.
+  one = sine(1000.0, 0.5, 0.01, 48000)
+  mix.load(b, ROUND, one, RATE)
+  one = sine(1000.0, 4.0, 1.0, 48000)
+  mix.load(b, LOUD, one, RATE)
+  // Two channels of whole 16-bit numbers.
+  var song: array<f32> = array.new()
+  var dice: t.Rand = t.rand(5)
+  var i: u64 = 0
+  loop {
+    if i == 96000 { break }
+    let n: i64 = cast.wrap(t.below(dice, 60000))
+    let x: f64 = cast.float(n - 30000)
+    array.push(song, cast.float(x / 32768.0))
+    i += 1
+  }
+  one = store.Wave {rate: 48000, channels: 2, samples: song}
+  mix.load(b, SONG, one, RATE)
+  b
+}
+type Stage = struct { world: scene.Scene, camera: u64 }
+// A camera at 0 that looks along -Z, so +X is to its right.
+fn stage() -> Stage effects {alloc, io.write} {
+  var w: scene.Scene = scene.create("Sound")
+  let camera: u64 = must(scene.add_camera(w, scene.camera("Ear", v(0.0, 0.0, 0.0), v(0.0, 0.0, -1.0), 35.0)))
+  Stage {world: w, camera: camera}
+}
+fn plain(w: ref<scene.Scene>) -> unit effects {alloc, io.write} {
+  var m: data.Mix = must(data.mix_of(w))
+  m.air = false
+  m.echo = -100.0
+  must(data.set_mix(w, m))
+}
+fn at_place(name: str, at: space.Vec) -> data.Sound effects {alloc} {
+  var s: data.Sound = data.sound(name, "")
+  s.placed = true
+  s.x = at.x
+  s.y = at.y
+  s.z = at.z
+  s
+}
+fn heard(w: ref<scene.Scene>, b: ref<mix.Bank>, start: f64, seconds: f64) -> array<f64> effects {alloc, fs.meta, fs.read, io.write} {
+  let plan: mix.Plan = have(mix.of_camera(w, 0, start, seconds, RATE))
+  var held: mix.Plan = plan
+  var m: mix.Mixer = have(mix.open(w, "", held))
+  mix.all(w, b, m)
+}
+// How strong one note is on one side, between two times: its share of the waves that fit in there.
+fn level(out: ref<array<f64>>, side: u64, hertz: f64, from: f64, to: f64) -> f64 effects {} {
+  let first: u64 = cast.sat(fl.round(from * 48000.0))
+  let last: u64 = cast.sat(fl.round(to * 48000.0))
+  var a: f64 = 0.0
+  var b: f64 = 0.0
+  var i: u64 = first
+  loop {
+    if i == last { break }
+    let turn: f64 = 6.283185307179586 * hertz * cast.float(i - first) / 48000.0
+    let x: f64 = array.get(out, 2 * i + side)
+    a += x * fl.sin(turn)
+    b += x * fl.cos(turn)
+    i += 1
+  }
+  2.0 * fl.hypot(a, b) / cast.float(last - first)
+}
+// Waves a second, from where it goes up through nothing.
+fn pitch(out: ref<array<f64>>, side: u64, from: f64, to: f64) -> f64 effects {} {
+  let last: u64 = cast.sat(fl.round(to * 48000.0))
+  var i: u64 = cast.sat(fl.round(from * 48000.0)) + 1
+  var first_at: f64 = -1.0
+  var last_at: f64 = 0.0
+  var many: f64 = 0.0
+  loop {
+    if i >= last { break }
+    let a: f64 = array.get(out, 2 * (i - 1) + side)
+    let b: f64 = array.get(out, 2 * i + side)
+    if a < 0.0 and b >= 0.0 {
+      let at: f64 = cast.float(i - 1) + a / (a - b)
+      if first_at < 0.0 { first_at = at } else { many += 1.0 }
+      last_at = at
+    }
+    i += 1
+  }
+  many * 48000.0 / (last_at - first_at)
+}
+fn loudest(out: ref<array<f64>>, from: u64, to: u64) -> f64 effects {} {
+  var most: f64 = 0.0
+  var i: u64 = 2 * from
+  loop {
+    if i == 2 * to { return most }
+    let x: f64 = fl.abs(array.get(out, i))
+    if x > most { most = x }
+    i += 1
+  }
+  most
+}
+fn only_at(out: ref<array<f64>>) -> i64 effects {} {
+  // The single pair that is not silent; -1 when there are none or several.
+  var found: i64 = -1
+  var i: u64 = 0
+  loop {
+    if i == array.len(out) / 2 { return found }
+    if fl.abs(array.get(out, 2 * i)) > 1.0e-9 or fl.abs(array.get(out, 2 * i + 1)) > 1.0e-9 {
+      if found >= 0 { return -1 }
+      found = cast.wrap(i)
+    }
+    i += 1
+  }
+  found
+}
+fn near(s: ref<t.Suite>, got: f64, want: f64, off: f64, what: str) -> unit effects {alloc} {
+  let _ = t.near_f64(s, got, want, off, what)
+  ()
+}
+fn yes(s: ref<t.Suite>, good: bool, what: str) -> unit effects {alloc} {
+  let _ = t.check(s, good, what)
+  ()
+}
+fn print(name: str, value: f64) -> unit effects {alloc, io.write} {
+  io.write("  ")
+  io.write(name)
+  io.write(" ")
+  io.write(str.view(string.from_float(value)))
+  io.write("\n")
+}
+
+fn distances(s: ref<t.Suite>, b: ref<mix.Bank>) -> unit effects {alloc, fs.meta, fs.read, io.write} {
+  let far: array<f64> = [0.2, 1.0, 2.0, 4.0, 10.0, 100.0]
+  let share: array<f64> = [1.0, 1.0, 0.5, 0.25, 0.1, 0.01]
+  var i: u64 = 0
+  loop {
+    if i == 6 { break }
+    var st: Stage = stage()
+    let w: ref<scene.Scene> = struct.borrow(st, field=world)
+    plain(w)
+    var one: data.Sound = at_place(TONE, v(0.0, 0.0, -array.get(far, i)))
+    let _ = must(data.add(w, 0, one))
+    var out: array<f64> = heard(w, b, 0.0, 0.5)
+    let want: f64 = 0.5 * fl.sqrt(0.5) * array.get(share, i)
+    near(s, level(out, 0, 1000.0, 0.1, 0.5) / want, 1.0, 1.0e-6, "level on the left")
+    near(s, level(out, 1, 1000.0, 0.1, 0.5) / want, 1.0, 1.0e-6, "level on the right")
+    i += 1
+  }
+  // Decibels of its own and of the mix add up.
+  var st: Stage = stage()
+  let w: ref<scene.Scene> = struct.borrow(st, field=world)
+  plain(w)
+  var set: data.Mix = must(data.mix_of(w))
+  set.loudness = -14.0
+  must(data.set_mix(w, set))
+  var one: data.Sound = at_place(TONE, v(0.0, 0.0, -1.0))
+  one.loudness = -6.0
+  let _ = must(data.add(w, 0, one))
+  var out: array<f64> = heard(w, b, 0.0, 0.5)
+  near(s, level(out, 0, 1000.0, 0.1, 0.5), 0.05 * fl.sqrt(0.5), 1.0e-7, "20 decibels less")
+}
+fn the_air(s: ref<t.Suite>, b: ref<mix.Bank>) -> unit effects {alloc, fs.meta, fs.read, io.write} {
+  var st: Stage = stage()
+  let w: ref<scene.Scene> = struct.borrow(st, field=world)
+  plain(w)
+  var set: data.Mix = must(data.mix_of(w))
+  set.air = true
+  must(data.set_mix(w, set))
+  var one: data.Sound = at_place(LOW, v(0.0, 0.0, -100.0))
+  let _ = must(data.add(w, 0, one))
+  one = at_place(HIGH, v(0.0, 0.0, -100.0))
+  let _ = must(data.add(w, 0, one))
+  var out: array<f64> = heard(w, b, 0.0, 0.6)
+  let full: f64 = 0.5 * fl.sqrt(0.5) * 0.01
+  near(s, -tap.decibels(level(out, 0, 250.0, 0.1, 0.5) / full), 0.13, 0.002, "a low note over 100 metres")
+  near(s, -tap.decibels(level(out, 0, 4000.0, 0.1, 0.5) / full), 2.9, 0.01, "a high note over 100 metres")
+}
+fn sides(s: ref<t.Suite>, b: ref<mix.Bank>) -> unit effects {alloc, fs.meta, fs.read, io.write} {
+  var n: u64 = 0
+  loop {
+    if n == 8 { break }
+    let turn: f64 = cast.float(n) * space.pi() / 4.0
+    var st: Stage = stage()
+    let w: ref<scene.Scene> = struct.borrow(st, field=world)
+    plain(w)
+    // Clockwise from straight ahead, seen from above: 2 is right, 6 left.
+    var one: data.Sound = at_place(TONE, v(2.0 * fl.sin(turn), 0.0, -2.0 * fl.cos(turn)))
+    let _ = must(data.add(w, 0, one))
+    var out: array<f64> = heard(w, b, 0.0, 0.3)
+    let l: f64 = level(out, 0, 1000.0, 0.1, 0.3)
+    let r: f64 = level(out, 1, 1000.0, 0.1, 0.3)
+    near(s, fl.hypot(l, r), 0.25, 1.0e-6, "as strong on every side")
+    let side: f64 = (fl.sin(turn) + 1.0) * space.pi() * 0.25
+    near(s, l, 0.25 * fl.cos(side), 1.0e-6, "the left of it")
+    near(s, r, 0.25 * fl.sin(side), 1.0e-6, "the right of it")
+    if n == 2 { yes(s, l < 1.0e-9 and r > 0.2, "right is right") }
+    if n == 6 { yes(s, r < 1.0e-9 and l > 0.2, "left is left") }
+    n += 1
+  }
+}
+fn timing(s: ref<t.Suite>, b: ref<mix.Bank>) -> unit effects {alloc, fs.meta, fs.read, io.write} {
+  let starts: array<f64> = [0.0, 0.5, 0.123, 0.9999791666666667]
+  let want: array<i64> = [0, 24000, 5904, 47999]
+  var i: u64 = 0
+  loop {
+    if i == 4 { break }
+    var n: u64 = 0
+    loop {
+      // Everywhere; a metre away; three hundred metres away, where sound itself would be almost a second late.
+      if n == 3 { break }
+      var st: Stage = stage()
+      let w: ref<scene.Scene> = struct.borrow(st, field=world)
+      plain(w)
+      var one: data.Sound = if n == 0 { data.sound(CLICK, "") } else { at_place(CLICK, v(0.0, 0.0, if n == 1 { -1.0 } else { -300.0 })) }
+      one.start = array.get(starts, i)
+      let _ = must(data.add(w, 0, one))
+      var out: array<f64> = heard(w, b, 0.0, 1.0)
+      let _ = t.eq_u64(s, array.len(out), 96000, "as long as asked")
+      let _ = t.eq_i64(s, only_at(out), array.get(want, i), "on its sample")
+      n += 1
+    }
+    i += 1
+  }
+  // A stretch that begins later has the same sound that much earlier.
+  var st: Stage = stage()
+  let w: ref<scene.Scene> = struct.borrow(st, field=world)
+  plain(w)
+  var one: data.Sound = data.sound(CLICK, "")
+  one.start = 100.25
+  let _ = must(data.add(w, 0, one))
+  var out: array<f64> = heard(w, b, 100.0, 1.0)
+  let _ = t.eq_i64(s, only_at(out), 12000, "in a later stretch")
+  ()
+}
+fn as_it_is(s: ref<t.Suite>, b: ref<mix.Bank>) -> unit effects {alloc, fs.meta, fs.read, io.write} {
+  // Music at its own speed and loudness comes out bit for bit.
+  var st: Stage = stage()
+  let w: ref<scene.Scene> = struct.borrow(st, field=world)
+  var one: data.Sound = data.sound(SONG, "")
+  let _ = must(data.add(w, 0, one))
+  var out: array<f64> = heard(w, b, 0.0, 1.0)
+  var bad: u64 = 0
+  let song: ref<mix.Loaded> = array.borrow(b.sounds, option.unwrap(mix.slot_in(b, SONG)))
+  var i: u64 = 0
+  loop {
+    if i == 48000 { break }
+    let l: f64 = cast.float(array.get(struct.borrow(song, field=left).samples, i))
+    let r: f64 = cast.float(array.get(struct.borrow(song, field=right).samples, i))
+    if array.get(out, 2 * i) != l or array.get(out, 2 * i + 1) != r { bad += 1 }
+    if wave.whole(array.get(out, 2 * i), 16) != cast.sat(l * 32768.0) { bad += 1 }
+    i += 1
+  }
+  let _ = t.eq_u64(s, bad, 0, "samples that are not the same")
+  ()
+}
+fn movement(s: ref<t.Suite>, b: ref<mix.Bank>) -> unit effects {alloc, fs.meta, fs.read, io.write} {
+  // Straight at the camera and straight away from it, at 30 metres a second: f c / (c - v) and f c / (c + v).
+  let speeds: array<f64> = [30.0, -30.0, 100.0]
+  var i: u64 = 0
+  loop {
+    if i == 3 { break }
+    let speed: f64 = array.get(speeds, i)
+    var st: Stage = stage()
+    let w: ref<scene.Scene> = struct.borrow(st, field=world)
+    plain(w)
+    let from: f64 = if speed > 0.0 { -310.0 } else { -10.0 }
+    let siren: u64 = must(scene.add_object(w, scene.object("Siren", "group", space.zero(), v(0.0, 0.0, from))))
+    let _ = must(scene.set_key(w, siren, "position", 0.0, "linear", [0.0, 0.0, from]))
+    let _ = must(scene.set_key(w, siren, "position", 3.0, "linear", [0.0, 0.0, from + 3.0 * speed]))
+    var one: data.Sound = data.sound(TONE, "")
+    let _ = must(data.add(w, siren, one))
+    var out: array<f64> = heard(w, b, 0.0, 2.0)
+    let want: f64 = 1000.0 * 343.0 / (343.0 - speed)
+    let got: f64 = pitch(out, 0, 0.5, 1.5)
+    print("hertz of 1000 at so many metres a second towards the camera", speed)
+    print("  measured", got)
+    near(s, got, want, 0.02, "the pitch of something that moves")
+    i += 1
+  }
+  // The camera moves instead: f (c + v) / c.
+  var st: Stage = stage()
+  let w: ref<scene.Scene> = struct.borrow(st, field=world)
+  let camera: u64 = st.camera
+  plain(w)
+  let _ = must(scene.set_key(w, camera, "position", 0.0, "linear", [0.0, 0.0, 0.0]))
+  let _ = must(scene.set_key(w, camera, "position", 3.0, "linear", [0.0, 0.0, -90.0]))
+  let _ = must(scene.set_key(w, camera, "aim", 0.0, "linear", [0.0, 0.0, -1.0]))
+  let _ = must(scene.set_key(w, camera, "aim", 3.0, "linear", [0.0, 0.0, -91.0]))
+  var one: data.Sound = at_place(TONE, v(0.0, 0.0, -200.0))
+  let _ = must(data.add(w, 0, one))
+  var out: array<f64> = heard(w, b, 0.0, 2.0)
+  near(s, pitch(out, 0, 0.5, 1.5), 1000.0 * 373.0 / 343.0, 0.02, "the pitch when the camera moves")
+  // Switched off, nothing bends.
+  var set: data.Mix = must(data.mix_of(w))
+  set.doppler = false
+  must(data.set_mix(w, set))
+  out = heard(w, b, 0.0, 2.0)
+  near(s, pitch(out, 0, 0.5, 1.5), 1000.0, 0.001, "without the bend")
+  // A thing that is somewhere else from one picture to the next makes no howl: the pitch is right again at once.
+  st = stage()
+  let j: ref<scene.Scene> = struct.borrow(st, field=world)
+  plain(j)
+  let thing: u64 = must(scene.add_object(j, scene.object("Jumper", "group", space.zero(), v(0.0, 0.0, -5.0))))
+  let _ = must(scene.set_key(j, thing, "position", 0.0, "hold", [0.0, 0.0, -5.0]))
+  let _ = must(scene.set_key(j, thing, "position", 1.0, "hold", [0.0, 0.0, -80.0]))
+  one = data.sound(TONE, "")
+  let _ = must(data.add(j, thing, one))
+  out = heard(j, b, 0.0, 2.0)
+  near(s, pitch(out, 0, 0.1, 0.9), 1000.0, 0.001, "before the jump")
+  near(s, pitch(out, 0, 1.1, 1.9), 1000.0, 0.001, "after the jump")
+  near(s, level(out, 0, 1000.0, 1.1, 1.9), 0.5 * fl.sqrt(0.5) / 80.0, 1.0e-6, "as far as it is now")
+}
+fn wall_at(w: ref<scene.Scene>, name: str, size: space.Vec, at: space.Vec) -> u64 effects {alloc, io.write} { must(scene.add_object(w, scene.object(name, "box", size, at))) }
+fn loss(w: ref<scene.Scene>, b: ref<mix.Bank>, hertz: f64) -> f64 effects {alloc, fs.meta, fs.read, io.write} {
+  var out: array<f64> = heard(w, b, 0.0, 0.5)
+  -tap.decibels(level(out, 0, hertz, 0.1, 0.5) / (0.5 * fl.sqrt(0.5) / 6.0))
+}
+fn walls(s: ref<t.Suite>, b: ref<mix.Bank>) -> unit effects {alloc, fs.meta, fs.read, io.write} {
+  var st: Stage = stage()
+  let w: ref<scene.Scene> = struct.borrow(st, field=world)
+  plain(w)
+  var one: data.Sound = at_place(LOW, v(0.0, 0.0, -6.0))
+  let _ = must(data.add(w, 0, one))
+  one = at_place(HIGH, v(0.0, 0.0, -6.0))
+  let _ = must(data.add(w, 0, one))
+  near(s, loss(w, b, 250.0), 0.0, 0.0001, "nothing in between")
+  // So wide that round it nearly nothing comes, and told how much it takes.
+  let wall: u64 = wall_at(w, "Wall", v(10000.0, 10000.0, 0.1), v(0.0, 0.0, -3.0))
+  must(data.set_wall(w, wall, option.some(20.0)))
+  near(s, loss(w, b, 250.0), 20.0, 0.01, "a wall that takes 20 decibels, low")
+  near(s, loss(w, b, 4000.0), 32.0, 0.05, "the same wall, high")
+  // By its weight: 0.1 metre of 500 kilograms, 20 log(50 * 250) - 47.
+  must(data.set_wall(w, wall, option.none()))
+  near(s, loss(w, b, 250.0), 20.0 * fl.log10(12500.0) - 47.0, 0.05, "the weight of a wall")
+  must(data.set_wall(w, wall, option.some(0.0)))
+  near(s, loss(w, b, 250.0), 0.0, 0.0001, "a wall that is none")
+  // Left out of the picture, it is no wall either.
+  must(data.set_wall(w, wall, option.some(20.0)))
+  match scene.slot_of(w, scene.OBJECTS, wall) { some(slot) => {
+    let e: ref<scene.Object> = array.borrow(w.objects, slot)
+    e.hidden = true }, none => {}, }
+  near(s, loss(w, b, 250.0), 0.0, 0.0001, "a hidden wall")
+  match scene.slot_of(w, scene.OBJECTS, wall) { some(slot) => {
+    let e: ref<scene.Object> = array.borrow(w.objects, slot)
+    e.hidden = false
+    // A wall three metres high and wide: low notes come round it better than high ones. By hand: over the edge the way is
+    // 2 sqrt(3^2 + 1.5^2) - 6 = 0.7082 metres longer, so 10 log(1 + 40 * 0.7082 * f / 343).
+    e.size = v(3.0, 3.0, 0.02) }, none => {}, }
+  must(data.set_wall(w, wall, option.some(60.0)))
+  let low: f64 = loss(w, b, 250.0)
+  let high: f64 = loss(w, b, 4000.0)
+  print("round a screen of 3 by 3 metres, low", low)
+  print("round a screen of 3 by 3 metres, high", high)
+  near(s, low, 10.0 * fl.log10(1.0 + 40.0 * 0.70820393 * 250.0 / 343.0), 0.15, "round a screen, low")
+  near(s, high, 10.0 * fl.log10(1.0 + 40.0 * 0.70820393 * 4000.0 / 343.0), 0.15, "round a screen, high")
+  // A mug in the way is nothing.
+  match scene.slot_of(w, scene.OBJECTS, wall) { some(slot) => {
+    let e: ref<scene.Object> = array.borrow(w.objects, slot)
+    e.size = v(0.08, 0.1, 0.08) }, none => {}, }
+  yes(s, loss(w, b, 250.0) < 0.2, "a mug in the way, low")
+  // What makes the sound is not in its own way.
+  st = stage()
+  let r: ref<scene.Scene> = struct.borrow(st, field=world)
+  plain(r)
+  let radio: u64 = wall_at(r, "Radio", v(2.0, 2.0, 1.0), v(0.0, 0.0, -6.0))
+  one = data.sound(LOW, "")
+  let _ = must(data.add(r, radio, one))
+  near(s, loss(r, b, 250.0), 0.0, 0.0001, "a radio is not in its own way")
+}
+// A wall with a doorway in it, and a door that shuts it.
+fn a_door(s: ref<t.Suite>, b: ref<mix.Bank>) -> unit effects {alloc, fs.meta, fs.read, io.write} {
+  var st: Stage = stage()
+  let w: ref<scene.Scene> = struct.borrow(st, field=world)
+  plain(w)
+  let _ = wall_at(w, "Left part", v(1000.0, 1000.0, 0.2), v(-500.5, 0.0, -3.0))
+  let _ = wall_at(w, "Right part", v(1000.0, 1000.0, 0.2), v(500.5, 0.0, -3.0))
+  let door: u64 = wall_at(w, "Door", v(1.0, 1000.0, 0.05), v(0.0, 0.0, -3.0))
+  let _ = must(scene.set_key(w, door, "position", 1.0, "linear", [0.0, 0.0, -3.0]))
+  let _ = must(scene.set_key(w, door, "position", 2.0, "linear", [0.0, 2000.0, -3.0]))
+  var one: data.Sound = at_place(HIGH, v(0.0, 0.0, -6.0))
+  let _ = must(data.add(w, 0, one))
+  var out: array<f64> = heard(w, b, 0.0, 3.0)
+  let shut: f64 = tap.decibels(level(out, 0, 4000.0, 0.2, 0.8))
+  let open: f64 = tap.decibels(level(out, 0, 4000.0, 2.2, 2.8))
+  print("decibels a door lets in when it opens, high notes", open - shut)
+  yes(s, open - shut > 25.0, "an open door lets the high notes in")
+  near(s, open, tap.decibels(0.5 * fl.sqrt(0.5) / 6.0), 0.001, "through an open door as if there were no wall")
+}
+fn loops_and_fades(s: ref<t.Suite>, b: ref<mix.Bank>) -> unit effects {alloc, fs.meta, fs.read, io.write} {
+  var st: Stage = stage()
+  let w: ref<scene.Scene> = struct.borrow(st, field=world)
+  plain(w)
+  var one: data.Sound = data.sound(ROUND, "")
+  one.again = true
+  one.start = 0.25
+  one.length = 1.0
+  one.fade_in = 0.1
+  one.fade_out = 0.2
+  let _ = must(data.add(w, 0, one))
+  var out: array<f64> = heard(w, b, 0.0, 2.0)
+  var worst: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == 96000 { break }
+    let time: f64 = cast.float(i) / 48000.0
+    let gone: f64 = time - 0.25
+    var want: f64 = 0.0
+    if i >= 12000 and i < 60000 { want = 0.5 * fl.sin(6.283185307179586 * 1000.0 * gone) * space.clamp(gone / 0.1, 0.0, 1.0) * space.clamp((1.0 - gone) / 0.2, 0.0, 1.0) }
+    let off: f64 = fl.abs(array.get(out, 2 * i) - want)
+    if off > worst { worst = off }
+    i += 1
+  }
+  near(s, worst, 0.0, 1.0e-6, "a loop without a seam, its fades and its end")
+  // From the middle of a recording, at another speed.
+  st = stage()
+  let f: ref<scene.Scene> = struct.borrow(st, field=world)
+  plain(f)
+  one = data.sound(TONE, "")
+  one.from = 5.5
+  one.pitch = 1.5
+  let _ = must(data.add(f, 0, one))
+  out = heard(f, b, 0.0, 1.0)
+  near(s, pitch(out, 0, 0.05, 0.3), 1500.0, 0.01, "half as fast again")
+  yes(s, loudest(out, 16000, 48000) < 1.0e-9 and loudest(out, 15800, 15990) > 0.4, "over after a third of a second")
+}
+fn rates(s: ref<t.Suite>) -> unit effects {alloc, fs.meta, fs.read, io.write} {
+  // Recordings of other rates keep their pitch, their level and their moment; what does not fit into the mix's rate is taken out.
+  let had: array<u32> = [16000, 32000, 44100, 96000, 192000]
+  var i: u64 = 0
+  loop {
+    if i == 5 { break }
+    var b: mix.Bank = mix.bank()
+    var one: store.Wave = sine(1000.0, 0.5, 1.0, array.get(had, i))
+    mix.load(b, TONE, one, RATE)
+    if array.get(had, i) > 48000 {
+      one = sine(30000.0, 0.5, 1.0, array.get(had, i))
+      mix.load(b, HIGH, one, RATE)
+    }
+    var st: Stage = stage()
+    let w: ref<scene.Scene> = struct.borrow(st, field=world)
+    plain(w)
+    var sound: data.Sound = data.sound(TONE, "")
+    let id: u64 = must(data.add(w, 0, sound))
+    var out: array<f64> = heard(w, b, 0.0, 1.0)
+    near(s, level(out, 0, 1000.0, 0.1, 0.9), 0.5 * fl.sqrt(1.0), 0.0002, "level at another rate")
+    near(s, pitch(out, 0, 0.1, 0.9), 1000.0, 0.001, "pitch at another rate")
+    near(s, array.get(out, 2 * 24012), 0.5, 0.002, "the crest of a wave where it belongs")
+    if array.get(had, i) > 48000 {
+      sound = data.sound(HIGH, "")
+      must(data.change(w, 0, id, sound))
+      out = heard(w, b, 0.0, 1.0)
+      yes(s, loudest(out, 4800, 43200) < 0.0005, "nothing folds back")
+    }
+    i += 1
+  }
+}
+fn a_room(s: ref<t.Suite>, b: ref<mix.Bank>) -> unit effects {alloc, fs.meta, fs.read, io.write} {
+  // The ringing alone: as strong as asked, and gone as fast as asked.
+  let seconds: array<f64> = [0.4, 1.0, 3.0]
+  var i: u64 = 0
+  loop {
+    if i == 3 { break }
+    let size: space.Vec = if i == 0 { v(5.0, 2.6, 4.0) } else if i == 1 { v(12.0, 5.0, 9.0) } else { v(30.0, 12.0, 20.0) }
+    let skin: f64 = 2.0 * (size.x * size.y + size.x * size.z + size.y * size.z)
+    let h: room.Hall = room.hall(space.here(), size, 0.161 * size.x * size.y * size.z / (skin * array.get(seconds, i)), 0.0)
+    near(s, h.low, array.get(seconds, i), 0.02 * array.get(seconds, i), "Sabine")
+    var r: room.Ring = room.ring_of(h, 48000.0, 1.0)
+    var energy: array<f64> = array.new()
+    var lefts: array<f64> = array.new()
+    var rights: array<f64> = array.new()
+    var slow: f64 = 0.0
+    let count: u64 = cast.sat(48000.0 * h.low * 1.2)
+    let d: tap.Dull = tap.dull(tap.Loss {low: 0.0, high: 20.0}, 48000.0)
+    var n: u64 = 0
+    loop {
+      if n == count { break }
+      room.ring(r, if n == 0 { 1.0 } else { 0.0 })
+      array.push(lefts, r.left)
+      array.push(rights, r.right)
+      // Mostly the low notes, whose time this is.
+      slow = d.b * slow + (1.0 - d.b) * r.left
+      array.push(energy, slow * slow)
+      n += 1
+    }
+    // How strong it answers low notes: the mean over sixty of them round 250 hertz, on both sides together.
+    var strong: f64 = 0.0
+    var note: u64 = 0
+    loop {
+      if note == 60 { break }
+      let hertz: f64 = 200.0 + 100.0 * (cast.float(note) + 0.37) / 60.0
+      let turn: f64 = 6.283185307179586 * hertz / 48000.0
+      var a: f64 = 0.0
+      var b_: f64 = 0.0
+      var c: f64 = 0.0
+      var d_: f64 = 0.0
+      n = 0
+      loop {
+        if n == count { break }
+        let co: f64 = fl.cos(turn * cast.float(n))
+        let si: f64 = fl.sin(turn * cast.float(n))
+        a += array.get(lefts, n) * co
+        b_ += array.get(lefts, n) * si
+        c += array.get(rights, n) * co
+        d_ += array.get(rights, n) * si
+        n += 1
+      }
+      strong += (a * a + b_ * b_ + c * c + d_ * d_) / 60.0
+      note += 1
+    }
+    print("  decibels it answers low notes too strongly", 10.0 * fl.log10(strong / h.answer))
+    near(s, 10.0 * fl.log10(strong / h.answer), 0.0, 2.5, "as strong as the room answers, in decibels")
+    // Schroeder's sum from the end: from 5 to 25 decibels down, times three.
+    var left: f64 = 0.0
+    var whole: f64 = 0.0
+    n = 0
+    loop {
+      if n == count { break }
+      whole += array.get(energy, n)
+      n += 1
+    }
+    var at_five: f64 = 0.0
+    var at_far: f64 = 0.0
+    left = whole
+    n = 0
+    loop {
+      if n == count { break }
+      let down: f64 = -10.0 * fl.log10(left / whole)
+      if at_five == 0.0 and down >= 5.0 { at_five = cast.float(n) / 48000.0 }
+      if at_far == 0.0 and down >= 25.0 { at_far = cast.float(n) / 48000.0 }
+      left = left - array.get(energy, n)
+      n += 1
+    }
+    let rang: f64 = 3.0 * (at_far - at_five)
+    print("a room that should ring for", array.get(seconds, i))
+    print("  rings for", rang)
+    near(s, rang / array.get(seconds, i), 1.0, 0.03, "how long it rings")
+    i += 1
+  }
+  // In a scene: a click in a room is followed by something, the same click outside, or with the echo off, by nothing.
+  var st: Stage = stage()
+  let w: ref<scene.Scene> = struct.borrow(st, field=world)
+  let id: u64 = must(scene.add_room(w, "Hall", v(10.0, 4.0, 8.0), v(0.0, -1.5, 0.0)))
+  var one: data.Sound = at_place(CLICK, v(1.0, 0.0, -2.0))
+  one.start = 0.1
+  let _ = must(data.add(w, 0, one))
+  var out: array<f64> = heard(w, b, 0.0, 1.0)
+  yes(s, loudest(out, 0, 4800) == 0.0, "no echo before the sound")
+  let after: f64 = loudest(out, 5200, 9600)
+  print("the loudest of the echo of a click of", 0.5)
+  print("  is", after)
+  yes(s, after > 0.0005 and after < 0.2, "an echo after it")
+  must(data.set_echo(w, id, option.some(0.0)))
+  out = heard(w, b, 0.0, 1.0)
+  yes(s, loudest(out, 4810, 48000) < 1.0e-9, "a room told not to ring")
+  must(data.set_echo(w, id, option.none()))
+  must(scene.set_note(w, id, "outside", "yes"))
+  out = heard(w, b, 0.0, 1.0)
+  yes(s, loudest(out, 4810, 48000) < 1.0e-9, "out of doors")
+}
+// A camera that stands outside, goes into a hall and out again: the same click has no echo, then one, then none; and what still rings when
+// it leaves rings out without a break.
+fn into_a_hall(s: ref<t.Suite>, b: ref<mix.Bank>) -> unit effects {alloc, fs.meta, fs.read, io.write} {
+  var st: Stage = stage()
+  let w: ref<scene.Scene> = struct.borrow(st, field=world)
+  let camera: u64 = st.camera
+  var set: data.Mix = must(data.mix_of(w))
+  set.air = false
+  set.walls = false
+  must(data.set_mix(w, set))
+  let _ = must(scene.add_room(w, "Hall", v(18.0, 8.0, 24.0), v(0.0, -1.5, -24.0)))
+  let times: array<f64> = [0.0, 1.0, 2.0, 5.0, 6.0]
+  let places: array<f64> = [0.0, 0.0, -20.0, -20.0, 0.0]
+  var i: u64 = 0
+  loop {
+    if i == 5 { break }
+    let _ = must(scene.set_key(w, camera, "position", array.get(times, i), "linear", [0.0, 0.0, array.get(places, i)]))
+    let _ = must(scene.set_key(w, camera, "aim", array.get(times, i), "linear", [0.0, 0.0, array.get(places, i) - 1.0]))
+    i += 1
+  }
+  let clicks: array<f64> = [0.2, 3.0, 5.2, 8.0]
+  i = 0
+  loop {
+    if i == 4 { break }
+    var one: data.Sound = at_place(CLICK, v(1.0, 0.0, -21.0))
+    one.start = array.get(clicks, i)
+    let _ = must(data.add(w, 0, one))
+    i += 1
+  }
+  var out: array<f64> = heard(w, b, 0.0, 9.0)
+  yes(s, loudest(out, 9650, 143000) < 1.0e-9, "no echo outside, nor on the way in")
+  yes(s, loudest(out, 146400, 192000) > 0.0002, "an echo in the hall")
+  // It leaves at 5.4 seconds; what rings then goes on ringing, more softly all the time.
+  let before: f64 = loudest(out, 255000, 259000)
+  let after: f64 = loudest(out, 270000, 274000)
+  yes(s, after > before * 0.1 and after < before, "the hall rings out behind it")
+  let late: f64 = loudest(out, 384010, 386000)
+  print("the echo in the hall", loudest(out, 146400, 192000))
+  print("  and of the same click outside again, three seconds later", late)
+  yes(s, late < 0.05 * loudest(out, 146400, 148400), "no new echo outside again")
+}
+fn loud(s: ref<t.Suite>, b: ref<mix.Bank>) -> unit effects {alloc, fs.meta, fs.read, io.write} {
+  var st: Stage = stage()
+  let w: ref<scene.Scene> = struct.borrow(st, field=world)
+  plain(w)
+  var one: data.Sound = data.sound(LOUD, "")
+  one.start = 1.0
+  let _ = must(data.add(w, 0, one))
+  one = data.sound(TONE, "")
+  one.loudness = -20.0
+  let _ = must(data.add(w, 0, one))
+  var plan: mix.Plan = have(mix.of_camera(w, 0, 0.0, 3.0, RATE))
+  var m: mix.Mixer = have(mix.open(w, "", plan))
+  var out: array<f64> = mix.all(w, b, m)
+  let _ = t.eq_u64(s, array.len(out), 288000, "as long as asked")
+  yes(s, loudest(out, 0, 144000) <= mix.CEILING, "never too loud for the file")
+  yes(s, loudest(out, 60000, 90000) > 0.9, "and not needlessly soft")
+  yes(s, m.peak > 3.9 and m.low < 0.3, "and it says so")
+  near(s, array.get(out, 2 * 24012), 0.05, 1.0e-7, "untouched long before")
+  near(s, array.get(out, 2 * 120012), 0.05, 1.0e-7, "untouched again long after")
+}
+fn tracks(s: ref<t.Suite>) -> unit effects {alloc} {
+  // A second of a tone of 0.5 with a tenth of a second of 1.6 in it, held to 0.8, with a slow and with a quick release.
+  var n: u64 = 0
+  loop {
+    if n == 2 { break }
+    var one: track.Track = track.quiet(48000)
+    var i: u64 = 0
+    loop {
+      if i == 48000 { break }
+      let x: f64 = (if i >= 20000 and i < 24800 { 1.6 } else { 0.5 }) * fl.sin(0.13 * cast.float(i))
+      array.set(one.left, i, x)
+      array.set(one.right, i, -x)
+      i += 1
+    }
+    let before: array<f64> = array.copy(array.view(one.left))
+    let release: f64 = if n == 0 { 0.2 } else { 0.005 }
+    near(s, track.limited(one, 0.8, release), 20.0 * fl.log10(2.0), 0.01, "turned down by six decibels")
+    var most: f64 = 0.0
+    var changed_early: u64 = 0
+    var changed_late: u64 = 0
+    i = 0
+    loop {
+      if i == 48000 { break }
+      let v: f64 = fl.abs(array.get(one.left, i))
+      if v > most { most = v }
+      if array.get(one.right, i) != -array.get(one.left, i) { changed_early += 1 }
+      if i < 20000 - 241 and array.get(one.left, i) != array.get(before, i) { changed_early += 1 }
+      if i > 24800 + 480 + cast.sat(release * 48000.0) and array.get(one.left, i) != array.get(before, i) { changed_late += 1 }
+      i += 1
+    }
+    yes(s, most <= 0.8 and most > 0.79, "never above, and just below")
+    let _ = t.eq_u64(s, changed_early + changed_late, 0, "nothing changed far from it")
+    near(s, track.limited(one, 0.8, release), 0.0, 0.0, "a second time there is nothing to do")
+    n += 1
+  }
+  // Noise that goes round stays as loud where it crosses itself.
+  var dice: t.Rand = t.rand(3)
+  var noise: track.Track = track.quiet(24000)
+  var i: u64 = 0
+  loop {
+    if i == 24000 { break }
+    array.set(noise.left, i, t.unit_f64(dice) - 0.5)
+    array.set(noise.right, i, t.unit_f64(dice) - 0.5)
+    i += 1
+  }
+  var round: track.Track = track.looped(noise, 100000, 6000)
+  let _ = t.eq_u64(s, track.len(round), 100000, "as long as asked")
+  var cross: f64 = 0.0
+  var plain_: f64 = 0.0
+  i = 0
+  loop {
+    if i == 6000 { break }
+    cross += array.get(round.left, 18000 + i) * array.get(round.left, 18000 + i)
+    plain_ += array.get(round.left, 8000 + i) * array.get(round.left, 8000 + i)
+    i += 1
+  }
+  near(s, 10.0 * fl.log10(cross / plain_), 0.0, 0.3, "as loud where it crosses, in decibels")
+  // Two notes; the high one goes.
+  var both: track.Track = track.quiet(48000)
+  i = 0
+  loop {
+    if i == 48000 { break }
+    let turn: f64 = 6.283185307179586 * cast.float(i) / 48000.0
+    array.set(both.left, i, 0.3 * fl.sin(turn * 500.0) + 0.3 * fl.sin(turn * 4000.0))
+    i += 1
+  }
+  both.left = track.dulled(struct.borrow(both, field=left), 1000.0)
+  var pair: array<f64> = array.new()
+  i = 0
+  loop {
+    if i == 48000 { break }
+    array.push(pair, array.get(both.left, i))
+    array.push(pair, 0.0)
+    i += 1
+  }
+  near(s, level(pair, 0, 500.0, 0.0, 1.0), 0.3, 0.000001, "the low note stays")
+  near(s, level(pair, 0, 4000.0, 0.0, 1.0), 0.0, 0.000001, "the high one goes")
+  // A recording of another rate, one channel on both sides.
+  var w: store.Wave = sine(1000.0, 0.5, 1.0, 44100)
+  var made: track.Track = track.of_wave(w)
+  let _ = t.eq_u64(s, track.len(made), 48000, "a second is a second")
+  near(s, array.get(made.left, 24012), 0.5, 0.001, "at another rate")
+  yes(s, array.get(made.left, 24012) == array.get(made.right, 24012), "on both sides")
+}
+fn cuts(s: ref<t.Suite>, b: ref<mix.Bank>) -> unit effects {alloc, fs.meta, fs.read, io.write} {
+  // Three shots of 23.976 pictures a second from two cameras; the sound goes on over the cuts.
+  var st: Stage = stage()
+  let w: ref<scene.Scene> = struct.borrow(st, field=world)
+  plain(w)
+  let other: u64 = must(scene.add_camera(w, scene.camera("Far ear", v(0.0, 0.0, 3.0), v(0.0, 0.0, -1.0), 35.0)))
+  let fps: f64 = 24000.0 / 1001.0
+  var n: u64 = 0
+  loop {
+    if n == 3 { break }
+    var shot: scene.Shot = scene.shot("Shot", if n == 1 { other } else { st.camera }, cast.float(n) * 25.0 / fps)
+    shot.fps = fps
+    shot.duration = 25.0 / fps
+    let _ = must(scene.add_shot(w, shot))
+    n += 1
+  }
+  var one: data.Sound = at_place(TONE, v(0.0, 0.0, -1.0))
+  let _ = must(data.add(w, 0, one))
+  var all: array<u64> = [0, 1, 2]
+  var plan: mix.Plan = have(mix.of_shots(w, all, RATE))
+  let _ = t.eq_u64(s, mix.long(plan), 150150, "75 pictures of 23.976 a second")
+  var m: mix.Mixer = have(mix.open(w, "", plan))
+  var out: array<f64> = mix.all(w, b, m)
+  let _ = t.eq_u64(s, array.len(out), 300300, "as long as the pictures")
+  near(s, level(out, 0, 1000.0, 0.1, 1.0), 0.5 * fl.sqrt(0.5), 0.0001, "the first shot")
+  near(s, level(out, 0, 1000.0, 1.1, 2.0), 0.5 * fl.sqrt(0.5) / 4.0, 0.0001, "the second, from farther away")
+  near(s, level(out, 0, 1000.0, 2.2, 3.0), 0.5 * fl.sqrt(0.5), 0.0001, "the third")
+  // No sample is farther from the one before than a wave of this note goes.
+  var worst: f64 = 0.0
+  n = 1
+  loop {
+    if n == 150150 { break }
+    let step: f64 = fl.abs(array.get(out, 2 * n) - array.get(out, 2 * n - 2))
+    if step > worst { worst = step }
+    n += 1
+  }
+  yes(s, worst < 0.5 * fl.sqrt(0.5) * 0.1315, "no click at the cuts")
+  // The same camera for one shot after the other is as good as one long shot.
+  var a: array<u64> = [0, 0]
+  match scene.slot_of(w, scene.CAMERAS, other) { some(slot) => {
+    let e: ref<scene.Camera> = array.borrow(w.cameras, slot)
+    e.at = v(0.0, 0.0, 0.0) }, none => {}, }
+  plan = have(mix.of_shots(w, all, RATE))
+  m = have(mix.open(w, "", plan))
+  out = mix.all(w, b, m)
+  var long: array<f64> = heard(w, b, 0.0, 150150.0 / 48000.0)
+  worst = 0.0
+  n = 0
+  loop {
+    if n == 300300 { break }
+    let off: f64 = fl.abs(array.get(out, n) - array.get(long, n))
+    if off > worst { worst = off }
+    n += 1
+  }
+  near(s, worst, 0.0, 1.0e-6, "cuts from a camera to itself")
+  // At 44100 a second the cuts fall between samples: a picture is 1839.3375 of them long.
+  plan = have(mix.of_shots(w, all, 44100))
+  m = have(mix.open(w, "", plan))
+  out = mix.all(w, b, m)
+  let _ = t.eq_u64(s, array.len(out), 2 * 137950, "75 pictures at another rate")
+  plan = have(mix.of_camera(w, 0, 0.0, 137950.0 / 44100.0, 44100))
+  m = have(mix.open(w, "", plan))
+  long = mix.all(w, b, m)
+  worst = 0.0
+  n = 0
+  loop {
+    if n == 2 * 137950 { break }
+    let off: f64 = fl.abs(array.get(out, n) - array.get(long, n))
+    if off > worst { worst = off }
+    n += 1
+  }
+  near(s, worst, 0.0, 1.0e-6, "cuts that fall between samples")
+  let _ = array.pop(a)
+  // Shorter than anything: one picture.
+  let first: ref<scene.Shot> = array.borrow(w.shots, 0)
+  first.duration = 1.0 / fps
+  plan = have(mix.of_shots(w, a, RATE))
+  m = have(mix.open(w, "", plan))
+  out = mix.all(w, b, m)
+  let _ = t.eq_u64(s, array.len(out), 4004, "one picture")
+  plan = have(mix.of_camera(w, 0, 0.0, 0.0001, RATE))
+  m = have(mix.open(w, "", plan))
+  out = mix.all(w, b, m)
+  let _ = t.eq_u64(s, array.len(out), 10, "ten thousandths of a second")
+  near(s, array.get(out, 8), 0.5 * fl.sqrt(0.5) * fl.sin(6.283185307179586 * 4.0 / 48.0), 1.0e-6, "with their own sound in them")
+}
+fn engines(s: ref<t.Suite>, b: ref<mix.Bank>) -> unit effects {alloc, fs.meta, fs.read, io.write} {
+  // A car that goes at an even 20 metres a second, past the side; the loop was made at 10, so it runs at idle + (1 - idle) * 2.
+  var st: Stage = stage()
+  let w: ref<scene.Scene> = struct.borrow(st, field=world)
+  plain(w)
+  var set: data.Mix = must(data.mix_of(w))
+  set.doppler = false
+  must(data.set_mix(w, set))
+  let car: u64 = must(scene.add_object(w, scene.object("Car", "group", space.zero(), v(-40.0, 0.0, -5.0))))
+  let _ = must(scene.set_key(w, car, "position", 2.0, "linear", [-40.0, 0.0, -5.0]))
+  let _ = must(scene.set_key(w, car, "position", 6.0, "linear", [40.0, 0.0, -5.0]))
+  var one: data.Sound = data.sound(ROUND, "")
+  one.when = string.copy("engine")
+  one.idle = 0.4
+  one.made_at = 10.0
+  let _ = must(data.add(w, car, one))
+  var out: array<f64> = heard(w, b, 0.0, 9.0)
+  yes(s, loudest(out, 0, 47900) == 0.0, "silent until a second before it goes")
+  yes(s, loudest(out, 60000, 90000) > 0.001, "and then it idles")
+  near(s, pitch(out, 0, 1.2, 1.9), 400.0, 0.05, "at rest")
+  near(s, pitch(out, 0, 2.5, 5.5), 1600.0, 0.05, "at 20 metres a second")
+  yes(s, loudest(out, 360100, 432000) == 0.0, "off a second and a half after it stands")
+  // The same in a stretch that begins in the middle: the loop is where it would have been.
+  var late: array<f64> = heard(w, b, 4.0, 1.0)
+  var worst: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == 96000 { break }
+    let off: f64 = fl.abs(array.get(late, i) - array.get(out, 2 * 192000 + i))
+    if off > worst { worst = off }
+    i += 1
+  }
+  near(s, worst, 0.0, 0.0005, "the same from the middle")
+}
+fn nothing_and_nonsense(s: ref<t.Suite>, b: ref<mix.Bank>) -> unit effects {alloc, fs.meta, fs.read, io.write} {
+  var st: Stage = stage()
+  let w: ref<scene.Scene> = struct.borrow(st, field=world)
+  var out: array<f64> = heard(w, b, 0.0, 1.0)
+  yes(s, array.len(out) == 96000 and loudest(out, 0, 48000) == 0.0, "a scene without sounds is silent")
+  // Samples that are no numbers are silent, and counted.
+  let nothing: f32 = 0.0
+  let nan: f32 = nothing / nothing
+  let endless: f32 = 1.0 / nothing
+  var h: store.Heard = have(store.tidy(48000, 1, [0.25, nan, endless, -endless, 0.5, 1.0e30]))
+  let _ = t.eq_u64(s, h.odd, 4, "samples that are no numbers")
+  yes(s, array.get(h.wave.samples, 0) == 0.25 and array.get(h.wave.samples, 1) == 0.0 and array.get(h.wave.samples, 2) == 0.0 and array.get(h.wave.samples, 4) == 0.5, "the others stay")
+  yes(s, not result.is_ok(store.tidy(48000, 0, [0.0])) and not result.is_ok(store.tidy(3, 1, [0.0])) and not result.is_ok(store.tidy(48000, 2, [0.0])), "sounds that are none")
+  let folded: store.Heard = have(store.tidy(48000, 4, [0.4, 0.4, 0.0, 0.0]))
+  var held: store.Heard = folded
+  let fold: f64 = cast.float(array.get(held.wave.samples, 0))
+  yes(s, held.wave.channels == 1 and fl.abs(fold - 0.2) < 0.0001, "four channels into one")
+  // Plans nobody can hear.
+  yes(s, not result.is_ok(mix.of_camera(w, 0, 0.0, 0.0, RATE)) and not result.is_ok(mix.of_camera(w, 0, 0.0, 1.0, 12345)) and not result.is_ok(mix.of_camera(w, 0, -1.0, 1.0, RATE)), "stretches that are none")
+  yes(s, not result.is_ok(mix.of_camera(w, 0, cast.float(nan), 1.0, RATE)) and not result.is_ok(mix.of_camera(w, 0, 0.0, cast.float(nan), RATE)), "times that are no numbers")
+  var none_of_them: array<u64> = array.new()
+  yes(s, not result.is_ok(mix.of_shots(w, none_of_them, RATE)), "no shot")
+  // Settings that make no sense are refused, and the scene stays as it was.
+  let before: string = must(file.encode(w))
+  var n: u64 = 0
+  loop {
+    if n == 14 { break }
+    var one: data.Sound = data.sound(TONE, "")
+    if n == 0 { one.loudness = cast.float(nan) }
+    if n == 1 { one.start = -1.0 }
+    if n == 2 { one.pitch = 0.0 }
+    if n == 3 { one.x = cast.float(endless) }
+    if n == 4 { one.file = string.copy("../../secret") }
+    if n == 5 { one.when = string.copy("sometimes") }
+    if n == 6 { one.when = string.copy("engine") }
+    if n == 7 { one.fade_in = 1.0e9 }
+    if n == 8 { one.vary = 2.0 }
+    if n == 9 { one.length = cast.float(nan) }
+    if n == 10 { one.from = -0.1 }
+    if n == 11 { one.idle = 0.0 }
+    if n == 12 { one.made_at = 0.0 }
+    let owner: u64 = if n == 13 { 999 } else { 0 }
+    yes(s, not result.is_ok(data.add(w, owner, one)), "a setting that makes no sense")
+    n += 1
+  }
+  let _ = t.eq_str(s, str.view(must(file.encode(w))), str.view(before), "the scene after refusals")
+  // A note that is no sound is left where it is and told.
+  must(scene.set_note(w, 0, "audio.77", "{\"file\":17}"))
+  must(scene.set_note(w, 0, "audio.78", "nonsense"))
+  must(scene.set_note(w, 0, "audio.79", "{\"version\":9,\"file\":\"00000000000000000000000000000001\"}"))
+  var list: data.Listing = data.all(w)
+  yes(s, array.len(list.found) == 0 and array.len(list.unread) == 3, "notes that cannot be read are told")
+  out = heard(w, b, 0.0, 0.1)
+  yes(s, loudest(out, 0, 4800) == 0.0, "and the rest is mixed")
+  must(data.take_away(w, 0, 78))
+  yes(s, not result.is_ok(data.take_away(w, 0, 78)), "gone is gone")
+}
+fn edits(s: ref<t.Suite>) -> unit effects {alloc, io.write} {
+  var st: Stage = stage()
+  let w: ref<scene.Scene> = struct.borrow(st, field=world)
+  let radio: u64 = wall_at(w, "Radio", v(0.3, 0.2, 0.1), v(0.0, 1.0, 0.0))
+  var steps: scene.History = scene.history(50)
+  let empty: string = must(file.encode(w))
+  scene.remember(steps, w)
+  var one: data.Sound = data.sound(TONE, "News \"at\" nine")
+  one.loudness = -3.3
+  one.start = 0.1
+  let first: u64 = must(data.add(w, radio, one))
+  let with_it: string = must(file.encode(w))
+  scene.remember(steps, w)
+  one.loudness = -12.0
+  must(data.change(w, radio, first, one))
+  scene.remember(steps, w)
+  must(data.give(w, radio, first, 0))
+  scene.remember(steps, w)
+  must(data.take_away(w, 0, first))
+  // All the way back and forth, exactly; only the next number to give stays used.
+  var i: u64 = 0
+  loop {
+    if i == 3 { break }
+    yes(s, scene.undo(steps, w), "a step back")
+    i += 1
+  }
+  let _ = t.eq_str(s, str.view(must(file.encode(w))), str.view(with_it), "one step after the first, as it was")
+  yes(s, scene.undo(steps, w), "the first step back")
+  var bare: scene.Scene = scene.copy(w)
+  bare.next_id = first
+  let _ = t.eq_str(s, str.view(must(file.encode(bare))), str.view(empty), "nothing left of it")
+  let again: u64 = must(data.add(w, radio, one))
+  yes(s, again > first, "a number is never given twice")
+  // Saved and read again it is the same; copied and removed with its thing.
+  let words: string = must(file.encode(w))
+  var read: scene.Scene = must(file.decode(str.view(words)))
+  let _ = t.eq_str(s, str.view(must(file.encode(read))), str.view(words), "saved and read again")
+  let back: data.Sound = must(data.get(read, radio, again))
+  let _ = t.eq_str(s, str.view(back.title), "News \"at\" nine", "its title")
+  near(s, back.loudness, -12.0, 0.0, "its loudness")
+  let copy: u64 = must(scene.duplicate(w, radio, v(1.0, 0.0, 0.0)))
+  yes(s, data.count(w) == 2 and result.is_ok(data.get(w, copy, again)), "a copy sounds too")
+  yes(s, not result.is_ok(data.owner_of(w, again)), "a number two things have names neither")
+  let _ = must(scene.remove(w, radio))
+  yes(s, data.count(w) == 1 and result.is_ok(data.owner_of(w, again)), "gone with its thing")
+}
+// Kept beside one scene, taken along to another folder, and still the same sound with the same notes.
+fn carried(s: ref<t.Suite>) -> unit effects {alloc, env, fs.meta, fs.read, fs.write, io.write} {
+  let home: string = match t.temp_dir(s, "sounds") { ok(v) => v, err(_) => { let _ = t.fail(s, "a folder", "one", "none")
+    return () }, }
+  let one: string = path.join(str.view(home), "one")
+  let two: string = path.join(str.view(home), "two")
+  let _ = files.mkdirs(str.view(one))
+  let _ = files.mkdirs(str.view(two))
+  let first: string = path.join(str.view(one), "film.json")
+  let second: string = path.join(str.view(two), "film.json")
+  var w: store.Wave = sine(440.0, 0.3, 0.25, 32000)
+  var about: store.Origin = store.origin()
+  about.title = string.copy("A note")
+  about.model = string.copy("a model")
+  about.prompt = string.copy("one \"clear\" note\nand nothing else")
+  about.seed = string.copy("18446744073709551615")
+  let name: string = have(store.keep(str.view(first), w, about))
+  let _ = t.eq_str(s, str.view(have(store.keep(str.view(first), w, about))), str.view(name), "kept once")
+  var st: Stage = stage()
+  let world: ref<scene.Scene> = struct.borrow(st, field=world)
+  var sound: data.Sound = data.sound(str.view(name), "A note")
+  let _ = must(data.add(world, 0, sound))
+  let _ = have(assets.carry(world, str.view(first), str.view(second)))
+  var back: store.Heard = have(store.open(str.view(second), str.view(name)))
+  var bad: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i == array.len(w.samples) { break }
+    if array.get(back.wave.samples, i) != array.get(w.samples, i) { bad += 1 }
+    i += 1
+  }
+  yes(s, bad == 0 and back.wave.rate == 32000 and array.len(back.wave.samples) == 8000, "the same sound in the other folder")
+  let notes: store.Origin = store.origin_of(str.view(second), str.view(name))
+  yes(s, str.eq(str.view(notes.model), "a model") and str.eq(str.view(notes.prompt), str.view(about.prompt)) and str.eq(str.view(notes.seed), "18446744073709551615"), "with its notes")
+  yes(s, not result.is_ok(store.open(str.view(second), "00000000000000000000000000000009")) and not result.is_ok(store.open(str.view(second), "../film")), "a name that is none")
+}
+fn long_ones(s: ref<t.Suite>, b: ref<mix.Bank>, seconds: f64) -> unit effects {alloc, fs.meta, fs.read, io.write, time} {
+  // One click near the end of a very long stretch, and little memory: the pieces are thrown away.
+  var st: Stage = stage()
+  let w: ref<scene.Scene> = struct.borrow(st, field=world)
+  plain(w)
+  var one: data.Sound = at_place(CLICK, v(0.0, 0.0, -1.0))
+  one.start = seconds - 1.5
+  let _ = must(data.add(w, 0, one))
+  var plan: mix.Plan = have(mix.of_camera(w, 0, 0.0, seconds, RATE))
+  var m: mix.Mixer = have(mix.open(w, "", plan))
+  let begun: u64 = time.monotonic_ns()
+  var at: u64 = 0
+  var found: u64 = 0
+  var many: u64 = 0
+  loop {
+    let count: u64 = mix.next(w, b, m)
+    if count == 0 { break }
+    var i: u64 = 0
+    loop {
+      if i == count { break }
+      if array.get(m.out, 2 * i) != 0.0 {
+        found = at + i
+        many += 1
+      }
+      i += 1
+    }
+    at += count
+  }
+  let took: f64 = cast.float(time.monotonic_ns() - begun) / 1.0e9
+  print("seconds of sound", seconds)
+  print("  mixed in seconds", took)
+  let whole: u64 = cast.sat(seconds * 48000.0)
+  let _ = t.eq_u64(s, at, whole, "as long as asked")
+  yes(s, many == 1 and found == whole - 72000, "on its sample after so long")
+  yes(s, not result.is_ok(mix.of_camera(w, 0, 0.0, 100000.0, RATE)), "longer than a day is refused")
+}
+fn same_again(s: ref<t.Suite>, b: ref<mix.Bank>) -> unit effects {alloc, fs.meta, fs.read, io.write} {
+  // Something of everything, twice: the same bytes. The sum printed here must be the same on every machine.
+  var sums: array<string> = array.new()
+  var n: u64 = 0
+  loop {
+    if n == 2 { break }
+    var st: Stage = stage()
+    let w: ref<scene.Scene> = struct.borrow(st, field=world)
+    let _ = must(scene.add_room(w, "Hall", v(12.0, 4.0, 10.0), v(0.0, -1.5, -2.0)))
+    let thing: u64 = must(scene.add_object(w, scene.object("Thing", "group", space.zero(), v(-4.0, 0.0, -3.0))))
+    let _ = must(scene.set_key(w, thing, "position", 0.0, "sine_in_out", [-4.0, 0.0, -3.0]))
+    let _ = must(scene.set_key(w, thing, "position", 2.0, "sine_in_out", [4.0, 0.7, -2.0]))
+    let _ = wall_at(w, "Screen", v(1.0, 3.0, 0.1), v(0.0, 0.0, -1.5))
+    let ana: u64 = must(scene.add_actor(w, scene.person("Ana", 1.7, v(-2.0, -1.5, -4.0), 90.0)))
+    let _ = must(scene.add_walk(w, scene.Walk {id: 0, actor: ana, start: 0.2, duration: 2.5, path: [2.0, -4.0], face: option.none(), step: 0.0}))
+    var one: data.Sound = data.sound(TONE, "")
+    one.fade_in = 0.3
+    let _ = must(data.add(w, thing, one))
+    one = data.sound(ROUND, "")
+    one.when = string.copy("step")
+    one.vary = 0.7
+    let _ = must(data.add(w, ana, one))
+    one = data.sound(SONG, "")
+    one.loudness = -12.0
+    one.pitch = 1.01
+    let _ = must(data.add(w, 0, one))
+    var out: array<f64> = heard(w, b, 0.0, 3.0)
+    var raw: string = string.new()
+    var sum: u64 = 14695981039346656037
+    var i: u64 = 0
+    loop {
+      if i == array.len(out) { break }
+      let bits: u64 = cast.bits(array.get(out, i))
+      sum = mul.wrap(sum ^ bits, 1099511628211)
+      sum = sum ^ (sum >> 29)
+      i += 1
+    }
+    string.append(raw, str.view(string.from_int(sum)))
+    array.push(sums, raw)
+    n += 1
+  }
+  let _ = t.eq_str(s, str.view(array.borrow(sums, 0)), str.view(array.borrow(sums, 1)), "twice the same bits")
+  io.write("  the bits of a mix of everything: ")
+  io.write(str.view(array.borrow(sums, 0)))
+  io.write("\n")
+}
+pub fn main(args: view<str>) -> i32 effects {alloc, env, fs.meta, fs.read, fs.write, io.write, time} {
+  let seconds: f64 = if view.len(args) > 1 { match text.parse_f64(view.get(args, 1)) { some(n) => n, none => 600.0, } } else { 600.0 }
+  var s: t.Suite = t.suite("scene3d sound mix", false)
+  var b: mix.Bank = tones()
+  if t.start(s, "distances") { distances(s, b) }
+  let _ = t.done(s)
+  if t.start(s, "air") { the_air(s, b) }
+  let _ = t.done(s)
+  if t.start(s, "sides") { sides(s, b) }
+  let _ = t.done(s)
+  if t.start(s, "timing") { timing(s, b) }
+  let _ = t.done(s)
+  if t.start(s, "as it is") { as_it_is(s, b) }
+  let _ = t.done(s)
+  if t.start(s, "movement") { movement(s, b) }
+  let _ = t.done(s)
+  if t.start(s, "walls") { walls(s, b) }
+  let _ = t.done(s)
+  if t.start(s, "a door") { a_door(s, b) }
+  let _ = t.done(s)
+  if t.start(s, "loops and fades") { loops_and_fades(s, b) }
+  let _ = t.done(s)
+  if t.start(s, "rates") { rates(s) }
+  let _ = t.done(s)
+  if t.start(s, "a room") { a_room(s, b) }
+  let _ = t.done(s)
+  if t.start(s, "into a hall") { into_a_hall(s, b) }
+  let _ = t.done(s)
+  if t.start(s, "too loud") { loud(s, b) }
+  let _ = t.done(s)
+  if t.start(s, "tracks") { tracks(s) }
+  let _ = t.done(s)
+  if t.start(s, "cuts") { cuts(s, b) }
+  let _ = t.done(s)
+  if t.start(s, "engines") { engines(s, b) }
+  let _ = t.done(s)
+  if t.start(s, "nothing and nonsense") { nothing_and_nonsense(s, b) }
+  let _ = t.done(s)
+  if t.start(s, "edits") { edits(s) }
+  let _ = t.done(s)
+  if t.start(s, "the same again") { same_again(s, b) }
+  let _ = t.done(s)
+  if t.start(s, "kept and carried") { carried(s) }
+  let _ = t.done(s)
+  if t.start(s, "very long") { long_ones(s, b, seconds) }
+  let _ = t.done(s)
+  t.conclude(s, "", 64)
+}

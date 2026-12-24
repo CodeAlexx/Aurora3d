@@ -1,0 +1,454 @@
+// Finding a place for stairs or a lift in a plan that is there: in a corner or along a wall, nothing before doors, and everybody still gets
+// everywhere, on both storeys. And a cellar dug under a house, with stairs down to it.
+module toolkit.scene3d.buildings.fit_in
+import "area.ai" as area
+import "cellar.ai" as cellar
+import "floor.ai" as floor
+import "lifts.ai" as lifts
+import "plan.ai" as plan
+import "spiral.ai" as spiral
+import "walls.ai" as walls
+
+// A room as it is, and the middle its measures are taken from.
+type Place = struct { room: floor.Room, middle: area.Rect, clear: array<area.Rect> }
+fn place(p: ref<plan.Plan>, shell: ref<walls.Shell>, room: u64) -> Place effects {alloc} {
+  var clear: array<area.Rect> = walls.clear_floor(p, shell, room)
+  Place {room: floor.of(p, shell, room), middle: area.bounds(clear), clear: clear}
+}
+// Whether a block may stand there with its way in kept free.
+fn stands(a: ref<Place>, r: area.Rect, way: floor.Way) -> bool effects {alloc} {
+  let b: floor.Box = floor.box_of(r, a.middle)
+  let room: ref<floor.Room> = struct.borrow(a, field=room)
+  if not floor.on_floor(room, b) or not floor.on_floor(room, way.zone) { return false }
+  var i: u64 = 0
+  loop {
+    if i == array.len(room.blocked) { break }
+    let o: floor.Box = array.get(room.blocked, i)
+    if floor.meets(o, b) or floor.meets(o, way.zone) { return false }
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == array.len(room.ways) { return true }
+    if floor.meets(array.get(room.ways, i).zone, b) { return false }
+    i += 1
+  }
+  true
+}
+// Its way in and every door are still joined, for somebody 0.6 metres wide.
+fn joined(a: ref<Place>, r: area.Rect, way: floor.Way) -> bool effects {alloc} {
+  let room: ref<floor.Room> = struct.borrow(a, field=room)
+  var g: floor.Grid = floor.empty_grid(room)
+  floor.block(g, floor.box_of(r, a.middle), floor.EASY)
+  match floor.near(g, way.x, way.z, 0.25) { some(cell) => { floor.flood(g, cell) }, none => { return false }, }
+  var i: u64 = 0
+  loop {
+    if i == array.len(room.ways) { return true }
+    let w: floor.Way = array.get(room.ways, i)
+    match floor.near(g, w.x, w.z, 0.25) { some(cell) => { if array.get(g.cells, cell) != 2 { return false } }, none => { return false }, }
+    i += 1
+  }
+  true
+}
+// The more walls it has behind it the better, and not before a window.
+fn worth(a: ref<Place>, r: area.Rect) -> i64 effects {} {
+  let b: floor.Box = floor.box_of(r, a.middle)
+  let room: ref<floor.Room> = struct.borrow(a, field=room)
+  var out: i64 = 0
+  var side: u64 = 0
+  loop {
+    if side == 4 { break }
+    if floor.backed(room, b, side) { out += 10 }
+    side += 1
+  }
+  var i: u64 = 0
+  loop {
+    if i == array.len(room.glass) { return out }
+    if floor.meets(array.get(room.glass, i).strip, b) { out -= 15 }
+    i += 1
+  }
+  out
+}
+type Try = struct { rect: area.Rect, up: string, score: i64 }
+fn with_stairs(p: ref<plan.Plan>, lower: str, upper: str, kind: str, r: area.Rect, up: str) -> plan.Plan effects {alloc} {
+  var out: plan.Plan = plan.copy(p)
+  array.push(out.stairs, area.Stairs {key: plan.four("stairs:", lower, "|", upper), lower: string.copy(lower), upper: string.copy(upper), kind: string.copy(kind), rect: r, up: string.copy(up)})
+  out
+}
+pub fn holds_up(p: ref<plan.Plan>) -> bool effects {alloc} { result.is_ok(plan.problem(p)) and result.is_ok(walls.make(p)) }
+// How wide and long stairs of a kind are to be, the usual size first. Along the way up they are the second number long.
+fn sizes(p: ref<plan.Plan>, storey: u64, kind: str) -> array<area.Rect> effects {alloc} {
+  var out: array<area.Rect> = array.new()
+  if str.eq(kind, "spiral") {
+    let least: i64 = spiral.least(plan.risers(p, storey), array.borrow(p.storeys, storey).high + p.slab) + p.inner
+    array.push(out, area.rect(0, 0, area.high(least, 2000), area.high(least, 2000)))
+    array.push(out, area.rect(0, 0, least, least))
+    return out
+  }
+  let turn: bool = str.eq(kind, "turn")
+  var wide: i64 = if turn { 2000 } else { 1000 }
+  let last: i64 = if turn { 1500 } else { 800 }
+  loop {
+    if wide < last { return out }
+    array.push(out, area.rect(0, 0, wide, plan.stairs_length(p, storey, turn, wide, 230) + 50))
+    array.push(out, area.rect(0, 0, wide, plan.stairs_length(p, storey, turn, wide, 200) + 50))
+    wide -= if turn { 250 } else { 100 }
+  }
+  out
+}
+// The plan with stairs of a kind from one room to the one above it, where they stand best; none when there is no place.
+pub fn stairs(p: ref<plan.Plan>, lower: str, upper: str, kind: str) -> option<plan.Plan> effects {alloc} {
+  let a: u64 = match plan.room_slot(p, lower) { some(v) => v, none => { return option.none() }, }
+  let b: u64 = match plan.room_slot(p, upper) { some(v) => v, none => { return option.none() }, }
+  var shell: walls.Shell = match walls.make(p) { ok(v) => v, err(_) => { return option.none() }, }
+  var low: Place = place(p, shell, a)
+  var high: Place = place(p, shell, b)
+  var both: array<area.Rect> = area.common(low.clear, high.clear)
+  if array.len(both) == 0 { return option.none() }
+  let all: area.Rect = area.bounds(both)
+  var list: array<area.Rect> = sizes(p, array.borrow(p.rooms, a).storey, kind)
+  var ups: array<string> = ["north", "east", "south", "west"]
+  var n: u64 = 0
+  loop {
+    if n == array.len(list) { return option.none() }
+    let size: area.Rect = array.get(list, n)
+    n += 1
+    var best: array<Try> = array.new()
+    var turn: u64 = 0
+    loop {
+      if turn == 4 { break }
+      let up: string = string.copy(str.view(array.borrow(ups, turn)))
+      let wide: i64 = if turn % 2 == 0 { size.x1 } else { size.z1 }
+      let deep: i64 = if turn % 2 == 0 { size.z1 } else { size.x1 }
+      turn += 1
+      var x: i64 = all.x0
+      loop {
+        if x + wide > all.x1 { break }
+        var z: i64 = all.z0
+        loop {
+          if z + deep > all.z1 { break }
+          let r: area.Rect = area.rect(x, z, x + wide, z + deep)
+          let one: area.Stairs = area.Stairs {key: string.new(), lower: string.copy(lower), upper: string.copy(upper), kind: string.copy(kind), rect: r, up: string.copy(str.view(up))}
+          if stands(low, r, floor.stairs_way(one, floor.box_of(r, low.middle), true)) and stands(high, r, floor.stairs_way(one, floor.box_of(r, high.middle), false)) {
+            array.push(best, Try {rect: r, up: string.copy(str.view(up)), score: worth(low, r) + worth(high, r)})
+          }
+          z = step(z, deep, all.z1)
+        }
+        x = step(x, wide, all.x1)
+      }
+    }
+    // The best first; a few of them are looked at closely.
+    var looked: u64 = 0
+    loop {
+      if looked == 40 or array.len(best) == 0 { break }
+      looked += 1
+      let one: Try = best_of(best)
+      let s: area.Stairs = area.Stairs {key: string.new(), lower: string.copy(lower), upper: string.copy(upper), kind: string.copy(kind), rect: one.rect, up: string.copy(str.view(one.up))}
+      if not joined(low, one.rect, floor.stairs_way(s, floor.box_of(one.rect, low.middle), true)) or not joined(high, one.rect, floor.stairs_way(s, floor.box_of(one.rect, high.middle), false)) { continue }
+      var out: plan.Plan = with_stairs(p, lower, upper, kind, one.rect, str.view(one.up))
+      if holds_up(out) { return option.some(out) }
+    }
+  }
+  option.none()
+}
+fn best_of(list: ref<array<Try>>) -> Try effects {} {
+  var top: u64 = 0
+  var i: u64 = 1
+  loop {
+    if i >= array.len(list) { break }
+    if array.borrow(list, i).score > array.borrow(list, top).score { top = i }
+    i += 1
+  }
+  array.swap(list, top, array.len(list) - 1)
+  option.unwrap(array.pop(list))
+}
+// The first stairs up from a storey: between the rooms one gets around in best.
+pub fn first_stairs(p: ref<plan.Plan>, storey: u64, kind: str) -> option<plan.Plan> effects {alloc} {
+  var good: u64 = 3
+  loop {
+    if good == 0 { return option.none() }
+    var i: u64 = 0
+    loop {
+      if i == array.len(p.rooms) { break }
+      let r: ref<plan.Room> = array.borrow(p.rooms, i)
+      i += 1
+      if r.storey != storey or way_down(str.view(r.use)) != good { continue }
+      let from: string = string.copy(str.view(r.key))
+      match over(p, str.view(from)) { some(upper) => { match stairs(p, str.view(from), str.view(upper), kind) { some(v) => { return option.some(v) }, none => {}, } }, none => {}, }
+    }
+    good -= 1
+  }
+  option.none()
+}
+// The next place along a wall, ten centimetres on, and the last one right at its end.
+fn step(at: i64, size: i64, end: i64) -> i64 effects {} { if at + size == end { end } else { area.low(at + 100, end - size) } }
+
+// ---------------------------------------------------------------- a lift
+// The plan with a lift through these rooms, from the lowest up, where it stands best in all of them; none when there is no place.
+pub fn shaft(p: ref<plan.Plan>, rooms: ref<array<string>>) -> option<plan.Plan> effects {alloc} {
+  let many: u64 = array.len(rooms)
+  if many < 2 { return option.none() }
+  var shell: walls.Shell = match walls.make(p) { ok(v) => v, err(_) => { return option.none() }, }
+  var places: array<Place> = array.new()
+  var free: array<area.Rect> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == many { break }
+    let at: u64 = match plan.room_slot(p, str.view(array.borrow(rooms, i))) { some(v) => v, none => { return option.none() }, }
+    var one: Place = place(p, shell, at)
+    var clear: array<area.Rect> = area.copy(one.clear)
+    array.push(places, one)
+    free = if i == 0 { clear } else { area.common(free, clear) }
+    i += 1
+  }
+  if array.len(free) == 0 { return option.none() }
+  let all: area.Rect = area.bounds(free)
+  var doors: array<string> = ["south", "west", "north", "east"]
+  var sizes: array<i64> = [1700, 1600, lifts.LEAST + p.inner]
+  var n: u64 = 0
+  loop {
+    if n == 3 { return option.none() }
+    let size: i64 = array.get(sizes, n)
+    n += 1
+    var best: array<Try> = array.new()
+    var turn: u64 = 0
+    loop {
+      if turn == 4 { break }
+      let door: string = string.copy(str.view(array.borrow(doors, turn)))
+      turn += 1
+      var x: i64 = all.x0
+      loop {
+        if x + size > all.x1 { break }
+        var z: i64 = all.z0
+        loop {
+          if z + size > all.z1 { break }
+          let r: area.Rect = area.rect(x, z, x + size, z + size)
+          var score: i64 = 0
+          var good: bool = true
+          i = 0
+          loop {
+            if i == many or not good { break }
+            let a: ref<Place> = array.borrow(places, i)
+            good = stands(a, r, floor.lift_way(r, str.view(door), a.middle))
+            if good { score += worth(a, r) }
+            i += 1
+          }
+          if good { array.push(best, Try {rect: r, up: string.copy(str.view(door)), score: score}) }
+          z = step(z, size, all.z1)
+        }
+        x = step(x, size, all.x1)
+      }
+    }
+    var looked: u64 = 0
+    loop {
+      if looked == 40 or array.len(best) == 0 { break }
+      looked += 1
+      let one: Try = best_of(best)
+      var good: bool = true
+      i = 0
+      loop {
+        if i == many or not good { break }
+        let a: ref<Place> = array.borrow(places, i)
+        good = joined(a, one.rect, floor.lift_way(one.rect, str.view(one.up), a.middle))
+        i += 1
+      }
+      if not good { continue }
+      var out: plan.Plan = plan.copy(p)
+      var names: array<string> = array.new()
+      i = 0
+      loop {
+        if i == many { break }
+        array.push(names, string.copy(str.view(array.borrow(rooms, i))))
+        i += 1
+      }
+      array.push(out.lifts, area.Lift {key: plan.lift_key(p, str.view(array.borrow(rooms, 0))), rooms: names, rect: one.rect, door: string.copy(str.view(one.up))})
+      if holds_up(out) { return option.some(out) }
+    }
+  }
+  option.none()
+}
+// Through every storey: from the room below up, each time to the room over it that one gets around in best, or that the stairs lead to.
+pub fn with_lift(p: ref<plan.Plan>) -> result<plan.Plan, string> effects {alloc} {
+  if array.len(p.storeys) < 2 { return result.err("a lift needs a second storey, above or below the ground") }
+  var good: u64 = 3
+  loop {
+    if good == 0 { return result.err("there is no free place for a lift: it needs about 1.6 metres each way at the same place on every storey, and floor before its doors. Make a hall larger, or say lift ROOM ROOM X,Z WxD door SIDE as a line of the plan") }
+    var i: u64 = 0
+    loop {
+      if i == array.len(p.rooms) { break }
+      let r: ref<plan.Room> = array.borrow(p.rooms, i)
+      i += 1
+      if r.storey != 0 or way_down(str.view(r.use)) != good { continue }
+      var chain: array<string> = [string.copy(str.view(r.key))]
+      loop {
+        if array.len(chain) == array.len(p.storeys) { break }
+        match over(p, str.view(array.borrow(chain, array.len(chain) - 1))) { some(key) => { array.push(chain, key) }, none => { break }, }
+      }
+      if array.len(chain) == array.len(p.storeys) { match shaft(p, chain) { some(v) => { return result.ok(v) }, none => {}, } }
+    }
+    good -= 1
+  }
+  result.err("there is no free place for a lift")
+}
+fn over(p: ref<plan.Plan>, key: str) -> option<string> effects {alloc} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(p.stairs) { break }
+    let s: ref<plan.Stairs> = array.borrow(p.stairs, i)
+    if str.eq(str.view(s.lower), key) { return option.some(string.copy(str.view(s.upper))) }
+    i += 1
+  }
+  let mine: ref<plan.Room> = array.borrow(p.rooms, option.unwrap(plan.room_slot(p, key)))
+  var best: option<string> = option.none()
+  var much: f64 = 0.0
+  i = 0
+  loop {
+    if i == array.len(p.rooms) { return best }
+    let r: ref<plan.Room> = array.borrow(p.rooms, i)
+    i += 1
+    let use: u64 = way_down(str.view(r.use))
+    if r.storey != mine.storey + 1 or use == 0 { continue }
+    var both: array<area.Rect> = area.common(r.rects, mine.rects)
+    let size: f64 = area.total(both) * cast.float(use)
+    if size > much {
+      much = size
+      best = option.some(string.copy(str.view(r.key)))
+    }
+  }
+  best
+}
+
+// ---------------------------------------------------------------- a cellar
+// How good a room is to go down from: halls first, no bathrooms.
+fn way_down(use: str) -> u64 effects {alloc} {
+  if plan.is_way(use) { return 3 }
+  if plan.one_of(use, "storage|laundry|room|living|dining|shop|cafe|office") { return 2 }
+  if plan.one_of(use, "kitchen|study|garage|meeting") { return 1 }
+  0
+}
+fn free_word(p: ref<plan.Plan>, word: str) -> string effects {alloc} {
+  var key: string = string.copy(word)
+  var n: u64 = 2
+  loop {
+    if not option.is_some(plan.room_slot(p, str.view(key))) { return key }
+    key = plan.two(word, string.from_int(n))
+    n += 1
+  }
+  key
+}
+// The plan with a cellar under everything but garages, one storey deeper than there is: one room with stairs up and a window or two. kind:
+// straight, turn or spiral, or empty for what fits.
+pub fn dug(p: ref<plan.Plan>, kind: str) -> result<plan.Plan, string> effects {alloc} {
+  var out: plan.Plan = plan.copy(p)
+  let first: bool = p.below == 0
+  let _ = cellar.dig(out, 2300, string.new())
+  var rects: array<area.Rect> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(out.rooms) { break }
+    let r: ref<plan.Room> = array.borrow(out.rooms, i)
+    i += 1
+    if r.storey != 1 or plan.is_open_air(str.view(r.use)) or (first and str.eq(str.view(r.use), "garage")) { continue }
+    var k: u64 = 0
+    loop {
+      if k == array.len(r.rects) { break }
+      area.add_to(rects, array.get(r.rects, k))
+      k += 1
+    }
+  }
+  rects = area.tidy(rects)
+  if array.len(rects) == 0 or array.len(rects) > 20 { return result.err("there is no simple outline to dig under; say cellar 2.3 and its rooms as lines of the plan") }
+  let key: string = free_word(p, "cellar")
+  let name: string = cellar.title(out, 0)
+  plan.add_room(out, str.view(key), str.view(name), "storage", 0, array.get(rects, 0))
+  let made: ref<plan.Room> = array.borrow(out.rooms, array.len(out.rooms) - 1)
+  made.rects = rects
+  lowest_first(out)
+  if not holds_up(out) { return result.err("there is no simple outline to dig under; say cellar 2.3 and its rooms as lines of the plan") }
+  var whole: plan.Plan = match down_to(out, str.view(key), kind) { some(v) => v, none => { return result.err("there is no free place for stairs down to a cellar: they need about 2 by 2 metres in a room, and floor before them. Make a room larger, or say stairs as a line of the plan") }, }
+  lit(whole, str.view(key))
+  result.ok(whole)
+}
+// Rooms storey by storey, as the text form has them.
+fn lowest_first(p: ref<plan.Plan>) -> unit effects {} {
+  var i: u64 = array.len(p.rooms) - 1
+  loop {
+    if i == 0 { return () }
+    if array.borrow(p.rooms, i - 1).storey <= array.borrow(p.rooms, i).storey { return () }
+    array.swap(p.rooms, i, i - 1)
+    i -= 1
+  }
+}
+fn down_to(p: ref<plan.Plan>, key: str, kind: str) -> option<plan.Plan> effects {alloc} {
+  // Right under the stairs that go up from there: the way to them is free already.
+  var i: u64 = 0
+  loop {
+    if i == array.len(p.stairs) { break }
+    let s: ref<plan.Stairs> = array.borrow(p.stairs, i)
+    i += 1
+    let room: u64 = option.unwrap(plan.room_slot(p, str.view(s.lower)))
+    if array.borrow(p.rooms, room).storey != 1 or str.eq(str.view(s.kind), "straight") or (str.len(kind) > 0 and not str.eq(str.view(s.kind), kind)) { continue }
+    var out: plan.Plan = with_stairs(p, key, str.view(s.lower), str.view(s.kind), s.rect, str.view(s.up))
+    if holds_up(out) { return option.some(out) }
+  }
+  var kinds: array<string> = if str.len(kind) > 0 { [string.copy(kind)] } else { ["turn", "spiral", "straight"] }
+  var good: u64 = 3
+  loop {
+    if good == 0 { return option.none() }
+    var k: u64 = 0
+    loop {
+      if k == array.len(kinds) { break }
+      i = 0
+      loop {
+        if i == array.len(p.rooms) { break }
+        let r: ref<plan.Room> = array.borrow(p.rooms, i)
+        i += 1
+        if r.storey != 1 or way_down(str.view(r.use)) != good { continue }
+        let to: string = string.copy(str.view(r.key))
+        match stairs(p, key, str.view(to), str.view(array.borrow(kinds, k))) { some(v) => { return option.some(v) }, none => {}, }
+      }
+      k += 1
+    }
+    good -= 1
+  }
+  option.none()
+}
+// Up to two windows, where light can come down and no stairs stand before them.
+fn lit(p: ref<plan.Plan>, key: str) -> unit effects {alloc} {
+  var sides: array<string> = ["south", "north", "east", "west"]
+  var many: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i == 4 or many == 2 { return () }
+    var next: plan.Plan = plan.copy(p)
+    let o: plan.Opening = plan.usual(next, "window", key, "", str.view(array.borrow(sides, i)))
+    i += 1
+    plan.add_opening(next, o)
+    if not result.is_ok(plan.problem(next)) { continue }
+    var shell: walls.Shell = match walls.make(next) { ok(v) => v, err(_) => { continue }, }
+    if not free_light(next, shell) { continue }
+    let _ = ref.swap(p, next)
+    many += 1
+  }
+}
+fn free_light(p: ref<plan.Plan>, shell: ref<walls.Shell>) -> bool effects {alloc} {
+  let last: cellar.Shaft = array.get(shell.shafts, array.len(shell.shafts) - 1)
+  let before: area.Rect = area.grown(last.inner, 600)
+  var i: u64 = 0
+  loop {
+    if i == array.len(p.stairs) { break }
+    let s: ref<plan.Stairs> = array.borrow(p.stairs, i)
+    if array.borrow(p.rooms, option.unwrap(plan.room_slot(p, str.view(s.lower)))).storey == last.storey and area.meets(s.rect, before) { return false }
+    i += 1
+  }
+  // Nobody has to walk over it who comes in by a door.
+  i = 0
+  loop {
+    if i == array.len(shell.holes) { return true }
+    let h: walls.Hole = array.get(shell.holes, i)
+    let w: ref<walls.Wall> = array.borrow(shell.walls, h.wall)
+    if w.outer and w.storey == p.below and h.sill == 0 and area.meets(walls.rect_of(w.upright, h.from, h.to, w.face0 - 900, w.face1 + 900), last.outer) { return false }
+    i += 1
+  }
+  true
+}

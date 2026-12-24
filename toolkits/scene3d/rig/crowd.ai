@@ -1,0 +1,1034 @@
+// The people of a scene as surfaces, kept ready. A scene holds only what its people look like (an actor's style
+// "Person", its height, colour, description and `person` line); the surfaces are made here when they are first needed,
+// kept in memory, and, when there is a folder for it, on disk for the next time. Two people of the same shape share one.
+//
+// Making somebody takes about a second. `go_on` does a few milliseconds of it at a time, so a window stays quick:
+// until somebody is ready he is drawn as "Rounded". `fill` does all of it at once, for clips and files.
+//
+// On disk each person is one file, named by what it was made from and by the version of the maker. It carries its own
+// checksum; one that is missing, damaged, or from another version is simply made again.
+module toolkit.scene3d.rig.crowd
+import "../space.ai" as space
+import "../scene.ai" as scene
+import "../motion.ai" as motion
+import "../strain.ai" as strain
+import "../frame.ai" as frame
+import "../actor.ai" as actor
+import "skeleton.ai" as skeleton
+import "pose.ai" as pose
+import "skin.ai" as skin
+import "close.ai" as close
+import "people.ai" as people
+import "grip.ai" as grip
+import "holding.ai" as holding
+import "face.ai" as face
+import "muscles.ai" as muscles
+import "../act.ai" as act
+import std.audio as audio
+import std.draw as draw
+import "who.ai" as who
+import "ahead.ai" as ahead
+import "character.ai" as character
+import "closer.ai" as closer
+import std.float as fl
+import std.files as files
+import std.path as path
+import std.text as text
+
+// A recording somebody speaks with: its file, and how loud it is over time.
+type Heard = struct { path: string, voice: face.Voice }
+pub const MOST_MEMBERS: u64 = 64
+pub const MOST_FILES: u64 = 80
+// inks: colours for the corners of the surfaces that have some (close.plain_inks), one list for each surface, made for the colours that `worn` stands for.
+type Member = struct { key: string, made: character.Character, print: u64, used: u64, near: option<close.Close>, inks: array<array<u32>>, worn: u64, folk: option<frozen<ahead.Folk>>,
+  // Where his muscles are, once any have shown.
+  flesh: option<muscles.Fit> }
+// folk: himself once more, for several cores to read (work_ahead). A surface that is bent already: whose, which, and what it depends on.
+type Kept = struct { actor: u64, surface: u64, version: u64, shape: skin.Shape }
+type Work = struct { key: string, maker: people.Maker }
+// close: people are to be seen from close by, by the realistic renderer: finer skin, creases, wet eyes (close.ai); then call `paint` once
+// everybody is ready. Set it before anybody is made.
+// folder: where people are kept between runs; empty for nowhere. fine: how many triangles (people.begin). failed: keys of those who cannot be made,
+// and why.
+pub type Crowd = struct { members: array<Member>, work: option<Work>, failed: array<string>, reasons: array<string>, folder: string, fine: f64, clock: u64,
+  voices: array<Heard>, kept: array<Kept>, close: bool = false, grips: holding.Memory }
+
+pub fn empty() -> Crowd effects {alloc} { with_folder("") }
+pub fn with_folder(folder: str) -> Crowd effects {alloc} {
+  Crowd {members: array.new(), work: option.none(), failed: array.new(), reasons: array.new(), folder: string.copy(folder), fine: 1.0, clock: 0, voices: array.new(), kept: array.new(), grips: holding.memory()}
+}
+// The user's own cache folder, or empty when there is none.
+pub fn usual_folder() -> string effects {alloc, env} {
+  match env.get("LOCALAPPDATA") {
+    some(base) => { if str.len(base) > 0 { return path.join(path.join(base, "AIR"), "scene3d-people") } },
+    none => {},
+  }
+  match env.get("XDG_CACHE_HOME") {
+    some(base) => { if str.len(base) > 0 { return path.join(path.join(base, "air"), "scene3d-people") } },
+    none => {},
+  }
+  match env.get("HOME") {
+    some(base) => { if str.len(base) > 0 { return path.join(path.join(base, ".cache"), "air/scene3d-people") } },
+    none => {},
+  }
+  string.new()
+}
+
+// ---------------------------------------------------------------- who is who
+pub fn is_person(world: ref<scene.Scene>, slot: u64) -> bool effects {} { str.eq(str.view(struct.borrow(array.borrow(struct.borrow(world, field=actors), slot), field=style)), "Person") }
+// What an actor looks like, with everything that is not set filled in from his description.
+pub fn look_of(world: ref<scene.Scene>, slot: u64) -> who.Look effects {alloc} {
+  let e: ref<scene.Actor> = array.borrow(struct.borrow(world, field=actors), slot)
+  let r: u32 = cast.wrap(e.r)
+  let g: u32 = cast.wrap(e.g)
+  let b: u32 = cast.wrap(e.b)
+  who.whole(str.view(struct.borrow(e, field=person)), str.view(struct.borrow(e, field=label)), e.height, (r << 16) | (g << 8) | b, e.id)
+}
+fn key_of(l: ref<who.Look>, height: f64, fine: f64, near: bool, hands: bool) -> string effects {alloc} {
+  var out: string = who.shape_line(l, height)
+  if near {
+    // The pictures of the skin follow from these too.
+    string.append(out, ";close=")
+    var names: array<string> = text.split("skin|top_colour|freckles|moles|lines|oil|curl", "|")
+    var i: u64 = 0
+    loop {
+      if i == array.len(names) { break }
+      string.append(out, who.get(l, str.view(array.borrow(names, i))))
+      string.append(out, ",")
+      i = i + 1
+    }
+  }
+  string.append(out, ";fine=")
+  string.append(out, string.from_float(fine))
+  string.append(out, ";maker=")
+  string.append(out, string.from_int(people.VERSION))
+  if hands { string.append(out, ";hands=fine") }
+  out
+}
+// Round fingers: for whoever is seen from close by, and for whoever has the note "hands" that says "fine"; "usual" there says no.
+fn round_hands(c: ref<Crowd>, world: ref<scene.Scene>, slot: u64) -> bool effects {alloc} {
+  let said: string = scene.note(world, scene.id_at(world, scene.ACTORS, slot), "hands")
+  str.eq(str.view(said), "fine") or (c.close and not str.eq(str.view(said), "usual"))
+}
+fn member_slot(c: ref<Crowd>, key: str) -> option<u64> effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(c, field=members)) { return option.none() }
+    if str.eq(str.view(struct.borrow(array.borrow(struct.borrow(c, field=members), i), field=key)), key) { return option.some(i) }
+    i = i + 1
+  }
+  option.none()
+}
+fn has_failed(c: ref<Crowd>, key: str) -> bool effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(c, field=failed)) { return false }
+    if str.eq(str.view(array.borrow(struct.borrow(c, field=failed), i)), key) { return true }
+    i = i + 1
+  }
+  false
+}
+pub fn height_of(world: ref<scene.Scene>, slot: u64) -> f64 effects {} { array.borrow(struct.borrow(world, field=actors), slot).height }
+// Is this actor a person whose surface is ready?
+pub fn holds(c: ref<Crowd>, world: ref<scene.Scene>, slot: u64) -> bool effects {alloc} {
+  if array.len(struct.borrow(c, field=members)) == 0 or not is_person(world, slot) { return false }
+  var l: who.Look = look_of(world, slot)
+  option.is_some(member_slot(c, str.view(key_of(l, height_of(world, slot), c.fine, c.close, round_hands(c, world, slot)))))
+}
+// The first person of the scene who is not ready, and how many are not.
+type Waiting = struct { slot: option<u64>, count: u64 }
+fn waiting(c: ref<Crowd>, world: ref<scene.Scene>) -> Waiting effects {alloc} {
+  var out: Waiting = Waiting {slot: option.none(), count: 0}
+  var slot: u64 = 0
+  loop {
+    if slot == scene.count(world, scene.ACTORS) { return out }
+    if is_person(world, slot) {
+      var l: who.Look = look_of(world, slot)
+      let key: string = key_of(l, height_of(world, slot), c.fine, c.close, round_hands(c, world, slot))
+      if not option.is_some(member_slot(c, str.view(key))) and not has_failed(c, str.view(key)) {
+        if not option.is_some(out.slot) { out.slot = option.some(slot) }
+        out.count = out.count + 1
+      }
+    }
+    slot = slot + 1
+  }
+  out
+}
+pub fn missing(c: ref<Crowd>, world: ref<scene.Scene>) -> u64 effects {alloc} { waiting(c, world).count }
+
+// ---------------------------------------------------------------- making them
+// Do some milliseconds of work for the people of this scene. true: everybody is ready, or cannot be made (`reasons`). When somebody's
+// settings change while he is made, that work is dropped for the new one.
+pub fn go_on(c: ref<Crowd>, world: ref<scene.Scene>, work: u64) -> bool effects {alloc, fs.meta, fs.read, fs.write} {
+  let _ = hear(c, world)
+  let next: u64 = match waiting(c, world).slot { some(slot) => slot, none => {
+    let _ = struct.replace(c, option.none(), field=work)
+    return true }, }
+  var l: who.Look = look_of(world, next)
+  let height: f64 = height_of(world, next)
+  let key: string = key_of(l, height, c.fine, c.close, round_hands(c, world, next))
+  match struct.replace(c, option.none(), field=work) {
+    some(found) => {
+      var held: Work = found
+      if str.eq(str.view(struct.borrow(held, field=key)), str.view(key)) {
+        if not people.go_on(struct.borrow(held, field=maker), work) {
+          c.work = option.some(held)
+          return false
+        }
+        let maker: people.Maker = struct.replace(held, blank_maker(), field=maker)
+        match people.finished(maker) {
+          ok(made) => {
+            write_down(c, str.view(key), made)
+            welcome(c, key, made, l, height) },
+          err(words) => { give_up(c, key, words) },
+        }
+        return false
+      } },
+    none => {},
+  }
+  match read_back(c, str.view(key), l, height) {
+    some(made) => { welcome(c, key, made, l, height) },
+    none => match people.begin_with("person", l, height, c.fine, c.close, round_hands(c, world, next)) {
+      ok(maker) => { c.work = option.some(Work {key: key, maker: maker}) },
+      err(words) => { give_up(c, key, words) },
+    },
+  }
+  false
+}
+fn blank_maker() -> people.Maker effects {alloc} { people.nobody() }
+fn give_up(c: ref<Crowd>, key: string own, words: string own) -> unit effects {alloc} {
+  array.push(struct.borrow(c, field=failed), key)
+  array.push(struct.borrow(c, field=reasons), words)
+}
+fn welcome(c: ref<Crowd>, key: string own, made: character.Character own, l: ref<who.Look>, height: f64) -> unit effects {alloc} {
+  // Room for a new one: whoever was not drawn for the longest time goes.
+  if (array.len(struct.borrow(c, field=members)) >= (if c.close { 12 } else { MOST_MEMBERS })) {
+    var oldest: u64 = 0
+    var i: u64 = 0
+    loop {
+      if i == array.len(struct.borrow(c, field=members)) { break }
+      if array.borrow(struct.borrow(c, field=members), i).used < array.borrow(struct.borrow(c, field=members), oldest).used { oldest = i }
+      i = i + 1
+    }
+    let last: u64 = array.len(struct.borrow(c, field=members)) - 1
+    array.swap(struct.borrow(c, field=members), oldest, last)
+    let _ = array.pop(struct.borrow(c, field=members))
+  }
+  c.clock = c.clock + 1
+  let print: u64 = print_of(str.view(key))
+  var held: character.Character = made
+  var near: option<close.Close> = option.none()
+  if c.close {
+    match close.up(held, l, height, str.view(text.concat("person:", str.view(string.from_int(print)))), close.SIDE) {
+      ok(value) => { near = option.some(value) },
+      err(words) => {
+        give_up(c, key, words)
+        return () },
+    }
+  }
+  character.prepare(held)
+  array.push(struct.borrow(c, field=members), Member {key: key, made: held, print: print, used: c.clock, near: near, inks: array.new(), worn: 0, folk: option.none(), flesh: option.none()})
+}
+// Everybody at once. The answer is a sentence for each who cannot be made.
+pub fn fill(c: ref<Crowd>, world: ref<scene.Scene>) -> array<string> effects {alloc, fs.meta, fs.read, fs.write} {
+  var out: array<string> = hear(c, world)
+  loop { if go_on(c, world, 4000000) { break } }
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(c, field=reasons)) { break }
+    array.push(out, string.copy(str.view(array.borrow(struct.borrow(c, field=reasons), i))))
+    i = i + 1
+  }
+  out
+}
+
+// ---------------------------------------------------------------- drawing
+fn stirred(value: u64) -> u64 effects {} {
+  var z: u64 = add.wrap(value, 0x9E3779B97F4A7C15)
+  z = mul.wrap(z ^ (z >> 30), 0xBF58476D1CE4E5B9)
+  z = mul.wrap(z ^ (z >> 27), 0x94D049BB133111EB)
+  z ^ (z >> 31)
+}
+fn joined(a: u64, b: u64) -> u64 effects {} { stirred(stirred(a) ^ b) }
+fn print_of(words: str) -> u64 effects {} {
+  var out: u64 = 7
+  var i: u64 = 0
+  loop {
+    if i == str.len(words) { return out }
+    let c: u8 = cast.bits(view.get(str.bytes(words), i))
+    out = joined(out, cast.wrap(c))
+    i = i + 1
+  }
+  out
+}
+fn stir_vec(seed: u64, v: space.Vec) -> u64 effects {} { joined(joined(joined(seed, cast.bits(v.x)), cast.bits(v.y)), cast.bits(v.z)) }
+// The pose of a person at a moment, and where he is placed: as the scene's walks, poses, reaches and looks have it.
+pub type Standing = struct { root: space.Place, pose: pose.Pose }
+pub fn standing(bones: ref<skeleton.Skeleton>, world: ref<scene.Scene>, slot: u64, time: f64, old: bool) -> Standing effects {alloc} {
+  var none_: holding.Memory = holding.memory()
+  standing_with(none_, bones, world, slot, time, old)
+}
+// The same, remembering how fingers close from one moment to the next.
+pub fn standing_with(grips: ref<holding.Memory>, bones: ref<skeleton.Skeleton>, world: ref<scene.Scene>, slot: u64, time: f64, old: bool) -> Standing effects {alloc} {
+  var figure: motion.Figure = motion.figure_at(world, slot, time)
+  let root: space.Place = figure.root
+  var made: pose.Pose = people.like_actor_with(bones, struct.borrow(figure, field=places), root, height_of(world, slot), if old { 1.0 } else { 0.0 })
+  hands(grips, bones, made, world, slot, time, root)
+  Standing {root: root, pose: made}
+}
+// What the fingers do: hold what the hand has, point, type, or hang loosely as they were.
+fn hands(grips: ref<holding.Memory>, bones: ref<skeleton.Skeleton>, p: ref<pose.Pose>, world: ref<scene.Scene>, slot: u64, time: f64, root: space.Place) -> unit effects {alloc} {
+  var now: motion.Doing = motion.doing(world, slot, time)
+  let what: str = str.view(struct.borrow(now, field=name))
+  let undo: space.Place = match space.inverse(root) { some(m) => m, none => { return () }, }
+  var held: array<motion.Hold> = motion.holding(world, slot, time)
+  if str.eq(what, "point") { fist(bones, p, false, now.part, true) }
+  if str.eq(what, "type") {
+    var finger: u64 = 0
+    loop {
+      if finger == 10 { break }
+      // Each finger strikes at moments of its own.
+      let beat: f64 = 0.55 + 0.5 * who.chance(now.seed, 500 + finger)
+      let at: f64 = (time - now.since) / beat + who.chance(now.seed, 520 + finger)
+      let strike: f64 = fl.sin(space.pi() * space.clamp((at - fl.floor(at)) * 3.5, 0.0, 1.0))
+      let first: f64 = if finger % 5 == 4 { 8.0 } else { 26.0 + 14.0 * strike }
+      people.curl(bones, p, finger < 5, finger % 5, first, if finger % 5 == 4 { 12.0 } else { 34.0 }, 18.0)
+      finger = finger + 1
+    }
+  }
+  let has: u64 = holding.hold(grips, bones, p, world, scene.id_at(world, scene.ACTORS, slot), time, undo, height_of(world, slot))
+  var busy: bool = has & 1 == 1
+  var i: u64 = 0
+  loop {
+    if i == array.len(held) { break }
+    let one: motion.Hold = array.get(held, i)
+    let part: u64 = motion.main_part(world, one.object)
+    let e: ref<scene.Object> = array.borrow(struct.borrow(world, field=objects), part)
+    if not one.left { busy = true }
+    if e.size.x > 0.0 and e.size.y > 0.0 and e.size.z > 0.0 {
+      var thing: grip.Thing = grip.Thing {kind: string.copy(str.view(struct.borrow(e, field=kind))), size: e.size, place: space.inside(undo, motion.object_place(world, part, time))}
+      let far: f64 = grip.hand_long(bones, one.left)
+      var before: array<space.Place> = pose.places(bones, p, space.here())
+      let there: space.Place = match skeleton.named(bones, if one.left { "left_hand" } else { "right_hand" }) { some(at) => array.get(before, at), none => space.here(), }
+      let closes: bool = if far > 0.0 { grip.closes(thing, there, far, one.left) } else { false }
+      grip.hold(bones, p, one.left, thing, one.part)
+      if closes { holding.on_reach(grips, bones, p, world, one.left, one.object, time, undo, one.part) }
+    }
+    i = i + 1
+  }
+  // A cup or a phone that nobody put into the scene is held all the same.
+  // Under strain: a hard grip, or fingers spread before the face.
+  if str.eq(what, "brace") or str.eq(what, "wrestle controls") {
+    fist(bones, p, true, 0.72 * now.part, false)
+    if not busy { fist(bones, p, false, 0.72 * now.part, false) }
+  }
+  if str.eq(what, "cower") {
+    fist(bones, p, true, 0.35 * now.part, false)
+    fist(bones, p, false, 0.35 * now.part, false)
+  }
+  if not busy and (str.eq(what, "drink") or str.eq(what, "phone")) { fist(bones, p, false, 0.62 * now.part, false) }
+  ()
+}
+fn fist(bones: ref<skeleton.Skeleton>, p: ref<pose.Pose>, left: bool, much: f64, pointing: bool) -> unit effects {alloc} {
+  var finger: u64 = 0
+  loop {
+    if finger == 5 { break }
+    let k: f64 = if pointing and finger == 0 { 0.06 } else { 1.0 }
+    if finger == 4 { people.curl(bones, p, left, 4, 5.0 + 22.0 * much, 9.0 + 24.0 * much, 14.0 + 20.0 * much) }
+    else { people.curl(bones, p, left, finger, space.mix(15.0, 74.0 * k, much), space.mix(22.0, 88.0 * k, much), space.mix(12.0, 50.0 * k, much)) }
+    finger = finger + 1
+  }
+  ()
+}
+// How each surface of a person stands at a moment: what its targets have (face.shares), where its bones are (skin.grips), and a number that is another one
+// whenever any of these is.
+// strong, bellies: his muscles, 0 and empty when none show.
+pub type Bend = struct { shares: array<f64>, grips: array<space.Place>, version: u64 }
+pub type Stance = struct { root: space.Place, bends: array<Bend>, strong: f64, bellies: array<muscles.Belly> }
+// which: his slot among the members; l: his look (look_of).
+pub fn stance(c: ref<Crowd>, world: ref<scene.Scene>, slot: u64, which: u64, l: ref<who.Look>, time: f64) -> Stance effects {alloc} {
+  if l.muscles > 0.0 { lay_muscles(c, which, l, height_of(world, slot)) }
+  let one: ref<Member> = array.borrow(struct.borrow(c, field=members), which)
+  let made: ref<character.Character> = struct.borrow(one, field=made)
+  let now: Standing = standing_with(struct.borrow(c, field=grips), struct.borrow(made, field=bones), world, slot, time, people.is_old(l))
+  let root: space.Place = now.root
+  var held: Standing = now
+  var m: character.Moment = character.posed(made, struct.replace(held, pose.nothing(), field=pose))
+  let head: space.Place = match skeleton.named(struct.borrow(made, field=bones), "head") { some(at) => space.inside(root, array.get(struct.borrow(m, field=places), at)), none => root, }
+  let strong: f64 = muscles.strength(l.muscles)
+  let bulges: array<muscles.Belly> = bulging(struct.borrow(one, field=flesh), world, scene.id_at(world, scene.ACTORS, slot), time, strong, m)
+  var show: face.Show = showing(c, world, slot, time, l, head)
+  // Lids that rest cover a little of the iris: eyes that do not look startled.
+  if (show.blink < close.RESTING) { show.blink = close.RESTING }
+  var bends: array<Bend> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(made, field=surfaces)) { return Stance {root: root, bends: bends, strong: strong, bellies: bulges} }
+    let s: ref<skin.Surface> = array.borrow(struct.borrow(made, field=surfaces), i)
+    var grips: array<space.Place> = skin.grips(s, struct.borrow(made, field=bones), struct.borrow(m, field=pose), struct.borrow(m, field=places))
+    var version: u64 = 1
+    var j: u64 = 0
+    loop {
+      if j == array.len(grips) { break }
+      let g: space.Place = array.get(grips, j)
+      version = stir_vec(stir_vec(stir_vec(stir_vec(version, g.x), g.y), g.z), g.at)
+      j = j + 1
+    }
+    var own_shares: array<f64> = face.shares(s, show)
+    var share: u64 = 0
+    loop {
+      if share == array.len(own_shares) { break }
+      version = stir_vec(version, space.vec(array.get(own_shares, share), cast.float(share), 0.0))
+      share = share + 1
+    }
+    j = 0
+    loop {
+      if j == array.len(bulges) { break }
+      version = stir_vec(version, space.vec(array.get(bulges, j).long, array.get(bulges, j).square, strong))
+      j = j + 1
+    }
+    array.push(bends, Bend {shares: own_shares, grips: grips, version: version})
+    i = i + 1
+  }
+  Stance {root: root, bends: bends, strong: strong, bellies: bulges}
+}
+// Put a person who is ready into a picture: one mesh and one instance for each of his surfaces, always the same
+// number in the same order. The meshes are named, so a renderer takes them anew only when he has moved.
+pub fn draw(c: ref<Crowd>, world: ref<scene.Scene>, slot: u64, time: f64, meshes: ref<array<frame.Mesh>>, instances: ref<array<frame.Instance>>) -> unit effects {alloc} {
+  var l: who.Look = look_of(world, slot)
+  let which: u64 = match member_slot(c, str.view(key_of(l, height_of(world, slot), c.fine, c.close, round_hands(c, world, slot)))) { some(value) => value, none => { return () }, }
+  let id: u64 = scene.id_at(world, scene.ACTORS, slot)
+  colour_in(c, which, l, height_of(world, slot))
+  var stands: Stance = stance(c, world, slot, which, l, time)
+  let root: space.Place = stands.root
+  let one: ref<Member> = array.borrow(struct.borrow(c, field=members), which)
+  let made: ref<character.Character> = struct.borrow(one, field=made)
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(made, field=surfaces)) { break }
+    let s: ref<skin.Surface> = array.borrow(struct.borrow(made, field=surfaces), i)
+    let bend: ref<Bend> = array.borrow(struct.borrow(stands, field=bends), i)
+    let version: u64 = bend.version
+    // What `work_ahead` has bent already for just this pose is taken from there.
+    let shape: skin.Shape = match kept_at(struct.borrow(c, field=kept), id, i, version) {
+      some(at) => skin.shape_copy(struct.borrow(array.borrow(struct.borrow(c, field=kept), at), field=shape)),
+      none => if stands.strong > 0.0 { bent_with(one, i, stands) } else { bent_now(s, bend, made.volume) },
+    }
+    let key: u64 = mesh_key(one.print, id, i)
+    let number: u64 = array.len(meshes)
+    array.push(meshes, near_mesh(one, i, s, shape, key, version))
+    let tone: u32 = match close.colour_of(l, str.view(struct.borrow(s, field=name))) { some(value) => value, none => people.colour_of(l, str.view(struct.borrow(s, field=name))), }
+    array.push(instances, frame.Instance {mesh: cast.wrap(number), model: space.matrix(root), r: cast.wrap(tone >> 16), g: cast.wrap(tone >> 8), b: cast.wrap(tone), object_id: cast.wrap(id), lit: true})
+    i = i + 1
+  }
+  ()
+}
+// Where the muscles of somebody are, worked out once, for whoever has any that show.
+fn lay_muscles(c: ref<Crowd>, which: u64, l: ref<who.Look>, height: f64) -> unit effects {alloc} {
+  let one: ref<Member> = array.borrow(struct.borrow(c, field=members), which)
+  match struct.borrow(one, field=flesh) { some(_) => { return () }, none => {}, }
+  let made: muscles.Fit = muscles.fit(l, height, struct.borrow(one, field=made))
+  one.flesh = option.some(made)
+}
+fn bulging(flesh_of: ref<option<muscles.Fit>>, world: ref<scene.Scene>, id: u64, time: f64, strong: f64, m: ref<character.Moment>) -> array<muscles.Belly> effects {alloc} {
+  if strong <= 0.0 { return array.new() }
+  match flesh_of { some(flesh) => muscles.bellies(struct.borrow(flesh, field=strands), struct.borrow(m, field=places), muscles.tensions(world, id, time)), none => array.new(), }
+}
+fn bent_now(s: ref<skin.Surface>, bend: ref<Bend>, volume: f64) -> skin.Shape effects {alloc} {
+  var shape: skin.Shape = skin.bent(s, struct.borrow(bend, field=shares), struct.borrow(bend, field=grips), volume)
+  if ahead.folds(str.view(struct.borrow(s, field=name))) { let _ = skin.unfold(s, shape, 10) }
+  shape
+}
+// Somebody whose muscles show: `work_ahead` leaves him out, so that whoever draws him gets the shape from here alone.
+fn bent_with(one: ref<Member>, i: u64, stands: ref<Stance>) -> skin.Shape effects {alloc} {
+  let s: ref<skin.Surface> = array.borrow(struct.borrow(struct.borrow(one, field=made), field=surfaces), i)
+  let bend: ref<Bend> = array.borrow(struct.borrow(stands, field=bends), i)
+  var shape: skin.Shape = skin.bent(s, struct.borrow(bend, field=shares), struct.borrow(bend, field=grips), struct.borrow(one, field=made).volume)
+  match struct.borrow(one, field=flesh) { some(flesh) => { muscles.push(array.borrow(struct.borrow(flesh, field=patches), i), struct.borrow(flesh, field=strands), struct.borrow(stands, field=bellies), stands.strong, s, struct.borrow(bend, field=grips), shape) }, none => {}, }
+  if ahead.folds(str.view(struct.borrow(s, field=name))) { let _ = skin.unfold(s, shape, 10) }
+  shape
+}
+fn kept_at(kept: ref<array<Kept>>, actor: u64, surface: u64, version: u64) -> option<u64> effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(kept) { return option.none() }
+    let k: ref<Kept> = array.borrow(kept, i)
+    if k.actor == actor and k.surface == surface and k.version == version { return option.some(i) }
+    i = i + 1
+  }
+  option.none()
+}
+// Before a picture: bend everybody who is shown and ready, on several cores, and keep the shapes for `draw`. What has not moved since is kept as it
+// is. A picture is the same with and without this, only sooner. For a window; a single picture has no use for it.
+pub fn work_ahead(c: ref<Crowd>, world: ref<scene.Scene>, shot_slot: option<u64>, time: f64) -> unit effects {alloc, sync, thread} {
+  var folk: array<frozen<ahead.Folk>> = array.new()
+  var orders: array<ahead.Order> = array.new()
+  var wanted: array<Wanted> = array.new()
+  var old: array<Kept> = struct.replace(c, array.new(), field=kept)
+  var slot: u64 = 0
+  loop {
+    if slot == scene.count(world, scene.ACTORS) { break }
+    let here: u64 = slot
+    slot = slot + 1
+    if not is_person(world, here) or not scene.shows_actor(world, shot_slot, here) { continue }
+    var l: who.Look = look_of(world, here)
+    if l.muscles > 0.0 { continue }
+    let which: u64 = match member_slot(c, str.view(key_of(l, height_of(world, here), c.fine, c.close, round_hands(c, world, here)))) { some(value) => value, none => { continue }, }
+    let id: u64 = scene.id_at(world, scene.ACTORS, here)
+    var now: Stance = stance(c, world, here, which, l, time)
+    let one: ref<Member> = array.borrow(struct.borrow(c, field=members), which)
+    let known: bool = match struct.borrow(one, field=folk) { some(_) => true, none => false, }
+    if not known { let _ = struct.replace(one, option.some(ahead.shared(struct.borrow(one, field=made))), field=folk) }
+    let who_: u64 = array.len(folk)
+    match struct.borrow(one, field=folk) { some(shared) => { array.push(folk, frozen.share(shared)) }, none => { continue }, }
+    var parts: array<Bend> = struct.replace(now, array.new(), field=bends)
+    // From the last surface to the first: the order is of no matter, each result knows whose it is.
+    loop {
+      match array.pop(parts) {
+        some(found) => {
+          var part: Bend = found
+          let surface: u64 = array.len(parts)
+          match kept_at(old, id, surface, part.version) {
+            some(at) => {
+              let last: u64 = array.len(old) - 1
+              array.swap(old, at, last)
+              match array.pop(old) { some(same) => { array.push(struct.borrow(c, field=kept), same) }, none => {}, } },
+            none => {
+              let folds: bool = ahead.folds(str.view(struct.borrow(array.borrow(struct.borrow(struct.borrow(one, field=made), field=surfaces), surface), field=name)))
+              array.push(wanted, Wanted {actor: id, surface: surface, version: part.version})
+              array.push(orders, ahead.Order {who: who_, surface: surface, shares: struct.replace(part, array.new(), field=shares), grips: struct.replace(part, array.new(), field=grips), folds: folds}) },
+          } },
+        none => { break },
+      }
+    }
+  }
+  if array.len(orders) == 0 { return () }
+  var shapes: array<skin.Shape> = ahead.bend(folk, orders)
+  loop {
+    match array.pop(shapes) {
+      some(shape) => {
+        let w: Wanted = array.get(wanted, array.len(shapes))
+        array.push(struct.borrow(c, field=kept), Kept {actor: w.actor, surface: w.surface, version: w.version, shape: shape}) },
+      none => { break },
+    }
+  }
+  ()
+}
+type Wanted = struct { actor: u64, surface: u64, version: u64 }
+// The corners' own colours, made anew only when the colours of whoever wears this shape are others than last time.
+fn colour_in(c: ref<Crowd>, which: u64, l: ref<who.Look>, height: f64) -> unit effects {alloc} {
+  let one: ref<Member> = array.borrow(struct.borrow(c, field=members), which)
+  match struct.borrow(one, field=near) { some(_) => { return () }, none => {}, }
+  let worn: u64 = joined(joined(joined(cast.bits(l.skin), l.seed), cast.wrap(people.colour_of(l, "irises"))), cast.wrap(people.colour_of(l, "lips"))) | 1
+  if one.worn == worn { return () }
+  let f: face.Face = people.face_measures(l, height)
+  var lists: array<array<u32>> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(struct.borrow(one, field=made), field=surfaces)) { break }
+    array.push(lists, close.plain_inks(l, f, array.borrow(struct.borrow(struct.borrow(one, field=made), field=surfaces), i)))
+    i = i + 1
+  }
+  one.inks = lists
+  one.worn = worn
+}
+// The mesh of a surface: as it is, or with its places on the picture of the skin and its colours for whoever is seen from close by.
+fn near_mesh(one: ref<Member>, i: u64, s: ref<skin.Surface>, shape: skin.Shape own, key: u64, version: u64) -> frame.Mesh effects {alloc} {
+  match struct.borrow(one, field=near) {
+    none => {
+      let plain: ref<array<u32>> = array.borrow(struct.borrow(one, field=inks), i)
+      if array.len(plain) == 0 { return skin.mesh(s, shape, key, version) }
+      var inked: frame.Mesh = skin.mesh(s, shape, key, joined(version, one.worn))
+      inked.inks = array.copy(array.view(plain))
+      return inked },
+    some(near) => {
+      var held: skin.Shape = shape
+      let layers: ref<array<closer.Layer>> = struct.borrow(struct.borrow(near, field=layout), field=layers)
+      var j: u64 = 0
+      loop {
+        if j == array.len(layers) { break }
+        let l: ref<closer.Layer> = array.borrow(layers, j)
+        if l.surface == i {
+          var out: frame.Mesh = frame.mesh(closer.spread(l, struct.borrow(held, field=positions), 3), closer.spread(l, struct.borrow(held, field=normals), 3), array.copy(array.view(struct.borrow(l, field=indices))))
+          out.paint_uvs = closer.paint_places(l, struct.borrow(near, field=layout).side)
+          return frame.named(out, key, version)
+        }
+        j = j + 1
+      }
+      var out: frame.Mesh = skin.mesh(s, held, key, version)
+      j = 0
+      loop {
+        if j == array.len(struct.borrow(near, field=inks)) { return out }
+        let inks: ref<close.Inks> = array.borrow(struct.borrow(near, field=inks), j)
+        if inks.surface == i { out.inks = array.copy(array.view(struct.borrow(inks, field=colours))) }
+        j = j + 1
+      }
+      return out },
+  }
+}
+// Make the pictures of the skin of everybody who is ready and seen from close by, once each. It takes some seconds for a person.
+pub fn paint(c: ref<Crowd>, threads: u64) -> array<string> effects {alloc, thread} {
+  var wrong: array<string> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(c, field=members)) { return wrong }
+    let one: ref<Member> = array.borrow(struct.borrow(c, field=members), i)
+    let made: ref<character.Character> = struct.borrow(one, field=made)
+    match struct.borrow(one, field=near) { some(near) => { match close.paint(near, made, threads) { ok(_) => {}, err(words) => { array.push(wrong, words) }, } }, none => {}, }
+    i = i + 1
+  }
+  wrong
+}
+// The pictures of somebody's skin, for a renderer. name: what this person's pictures are called; skin: his tone, 0 light to 1 dark, tone: its colour.
+pub type Paints = struct { actor: u64, name: string, skin: f64, tone: u32, colour: draw.Surface, rough: draw.Surface, bump: draw.Surface }
+fn same_picture(p: ref<draw.Surface>) -> draw.Surface effects {alloc} { match draw.surface_from_rgba(p.width, p.height, array.view(struct.borrow(p, field=pixels))) { some(made) => made, none => draw.empty_surface(), } }
+pub fn paints(c: ref<Crowd>, world: ref<scene.Scene>) -> array<Paints> effects {alloc} {
+  var out: array<Paints> = array.new()
+  var slot: u64 = 0
+  loop {
+    if slot == scene.count(world, scene.ACTORS) { return out }
+    if is_person(world, slot) {
+      var l: who.Look = look_of(world, slot)
+      match member_slot(c, str.view(key_of(l, height_of(world, slot), c.fine, c.close, round_hands(c, world, slot)))) {
+        some(which) => { match struct.borrow(array.borrow(struct.borrow(c, field=members), which), field=near) { some(near) => { match struct.borrow(near, field=painted) { some(done) => {
+            array.push(out, Paints {actor: scene.id_at(world, scene.ACTORS, slot), name: string.copy(str.view(struct.borrow(near, field=name))), skin: l.skin, tone: who.near_colour(l), colour: same_picture(struct.borrow(done, field=colour)),
+              rough: same_picture(struct.borrow(done, field=rough)), bump: same_picture(struct.borrow(done, field=bump))}) }, none => {}, } }, none => {}, } },
+        none => {},
+      }
+    }
+    slot = slot + 1
+  }
+  out
+}
+// What a face does now: it speaks when its owner does, smiles by mood, blinks, and the eyes go where they are sent.
+pub fn showing(c: ref<Crowd>, world: ref<scene.Scene>, slot: u64, time: f64, l: ref<who.Look>, head: space.Place) -> face.Show effects {alloc} {
+  var out: face.Show = face.calm()
+  let id: u64 = scene.id_at(world, scene.ACTORS, slot)
+  var now: motion.Doing = motion.doing(world, slot, time)
+  let what: str = str.view(struct.borrow(now, field=name))
+  let since: f64 = time - now.since
+  let path: string = if now.id != 0 { scene.note(world, now.id, "voice") } else { string.new() }
+  if str.len(str.view(path)) > 0 { match heard(c, str.view(path)) { some(i) => { out.jaw = face.mouth_of(struct.borrow(array.borrow(struct.borrow(c, field=voices), i), field=voice), since) }, none => {}, } }
+  else if str.eq(what, "talk") { out.jaw = face.speaking(since - 0.25, now.seed) }
+  else if str.eq(what, "phone") {
+    // On the phone one listens as much as one speaks.
+    if act.chance(now.seed, 600 + cast.sat(fl.floor(since / 4.0))) < 0.55 { out.jaw = face.speaking(since, now.seed) }
+  }
+  out.jaw = out.jaw * now.part
+  out.blink = face.blink_at(time, id)
+  let mood: string = motion.mood_at(world, id, time)
+  let happy: bool = str.eq(str.view(mood), "happy")
+  out.smile = if happy { 0.7 } else if str.eq(what, "hug") or str.eq(what, "wave") or str.eq(what, "dance") { 0.6 * now.part } else if str.eq(what, "talk") or str.eq(what, "listen") { now.part * (0.2 + 0.16 * fl.sin(time * 0.9 + cast.float(id % 7))) } else { 0.05 }
+  // Said in the scene, by a note "smile" on the pose or on the actor, it is as much as it says.
+  var said: string = if now.id != 0 { scene.note(world, now.id, "smile") } else { string.new() }
+  if str.len(str.view(said)) == 0 { said = scene.note(world, id, "smile") }
+  match text.parse_f64(str.view(said)) { some(value) => { if value >= 0.0 and value <= 1.0 { out.smile = value } }, none => {}, }
+  if strain.is(what) {
+    // Eyes shut and teeth shown at every hit.
+    let entry: ref<scene.Actor> = array.borrow(struct.borrow(world, field=actors), slot)
+    let root: space.Place = space.place(space.yaw(entry.yaw), entry.at)
+    var hits: array<strain.Hit> = motion.hits_of(world, slot, what, now.since, time, now.seed, root)
+    let shock: f64 = strain.shock(hits, since, 0.8) * now.part
+    let shut: f64 = if str.eq(what, "cower") { 0.9 * now.part } else if str.eq(what, "shield eyes") { 0.55 * now.part + 0.4 * shock } else { 0.95 * shock }
+    if shut > out.blink { out.blink = if shut > 1.0 { 1.0 } else { shut } }
+    out.brows = if str.eq(what, "flinch") or str.eq(what, "shield eyes") { 0.0 } else { (0.35 + 0.5 * shock) * now.part }
+    out.jaw = (if str.eq(what, "stagger") { 0.45 * shock } else if str.eq(what, "flinch") { 0.3 * shock } else { 0.1 + 0.14 * shock }) * now.part
+    out.smile = if str.eq(what, "brace") or str.eq(what, "wrestle controls") { (0.15 + 0.45 * shock) * now.part } else { 0.0 }
+  }
+  if str.eq(what, "talk") { out.brows = now.part * space.clamp(0.7 * fl.sin(since * 1.3 + cast.float(id % 5)) * fl.sin(since * 0.37), 0.0, 1.0) }
+  // Raised brows can be said the same way, by a note "brows".
+  var raised: string = if now.id != 0 { scene.note(world, now.id, "brows") } else { string.new() }
+  if str.len(str.view(raised)) == 0 { raised = scene.note(world, id, "brows") }
+  match text.parse_f64(str.view(raised)) { some(value) => { if value >= 0.0 and value <= 1.0 { out.brows = value } }, none => {}, }
+  // Eyes that rest nowhere wander a little, in jumps, as eyes do.
+  let hop: f64 = time / (0.9 + 0.8 * act.chance(id, 610)) + act.chance(id, 611)
+  let number: u64 = cast.sat(fl.floor(hop))
+  let quick: f64 = space.smooth((hop - fl.floor(hop)) / 0.05)
+  let before: u64 = if number > 0 { number - 1 } else { 0 }
+  out.right = 0.16 * (space.mix(act.chance(id, 620 + before), act.chance(id, 620 + number), quick) - 0.5) * 2.0
+  out.up = 0.08 * (space.mix(act.chance(id, 5620 + before), act.chance(id, 5620 + number), quick) - 0.5) * 2.0
+  let spot: motion.Spot = motion.look_spot(world, slot, time)
+  if spot.part > 0.0 {
+    let f: face.Face = people.face_measures(l, height_of(world, slot))
+    match space.inverse(head) {
+      some(undo) => {
+        // From between the eyes; the head's joint is under them.
+        let b: people.Build = people.build_of(l, height_of(world, slot))
+        let joint: f64 = (b.hips + b.spine + b.chest + b.neck + b.head) * height_of(world, slot)
+        let way: space.Vec = space.minus(space.point(undo, spot.at), space.vec(0.0, f.mid - joint, f.eye_deep * f.k))
+        let flat: f64 = fl.sqrt(way.x * way.x + way.z * way.z)
+        let right: f64 = space.clamp(space.degrees(fl.atan2(0.0 - way.x, way.z)) / 24.0, -1.0, 1.0)
+        let up: f64 = space.clamp(space.degrees(fl.atan2(way.y, flat)) / 24.0, -0.8, 0.8)
+        out.right = space.mix(out.right, right + 0.25 * out.right, spot.part)
+        out.up = space.mix(out.up, up + 0.25 * out.up, spot.part) },
+      none => {},
+    }
+  }
+  out
+}
+// The same for whoever writes people into another kind of file: `now` is how they stand then.
+pub fn show_at(c: ref<Crowd>, world: ref<scene.Scene>, slot: u64, time: f64, l: ref<who.Look>, bones: ref<skeleton.Skeleton>, now: ref<Standing>) -> face.Show effects {alloc} {
+  let root: space.Place = now.root
+  var places: array<space.Place> = pose.places(bones, struct.borrow(now, field=pose), space.here())
+  let head: space.Place = match skeleton.named(bones, "head") { some(at) => space.inside(root, array.get(places, at)), none => root, }
+  showing(c, world, slot, time, l, head)
+}
+fn heard(c: ref<Crowd>, path: str) -> option<u64> effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(c, field=voices)) { return option.none() }
+    if str.eq(str.view(struct.borrow(array.borrow(struct.borrow(c, field=voices), i), field=path)), path) { return option.some(i) }
+    i = i + 1
+  }
+  option.none()
+}
+// Read the recordings that notes "voice" on poses name, WAV files, once each. The answer says what could not be read; whoever has such a
+// voice keeps his mouth shut.
+pub fn hear(c: ref<Crowd>, world: ref<scene.Scene>) -> array<string> effects {alloc, fs.read} {
+  var wrong: array<string> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == scene.count(world, scene.POSES) { return wrong }
+    let path: string = scene.note(world, scene.id_at(world, scene.POSES, i), "voice")
+    if str.len(str.view(path)) > 0 and not option.is_some(heard(c, str.view(path))) {
+      match audio.read_wav(str.view(path)) {
+        ok(value) => {
+          var sound: audio.AudioBuffer = value
+          array.push(struct.borrow(c, field=voices), Heard {path: string.copy(str.view(path)), voice: face.voice_of(sound)}) },
+        err(problem) => {
+          array.push(wrong, text.concat(text.concat(str.view(path), ": "), str.view(audio.message(problem))))
+          array.push(struct.borrow(c, field=voices), Heard {path: string.copy(str.view(path)), voice: face.Voice {levels: array.new()}}) },
+      }
+    }
+    i = i + 1
+  }
+  wrong
+}
+fn mesh_key(print_: u64, id: u64, surface: u64) -> u64 effects {} { joined(joined(print_, id), surface + 1) | 1 }
+// Which frame.Mesh.key is which surface ("skin", "hair", "top" ...) of the people who are ready.
+pub type Piece = struct { mesh: u64, actor: u64, surface: string }
+pub fn pieces(c: ref<Crowd>, world: ref<scene.Scene>) -> array<Piece> effects {alloc} {
+  var out: array<Piece> = array.new()
+  var slot: u64 = 0
+  loop {
+    if slot == scene.count(world, scene.ACTORS) { break }
+    if is_person(world, slot) {
+      var l: who.Look = look_of(world, slot)
+      let id: u64 = scene.id_at(world, scene.ACTORS, slot)
+      match member_slot(c, str.view(key_of(l, height_of(world, slot), c.fine, c.close, round_hands(c, world, slot)))) {
+        some(which) => {
+          let one: ref<Member> = array.borrow(struct.borrow(c, field=members), which)
+          let made: ref<character.Character> = struct.borrow(one, field=made)
+          var i: u64 = 0
+          loop {
+            if i == array.len(struct.borrow(made, field=surfaces)) { break }
+            array.push(out, Piece {mesh: mesh_key(one.print, id, i), actor: id, surface: string.copy(str.view(struct.borrow(array.borrow(struct.borrow(made, field=surfaces), i), field=name)))})
+            i = i + 1
+          }
+        },
+        none => {},
+      }
+    }
+    slot = slot + 1
+  }
+  out
+}
+// A person who is ready, dressed in his own colours, for whoever writes him into another kind of file.
+pub fn copy_of(c: ref<Crowd>, world: ref<scene.Scene>, slot: u64) -> option<character.Character> effects {alloc} {
+  var l: who.Look = look_of(world, slot)
+  match member_slot(c, str.view(key_of(l, height_of(world, slot), c.fine, c.close, round_hands(c, world, slot)))) {
+    some(which) => {
+      var out: character.Character = character.copy(struct.borrow(array.borrow(struct.borrow(c, field=members), which), field=made))
+      people.dress(out, l)
+      option.some(out) },
+    none => option.none(),
+  }
+}
+// What only somebody seen from close by has, for a model file: for each of his surfaces with a picture or colours of its own, which corner
+// each new corner comes from, the triangles, where they lie on the picture (paint_uvs), and the colours. from is empty when nothing is split.
+pub type NearPart = struct { surface: u64, from: array<u32>, indices: array<u32>, places: array<f32>, inks: array<u32> }
+pub fn near_parts(c: ref<Crowd>, world: ref<scene.Scene>, slot: u64) -> array<NearPart> effects {alloc} {
+  var out: array<NearPart> = array.new()
+  if not is_person(world, slot) { return out }
+  var l: who.Look = look_of(world, slot)
+  let which: u64 = match member_slot(c, str.view(key_of(l, height_of(world, slot), c.fine, c.close, round_hands(c, world, slot)))) { some(value) => value, none => { return out }, }
+  match struct.borrow(array.borrow(struct.borrow(c, field=members), which), field=near) {
+    some(near) => {
+      let layers: ref<array<closer.Layer>> = struct.borrow(struct.borrow(near, field=layout), field=layers)
+      var j: u64 = 0
+      loop {
+        if j == array.len(layers) { break }
+        let one: ref<closer.Layer> = array.borrow(layers, j)
+        array.push(out, NearPart {surface: one.surface, from: array.copy(array.view(struct.borrow(one, field=from))), indices: array.copy(array.view(struct.borrow(one, field=indices))),
+          places: closer.paint_places(one, struct.borrow(near, field=layout).side), inks: array.new()})
+        j = j + 1
+      }
+      j = 0
+      loop {
+        if j == array.len(struct.borrow(near, field=inks)) { break }
+        let one: ref<close.Inks> = array.borrow(struct.borrow(near, field=inks), j)
+        array.push(out, NearPart {surface: one.surface, from: array.new(), indices: array.new(), places: array.new(), inks: array.copy(array.view(struct.borrow(one, field=colours)))})
+        j = j + 1
+      } },
+    none => {},
+  }
+  out
+}
+// Remember who was used, so that the right ones go when there are too many. Once a picture is enough.
+pub fn touch(c: ref<Crowd>, world: ref<scene.Scene>) -> unit effects {alloc} {
+  c.clock = c.clock + 1
+  var slot: u64 = 0
+  loop {
+    if slot == scene.count(world, scene.ACTORS) { break }
+    if is_person(world, slot) {
+      var l: who.Look = look_of(world, slot)
+      match member_slot(c, str.view(key_of(l, height_of(world, slot), c.fine, c.close, round_hands(c, world, slot)))) {
+        some(which) => {
+          let now: u64 = c.clock
+          let one: ref<Member> = array.borrow(struct.borrow(c, field=members), which)
+          one.used = now },
+        none => {},
+      }
+    }
+    slot = slot + 1
+  }
+  ()
+}
+
+// ---------------------------------------------------------------- on disk
+const MAGIC: str = "AIR scene3d person 1\n"
+fn file_of(c: ref<Crowd>, key: str) -> string effects {alloc} {
+  let digest: bytes = hash.sha256(str.bytes(key))
+  path.join(str.view(struct.borrow(c, field=folder)), str.view(text.concat(str.view(bytes.hex(view.slice(bytes.view(digest), 0, 16))), ".person")))
+}
+fn put_word(out: ref<array<byte>>, value: u32) -> unit effects {alloc} {
+  let a: u8 = cast.wrap(value)
+  let b: u8 = cast.wrap(value >> 8)
+  let c: u8 = cast.wrap(value >> 16)
+  let d: u8 = cast.wrap(value >> 24)
+  array.push(out, cast.bits(a))
+  array.push(out, cast.bits(b))
+  array.push(out, cast.bits(c))
+  array.push(out, cast.bits(d))
+  ()
+}
+fn put_words(out: ref<array<byte>>, words: str) -> unit effects {alloc} {
+  put_word(out, cast.wrap(str.len(words)))
+  var i: u64 = 0
+  loop {
+    if i == str.len(words) { break }
+    array.push(out, view.get(str.bytes(words), i))
+    i = i + 1
+  }
+  ()
+}
+fn put_floats(out: ref<array<byte>>, list: ref<array<f32>>) -> unit effects {alloc} {
+  let size: u64 = array.len(list)
+  put_word(out, cast.wrap(size))
+  array.reserve(out, size * 4)
+  var i: u64 = 0
+  loop {
+    if i == size { break }
+    put_word(out, cast.bits(array.get(list, i)))
+    i = i + 1
+  }
+  ()
+}
+fn put_whole(out: ref<array<byte>>, list: ref<array<u32>>) -> unit effects {alloc} {
+  let size: u64 = array.len(list)
+  put_word(out, cast.wrap(size))
+  array.reserve(out, size * 4)
+  var i: u64 = 0
+  loop {
+    if i == size { break }
+    put_word(out, array.get(list, i))
+    i = i + 1
+  }
+  ()
+}
+// Trouble with the folder is no trouble: the person is there, he will only be made again next time.
+fn write_down(c: ref<Crowd>, key: str, made: ref<character.Character>) -> unit effects {alloc, fs.meta, fs.write} {
+  // Who is seen from close by has so many hairs that he would fill the disk; he is made anew each time.
+  if str.len(str.view(struct.borrow(c, field=folder))) == 0 or c.close { return () }
+  var out: array<byte> = array.new()
+  var i: u64 = 0
+  loop {
+    if (i == str.len(MAGIC)) { break }
+    array.push(out, view.get(str.bytes(MAGIC), i))
+    i = i + 1
+  }
+  put_words(out, key)
+  put_word(out, cast.wrap(array.len(struct.borrow(made, field=surfaces))))
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(made, field=surfaces)) { break }
+    let s: ref<skin.Surface> = array.borrow(struct.borrow(made, field=surfaces), i)
+    put_words(out, str.view(struct.borrow(s, field=name)))
+    put_word(out, cast.wrap(s.holds))
+    // Bone ids are small: they count the bones of one person.
+    put_word(out, cast.wrap(array.len(struct.borrow(s, field=bones))))
+    var j: u64 = 0
+    loop {
+      if j == array.len(struct.borrow(s, field=bones)) { break }
+      put_word(out, cast.wrap(array.get(struct.borrow(s, field=bones), j)))
+      j = j + 1
+    }
+    put_floats(out, struct.borrow(s, field=positions))
+    put_floats(out, struct.borrow(s, field=normals))
+    put_whole(out, struct.borrow(s, field=indices))
+    put_whole(out, struct.borrow(s, field=joints))
+    put_floats(out, struct.borrow(s, field=weights))
+    i = i + 1
+  }
+  let digest: bytes = hash.sha256(array.view(out))
+  i = 0
+  loop {
+    if i == 32 { break }
+    array.push(out, view.get(bytes.view(digest), i))
+    i = i + 1
+  }
+  let folder: string = string.copy(str.view(struct.borrow(c, field=folder)))
+  match files.mkdirs(str.view(folder)) { ok(_) => {}, err(_) => { return () }, }
+  make_room(str.view(folder))
+  let file: string = file_of(c, key)
+  let all: bytes = bytes.from_array(out)
+  let _ = files.write_atomic_bytes(str.view(file), str.view(text.concat(str.view(file), ".new")), bytes.view(all))
+  ()
+}
+// Never more than MOST_FILES people on disk: the oldest go.
+fn make_room(folder: str) -> unit effects {alloc, fs.meta, fs.write} {
+  var names: array<string> = match files.list_dir(folder) { ok(list) => list, err(_) => { return () }, }
+  var ours: array<string> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(names) { break }
+    if text.ends_with(str.view(array.borrow(names, i)), ".person") { array.push(ours, path.join(folder, str.view(array.borrow(names, i)))) }
+    i = i + 1
+  }
+  loop {
+    if (array.len(ours) < MOST_FILES) { break }
+    var oldest: u64 = 0
+    var when: i64 = 9223372036854775807
+    i = 0
+    loop {
+      if i == array.len(ours) { break }
+      match files.metadata(str.view(array.borrow(ours, i))) { ok(info) => { if info.mtime_ns < when {
+        when = info.mtime_ns
+        oldest = i
+      } }, err(_) => {}, }
+      i = i + 1
+    }
+    let last: u64 = array.len(ours) - 1
+    array.swap(ours, oldest, last)
+    match array.pop(ours) { some(file) => { let _ = files.remove(str.view(file)) }, none => { break }, }
+  }
+  ()
+}
+// Reading: `at` moves on; `bad` once something does not fit.
+type Reader = struct { data: bytes, at: u64, end: u64, bad: bool }
+fn word(r: ref<Reader>) -> u64 effects {} {
+  if r.bad or r.at + 4 > r.end {
+    r.bad = true
+    return 0
+  }
+  let v: u32 = view.read_u32_le(bytes.view(struct.borrow(r, field=data)), r.at)
+  r.at = r.at + 4
+  cast.wrap(v)
+}
+fn words(r: ref<Reader>, most: u64) -> string effects {alloc} {
+  let size: u64 = word(r)
+  if r.bad or size > most or r.at + size > r.end {
+    r.bad = true
+    return string.new()
+  }
+  let from: u64 = r.at
+  r.at = r.at + size
+  match str.from_bytes(view.slice(bytes.view(struct.borrow(r, field=data)), from, from + size)) { some(s) => string.copy(s), none => {
+    r.bad = true
+    string.new() }, }
+}
+fn whole(r: ref<Reader>) -> array<u32> effects {alloc} {
+  var out: array<u32> = array.new()
+  let size: u64 = word(r)
+  if r.bad or size > (r.end - r.at) / 4 {
+    r.bad = true
+    return out
+  }
+  array.reserve(out, size)
+  let from: u64 = r.at
+  r.at = from + size * 4
+  let data: view<byte> = bytes.view(struct.borrow(r, field=data))
+  var i: u64 = 0
+  loop {
+    if i == size { break }
+    array.push(out, view.read_u32_le(data, from + i * 4))
+    i = i + 1
+  }
+  out
+}
+fn floats(r: ref<Reader>) -> array<f32> effects {alloc} {
+  let raw: array<u32> = whole(r)
+  var out: array<f32> = array.new()
+  let size: u64 = array.len(raw)
+  array.reserve(out, size)
+  var i: u64 = 0
+  loop {
+    if i == size { break }
+    array.push(out, cast.bits(array.get(raw, i)))
+    i = i + 1
+  }
+  out
+}
+fn read_back(c: ref<Crowd>, key: str, l: ref<who.Look>, height: f64) -> option<character.Character> effects {alloc, fs.read} {
+  if str.len(str.view(struct.borrow(c, field=folder))) == 0 { return option.none() }
+  let data: bytes = match files.read_limited(str.view(file_of(c, key)), 134217728) { ok(value) => value, err(_) => { return option.none() }, }
+  from_file(data, key, l, height)
+}
+pub fn from_file(data: bytes own, key: str, l: ref<who.Look>, height: f64) -> option<character.Character> effects {alloc} {
+  let size: u64 = view.len(bytes.view(data))
+  if (size < 32 + str.len(MAGIC)) { return option.none() }
+  let digest: bytes = hash.sha256(view.slice(bytes.view(data), 0, size - 32))
+  var i: u64 = 0
+  loop {
+    if i == 32 { break }
+    if view.get(bytes.view(digest), i) != view.get(bytes.view(data), size - 32 + i) { return option.none() }
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if (i == str.len(MAGIC)) { break }
+    if view.get(str.bytes(MAGIC), i) != view.get(bytes.view(data), i) { return option.none() }
+    i = i + 1
+  }
+  var r: Reader = Reader {data: data, at: i, end: size - 32, bad: false}
+  let whose: string = words(r, 4096)
+  if r.bad or not str.eq(str.view(whose), key) { return option.none() }
+  let count: u64 = word(r)
+  if r.bad or count > 64 { return option.none() }
+  var surfaces: array<skin.Surface> = array.new()
+  i = 0
+  loop {
+    if i == count { break }
+    let name: string = words(r, 256)
+    var s: skin.Surface = skin.surface(str.view(name))
+    s.holds = word(r)
+    let bones: u64 = word(r)
+    if r.bad or bones > 4096 or s.holds > 64 { return option.none() }
+    var j: u64 = 0
+    loop {
+      if j == bones { break }
+      array.push(struct.borrow(s, field=bones), word(r))
+      j = j + 1
+    }
+    s.positions = floats(r)
+    s.normals = floats(r)
+    s.indices = whole(r)
+    s.joints = whole(r)
+    s.weights = floats(r)
+    if r.bad { return option.none() }
+    array.push(surfaces, s)
+    i = i + 1
+  }
+  if r.at != r.end { return option.none() }
+  match people.assembled("person", l, height, surfaces) { ok(made) => option.some(made), err(_) => option.none(), }
+}

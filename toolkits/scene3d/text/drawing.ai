@@ -1,0 +1,758 @@
+// Flat drawings as solid shapes: logos and signs. A drawing is kept in the scene as outlines, one part a line, 1 unit high, with y up;
+// style.size makes it larger. So it needs no file beside the scene. svg_file.ai makes such lines out of an SVG file.
+//
+//   fill INK nonzero|evenodd PATH                 INK is #rrggbb, or own for the colour of the object
+//   stroke INK WIDTH miter|round|bevel butt|round|square LIMIT PATH
+//
+// INK may have @OPACITY (0 to 1) behind it. It may be a run of colour as well, with @@OPACITY behind the whole. The six numbers lead from the drawing into the run's own space
+// (std.format.svg, Gradient); X,Y,R is the circle a round one begins with:
+//
+//   linear/pad|reflect|repeat/A,B,C,D,E,F/OFFSET=#rrggbb,OFFSET=#rrggbb@OPACITY,...
+//   radial/pad|reflect|repeat/A,B,C,D,E,F/X,Y,R/OFFSET=#rrggbb,...
+//
+// Lines round parts, each up to its `end`, also inside each other:
+//
+//   within nonzero|evenodd PATH                   only what lies in this outline is there; `or nonzero|evenodd PATH` behind it adds to it
+//   clear OPACITY                                 drawn together, then laid over what is below
+//
+// A later part lies over an earlier one: what it covers in another colour is cut out of that, so both lie in one plane without
+// flickering.
+module toolkit.scene3d.text.drawing
+import "../frame.ai" as frame
+import "../model/body.ai" as body
+import "../nature/chance.ai" as chance
+import "../nature/words.ai" as words
+import "../space.ai" as space
+import "curves.ai" as curves
+import "lay.ai" as lay
+import "region.ai" as region
+import "solid.ai" as solid
+import "style.ai" as style
+import "tinted.ai" as tinted
+import std.draw as draw
+import std.float as fl
+import std.format.svg as svg
+import std.text as text
+
+pub const MOST_PARTS: u64 = 4000
+const MOST_SCOPES: u64 = 20000
+const MOST_DEEP: u64 = 200
+
+// ---------------------------------------------------------------- one part
+pub const MITER: u64 = 0
+pub const ROUND: u64 = 1
+pub const BEVEL: u64 = 2
+pub const BUTT: u64 = 0
+pub const SQUARE: u64 = 2
+// line: a stroke of this width, 0 for a filled part. run: none, or one run of colour in place of the ink. clear: how solid it is, 1 wholly.
+// scopes: which of the drawing's it lies in, the outermost first.
+pub type Part = struct { ink: u32, line: f64, odd: bool, join: u64, cap: u64, limit: f64, way: array<svg.Segment>, run: array<svg.Gradient>, clear: f64, scopes: array<u32> }
+pub fn filled(ink: u32, odd: bool, way: array<svg.Segment> own) -> Part effects {alloc} { Part {ink: ink, line: 0.0, odd: odd, join: MITER, cap: BUTT, limit: 4.0, way: way, run: array.new(), clear: 1.0, scopes: array.new()} }
+// What several parts have in common: an outline that cuts them, of one or more filled parts, or how solid they are together.
+pub type Scope = struct { clips: bool, outline: array<Part>, clear: f64 }
+
+type Run = struct { at: array<region.Point>, closed: bool }
+// The outline of a part in straight pieces, one run for each piece of the pen's way.
+fn runs(way: ref<array<svg.Segment>>, f: curves.Fine) -> array<Run> effects {alloc} {
+  var out: array<Run> = array.new()
+  var l: region.Loops = region.none()
+  region.begin(l)
+  var i: u64 = 0
+  var now: region.Point = region.point(0.0, 0.0)
+  var start: region.Point = now
+  loop {
+    let over: bool = i == array.len(way)
+    let s: svg.Segment = if over { svg.Segment {kind: svg.Kind.Move, x: 0.0, y: 0.0, x1: 0.0, y1: 0.0, x2: 0.0, y2: 0.0} } else { array.get(way, i) }
+    let to: region.Point = region.point(s.x, s.y)
+    if s.kind == svg.Kind.Move or s.kind == svg.Kind.Close {
+      if array.len(l.at) > 0 {
+        array.push(out, Run {at: struct.replace(l, array.new(), field=at), closed: s.kind == svg.Kind.Close})
+      }
+      if over { return out }
+      if s.kind == svg.Kind.Move { start = to }
+      now = start
+      i += 1
+      continue
+    }
+    if array.len(l.at) == 0 { region.put(l, now.x, now.y) }
+    if s.kind == svg.Kind.Line { region.put(l, to.x, to.y) }
+    if s.kind == svg.Kind.Quad { curves.conic(l, now, region.point(s.x1, s.y1), to, f) }
+    if s.kind == svg.Kind.Cubic { curves.cubic(l, now, region.point(s.x1, s.y1), region.point(s.x2, s.y2), to, f) }
+    now = to
+    i += 1
+  }
+  out
+}
+// A piece of a stroke, turned to the left whichever way it was given.
+fn piece(out: ref<region.Loops>, p: ref<array<region.Point>>) -> unit effects {alloc} {
+  let n: u64 = array.len(p)
+  var sum: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == n { break }
+    let a: region.Point = array.get(p, i)
+    let b: region.Point = array.get(p, (i + 1) % n)
+    sum += a.x * b.y - a.y * b.x
+    i += 1
+  }
+  if sum == 0.0 { return () }
+  region.begin(out)
+  i = 0
+  loop {
+    if i == n { return () }
+    let q: region.Point = array.get(p, if sum > 0.0 { i } else { n - 1 - i })
+    region.put(out, q.x, q.y)
+    i += 1
+  }
+}
+fn disc(out: ref<region.Loops>, p: region.Point, half: f64, f: curves.Fine) -> unit effects {alloc} {
+  let n: u64 = cast.sat(space.clamp(fl.ceil(6.283185307179586 / f.turn), 8.0, 200.0))
+  region.begin(out)
+  var i: u64 = 0
+  loop {
+    if i == n { return () }
+    let a: f64 = 6.283185307179586 * body.count_f(i) / body.count_f(n)
+    region.put(out, p.x + half * fl.cos(a), p.y + half * fl.sin(a))
+    i += 1
+  }
+}
+fn off(p: region.Point, d: region.Point, along: f64, left: f64) -> region.Point effects {} { region.point(p.x + d.x * along - d.y * left, p.y + d.y * along + d.x * left) }
+fn apart(a: region.Point, b: region.Point) -> f64 effects {} { fl.hypot(a.x - b.x, a.y - b.y) }
+fn stroke(out: ref<region.Loops>, r: ref<Run>, part: ref<Part>, f: curves.Fine) -> unit effects {alloc} {
+  let half: f64 = 0.5 * part.line
+  let near: f64 = 0.0000001 * part.line
+  // Points at the same place say nothing about a way.
+  var p: array<region.Point> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(r.at) { break }
+    let q: region.Point = array.get(r.at, i)
+    let twin: bool = if array.len(p) == 0 { false } else { apart(q, array.get(p, array.len(p) - 1)) <= near }
+    if not twin { array.push(p, q) }
+    i += 1
+  }
+  if r.closed and array.len(p) > 1 { if apart(array.get(p, 0), array.get(p, array.len(p) - 1)) <= near { let _ = array.pop(p) } }
+  let n: u64 = array.len(p)
+  if n == 0 { return () }
+  if n == 1 {
+    // A dot shows only with a round or square end.
+    let at: region.Point = array.get(p, 0)
+    if (part.cap == ROUND) { disc(out, at, half, f) }
+    if (part.cap == SQUARE) {
+      var box: array<region.Point> = [region.point(at.x - half, at.y - half), region.point(at.x + half, at.y - half), region.point(at.x + half, at.y + half), region.point(at.x - half, at.y + half)]
+      piece(out, box)
+    }
+    return ()
+  }
+  let round: bool = r.closed and n > 2
+  let sides: u64 = if round { n } else { n - 1 }
+  var ways: array<region.Point> = array.new()
+  i = 0
+  loop {
+    if i == sides { break }
+    let a: region.Point = array.get(p, i)
+    let b: region.Point = array.get(p, (i + 1) % n)
+    let d: f64 = apart(a, b)
+    array.push(ways, region.point((b.x - a.x) / d, (b.y - a.y) / d))
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == sides { break }
+    let d: region.Point = array.get(ways, i)
+    let before: f64 = if not round and i == 0 and part.cap == SQUARE { -half } else { 0.0 }
+    let after: f64 = if not round and i + 1 == sides and part.cap == SQUARE { half } else { 0.0 }
+    let a: region.Point = array.get(p, i)
+    let b: region.Point = array.get(p, (i + 1) % n)
+    var side: array<region.Point> = [off(a, d, before, -half), off(b, d, after, -half), off(b, d, after, half), off(a, d, before, half)]
+    piece(out, side)
+    if round or i + 1 < sides {
+      let e: region.Point = array.get(ways, (i + 1) % sides)
+      let turn: f64 = d.x * e.y - d.y * e.x
+      let same: f64 = d.x * e.x + d.y * e.y
+      // The gap opens on the outer side of the bend.
+      let left: f64 = if turn > 0.0 { -half } else { half }
+      if part.join == ROUND and same < 0.97 { disc(out, b, half, f) } else if turn != 0.0 {
+        var corner: array<region.Point> = array.new()
+        array.push(corner, b)
+        array.push(corner, off(b, d, 0.0, left))
+        // The tip lies 1 / cos(half the turn) as far out as the sides.
+        let reach: f64 = fl.sqrt(2.0 / body.greater(1.0e-12, 1.0 + same))
+        if (part.join != BEVEL and reach <= part.limit) or same > 0.97 {
+          let u: region.Point = off(b, d, 0.0, left)
+          let v: region.Point = off(b, e, 0.0, left)
+          array.push(corner, region.point(b.x + (u.x + v.x - 2.0 * b.x) / (1.0 + same), b.y + (u.y + v.y - 2.0 * b.y) / (1.0 + same)))
+        }
+        array.push(corner, off(b, e, 0.0, left))
+        piece(out, corner)
+      }
+    }
+    i += 1
+  }
+  if not round and part.cap == ROUND {
+    disc(out, array.get(p, 0), half, f)
+    disc(out, array.get(p, n - 1), half, f)
+  }
+}
+pub fn region_of(p: ref<Part>, f: curves.Fine) -> result<region.Loops, string> effects {alloc} {
+  var pieces: array<Run> = runs(struct.borrow(p, field=way), f)
+  var raw: region.Loops = region.none()
+  var i: u64 = 0
+  loop {
+    if i == array.len(pieces) { break }
+    let r: ref<Run> = array.borrow(pieces, i)
+    i += 1
+    if p.line > 0.0 { stroke(raw, r, p, f) } else {
+      region.begin(raw)
+      var k: u64 = 0
+      loop {
+        if k == array.len(r.at) { break }
+        array.push(raw.at, array.get(r.at, k))
+        k += 1
+      }
+    }
+  }
+  region.clean(raw, if p.odd and p.line == 0.0 { region.ODD } else { region.ANY })
+}
+
+// ---------------------------------------------------------------- the note
+fn hex2(v: u32) -> string effects {alloc} {
+  let digits: str = "0123456789abcdef"
+  let a: u64 = cast.wrap((v >> 4) & 15)
+  let b: u64 = cast.wrap(v & 15)
+  text.concat(str.slice(digits, a, a + 1), str.slice(digits, b, b + 1))
+}
+fn ink_word(ink: u32) -> string effects {alloc} {
+  if ink == 0 { return string.copy("own") }
+  text.concat("#", text.concat(hex2(ink >> 16), text.concat(hex2(ink >> 8), hex2(ink))))
+}
+fn put_number(out: ref<string>, v: f64) -> unit effects {alloc} {
+  string.append(out, " ")
+  let near: f64 = fl.round(v * 1.0e6) / 1.0e6
+  string.append(out, words.spelled(if near == 0.0 { 0.0 } else { near }))
+}
+fn listed(out: ref<string>, v: f64, first: bool) -> unit effects {alloc} {
+  if not first { string.append(out, ",") }
+  string.append(out, words.spelled(v + 0.0))
+}
+fn run_word(g: ref<svg.Gradient>) -> string effects {alloc} {
+  var out: string = string.copy(if g.radial { "radial/" } else { "linear/" })
+  string.append(out, if g.spread == svg.Spread.Repeat { "repeat/" } else if g.spread == svg.Spread.Reflect { "reflect/" } else { "pad/" })
+  listed(out, g.place.a, true)
+  listed(out, g.place.b, false)
+  listed(out, g.place.c, false)
+  listed(out, g.place.d, false)
+  listed(out, g.place.e, false)
+  listed(out, g.place.f, false)
+  if g.radial {
+    string.append(out, "/")
+    listed(out, g.fx, true)
+    listed(out, g.fy, false)
+    listed(out, g.fr, false)
+  }
+  string.append(out, "/")
+  var i: u64 = 0
+  loop {
+    if i == array.len(g.stops) { return out }
+    let one: svg.Stop = array.get(g.stops, i)
+    listed(out, one.offset, i == 0)
+    string.append(out, "=")
+    string.append(out, ink_word(ink_of(one.colour)))
+    if one.opacity < 1.0 {
+      string.append(out, "@")
+      string.append(out, words.spelled(one.opacity))
+    }
+    i += 1
+  }
+  out
+}
+pub fn ink_of(c: draw.Color) -> u32 effects {} {
+  let r: u32 = cast.wrap(c.r)
+  let g: u32 = cast.wrap(c.g)
+  let b: u32 = cast.wrap(c.b)
+  0xFF000000 | (r << 16) | (g << 8) | b
+}
+// The line that begins a scope, moved and sized like its parts. Its last line is "end".
+pub fn write_scope(s: ref<Scope>, x: f64, y: f64, by: f64) -> string effects {alloc} {
+  if not s.clips { return text.concat("clear ", words.spelled(s.clear)) }
+  var out: string = string.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(s.outline) { return out }
+    let one: ref<Part> = array.borrow(s.outline, i)
+    string.append(out, if i == 0 { "within" } else { "\nor" })
+    string.append(out, if one.odd { " evenodd " } else { " nonzero " })
+    string.append(out, way_word(struct.borrow(one, field=way), x, y, by))
+    i += 1
+  }
+  out
+}
+// A part as a line of the note, moved by -x, -y and then sized.
+pub fn write_part(p: ref<Part>, x: f64, y: f64, by: f64) -> string effects {alloc} {
+  var out: string = string.copy(if p.line > 0.0 { "stroke " } else { "fill " })
+  if array.len(p.run) > 0 {
+    let g: svg.Gradient = tinted.moved(array.borrow(p.run, 0), 1.0 / by, x, y, false)
+    string.append(out, run_word(g))
+  } else { string.append(out, ink_word(p.ink)) }
+  if p.clear < 1.0 {
+    string.append(out, if array.len(p.run) > 0 { "@@" } else { "@" })
+    string.append(out, words.spelled(p.clear))
+  }
+  if p.line > 0.0 {
+    put_number(out, body.greater(0.000001, p.line * by))
+    string.append(out, if (p.join == ROUND) { " round" } else if (p.join == BEVEL) { " bevel" } else { " miter" })
+    string.append(out, if (p.cap == ROUND) { " round" } else if (p.cap == SQUARE) { " square" } else { " butt" })
+    put_number(out, p.limit)
+  } else { string.append(out, if p.odd { " evenodd" } else { " nonzero" }) }
+  string.append(out, " ")
+  string.append(out, way_word(struct.borrow(p, field=way), x, y, by))
+  out
+}
+fn way_word(way: ref<array<svg.Segment>>, x: f64, y: f64, by: f64) -> string effects {alloc} {
+  var out: string = string.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(way) { return out }
+    let s: svg.Segment = array.get(way, i)
+    let letter: str = match s.kind { Move => "M", Line => "L", Cubic => "C", Quad => "Q", Close => "Z", }
+    string.append(out, letter)
+    if s.kind == svg.Kind.Cubic or s.kind == svg.Kind.Quad {
+      put_number(out, (s.x1 - x) * by)
+      put_number(out, (s.y1 - y) * by)
+    }
+    if s.kind == svg.Kind.Cubic {
+      put_number(out, (s.x2 - x) * by)
+      put_number(out, (s.y2 - y) * by)
+    }
+    if s.kind != svg.Kind.Close {
+      put_number(out, (s.x - x) * by)
+      put_number(out, (s.y - y) * by)
+    }
+    i += 1
+  }
+  out
+}
+fn hex_ink(word: str) -> option<u32> effects {} {
+  if str.len(word) != 7 or not str.starts_with(word, "#") { return option.none() }
+  var v: u32 = 255
+  var i: u64 = 1
+  loop {
+    if i == 7 { return option.some(v) }
+    let c: u8 = cast.bits(view.get(str.bytes(word), i))
+    let d: u8 = if c >= 48 and c <= 57 { c - 48 } else if c >= 97 and c <= 102 { c - 87 } else if c >= 65 and c <= 70 { c - 55 } else { 255 }
+    if d == 255 { return option.none() }
+    v = (v << 4) | cast.wrap(d)
+    i += 1
+  }
+  option.none()
+}
+// As much of a text as `most` bytes, and never half a letter.
+pub fn beginning(line: str, most: u64) -> string effects {alloc} {
+  if str.len(line) <= most { return string.copy(line) }
+  var i: u64 = most
+  loop {
+    if i == 0 { return string.new() }
+    let c: u8 = cast.bits(view.get(str.bytes(line), i))
+    if c & 192 != 128 { return string.copy(str.slice(line, 0, i)) }
+    i -= 1
+  }
+  string.new()
+}
+fn unclear(line: str) -> string effects {alloc} { text.concat("a part of the drawing cannot be read: ", beginning(line, 60)) }
+// So many numbers with commas between them, none further from 0 than `most`.
+fn listing(said: str, count: u64, most: f64) -> option<array<f64>> effects {alloc} {
+  var parts: array<string> = text.split(said, ",")
+  if array.len(parts) != count { return option.none() }
+  var out: array<f64> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == count { return option.some(out) }
+    match text.parse_f64(str.view(array.borrow(parts, i))) { some(v) => {
+      if not (fl.abs(v) <= most) { return option.none() }
+      array.push(out, v) }, none => { return option.none() }, }
+    i += 1
+  }
+  option.none()
+}
+// What stands behind the last @ of a word, 1 without one, and the word before it.
+type Clear = struct { word: string, much: f64 }
+fn cleared(word: str) -> option<Clear> effects {alloc} {
+  let at: u64 = match str.find(word, "@") { some(n) => n, none => { return option.some(Clear {word: string.copy(word), much: 1.0}) }, }
+  match text.parse_f64(str.slice(word, at + 1, str.len(word))) { some(v) => if v >= 0.0 and v <= 1.0 { option.some(Clear {word: string.copy(str.slice(word, 0, at)), much: v}) } else { option.none() }, none => option.none(), }
+}
+fn read_run(word: str) -> option<svg.Gradient> effects {alloc} {
+  var f: array<string> = text.split(word, "/")
+  let radial: bool = str.eq(str.view(array.borrow(f, 0)), "radial")
+  if array.len(f) != (if radial { 5 } else { 4 }) { return option.none() }
+  let spread: svg.Spread = match style.number_of(str.view(array.borrow(f, 1)), "pad|reflect|repeat") { some(v) => if v == 0 { svg.Spread.Pad } else if v == 1 { svg.Spread.Reflect } else { svg.Spread.Repeat }, none => { return option.none() }, }
+  var m: array<f64> = match listing(str.view(array.borrow(f, 2)), 6, 1.0e12) { some(v) => v, none => { return option.none() }, }
+  var out: svg.Gradient = svg.Gradient {radial: radial, place: draw.Transform {a: array.get(m, 0), b: array.get(m, 1), c: array.get(m, 2), d: array.get(m, 3), e: array.get(m, 4), f: array.get(m, 5)}, fx: 0.0, fy: 0.0, fr: 0.0,
+    spread: spread, stops: array.new(), boxed: false}
+  if radial {
+    var c: array<f64> = match listing(str.view(array.borrow(f, 3)), 3, 1.0) { some(v) => v, none => { return option.none() }, }
+    out.fx = array.get(c, 0)
+    out.fy = array.get(c, 1)
+    out.fr = array.get(c, 2)
+    if not (out.fr >= 0.0) or not (fl.hypot(out.fx, out.fy) + out.fr < 0.9999) { return option.none() }
+  }
+  var stops: array<string> = text.split(str.view(array.borrow(f, array.len(f) - 1)), ",")
+  var last: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == array.len(stops) { break }
+    let one: str = str.view(array.borrow(stops, i))
+    let at: u64 = match str.find(one, "=") { some(n) => n, none => { return option.none() }, }
+    let offset: f64 = match text.parse_f64(str.slice(one, 0, at)) { some(v) => v, none => { return option.none() }, }
+    if not (offset >= last and offset <= 1.0) { return option.none() }
+    last = offset
+    let c: Clear = match cleared(str.slice(one, at + 1, str.len(one))) { some(v) => v, none => { return option.none() }, }
+    let ink: u32 = match hex_ink(str.view(c.word)) { some(v) => v, none => { return option.none() }, }
+    array.push(out.stops, svg.Stop {offset: offset, colour: draw.rgb(cast.wrap((ink >> 16) & 255), cast.wrap((ink >> 8) & 255), cast.wrap(ink & 255)), opacity: c.much})
+    i += 1
+  }
+  option.some(out)
+}
+fn read_part(line: str) -> result<Part, string> effects {alloc} {
+  let stroked: bool = str.starts_with(line, "stroke ")
+  if not stroked and not str.starts_with(line, "fill ") { return result.err(unclear(line)) }
+  var head: array<string> = array.new()
+  var at: u64 = 0
+  let wanted: u64 = if stroked { 6 } else { 3 }
+  loop {
+    if array.len(head) == wanted { break }
+    match str.find(str.slice(line, at, str.len(line)), " ") {
+      some(n) => {
+        array.push(head, string.copy(str.slice(line, at, at + n)))
+        at += n + 1 },
+      none => { return result.err(unclear(line)) },
+    }
+  }
+  let none: array<svg.Segment> = array.new()
+  var out: Part = filled(0, false, none)
+  if str.starts_with(str.view(array.borrow(head, 1)), "linear/") or str.starts_with(str.view(array.borrow(head, 1)), "radial/") {
+    // Its colours have an @ of their own; that of the whole stands behind a second one.
+    let both: string = string.copy(str.view(array.borrow(head, 1)))
+    let last: u64 = after_last(both, ",")
+    let tail: str = str.slice(both, last, str.len(both))
+    var cut: u64 = str.len(both)
+    match str.find(tail, "@@") { some(n) => {
+      cut = last + n
+      match cleared(str.slice(both, cut + 1, str.len(both))) { some(c) => { out.clear = c.much }, none => { return result.err(unclear(line)) }, } }, none => {}, }
+    match read_run(str.slice(both, 0, cut)) { some(g) => { array.push(out.run, g) }, none => { return result.err(unclear(line)) }, }
+  } else {
+    let c: Clear = match cleared(str.view(array.borrow(head, 1))) { some(v) => v, none => { return result.err(unclear(line)) }, }
+    out.clear = c.much
+    out.ink = if str.eq(str.view(c.word), "own") { 0 } else { match hex_ink(str.view(c.word)) { some(v) => v, none => { return result.err(unclear(line)) }, } }
+  }
+  if stroked {
+    out.line = match text.parse_f64(str.view(array.borrow(head, 2))) { some(v) => v, none => { return result.err(unclear(line)) }, }
+    out.join = match style.number_of(str.view(array.borrow(head, 3)), "miter|round|bevel") { some(v) => v, none => { return result.err(unclear(line)) }, }
+    out.cap = match style.number_of(str.view(array.borrow(head, 4)), "butt|round|square") { some(v) => v, none => { return result.err(unclear(line)) }, }
+    out.limit = match text.parse_f64(str.view(array.borrow(head, 5))) { some(v) => v, none => { return result.err(unclear(line)) }, }
+    if not (out.line > 0.0 and out.line <= 1000.0) or not (out.limit >= 1.0 and out.limit <= 1000.0) { return result.err(unclear(line)) }
+  } else {
+    if str.eq(str.view(array.borrow(head, 2)), "evenodd") { out.odd = true } else if not str.eq(str.view(array.borrow(head, 2)), "nonzero") { return result.err(unclear(line)) }
+  }
+  out.way = try read_way(line, at)
+  result.ok(out)
+}
+fn after_last(said: str, mark: str) -> u64 effects {} {
+  var at: u64 = 0
+  loop { match str.find(str.slice(said, at, str.len(said)), mark) { some(n) => { at += n + str.len(mark) }, none => { return at }, } }
+  at
+}
+fn read_way(line: str, at: u64) -> result<array<svg.Segment>, string> effects {alloc} {
+  var out: array<svg.Segment> = match svg.parse_path(str.slice(line, at, str.len(line))) { ok(way) => way, err(_) => { return result.err(unclear(line)) }, }
+  var i: u64 = 0
+  loop {
+    if i == array.len(out) { return result.ok(out) }
+    if far(array.get(out, i), 1.0e6) { return result.err(unclear(line)) }
+    i += 1
+  }
+  result.ok(out)
+}
+// "within nonzero PATH" and "or evenodd PATH".
+fn read_outline(line: str) -> result<Part, string> effects {alloc} {
+  let at: u64 = match str.find(line, " ") { some(n) => n + 1, none => { return result.err(unclear(line)) }, }
+  let rest: str = str.slice(line, at, str.len(line))
+  let odd: bool = str.starts_with(rest, "evenodd ")
+  if not odd and not str.starts_with(rest, "nonzero ") { return result.err(unclear(line)) }
+  result.ok(filled(0, odd, try read_way(line, at + 8)))
+}
+// A drawing as its note has it.
+pub type Drawn = struct { parts: array<Part>, scopes: array<Scope> }
+pub fn read_note(note: str) -> result<Drawn, string> effects {alloc} {
+  var out: Drawn = Drawn {parts: array.new(), scopes: array.new()}
+  var open: array<u32> = array.new()
+  var lines: array<string> = text.split(note, "\n")
+  var i: u64 = 0
+  // Whether the line before belongs to an outline that may go on.
+  var outlined: bool = false
+  loop {
+    if i == array.len(lines) { break }
+    let line: string = text.trim(str.view(array.borrow(lines, i)))
+    i += 1
+    if str.len(line) == 0 { continue }
+    if str.eq(line, "end") {
+      if array.len(open) == 0 { return result.err(unclear(line)) }
+      let _ = array.pop(open)
+      outlined = false
+      continue
+    }
+    if str.starts_with(line, "or ") {
+      if not outlined { return result.err(unclear(line)) }
+      let one: Part = try read_outline(line)
+      array.push(struct.borrow(array.borrow(out.scopes, array.len(out.scopes) - 1), field=outline), one)
+      continue
+    }
+    let within: bool = str.starts_with(line, "within ")
+    if within or str.starts_with(line, "clear ") {
+      if (array.len(out.scopes) == MOST_SCOPES) or array.len(open) == MOST_DEEP { return result.err("a drawing has at most 20000 outlines and groups, and 200 in each other") }
+      var fresh: Scope = Scope {clips: within, outline: array.new(), clear: 1.0}
+      if within { array.push(fresh.outline, try read_outline(line)) } else { match text.parse_f64(str.slice(line, 6, str.len(line))) { some(v) => {
+        if not (v > 0.0 and v <= 1.0) { return result.err(unclear(line)) }
+        fresh.clear = v }, none => { return result.err(unclear(line)) }, } }
+      array.push(open, body.slim(array.len(out.scopes)))
+      array.push(out.scopes, fresh)
+      outlined = within
+      continue
+    }
+    outlined = false
+    if (array.len(out.parts) == MOST_PARTS) { return result.err("a drawing has at most 4000 parts") }
+    var p: Part = try read_part(line)
+    p.scopes = array.copy(array.view(open))
+    array.push(out.parts, p)
+  }
+  if array.len(open) > 0 { return result.err("a part of the drawing cannot be read: an end is missing") }
+  result.ok(out)
+}
+// Whether a piece of a way goes further out than `most`, or nowhere at all.
+pub fn far(s: svg.Segment, most: f64) -> bool effects {} {
+  not (fl.abs(s.x) <= most and fl.abs(s.y) <= most and fl.abs(s.x1) <= most and fl.abs(s.y1) <= most and fl.abs(s.x2) <= most and fl.abs(s.y2) <= most)
+}
+pub fn overlap(a: region.Box, b: region.Box) -> bool effects {} { a.some and b.some and a.low.x < b.high.x and b.low.x < a.high.x and a.low.y < b.high.y and b.low.y < a.high.y }
+// The same note with every part in the colour of the object, solid.
+pub fn in_one_ink(note: str) -> string effects {alloc} {
+  var lines: array<string> = text.split(note, "\n")
+  var out: array<string> = array.new()
+  // Which of the open scopes are left away.
+  var open: array<bool> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(lines) { return text.join(out, "\n") }
+    let line: str = str.view(array.borrow(lines, i))
+    i += 1
+    if str.starts_with(line, "clear ") {
+      array.push(open, true)
+      continue
+    }
+    if str.starts_with(line, "within ") { array.push(open, false) }
+    if str.eq(line, "end") { match array.pop(open) { some(gone) => { if gone { continue } }, none => {}, } }
+    let stroked: bool = str.starts_with(line, "stroke ")
+    if not stroked and not str.starts_with(line, "fill ") {
+      array.push(out, string.copy(line))
+      continue
+    }
+    let at: u64 = if stroked { 7 } else { 5 }
+    match str.find(str.slice(line, at, str.len(line)), " ") { some(n) => { array.push(out, text.concat(text.concat(str.slice(line, 0, at), "own"), str.slice(line, at + n, str.len(line)))) }, none => { array.push(out, string.copy(line)) }, }
+  }
+  string.new()
+}
+
+// ---------------------------------------------------------------- what lies over what
+// The outline a scope cuts with, all its pieces together.
+pub fn outline_of(s: ref<Scope>, f: curves.Fine) -> result<region.Loops, string> effects {alloc} {
+  if array.len(s.outline) == 1 { return region_of(array.borrow(s.outline, 0), f) }
+  var all: region.Loops = region.none()
+  var i: u64 = 0
+  loop {
+    if i == array.len(s.outline) { break }
+    let one: region.Loops = try region_of(array.borrow(s.outline, i), f)
+    var held: region.Loops = one
+    region.join(all, held)
+    i += 1
+  }
+  region.clean(all, region.ANY)
+}
+// The outlines of all scopes that cut, empty ones for the others.
+pub fn outlines(d: ref<Drawn>, f: curves.Fine) -> result<array<region.Loops>, string> effects {alloc} {
+  var out: array<region.Loops> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(d.scopes) { return result.ok(out) }
+    let s: ref<Scope> = array.borrow(d.scopes, i)
+    array.push(out, if s.clips { try outline_of(s, f) } else { region.none() })
+    i += 1
+  }
+  result.ok(out)
+}
+// What a part covers, cut by the scopes it lies in.
+pub fn covered(d: ref<Drawn>, i: u64, cutting: ref<array<region.Loops>>, f: curves.Fine) -> result<region.Loops, string> effects {alloc} {
+  let p: ref<Part> = array.borrow(d.parts, i)
+  var l: region.Loops = try region_of(p, f)
+  var k: u64 = 0
+  loop {
+    if k == array.len(p.scopes) { return result.ok(l) }
+    let s: u64 = body.at32(p.scopes, k)
+    if array.borrow(d.scopes, s).clips { l = try region.both(l, array.borrow(cutting, s)) }
+    k += 1
+  }
+  result.ok(l)
+}
+fn grouped(d: ref<Drawn>, p: ref<Part>) -> array<tinted.Group> effects {alloc} {
+  var out: array<tinted.Group> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(p.scopes) { return out }
+    let id: u32 = array.get(p.scopes, i)
+    let s: ref<Scope> = array.borrow(d.scopes, body.wide(id))
+    if not s.clips { array.push(out, tinted.Group {id: id, clear: s.clear}) }
+    i += 1
+  }
+  out
+}
+// Whether what lies below a part can be seen through it.
+pub fn is_glass(d: ref<Drawn>, i: u64) -> bool effects {alloc} {
+  let p: ref<Part> = array.borrow(d.parts, i)
+  if p.clear < 1.0 { return true }
+  if array.len(p.run) > 0 {
+    let g: ref<svg.Gradient> = array.borrow(p.run, 0)
+    var k: u64 = 0
+    loop {
+      if k == array.len(g.stops) { break }
+      if array.get(g.stops, k).opacity < 1.0 { return true }
+      k += 1
+    }
+  }
+  var groups: array<tinted.Group> = grouped(d, p)
+  array.len(groups) > 0
+}
+fn layer(d: ref<Drawn>, i: u64, middle: f64, size: f64, where_: region.Loops own) -> tinted.Layer effects {alloc} {
+  let p: ref<Part> = array.borrow(d.parts, i)
+  var out: tinted.Layer = tinted.Layer {ink: p.ink, clear: p.clear, run: array.new(), groups: grouped(d, p), where_: where_}
+  if array.len(p.run) > 0 { array.push(out.run, tinted.moved(array.borrow(p.run, 0), 1.0 / size, middle, 0.0, false)) }
+  out
+}
+// A region as it lies in the mesh of a part.
+fn seated(l: ref<region.Loops>, middle: f64, size: f64) -> region.Loops effects {alloc} {
+  var out: region.Loops = region.copy(l)
+  var j: u64 = 0
+  loop {
+    if j == array.len(out.at) { return out }
+    let q: region.Point = array.get(out.at, j)
+    array.set(out.at, j, region.point((q.x - middle) * size, q.y * size))
+    j += 1
+  }
+  out
+}
+// More sides of what lies below than this cannot be followed on a half-clear part.
+pub const MOST_MARKS: u64 = 20000
+// The mesh of a part that has more than one colour. l: what is left of it to be seen, in the space of the mesh.
+fn coloured(d: ref<Drawn>, i: u64, l: ref<region.Loops>, regions: ref<array<region.Loops>>, boxes: ref<array<region.Box>>, middle: f64, s: ref<style.Style>) -> result<frame.Mesh, string> effects {alloc} {
+  var layers: array<tinted.Layer> = array.new()
+  var marks: array<region.Point> = array.new()
+  if is_glass(d, i) {
+    var k: u64 = 0
+    loop {
+      if k == i { break }
+      if overlap(array.get(boxes, i), array.get(boxes, k)) {
+        var below: region.Loops = seated(array.borrow(regions, k), middle, s.size)
+        var j: u64 = 0
+        loop {
+          if j == region.count(below) { break }
+          let from: u64 = region.first(below, j)
+          let to: u64 = region.end(below, j)
+          var c: u64 = from
+          loop {
+            if c == to { break }
+            array.push(marks, array.get(below.at, c))
+            array.push(marks, array.get(below.at, if c + 1 == to { from } else { c + 1 }))
+            c += 1
+          }
+          j += 1
+        }
+        array.push(layers, layer(d, k, middle, s.size, below))
+      }
+      k += 1
+    }
+    if array.len(marks) > 2 * MOST_MARKS { return result.err("a half-clear part of the drawing lies over more lines than can be followed; make it solid in the drawing") }
+  }
+  let nothing: region.Loops = region.none()
+  array.push(layers, layer(d, i, middle, s.size, nothing))
+  var m: frame.Mesh = try solid.marked(l, style.cut_of(s, 0.0), marks)
+  if array.len(m.indices) == 0 { return result.ok(m) }
+  tinted.painted(m, layers)
+}
+// A drawing as if each of its parts were a letter: part, one word, one line. Shapes are made once.
+pub fn lay_out(all: ref<lay.Shapes>, note: str, s: ref<style.Style>) -> result<lay.Laid, string> effects {alloc} {
+  var out: lay.Laid = lay.nothing()
+  let whole: u64 = chance.of_words(note)
+  let f: curves.Fine = curves.fine(s.fine)
+  var d: Drawn = try read_note(note)
+  var cutting: array<region.Loops> = try outlines(d, f)
+  var regions: array<region.Loops> = array.new()
+  var boxes: array<region.Box> = array.new()
+  // Parts of one plain colour, which run into others of the same.
+  var plain: array<bool> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(d.parts) { break }
+    var l: region.Loops = try covered(d, i, cutting, f)
+    if s.grow != 0.0 and region.count(l) > 0 { l = try region.inset(l, -s.grow) }
+    array.push(boxes, region.box_of(l))
+    array.push(plain, array.len(array.borrow(d.parts, i).run) == 0 and not is_glass(d, i))
+    array.push(regions, l)
+    i += 1
+  }
+  i = 0
+  var letters: u64 = 0
+  loop {
+    if i == array.len(regions) { break }
+    var what: string = string.copy("drawing ")
+    string.append(what, string.from_int(whole))
+    string.append(what, " ")
+    string.append(what, string.from_int(i))
+    let name: u64 = lay.name_of(what, s, 0.0)
+    let b: region.Box = array.get(boxes, i)
+    let middle: f64 = if b.some { 0.5 * (b.low.x + b.high.x) } else { 0.0 }
+    let ink: u32 = array.borrow(d.parts, i).ink
+    let one: bool = array.get(plain, i)
+    let shape: u64 = match lay.find(all, name) { some(at) => at, none => {
+      var l: region.Loops = region.copy(array.borrow(regions, i))
+      var k: u64 = i + 1
+      loop {
+        if k == array.len(regions) { break }
+        let same: bool = one and array.get(plain, k) and array.borrow(d.parts, k).ink == ink
+        if not same and overlap(b, array.get(boxes, k)) and region.count(l) > 0 { l = try region.less(l, array.borrow(regions, k)) }
+        k += 1
+      }
+      var placed: region.Loops = seated(l, middle, s.size)
+      lay.keep(all, name, if one { try solid.solid(placed, style.cut_of(s, 0.0)) } else { try coloured(d, i, placed, regions, boxes, middle, s) }) }, }
+    if not array.borrow(all.list, shape).empty {
+      let mine: u32 = if one { ink } else { tinted.one_ink(struct.borrow(array.borrow(all.list, shape), field=mesh)) }
+      array.push(out.letters, lay.Letter {shape: body.slim(shape), at: space.place(space.still(), space.vec(middle * s.size, 0.0, 0.0)), letter: body.slim(letters), word: 0, line: 0, ink: mine})
+      letters += 1
+    }
+    i += 1
+  }
+  out.lines = 1
+  lay.measure(out, all, letters, 1, 1)
+  out.widest = out.high.x - out.low.x
+  result.ok(out)
+}
+// Whether a run goes round too often on what a part covers, for whoever reads a file.
+pub fn runs_too_often(g: ref<svg.Gradient>, l: ref<region.Loops>) -> bool effects {alloc} {
+  if g.spread == svg.Spread.Pad { return false }
+  var low: f64 = if g.radial { -g.fr / (1.0 - g.fr) } else { 1.0e300 }
+  var high: f64 = -1.0e300
+  var i: u64 = 0
+  loop {
+    if i == array.len(l.at) { break }
+    let p: region.Point = array.get(l.at, i)
+    let t: f64 = svg.gradient_at(g, p.x, p.y)
+    low = body.lesser(low, t)
+    high = body.greater(high, t)
+    i += 1
+  }
+  not (high - low < 0.5 * body.count_f(tinted.MOST_ROUNDS))
+}

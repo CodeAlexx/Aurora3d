@@ -1,0 +1,378 @@
+// How cloth, hair and rope are kept out of solid things. They are points and lines with a thickness r; a solid is a
+// rigid.World part, seen in its own space, where it stands still even while it moves and turns. A point is judged by
+// its way through a small step, so neither a fast point nor a fast solid can pass through the other.
+module toolkit.scene3d.sim.bump
+import "../space.ai" as space
+import "shape.ai" as shape
+import "collide.ai" as collide
+import "rigid.ai" as rigid
+import std.float as fl
+
+// A solid near something soft: which part, its way through the step, and its placing at the start and end of the small
+// step in hand with their inverses. shift and speed, tilt and spin: how far and how fast what is soft has pushed and turned it off that way.
+pub type Solid = struct { part: u64, body: u64, shape: u64, friction: f64, path: collide.Path, before: space.Place, now: space.Place,
+  undo_before: space.Place, undo: space.Place, low: space.Vec, high: space.Vec, shift: space.Vec, speed: space.Vec, tilt: space.Vec, spin: space.Vec }
+// Out of a solid: where to, which way (from the solid), and how deep it was. Everything in the solid's space.
+pub type Hit = struct { yes: bool, at: space.Vec, way: space.Vec, deep: f64 }
+// A line that cuts through: at which share of it, which way out, how far.
+pub type Cut = struct { yes: bool, t: f64, way: space.Vec, deep: f64 }
+
+fn free() -> Hit effects {} { Hit {yes: false, at: space.zero(), way: space.zero(), deep: 0.0} }
+fn uncut() -> Cut effects {} { Cut {yes: false, t: 0.0, way: space.zero(), deep: 0.0} }
+
+// The parts of the world whose way through the last step meets a box.
+pub fn near(w: ref<rigid.World>, low: space.Vec, high: space.Vec) -> array<Solid> effects {alloc} {
+  var out: array<Solid> = array.new()
+  // Free bodies first. What is soft and caught between a load and the floor ends up on the floor, not in it: what cannot
+  // give way has the last word.
+  let parts: u64 = rigid.part_count(w)
+  var turn: u64 = 0
+  loop {
+    if turn == 2 * parts { break }
+    let i: u64 = turn % parts
+    let part: rigid.Part = rigid.part_at(w, i)
+    let wanted: bool = rigid.is_free(w, part.body) == (turn < parts)
+    turn = turn + 1
+    if not wanted or not array.borrow(struct.borrow(w, field=bodies), part.body).soft { continue }
+    let path: collide.Path = rigid.went(w, part.body)
+    let one: space.Place = collide.path_place(path, 0.0)
+    let two: space.Place = collide.path_place(path, 1.0)
+    let s: ref<shape.Shape> = array.borrow(struct.borrow(w, field=shapes), part.shape)
+    let first: collide.Reach = collide.around(s, one)
+    let last: collide.Reach = collide.around(s, two)
+    // A turn bows out of the boxes at its ends by less than this.
+    let angle: f64 = space.radians(space.apart(path.from_turn, path.to_turn))
+    let bow: f64 = s.reach * angle * angle / 8.0
+    let more: space.Vec = space.vec(bow, bow, bow)
+    let a: space.Vec = space.minus(shape.low_of(first.low, last.low), more)
+    let b: space.Vec = space.plus(shape.high_of(first.high, last.high), more)
+    if shape.meet(a, b, low, high) {
+      array.push(out, Solid {part: i, body: part.body, shape: part.shape, friction: part.friction, path: path, before: one, now: one, undo_before: space.view_of(one), undo: space.view_of(one), low: a, high: b, shift: space.zero(), speed: space.zero(), tilt: space.zero(), spin: space.zero()})
+    }
+  }
+  out
+}
+// The longest way a point of these goes in the step.
+pub fn farthest(w: ref<rigid.World>, list: ref<array<Solid>>) -> f64 effects {} {
+  var most: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { break }
+    let s: Solid = array.get(list, i)
+    let angle: f64 = space.radians(space.apart(s.path.from_turn, s.path.to_turn))
+    let way: f64 = space.distance(collide.path_place(s.path, 0.0).at, collide.path_place(s.path, 1.0).at) + angle * array.borrow(struct.borrow(w, field=shapes), s.shape).reach
+    if way > most { most = way }
+    i = i + 1
+  }
+  most
+}
+// Go on to share t of the step.
+pub fn advance(list: ref<array<Solid>>, t: f64) -> unit effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { break }
+    var s: Solid = array.get(list, i)
+    s.before = s.now
+    s.undo_before = s.undo
+    var now: space.Place = collide.path_place(s.path, t)
+    let angle: f64 = space.length(s.tilt)
+    if angle > 1.0e-14 {
+      // About the middle of mass, which is the origin of a path's place.
+      let at: space.Vec = now.at
+      now.at = space.zero()
+      now = space.inside(space.place(space.about(s.tilt, angle), space.zero()), now)
+      now.at = at
+    }
+    now.at = space.plus(now.at, s.shift)
+    s.now = now
+    s.undo = space.view_of(s.now)
+    array.set(list, i, s)
+    i = i + 1
+  }
+  ()
+}
+// The free body of solid i gets `by` faster and turns by `turn` faster: every part of it goes on so, for h seconds.
+pub fn give_way(list: ref<array<Solid>>, i: u64, by: space.Vec, turn: space.Vec, h: f64) -> unit effects {} {
+  let body: u64 = array.get(list, i).body
+  var k: u64 = 0
+  loop {
+    if k == array.len(list) { break }
+    let s: ref<Solid> = array.borrow(list, k)
+    if s.body == body {
+      s.speed = space.plus(s.speed, by)
+      s.shift = space.plus(s.shift, space.times(by, h))
+      s.spin = space.plus(s.spin, turn)
+      s.tilt = space.plus(s.tilt, space.times(turn, h))
+    }
+    k = k + 1
+  }
+  ()
+}
+// Everything already set moving moves on for h seconds.
+pub fn drift(list: ref<array<Solid>>, h: f64) -> unit effects {} {
+  var k: u64 = 0
+  loop {
+    if k == array.len(list) { break }
+    let s: ref<Solid> = array.borrow(list, k)
+    s.shift = space.plus(s.shift, space.times(s.speed, h))
+    s.tilt = space.plus(s.tilt, space.times(s.spin, h))
+    k = k + 1
+  }
+  ()
+}
+fn on_core(s: ref<shape.Shape>, p: space.Vec) -> space.Vec effects {} {
+  let a: space.Vec = array.get(struct.borrow(s, field=points), 0)
+  if array.len(struct.borrow(s, field=points)) == 1 { return a }
+  let ab: space.Vec = space.minus(array.get(struct.borrow(s, field=points), 1), a)
+  space.plus(a, space.times(ab, space.clamp(space.dot(space.minus(p, a), ab) / space.dot(ab, ab), 0.0, 1.0)))
+}
+pub type Closest = struct { s: f64, t: f64, a: space.Vec, b: space.Vec }
+// The nearest points of two stretches of line; either may be a single point (C. Ericson, Real-Time Collision Detection, 5.1.9).
+pub fn stretches(p: space.Vec, d: space.Vec, q: space.Vec, e: space.Vec) -> Closest effects {} {
+  let r: space.Vec = space.minus(p, q)
+  let a: f64 = space.dot(d, d)
+  let g: f64 = space.dot(e, e)
+  let f: f64 = space.dot(e, r)
+  var s: f64 = 0.0
+  var t: f64 = 0.0
+  if a <= 1.0e-20 {
+    t = if g <= 1.0e-20 { 0.0 } else { space.clamp(f / g, 0.0, 1.0) }
+  } else {
+    let c: f64 = space.dot(d, r)
+    if g <= 1.0e-20 { s = space.clamp(-c / a, 0.0, 1.0) } else {
+      let b: f64 = space.dot(d, e)
+      let size: f64 = a * g - b * b
+      s = if size > 1.0e-12 * a * g { space.clamp((b * f - c * g) / size, 0.0, 1.0) } else { 0.5 }
+      t = (b * s + f) / g
+      if t < 0.0 {
+        t = 0.0
+        s = space.clamp(-c / a, 0.0, 1.0)
+      } else { if t > 1.0 {
+        t = 1.0
+        s = space.clamp((b - c) / a, 0.0, 1.0)
+      } }
+    }
+  }
+  Closest {s: s, t: t, a: space.plus(p, space.times(d, s)), b: space.plus(q, space.times(e, t))}
+}
+
+// A point that went from `was` to `now`, both in the solid's space, kept r away from it.
+pub fn point(s: ref<shape.Shape>, was: space.Vec, now: space.Vec, r: f64, stack: ref<array<u64>>, tris: ref<array<u64>>) -> Hit effects {alloc} {
+  if shape.is_mesh(s) { return mesh_point(s, was, now, r, stack, tris) }
+  if array.len(struct.borrow(s, field=faces)) == 0 { return round_point(s, was, now, r) }
+  var into: f64 = 0.0
+  var out: f64 = 1.0
+  var entry: u64 = 0
+  var entered: bool = false
+  var best_was: f64 = -1.0e300
+  var by_was: u64 = 0
+  var best_now: f64 = -1.0e300
+  var by_now: u64 = 0
+  var i: u64 = 0
+  let count: u64 = array.len(struct.borrow(s, field=faces))
+  loop {
+    if i == count { break }
+    let face: shape.Face = array.get(struct.borrow(s, field=faces), i)
+    let a: f64 = space.dot(face.way, was) - face.off - r
+    let b: f64 = space.dot(face.way, now) - face.off - r
+    if a >= 0.0 and b >= 0.0 { return free() }
+    if a > best_was {
+      best_was = a
+      by_was = i
+    }
+    if b > best_now {
+      best_now = b
+      by_now = i
+    }
+    if a > 0.0 {
+      let t: f64 = a / (a - b)
+      if not entered or t > into {
+        into = t
+        entry = i
+      }
+      entered = true
+    } else { if b > 0.0 {
+      let t: f64 = a / (a - b)
+      if t < out { out = t }
+    } }
+    i = i + 1
+  }
+  if entered and into > out { return free() }
+  // Came in from outside: back to the side it came through. Was already within the skin: the side it was nearest to.
+  let which: u64 = if entered { entry } else if best_was > -r { by_was } else { by_now }
+  let face: shape.Face = array.get(struct.borrow(s, field=faces), which)
+  let deep: f64 = r + face.off - space.dot(face.way, now)
+  if deep <= 0.0 { return free() }
+  Hit {yes: true, at: space.plus(now, space.times(face.way, deep)), way: face.way, deep: deep}
+}
+fn round_point(s: ref<shape.Shape>, was: space.Vec, now: space.Vec, r: f64) -> Hit effects {} {
+  let wide: f64 = s.round + r
+  let core: space.Vec = on_core(s, now)
+  let off: space.Vec = space.minus(now, core)
+  let from_core: space.Vec = space.minus(was, on_core(s, was))
+  let far: f64 = space.length(off)
+  var crossed: bool = false
+  if far >= wide {
+    // Outside now; did it go right through?
+    let last: u64 = array.len(struct.borrow(s, field=points)) - 1
+    let a: space.Vec = array.get(struct.borrow(s, field=points), 0)
+    let c: Closest = stretches(was, space.minus(now, was), a, space.minus(array.get(struct.borrow(s, field=points), last), a))
+    if space.distance(c.a, c.b) >= 0.999 * wide or space.dot(off, from_core) >= 0.0 { return free() }
+    crossed = true
+  }
+  var way: space.Vec = space.unit_or(off, space.vec(0.0, 1.0, 0.0))
+  if crossed or space.dot(off, from_core) < 0.0 { way = space.unit_or(from_core, way) }
+  let at: space.Vec = space.plus(core, space.times(way, wide))
+  Hit {yes: true, at: at, way: way, deep: space.dot(way, space.minus(at, now))}
+}
+fn mesh_point(s: ref<shape.Shape>, was: space.Vec, now: space.Vec, r: f64, stack: ref<array<u64>>, tris: ref<array<u64>>) -> Hit effects {alloc} {
+  let more: space.Vec = space.vec(r, r, r)
+  shape.find_tris(s, space.minus(shape.low_of(was, now), more), space.plus(shape.high_of(was, now), more), stack, tris)
+  var best: Hit = free()
+  var soonest: f64 = 2.0
+  var i: u64 = 0
+  loop {
+    if i == array.len(tris) { break }
+    let tri: u64 = array.get(tris, i)
+    i = i + 1
+    let a: space.Vec = shape.tri_point(s, tri, 0)
+    let b: space.Vec = shape.tri_point(s, tri, 1)
+    let c: space.Vec = shape.tri_point(s, tri, 2)
+    let way: space.Vec = shape.tri_way(s, tri)
+    let d0: f64 = space.dot(way, space.minus(was, a))
+    let d1: f64 = space.dot(way, space.minus(now, a))
+    if d0 < -0.5 * r or d1 >= r or d1 > d0 + r { continue }
+    // Where it reaches the skin, or where it is if it was in it already.
+    let t: f64 = if d0 > r and d0 > d1 { (d0 - r) / (d0 - d1) } else { 1.0 }
+    let p: space.Vec = space.between(was, now, t)
+    if not inside(space.minus(p, a), space.minus(b, a), space.minus(c, a), way) { continue }
+    if t < soonest or (t == soonest and r - d1 > best.deep) {
+      soonest = t
+      best = Hit {yes: true, at: space.plus(now, space.times(way, r - d1)), way: way, deep: r - d1}
+    }
+  }
+  best
+}
+fn inside(p: space.Vec, ab: space.Vec, ac: space.Vec, way: space.Vec) -> bool effects {} {
+  let size: f64 = space.dot(space.cross(ab, ac), way)
+  let u: f64 = space.dot(space.cross(p, ac), way) / size
+  let v: f64 = space.dot(space.cross(ab, p), way) / size
+  u >= -0.02 and v >= -0.02 and u + v <= 1.02
+}
+// A line from p to q that cuts a corner off the solid: how to move its point t so that it no longer does. The ends are
+// taken care of by `point`.
+pub fn line(s: ref<shape.Shape>, p: space.Vec, q: space.Vec, r: f64) -> Cut effects {} {
+  if shape.is_mesh(s) { return uncut() }
+  let d: space.Vec = space.minus(q, p)
+  if array.len(struct.borrow(s, field=faces)) == 0 {
+    let wide: f64 = s.round + r
+    let last: u64 = array.len(struct.borrow(s, field=points)) - 1
+    let a: space.Vec = array.get(struct.borrow(s, field=points), 0)
+    let c: Closest = stretches(p, d, a, space.minus(array.get(struct.borrow(s, field=points), last), a))
+    let off: space.Vec = space.minus(c.a, c.b)
+    let far: f64 = space.length(off)
+    if far >= wide or far < 1.0e-9 or c.s <= 0.0 or c.s >= 1.0 { return uncut() }
+    return Cut {yes: true, t: c.s, way: space.times(off, 1.0 / far), deep: wide - far}
+  }
+  var into: f64 = 0.0
+  var out: f64 = 1.0
+  var first: u64 = 0
+  var last: u64 = 0
+  var enters: bool = false
+  var near_p: f64 = -1.0e300
+  var near_q: f64 = -1.0e300
+  var by_p: u64 = 0
+  var by_q: u64 = 0
+  var leaves: bool = false
+  var i: u64 = 0
+  let count: u64 = array.len(struct.borrow(s, field=faces))
+  loop {
+    if i == count { break }
+    let face: shape.Face = array.get(struct.borrow(s, field=faces), i)
+    let a: f64 = space.dot(face.way, p) - face.off - r
+    let b: f64 = space.dot(face.way, q) - face.off - r
+    if a >= 0.0 and b >= 0.0 { return uncut() }
+    if a > near_p {
+      near_p = a
+      by_p = i
+    }
+    if b > near_q {
+      near_q = b
+      by_q = i
+    }
+    if a > 0.0 or (a == 0.0 and b < 0.0) {
+      let t: f64 = a / (a - b)
+      if not enters or t > into {
+        into = t
+        first = i
+      }
+      enters = true
+    } else { if b > 0.0 or (b == 0.0 and a < 0.0) {
+      let t: f64 = a / (a - b)
+      if not leaves or t < out {
+        out = t
+        last = i
+      }
+      leaves = true
+    } }
+    i = i + 1
+  }
+  // An end that lies on the skin, or a hair below it, came in by the face it lies on. Without this a line over an edge
+  // would be seen in one step and not in the next, as its end rounds up or down.
+  if not enters and near_p > -r {
+    enters = true
+    first = by_p
+  }
+  if not leaves and near_q > -r {
+    leaves = true
+    last = by_q
+  }
+  if not enters or not leaves or into >= out or first == last { return uncut() }
+  let one: shape.Face = array.get(struct.borrow(s, field=faces), first)
+  let two: shape.Face = array.get(struct.borrow(s, field=faces), last)
+  let way: space.Vec = space.plus(one.way, two.way)
+  let size: f64 = space.length(way)
+  if size < 0.1 {
+    // In at one side and out at the opposite one, as over the rim of a thin board: out by the nearest third side.
+    let middle: space.Vec = space.plus(p, space.times(d, 0.5 * (into + out)))
+    var most: f64 = -1.0e300
+    var which: u64 = count
+    i = 0
+    loop {
+      if i == count { break }
+      let face: shape.Face = array.get(struct.borrow(s, field=faces), i)
+      let high: f64 = space.dot(face.way, middle) - face.off - r
+      if i != first and i != last and high > most {
+        most = high
+        which = i
+      }
+      i = i + 1
+    }
+    if which == count { return uncut() }
+    let side: shape.Face = array.get(struct.borrow(s, field=faces), which)
+    let far_in: f64 = space.dot(side.way, d) * (out - into)
+    // All of the part inside has to come out, so its deeper end counts.
+    let ahead: bool = far_in < 0.0
+    let deepest: f64 = -(most - 0.5 * fl.abs(far_in))
+    return Cut {yes: true, t: if ahead { out } else { into }, way: side.way, deep: deepest}
+  }
+  // Where it is equally deep below both faces.
+  let a0: f64 = space.dot(one.way, p) - one.off - r
+  let b0: f64 = space.dot(two.way, p) - two.off - r
+  let slope: f64 = space.dot(space.minus(one.way, two.way), d)
+  let t: f64 = if fl.abs(slope) > 1.0e-12 { space.clamp((b0 - a0) / slope, into, out) } else { 0.5 * (into + out) }
+  let deep: f64 = -(a0 + t * space.dot(one.way, d))
+  let unit: space.Vec = space.times(way, 1.0 / size)
+  let far: f64 = deep / space.dot(unit, one.way)
+  if not (far > 0.0) { return uncut() }
+  Cut {yes: true, t: t, way: unit, deep: far}
+}
+// Rubbing: `gone` is how a point moved past the solid in this small step, `deep` how far it was pushed out. The part of the
+// way along the surface that friction takes back.
+pub fn rub(gone: space.Vec, way: space.Vec, deep: f64, friction: f64) -> space.Vec effects {} {
+  let along: space.Vec = space.minus(gone, space.times(way, space.dot(gone, way)))
+  let far: f64 = space.length(along)
+  let most: f64 = friction * deep
+  if far <= most { return space.times(along, -1.0) }
+  space.times(along, -most / far)
+}

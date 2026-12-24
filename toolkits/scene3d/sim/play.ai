@@ -1,0 +1,653 @@
+// Pictures of a scene with its bake: what sample.ai gives, with things where they fell, cloth as it hangs and hair as it flies.
+//
+//   var p: play.Player = try play.open(world, bake.beside(scene_path))
+//   let picture: frame.Frame = try play.build(p, world, shot, number, true)
+//
+// `open` refuses a bake that is missing, damaged or made from another state of the scene, so an old one is never shown by
+// accident; one that was stopped can be shown as far as it goes, and says so after that. A picture depends only on the scene, the bake and the time. At a kept frame it is that frame
+// exactly; between two frames it is on the straight way between them. Before the start everything stands as at the
+// start, after the end as at the end.
+//
+// Within one shot the instances keep their number and order, as sample.ai promises: a cloth's plane becomes the cloth, and
+// hair and ropes come after everything else.
+module toolkit.scene3d.sim.play
+import "../space.ai" as space
+import "../frame.ai" as frame
+import "../scene.ai" as scene
+import "../motion.ai" as motion
+import "../sample.ai" as sample
+import "../rig/crowd.ai" as crowd
+import "../rig/people.ai" as people
+import "../rig/who.ai" as who_is
+import "shared.ai" as shared
+import "setup.ai" as setup
+import "stage.ai" as stage
+import "chain.ai" as chain
+import "../actor.ai" as actor
+import "bake.ai" as bake
+import "cloth.ai" as cloth
+import "strand.ai" as strand
+import "tuck.ai" as tuck
+import "../gltf/library.ai" as library
+import std.codec as codec
+import std.float as fl
+
+// tubes: whether hair, pile and ropes are added to a picture as thin tubes, which is what the block renderer needs. A renderer that
+// takes strands_at turns it off. ordinary: how many instances of the last picture came before any tubes.
+// tucked: whether what a jacket covers is drawn a little farther in (tuck.ai); off for whoever asks where things are. tucks: one for each jacket.
+// first, last: the frames read most recently, since pictures are mostly asked for in order.
+pub type Player = struct { bake: bake.Bake, run: stage.Run, fillers: array<strand.Filler>, first: option<stage.Still>, last: option<stage.Still>, sides: u64, tubes: bool, ordinary: u64, tucked: bool, tucks: array<tuck.Tuck> }
+
+fn bad(path: str, expected: str, actual: str) -> codec.Error effects {alloc} { codec.error(codec.Code.Invalid, path, expected, actual) }
+// The bake carries what its pictures need, so neither models nor people have to be there for this.
+pub fn open(world: ref<scene.Scene>, path: str) -> result<Player, codec.Error> effects {alloc, fs.meta, fs.read} {
+  var state: bake.State = try bake.look(world, path)
+  if not bake.can_show(state) { return result.err(bad(path, "a bake of the scene as it is now", str.view(bake.told(state)))) }
+  var held: bake.Bake = try bake.open_file(path)
+  var cut: stage.Pattern = try bake.pattern(held)
+  var run: stage.Run = match try stage.open_shown(world, cut) { some(made) => made, none => { return result.err(bad(path, "a bake that fits the scene", "one that does not; bake again")) }, }
+  var fillers: array<strand.Filler> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(run, field=tresses)) { break }
+    let fill: strand.Fill = array.borrow(struct.borrow(run, field=tresses), i).fill
+    let is_rope: bool = array.borrow(struct.borrow(run, field=tresses), i).is_rope
+    let rows: u64 = strand.rows(array.borrow(struct.borrow(run, field=lines), i))
+    let per: u64 = strand.count(array.borrow(struct.borrow(run, field=lines), i)) / rows
+    array.push(fillers, strand.filler(fill, if is_rope { 0 } else { rows }, per, fill.seed))
+    i = i + 1
+  }
+  let tucks: array<tuck.Tuck> = try jackets(world, run)
+  result.ok(Player {bake: held, run: run, fillers: fillers, first: option.none(), last: option.none(), sides: 3, tubes: true, ordinary: 0, tucked: true, tucks: tucks})
+}
+// Every mesh of a person is placed as the first one is.
+fn tuck_in(t: ref<tuck.Tuck>, cloth_now: ref<array<f32>>, picture: ref<frame.Frame>, who: u64, look: ref<who_is.Look>) -> unit effects {alloc} {
+  var first: u64 = 0
+  loop {
+    if first == array.len(struct.borrow(picture, field=instances)) { return () }
+    if slot_id(array.borrow(struct.borrow(picture, field=instances), first).object_id) == who { break }
+    first = first + 1
+  }
+  let model: ref<array<f32>> = struct.borrow(array.borrow(struct.borrow(picture, field=instances), first), field=model)
+  let at: space.Place = space.Place {x: column(model, 0), y: column(model, 1), z: column(model, 2), at: column(model, 3)}
+  var now: tuck.Now = match tuck.now(t, array.view(cloth_now), at) { some(one) => one, none => { return () }, }
+  let hair: u32 = people.colour_of(look, "hair")
+  var k: u64 = first
+  loop {
+    if k == array.len(struct.borrow(picture, field=instances)) { break }
+    let it: ref<frame.Instance> = array.borrow(struct.borrow(picture, field=instances), k)
+    let which: u64 = k - first
+    k = k + 1
+    if slot_id(it.object_id) != who { continue }
+    // Hair lies on the jacket and stays there. It is the surface after the skin, for who has any (people.ai).
+    let red: u32 = cast.wrap(it.r)
+    let green: u32 = cast.wrap(it.g)
+    let blue: u32 = cast.wrap(it.b)
+    if which == 1 and ((red << 16) | (green << 8) | blue) == hair { continue }
+    let mesh: u64 = cast.wrap(it.mesh)
+    let many: u64 = array.len(struct.borrow(array.borrow(struct.borrow(picture, field=meshes), mesh), field=positions)) / 3
+    if (many < tuck.SMALL) { continue }
+    let _ = tuck.pull(now, array.borrow(struct.borrow(picture, field=meshes), mesh))
+  }
+  ()
+}
+// Skirts hang off the legs by themselves.
+fn jackets(world: ref<scene.Scene>, run: ref<stage.Run>) -> result<array<tuck.Tuck>, codec.Error> effects {alloc} {
+  var out: array<tuck.Tuck> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(run, field=wears)) { break }
+    let worn: stage.Worn = array.get(struct.borrow(run, field=wears), i)
+    i = i + 1
+    match try setup.wear_of(world, worn.id) {
+      some(found) => {
+        var said: setup.Wear = found
+        if not str.eq(str.view(struct.borrow(said, field=cut)), "skirt") {
+          let high: f64 = array.borrow(struct.borrow(world, field=actors), worn.person).height
+          let c: ref<cloth.Cloth> = array.borrow(struct.borrow(run, field=cloths), worn.item)
+          let points: u64 = cloth.count(c)
+          array.push(out, tuck.prepare(worn.item, worn.person, high, points, struct.borrow(c, field=tris), struct.borrow(c, field=panel), said.spacing))
+        } },
+      none => {},
+    }
+  }
+  result.ok(out)
+}
+// How many frames there are to show, and the moment of the last.
+pub fn frames(p: ref<Player>) -> u64 effects {} { struct.borrow(p, field=bake).frames }
+
+fn is_number(s: ref<option<stage.Still>>, number: u64) -> bool effects {} { match s { some(still) => still.number == number, none => false, } }
+fn load(p: ref<Player>, number: u64) -> result<unit, codec.Error> effects {alloc, fs.read} {
+  if is_number(struct.borrow(p, field=last), number) { return result.ok(()) }
+  if is_number(struct.borrow(p, field=first), number) {
+    let one: option<stage.Still> = ref.swap(struct.borrow(p, field=first), option.none())
+    let two: option<stage.Still> = ref.swap(struct.borrow(p, field=last), one)
+    let _ = ref.swap(struct.borrow(p, field=first), two)
+    return result.ok(())
+  }
+  let fresh: stage.Still = try bake.read(struct.borrow(p, field=bake), number)
+  let old: option<stage.Still> = ref.swap(struct.borrow(p, field=last), option.some(fresh))
+  let _ = ref.swap(struct.borrow(p, field=first), old)
+  result.ok(())
+}
+fn copy_still(s: ref<stage.Still>) -> stage.Still effects {alloc} {
+  var out: stage.Still = stage.Still {number: s.number, bodies: array.copy(array.view(struct.borrow(s, field=bodies))), cloths: array.new(), lines: array.new(), tops: array.copy(array.view(struct.borrow(s, field=tops)))}
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(s, field=cloths)) { break }
+    let c: ref<stage.Sheet> = array.borrow(struct.borrow(s, field=cloths), i)
+    array.push(struct.borrow(out, field=cloths), stage.Sheet {points: array.copy(array.view(struct.borrow(c, field=points))), tris: array.copy(array.view(struct.borrow(c, field=tris)))})
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(s, field=lines)) { break }
+    array.push(struct.borrow(out, field=lines), array.copy(array.view(array.borrow(struct.borrow(s, field=lines), i))))
+    i = i + 1
+  }
+  out
+}
+fn current(p: ref<Player>, number: u64) -> result<stage.Still, codec.Error> effects {alloc, fs.read} {
+  try load(p, number)
+  match struct.borrow(p, field=last) { some(still) => result.ok(copy_still(still)), none => result.err(bad("frame", "a frame", "none")), }
+}
+// Everything as it is at a moment on the time line.
+pub fn still_at(p: ref<Player>, time: f64) -> result<stage.Still, codec.Error> effects {alloc, fs.read} {
+  let held: ref<bake.Bake> = struct.borrow(p, field=bake)
+  let rate: f64 = cast.float(held.rate)
+  let last: u64 = held.frames - 1
+  let whole: bool = held.frames == held.wanted
+  let place: f64 = (time - held.start) * rate
+  if not (place > 0.0) { return current(p, 0) }
+  let end: f64 = cast.float(last)
+  if place > end + 0.000001 and not whole { return result.err(bad("bake", "a moment that has been worked out", "one after the bake was stopped; go on with it")) }
+  if place >= end { return current(p, last) }
+  let nearest: f64 = fl.round(place)
+  // Times written in decimal miss a frame by a hair; that is still the frame.
+  if fl.abs(place - nearest) < 0.000001 { return current(p, cast.trunc(nearest)) }
+  let low: u64 = cast.trunc(fl.floor(place))
+  let part: f64 = place - fl.floor(place)
+  var one: stage.Still = try current(p, low)
+  var two: stage.Still = try current(p, low + 1)
+  mix(one, two, part)
+  result.ok(one)
+}
+fn mix(a: ref<stage.Still>, b: ref<stage.Still>, t: f64) -> unit effects {} {
+  var i: u64 = 0
+  loop {
+    if i + 6 >= array.len(struct.borrow(a, field=bodies)) { break }
+    let one: ref<array<f64>> = struct.borrow(a, field=bodies)
+    let two: ref<array<f64>> = struct.borrow(b, field=bodies)
+    var k: u64 = 0
+    loop {
+      if k == 3 { break }
+      let x: f64 = array.get(one, i + k)
+      array.set(one, i + k, space.mix(x, array.get(two, i + k), t))
+      k = k + 1
+    }
+    let q: space.Quat = space.slerp(space.quat(array.get(one, i + 3), array.get(one, i + 4), array.get(one, i + 5), array.get(one, i + 6)),
+      space.quat(array.get(two, i + 3), array.get(two, i + 4), array.get(two, i + 5), array.get(two, i + 6)), t)
+    array.set(one, i + 3, q.x)
+    array.set(one, i + 4, q.y)
+    array.set(one, i + 5, q.z)
+    array.set(one, i + 6, q.w)
+    i = i + 7
+  }
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(a, field=cloths)) { break }
+    // A cloth that tears between the two keeps the earlier shape until it has.
+    let one: ref<array<f32>> = struct.borrow(array.borrow(struct.borrow(a, field=cloths), i), field=points)
+    let two: ref<array<f32>> = struct.borrow(array.borrow(struct.borrow(b, field=cloths), i), field=points)
+    if array.len(one) == array.len(two) { mix_points(one, two, t) }
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(a, field=lines)) { break }
+    mix_points(array.borrow(struct.borrow(a, field=lines), i), array.borrow(struct.borrow(b, field=lines), i), t)
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(a, field=tops)) { break }
+    let x: f64 = array.get(struct.borrow(a, field=tops), i)
+    array.set(struct.borrow(a, field=tops), i, space.mix(x, array.get(struct.borrow(b, field=tops), i), t))
+    i = i + 1
+  }
+  ()
+}
+fn mix_points(a: ref<array<f32>>, b: ref<array<f32>>, t: f64) -> unit effects {} {
+  let part: f32 = cast.float(t)
+  var i: u64 = 0
+  loop {
+    if i == array.len(a) or i == array.len(b) { break }
+    let x: f32 = array.get(a, i)
+    array.set(a, i, x + (array.get(b, i) - x) * part)
+    i = i + 1
+  }
+  ()
+}
+
+// ---------------------------------------------------------------- pictures
+// Frame `number` of a shot, as sample.build gives it, with the bake laid over it.
+pub fn build(p: ref<Player>, world: ref<scene.Scene>, shot_slot: u64, number: u64, people: bool) -> result<frame.Frame, codec.Error> effects {alloc, fs.read} {
+  var lib: library.Library = library.empty()
+  build_with(p, world, lib, shot_slot, number, people)
+}
+pub fn build_with(p: ref<Player>, world: ref<scene.Scene>, lib: ref<library.Library>, shot_slot: u64, number: u64, people: bool) -> result<frame.Frame, codec.Error> effects {alloc, fs.read} {
+  let time: f64 = scene.shot_time(array.borrow(struct.borrow(world, field=shots), shot_slot), number)
+  let fallen: option<scene.Scene> = try scene_at(p, world, time)
+  match fallen { some(changed) => build_from(p, changed, lib, shot_slot, number, time, people), none => build_from(p, world, lib, shot_slot, number, time, people), }
+}
+fn has_fallen(p: ref<Player>, number: u64, time: f64) -> bool effects {} { time > struct.get(array.borrow(struct.borrow(struct.borrow(p, field=run), field=falls), number), field=from) + 1.0e-9 }
+// Where the joints of somebody who falls are in a still: her number among those who do.
+pub fn joints_in(p: ref<Player>, still: ref<stage.Still>, number: u64) -> array<space.Place> effects {alloc} {
+  var out: array<space.Place> = array.new()
+  let b: ref<array<f64>> = struct.borrow(still, field=bodies)
+  var i: u64 = 7 * (array.len(struct.borrow(struct.borrow(p, field=run), field=moved)) + number * actor.JOINTS)
+  loop {
+    if (array.len(out) == actor.JOINTS) { break }
+    array.push(out, space.place(space.quat_unit(space.quat(array.get(b, i + 3), array.get(b, i + 4), array.get(b, i + 5), array.get(b, i + 6))), space.vec(array.get(b, i), array.get(b, i + 1), array.get(b, i + 2))))
+    i = i + 7
+  }
+  out
+}
+// The scene at a moment with everybody who has fallen lying as in the bake, for whatever asks where people are; none while nobody has. Good for
+// this moment only. Who makes pictures without `build` gives this scene to sample.ai and to lay_over.
+pub fn scene_at(p: ref<Player>, world: ref<scene.Scene>, time: f64) -> result<option<scene.Scene>, codec.Error> effects {alloc, fs.read} {
+  let many: u64 = array.len(struct.borrow(struct.borrow(p, field=run), field=falls))
+  var i: u64 = 0
+  loop {
+    if i == many { return result.ok(option.none()) }
+    if has_fallen(p, i, time) { break }
+    i = i + 1
+  }
+  var still: stage.Still = try still_at(p, time)
+  var out: scene.Scene = scene.copy(world)
+  loop {
+    if i == many { break }
+    if has_fallen(p, i, time) {
+      var joints: array<space.Place> = joints_in(p, still, i)
+      let slot: u64 = array.borrow(struct.borrow(struct.borrow(p, field=run), field=falls), i).slot
+      chain.stand_in(out, slot, time, joints)
+    }
+    i = i + 1
+  }
+  result.ok(option.some(out))
+}
+pub fn has_falls(p: ref<Player>) -> bool effects {} { array.len(struct.borrow(struct.borrow(p, field=run), field=falls)) > 0 }
+fn build_from(p: ref<Player>, world: ref<scene.Scene>, lib: ref<library.Library>, shot_slot: u64, number: u64, time: f64, people: bool) -> result<frame.Frame, codec.Error> effects {alloc, fs.read} {
+  var picture: frame.Frame = try sample.build_with(world, lib, shot_slot, number, people)
+  try lay_over(p, world, picture, time, option.some(shot_slot), people)
+  result.ok(picture)
+}
+fn slot_id(id: u32) -> u64 effects {} { cast.wrap(id) }
+// Put the bake's things, cloth, ropes and hair at `time` into a picture made by sample.ai of the same time and shot. With people
+// left out, their hair is too.
+pub fn lay_over(p: ref<Player>, world: ref<scene.Scene>, picture: ref<frame.Frame>, time: f64, shot_slot: option<u64>, people: bool) -> result<unit, codec.Error> effects {alloc, fs.read} {
+  var still: stage.Still = try still_at(p, time)
+  let run: ref<stage.Run> = struct.borrow(p, field=run)
+  // How each simulated thing is to be moved from where the scene has it.
+  var moves: array<space.Place> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(run, field=moved)) { break }
+    let id: u64 = array.get(struct.borrow(run, field=moved), i).id
+    let b: ref<array<f64>> = struct.borrow(still, field=bodies)
+    let now: space.Place = space.place(space.quat_unit(space.quat(array.get(b, i * 7 + 3), array.get(b, i * 7 + 4), array.get(b, i * 7 + 5), array.get(b, i * 7 + 6))),
+      space.vec(array.get(b, i * 7), array.get(b, i * 7 + 1), array.get(b, i * 7 + 2)))
+    let slot: u64 = match scene.slot_of(world, scene.OBJECTS, id) { some(value) => value, none => { return result.err(bad("bake", "things the scene has", string.from_int(id))) }, }
+    array.push(moves, space.inside(now, space.view_of(motion.object_place(world, slot, time))))
+    i = i + 1
+  }
+  // How many instances of each cloth's thing have been seen: the first of a plane, or all of a shape with several colours, become
+  // its cloth; what else is laid over it, such as a checkerboard, is not drawn.
+  var seen: array<u64> = array.repeat(0, array.len(struct.borrow(run, field=cloths)))
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(picture, field=instances)) { break }
+    let id: u64 = slot_id(array.borrow(struct.borrow(picture, field=instances), i).object_id)
+    i = i + 1
+    var c: u64 = 0
+    var is_cloth: bool = false
+    loop {
+      if c == array.len(struct.borrow(run, field=cloths)) { break }
+      if array.borrow(struct.borrow(run, field=cloths), c).id == id {
+        is_cloth = true
+        let tone: u64 = array.get(seen, c)
+        let mesh: u32 = cast.wrap(array.len(struct.borrow(picture, field=meshes)))
+        let made: frame.Mesh = sheet_mesh(array.borrow(struct.borrow(run, field=cloths), c), array.borrow(struct.borrow(still, field=cloths), c), tone)
+        array.push(struct.borrow(picture, field=meshes), made)
+        array.set(seen, c, tone + 1)
+        let target: ref<frame.Instance> = array.borrow(struct.borrow(picture, field=instances), i - 1)
+        target.mesh = mesh
+        let _ = ref.swap(struct.borrow(target, field=model), space.matrix(space.here()))
+      }
+      c = c + 1
+    }
+    if is_cloth { continue }
+    // A thing moves with itself or with the group around it that is simulated.
+    match mover(run, world, id) {
+      some(m) => {
+        let target: ref<frame.Instance> = array.borrow(struct.borrow(picture, field=instances), i - 1)
+        let model: ref<array<f32>> = struct.borrow(target, field=model)
+        let was: space.Place = space.Place {x: column(model, 0), y: column(model, 1), z: column(model, 2), at: column(model, 3)}
+        let _ = ref.swap(struct.borrow(target, field=model), space.matrix(space.inside(array.get(moves, m), was))) },
+      none => {},
+    }
+  }
+  // The one box of a figure without legs goes to where its feet would be.
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(run, field=falls)) { break }
+    let number: u64 = i
+    i = i + 1
+    let f: ref<stage.Fall> = array.borrow(struct.borrow(run, field=falls), number)
+    let who: u64 = f.id
+    let slot: u64 = f.slot
+    if not f.stiff_legs or not has_fallen(p, number, time) { continue }
+    var joints: array<space.Place> = joints_in(p, still, number)
+    let height: f64 = array.borrow(struct.borrow(world, field=actors), slot).height
+    var k: u64 = 0
+    loop {
+      if k == array.len(struct.borrow(picture, field=instances)) { break }
+      let it: ref<frame.Instance> = array.borrow(struct.borrow(picture, field=instances), k)
+      if slot_id(it.object_id) == who {
+        let _ = struct.replace(it, space.matrix(chain.box_place(joints, height)), field=model)
+        break
+      }
+      k = k + 1
+    }
+  }
+  // Before the clothes are laid in: what is there of a person now is the body and what it wears close.
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(p, field=tucks)) or not p.tucked { break }
+    let t: ref<tuck.Tuck> = array.borrow(struct.borrow(p, field=tucks), i)
+    let who: u64 = scene.id_at(world, scene.ACTORS, t.person)
+    if shows(world, shot_slot, who, people) and shows(world, shot_slot, array.borrow(struct.borrow(run, field=cloths), t.item).id, people) {
+      let now: ref<array<f32>> = struct.borrow(array.borrow(struct.borrow(still, field=cloths), t.item), field=points)
+      var look: who_is.Look = crowd.look_of(world, t.person)
+      tuck_in(t, now, picture, who, look)
+    }
+    i = i + 1
+  }
+  // Clothes come after all things, one instance each.
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(run, field=wears)) { break }
+    let worn: stage.Worn = array.get(struct.borrow(run, field=wears), i)
+    if shows(world, shot_slot, scene.id_at(world, scene.ACTORS, worn.person), people) and shows(world, shot_slot, worn.id, people) {
+      let mesh: u32 = cast.wrap(array.len(struct.borrow(picture, field=meshes)))
+      let made: frame.Mesh = sheet_mesh(array.borrow(struct.borrow(run, field=cloths), worn.item), array.borrow(struct.borrow(still, field=cloths), worn.item), 0)
+      array.push(struct.borrow(picture, field=meshes), made)
+      array.push(struct.borrow(picture, field=instances), frame.Instance {mesh: mesh, model: space.matrix(space.here()), r: worn.r, g: worn.g, b: worn.b, object_id: cast.wrap(worn.id), lit: true})
+    }
+    i = i + 1
+  }
+  let wants_tubes: bool = p.tubes
+  let before: u64 = array.len(struct.borrow(picture, field=instances))
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(run, field=tresses)) or not wants_tubes { break }
+    let t: stage.Tress = array.get(struct.borrow(run, field=tresses), i)
+    if shows(world, shot_slot, t.id, people) {
+      var points: array<space.Vec> = array.new()
+      var starts: array<u64> = array.new()
+      row_points(p, still, i, points, starts)
+      let mesh: u32 = cast.wrap(array.len(struct.borrow(picture, field=meshes)))
+      let radius: f64 = if t.is_rope { 0.5 * t.width } else { t.fill.root_radius }
+      array.push(struct.borrow(picture, field=meshes), strand.tubes(array.view(points), array.view(starts), radius, if t.is_rope { radius } else { t.fill.tip_radius }, if t.is_rope { 8 } else { p.sides }))
+      array.push(struct.borrow(picture, field=instances), frame.Instance {mesh: mesh, model: space.matrix(space.here()), r: t.r, g: t.g, b: t.b, object_id: cast.wrap(t.id), lit: true})
+    }
+    i = i + 1
+  }
+  p.ordinary = before
+  result.ok(())
+}
+fn column(m: ref<array<f32>>, i: u64) -> space.Vec effects {} { space.vec(cast.float(array.get(m, i)), cast.float(array.get(m, 4 + i)), cast.float(array.get(m, 8 + i))) }
+fn lesser(a: f64, b: f64) -> f64 effects {} { if a < b { a } else { b } }
+fn greater(a: f64, b: f64) -> f64 effects {} { if a > b { a } else { b } }
+// Where a thing is at a moment, for a mark around it. moved: its own place, for what falls by itself or with its group. cloth: the lowest and
+// highest corner of the cloth it has become. none: it is where the scene has it.
+pub type Spread = struct { low: space.Vec, high: space.Vec }
+pub type Now = enum { moved(space.Place), cloth(Spread) }
+pub fn now_at(p: ref<Player>, world: ref<scene.Scene>, id: u64, time: f64) -> result<option<Now>, codec.Error> effects {alloc, fs.read} {
+  var still: stage.Still = try still_at(p, time)
+  let run: ref<stage.Run> = struct.borrow(p, field=run)
+  var c: u64 = 0
+  loop {
+    if c == array.len(struct.borrow(run, field=cloths)) { break }
+    if array.borrow(struct.borrow(run, field=cloths), c).id == id {
+      let x: ref<array<f32>> = struct.borrow(array.borrow(struct.borrow(still, field=cloths), c), field=points)
+      if array.len(x) < 3 { return result.ok(option.none()) }
+      var low: space.Vec = space.vec(cast.float(array.get(x, 0)), cast.float(array.get(x, 1)), cast.float(array.get(x, 2)))
+      var high: space.Vec = low
+      var i: u64 = 3
+      loop {
+        if i + 2 >= array.len(x) { break }
+        let one: space.Vec = space.vec(cast.float(array.get(x, i)), cast.float(array.get(x, i + 1)), cast.float(array.get(x, i + 2)))
+        low = space.vec(lesser(low.x, one.x), lesser(low.y, one.y), lesser(low.z, one.z))
+        high = space.vec(greater(high.x, one.x), greater(high.y, one.y), greater(high.z, one.z))
+        i = i + 3
+      }
+      return result.ok(option.some(Now.cloth(Spread {low: low, high: high})))
+    }
+    c = c + 1
+  }
+  let own_slot: u64 = match scene.slot_of(world, scene.OBJECTS, id) { some(value) => value, none => { return result.ok(option.none()) }, }
+  // A group has no shape and so no part of a body; it is looked up by itself.
+  var m: u64 = 0
+  loop {
+    if m == array.len(struct.borrow(run, field=moved)) { break }
+    if array.get(struct.borrow(run, field=moved), m).id == id { break }
+    m = m + 1
+  }
+  if m == array.len(struct.borrow(run, field=moved)) { match mover(run, world, id) { some(found) => { m = found }, none => { return result.ok(option.none()) }, } }
+  let slot: u64 = option.unwrap(scene.slot_of(world, scene.OBJECTS, array.get(struct.borrow(run, field=moved), m).id))
+  let b: ref<array<f64>> = struct.borrow(still, field=bodies)
+  let now: space.Place = space.place(space.quat_unit(space.quat(array.get(b, m * 7 + 3), array.get(b, m * 7 + 4), array.get(b, m * 7 + 5), array.get(b, m * 7 + 6))), space.vec(array.get(b, m * 7), array.get(b, m * 7 + 1), array.get(b, m * 7 + 2)))
+  let way: space.Place = space.inside(now, space.view_of(motion.object_place(world, slot, time)))
+  result.ok(option.some(Now.moved(space.inside(way, motion.object_place(world, own_slot, time)))))
+}
+fn mover(run: ref<stage.Run>, world: ref<scene.Scene>, id: u64) -> option<u64> effects {} {
+  if array.len(struct.borrow(run, field=moved)) == 0 { return option.none() }
+  // The body it is a part of, if that is one that is recorded.
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(run, field=owners)) { break }
+    if array.get(struct.borrow(run, field=owners), i) == id {
+      let body: u64 = array.get(struct.borrow(run, field=bodies), i)
+      var m: u64 = 0
+      loop {
+        if m == array.len(struct.borrow(run, field=moved)) { break }
+        if array.get(struct.borrow(run, field=moved), m).body == body { return option.some(m) }
+        m = m + 1
+      }
+    }
+    i = i + 1
+  }
+  option.none()
+}
+fn shows(world: ref<scene.Scene>, shot_slot: option<u64>, id: u64, people: bool) -> bool effects {} {
+  match scene.slot_of(world, scene.OBJECTS, id) { some(slot) => { return scene.shows_object(world, shot_slot, slot) }, none => {}, }
+  match scene.slot_of(world, scene.ACTORS, id) { some(slot) => people and scene.shows_actor(world, shot_slot, slot), none => false, }
+}
+fn wide(points: ref<array<f32>>) -> array<space.Vec> effects {alloc} {
+  var out: array<space.Vec> = array.new()
+  array.reserve(out, array.len(points) / 3)
+  var i: u64 = 0
+  loop {
+    if i + 2 >= array.len(points) { break }
+    array.push(out, space.vec(cast.float(array.get(points, i)), cast.float(array.get(points, i + 1)), cast.float(array.get(points, i + 2))))
+    i = i + 3
+  }
+  out
+}
+// The triangles of one tone. A point has a vertex for each panel it is in, so that light breaks at a seam, and for each place on a
+// picture it has.
+fn sheet_mesh(rest: ref<cloth.Cloth>, now: ref<stage.Sheet>, tone: u64) -> frame.Mesh effects {alloc} {
+  var points: array<space.Vec> = wide(struct.borrow(now, field=points))
+  let torn: bool = array.len(struct.borrow(now, field=tris)) > 0
+  var tris: array<u64> = array.new()
+  if torn {
+    var i: u64 = 0
+    loop {
+      if i == array.len(struct.borrow(now, field=tris)) { break }
+      array.push(tris, cast.wrap(array.get(struct.borrow(now, field=tris), i)))
+      i = i + 1
+    }
+  } else { tris = array.copy(array.view(struct.borrow(rest, field=tris))) }
+  var out: frame.Mesh = frame.mesh(array.new(), array.new(), array.new())
+  // Lists of the vertices and of the panels each point has: the newest, and for each the one before it.
+  var vertex_of: array<u64> = array.repeat(0, array.len(points))
+  var before: array<u64> = array.new()
+  var side_of: array<u64> = array.new()
+  var panel_of: array<u64> = array.repeat(0, array.len(points))
+  var panel_before: array<u64> = array.new()
+  var panel_name: array<u64> = array.new()
+  var ways: array<space.Vec> = array.new()
+  let uvs: ref<array<f64>> = struct.borrow(rest, field=uvs)
+  var t: u64 = 0
+  loop {
+    if t == array.len(tris) { break }
+    let panel: u64 = array.get(struct.borrow(rest, field=panel), t / 3)
+    let mine: bool = array.get(struct.borrow(rest, field=tone), t / 3) == tone
+    let a: space.Vec = array.get(points, array.get(tris, t))
+    let way: space.Vec = space.cross(space.minus(array.get(points, array.get(tris, t + 1)), a), space.minus(array.get(points, array.get(tris, t + 2)), a))
+    var k: u64 = 0
+    loop {
+      if k == 3 { break }
+      let p: u64 = array.get(tris, t + k)
+      var s: u64 = array.get(panel_of, p)
+      loop {
+        if s == 0 { break }
+        if array.get(panel_name, s - 1) == panel { break }
+        s = array.get(panel_before, s - 1)
+      }
+      if s == 0 {
+        array.push(panel_name, panel)
+        array.push(panel_before, array.get(panel_of, p))
+        array.push(ways, space.zero())
+        s = array.len(panel_name)
+        array.set(panel_of, p, s)
+      }
+      let sum: space.Vec = array.get(ways, s - 1)
+      array.set(ways, s - 1, space.plus(sum, way))
+      if mine {
+        let u: f32 = cast.float(array.get(uvs, 2 * (t + k)))
+        let v: f32 = cast.float(array.get(uvs, 2 * (t + k) + 1))
+        var n: u64 = array.get(vertex_of, p)
+        loop {
+          if n == 0 { break }
+          if array.get(side_of, n - 1) == s and array.get(struct.borrow(out, field=uvs), 2 * n - 2) == u and array.get(struct.borrow(out, field=uvs), 2 * n - 1) == v { break }
+          n = array.get(before, n - 1)
+        }
+        if n == 0 {
+          let at: space.Vec = array.get(points, p)
+          array.push(struct.borrow(out, field=positions), cast.float(at.x))
+          array.push(struct.borrow(out, field=positions), cast.float(at.y))
+          array.push(struct.borrow(out, field=positions), cast.float(at.z))
+          array.push(struct.borrow(out, field=uvs), u)
+          array.push(struct.borrow(out, field=uvs), v)
+          array.push(before, array.get(vertex_of, p))
+          array.push(side_of, s)
+          n = array.len(side_of)
+          array.set(vertex_of, p, n)
+        }
+        array.push(struct.borrow(out, field=indices), cast.wrap(n - 1))
+      }
+      k = k + 1
+    }
+    t = t + 3
+  }
+  t = 0
+  loop {
+    if t == array.len(side_of) { break }
+    let n: space.Vec = space.unit_or(array.get(ways, array.get(side_of, t) - 1), space.vec(0.0, 1.0, 0.0))
+    array.push(struct.borrow(out, field=normals), cast.float(n.x))
+    array.push(struct.borrow(out, field=normals), cast.float(n.y))
+    array.push(struct.borrow(out, field=normals), cast.float(n.z))
+    t = t + 1
+  }
+  if rest.piping > 0.0 and tone == 0 {
+    var along: array<u64> = array.new()
+    var starts: array<u64> = array.new()
+    cloth.seams(tris, struct.borrow(rest, field=panel), along, starts)
+    var cord: array<space.Vec> = array.new()
+    t = 0
+    loop {
+      if t == array.len(along) { break }
+      array.push(cord, array.get(points, array.get(along, t)))
+      t = t + 1
+    }
+    append(out, strand.tubes(array.view(cord), array.view(starts), rest.piping, rest.piping, 8))
+  }
+  out
+}
+fn append(out: ref<frame.Mesh>, more: frame.Mesh own) -> unit effects {alloc} {
+  var added: frame.Mesh = more
+  let first: u32 = cast.wrap(array.len(struct.borrow(out, field=positions)) / 3)
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(added, field=positions)) { break }
+    array.push(struct.borrow(out, field=positions), array.get(struct.borrow(added, field=positions), i))
+    array.push(struct.borrow(out, field=normals), array.get(struct.borrow(added, field=normals), i))
+    if i % 3 < 2 { array.push(struct.borrow(out, field=uvs), 0.0) }
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(added, field=indices)) { break }
+    array.push(struct.borrow(out, field=indices), first + array.get(struct.borrow(added, field=indices), i))
+    i = i + 1
+  }
+  ()
+}
+// The rows that are drawn for one thing's strands: a rope itself, or all the hairs that follow the guides.
+fn row_points(p: ref<Player>, still: ref<stage.Still>, i: u64, points: ref<array<space.Vec>>, starts: ref<array<u64>>) -> unit effects {alloc} {
+  var guides: array<space.Vec> = wide(array.borrow(struct.borrow(still, field=lines), i))
+  let is_rope: bool = array.borrow(struct.borrow(struct.borrow(p, field=run), field=tresses), i).is_rope
+  if is_rope {
+    array.push(starts, 0)
+    array.push(starts, array.len(guides))
+    let _ = ref.swap(points, guides)
+    return ()
+  }
+  let t: ref<array<f64>> = struct.borrow(still, field=tops)
+  let k: u64 = i * 12
+  let owner: space.Place = space.Place {x: space.vec(array.get(t, k), array.get(t, k + 1), array.get(t, k + 2)), y: space.vec(array.get(t, k + 3), array.get(t, k + 4), array.get(t, k + 5)),
+    z: space.vec(array.get(t, k + 6), array.get(t, k + 7), array.get(t, k + 8)), at: space.vec(array.get(t, k + 9), array.get(t, k + 10), array.get(t, k + 11))}
+  let filler: ref<strand.Filler> = array.borrow(struct.borrow(p, field=fillers), i)
+  let per: u64 = filler.per
+  let made: array<space.Vec> = strand.fill(filler, array.view(guides), owner)
+  let rows: u64 = array.len(made) / per
+  let _ = ref.swap(points, made)
+  var n: u64 = 0
+  loop {
+    if n > rows { break }
+    array.push(starts, n * per)
+    n = n + 1
+  }
+  ()
+}
+// The same strands as records for a renderer that draws them as strands, one for each thing that has any.
+pub fn strands_at(p: ref<Player>, world: ref<scene.Scene>, time: f64, shot_slot: option<u64>, people: bool) -> result<array<shared.Strands>, codec.Error> effects {alloc, fs.read} {
+  var still: stage.Still = try still_at(p, time)
+  var out: array<shared.Strands> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(struct.borrow(p, field=run), field=tresses)) { break }
+    let t: stage.Tress = array.get(struct.borrow(struct.borrow(p, field=run), field=tresses), i)
+    if shows(world, shot_slot, t.id, people) {
+      var points: array<space.Vec> = array.new()
+      var starts: array<u64> = array.new()
+      row_points(p, still, i, points, starts)
+      let radius: f64 = if t.is_rope { 0.5 * t.width } else { t.fill.root_radius }
+      array.push(out, strand.strands(array.view(points), array.view(starts), radius, if t.is_rope { radius } else { t.fill.tip_radius }, t.id, t.r, t.g, t.b))
+    }
+    i = i + 1
+  }
+  result.ok(out)
+}

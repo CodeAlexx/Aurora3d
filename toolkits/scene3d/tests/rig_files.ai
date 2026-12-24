@@ -1,0 +1,542 @@
+// Characters in files, edits and their undoing, motion files and glTF: what goes out comes back, and damaged files are
+// refused with a sentence. No GPU.
+//   airc run toolkits/scene3d/tests/rig_files.ai --mode release [-- SEED [DAMAGES]]
+module toolkit.scene3d.rig_files
+import "../space.ai" as space
+import "../gltf/model.ai" as model
+import "../gltf/read.ai" as read
+import "../gltf/write.ai" as write
+import "../gltf/pose.ai" as stance
+import "../rig/skeleton.ai" as skeleton
+import "../rig/pose.ai" as pose
+import "../rig/skin.ai" as skin
+import "../rig/clip.ai" as clip
+import "../rig/solve.ai" as solve
+import "../rig/weigh.ai" as weigh
+import "../rig/people.ai" as people
+import "../rig/retarget.ai" as retarget
+import "../rig/character.ai" as character
+import "../rig/bridge.ai" as bridge
+import "../rig/bvh.ai" as bvh
+import "../rig/file.ai" as file
+import "../rig/edits.ai" as edits
+import std.float as fl
+import std.testing as t
+import std.text as text
+
+fn near(s: ref<t.Suite>, got: f64, want: f64, slack: f64, what: str) -> unit effects {alloc} {
+  let _ = t.near_f64(s, got, want, slack, what)
+  ()
+}
+fn yes(s: ref<t.Suite>, right: bool, what: str) -> unit effects {alloc} {
+  let _ = t.check(s, right, what)
+  ()
+}
+fn number(words: str, value: f64) -> string effects {alloc} { text.concat(words, str.view(string.from_float(value))) }
+fn id_of(c: ref<character.Character>, name: str) -> u64 effects {} {
+  array.borrow(struct.borrow(struct.borrow(c, field=bones), field=bones), option.unwrap(skeleton.named(struct.borrow(c, field=bones), name))).id
+}
+// The largest distance between bones, and between a surface's vertices, of two characters at the same moments.
+fn unlike(a: ref<character.Character>, b: ref<character.Character>, end: f64) -> f64 effects {alloc} {
+  var most: f64 = 0.0
+  var step: f64 = 0.0
+  loop {
+    if step > 10.0 { break }
+    var m: character.Moment = character.at(a, end * step / 10.0)
+    var n: character.Moment = character.at(b, end * step / 10.0)
+    var i: u64 = 0
+    loop {
+      if i == array.len(struct.borrow(a, field=surfaces)) { break }
+      var p: skin.Shape = character.shape(a, m, i)
+      var q: skin.Shape = character.shape(b, n, i)
+      var v: u64 = 0
+      loop {
+        if v * 3 >= array.len(struct.borrow(p, field=positions)) { break }
+        let d: f64 = space.distance(skin.point_at(struct.borrow(p, field=positions), v), skin.point_at(struct.borrow(q, field=positions), v))
+        if not (d <= most) { most = d }
+        v = v + 11
+      }
+      i = i + 1
+    }
+    step = step + 1.0
+  }
+  most
+}
+fn moving(c: ref<character.Character>) -> unit effects {alloc} {
+  let id: u64 = character.add_clip(c, option.unwrap(people.movement(struct.borrow(c, field=bones), "walk", 1.75)))
+  var l: clip.Layer = clip.layer(id, 0.0)
+  l.loops = true
+  l.travels = true
+  let _ = character.add_layer(c, l)
+  let wave: u64 = character.add_clip(c, option.unwrap(people.movement(struct.borrow(c, field=bones), "wave", 1.75)))
+  l = clip.layer(wave, 0.5)
+  l.over = true
+  l.amount = 0.8
+  l.fade_in = 0.2
+  l.under = id_of(c, "right_upper_arm")
+  l.paces = [clip.Pace {time: 1.0, over: 0.5, speed: 0.5}]
+  let _ = character.add_layer(c, l)
+  var r: solve.Rule = solve.rule(solve.REACH, id_of(c, "left_hand"))
+  r.chain = 3
+  r.at = space.vec(0.4, 1.2, 0.9)
+  r.pole = space.vec(0.3, -1.0, -0.3)
+  r.amount = 0.7
+  let _ = character.add_rule(c, r)
+  var m: character.Moment = character.at(c, 0.7)
+  let _ = character.keep_pose(c, "striding \"quoted\"", struct.borrow(m, field=pose))
+  ()
+}
+
+fn files(s: ref<t.Suite>, c: ref<character.Character>) -> unit effects {alloc} {
+  let one: string = match file.encode(c) { ok(words) => words, err(words) => {
+    let _ = t.fail(s, "encode", "", str.view(words))
+    return () }, }
+  t.note(s, str.view(text.concat("bytes: ", str.view(string.from_int(str.len(str.view(one)))))))
+  match file.decode(string.copy(str.view(one))) {
+    ok(value) => {
+      var back: character.Character = value
+      yes(s, match file.encode(back) { ok(words) => str.eq(str.view(words), str.view(one)), err(_) => false, }, "read and written again it is the same to the letter")
+      yes(s, unlike(c, back, 3.0) == 0.0, "and moves the same to the last bit") },
+    err(words) => { let _ = t.fail(s, "decode", "", str.view(words)) },
+  }
+  yes(s, match file.decode(string.copy("{\"schema\":\"air.scene3d\"}")) { ok(_) => false, err(_) => true, }, "another kind of file is refused")
+  yes(s, match file.decode(text.replace(str.view(one), "\"version\":1", "\"version\":2")) { ok(_) => false, err(_) => true, }, "a newer version is refused")
+}
+// Bytes changed, cut out, doubled: every time an answer, and a character that is given out is sound.
+fn spoil(r: ref<t.Rand>, words: str) -> string effects {alloc} {
+  var raw: array<byte> = array.new()
+  let source: view<byte> = str.bytes(words)
+  let size: u64 = view.len(source)
+  array.reserve(raw, size + 64)
+  let kind: u64 = t.below(r, 5)
+  let at: u64 = t.below(r, size)
+  let long: u64 = 1 + t.below(r, if t.next_bool(r) { 8 } else { 2000 })
+  let letters: str = "0123456789-.eE,:[]{}\" nul\nXJOINTSite"
+  var i: u64 = 0
+  loop {
+    if i == size { break }
+    let inside: bool = i >= at and i < at + long
+    if kind == 0 and inside {
+      i = i + 1
+      continue
+    }
+    if kind == 1 and i == at {
+      array.push(raw, view.get(str.bytes(letters), t.below(r, str.len(letters))))
+    } else if kind == 2 and i >= at { break } else if kind == 3 and inside and i % 5 == 0 {
+      array.push(raw, view.get(str.bytes(letters), t.below(r, str.len(letters))))
+    } else { array.push(raw, view.get(source, i)) }
+    if kind == 4 and i == at + long {
+      var j: u64 = at
+      loop {
+        if j > i { break }
+        array.push(raw, view.get(source, j))
+        j = j + 1
+      }
+    }
+    i = i + 1
+  }
+  let all: bytes = bytes.from_array(raw)
+  match str.from_bytes(bytes.view(all)) { some(good) => string.copy(good), none => string.new(), }
+}
+// A small character, so that damage often falls into what is not geometry.
+fn small() -> character.Character effects {alloc} {
+  var c: character.Character = character.create("small")
+  c.bones = people.bones(people.adult(), 1.75)
+  var s: skin.Surface = skin.surface("flag")
+  var i: u64 = 0
+  loop {
+    if i == 4 { break }
+    let x: f64 = cast.float(i % 2)
+    let y: f64 = cast.float(i / 2)
+    skin.push(struct.borrow(s, field=positions), space.vec(x * 0.3, 1.0 + y * 0.3, 0.0))
+    skin.push(struct.borrow(s, field=normals), space.vec(0.0, 0.0, 1.0))
+    i = i + 1
+  }
+  s.indices = [0, 1, 3, 0, 3, 2]
+  var list: array<skin.Surface> = array.new()
+  array.push(list, s)
+  var nobody: array<u64> = array.new()
+  let _ = weigh.automatic(list, struct.borrow(c, field=bones), nobody, weigh.usual())
+  let _ = character.add_surface(c, option.unwrap(array.pop(list)))
+  moving(c)
+  c
+}
+fn damage(s: ref<t.Suite>, seed: u64, times: u64) -> unit effects {alloc} {
+  var c: character.Character = small()
+  let words: string = match file.encode(c) { ok(value) => value, err(problem) => {
+    let _ = t.fail(s, "encode", "", str.view(problem))
+    return () }, }
+  var r: t.Rand = t.rand(seed + 77)
+  var refused: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i == times { break }
+    let bad: string = spoil(r, str.view(words))
+    match file.decode(bad) {
+      ok(value) => {
+        var got: character.Character = value
+        yes(s, not option.is_some(character.problem(got)), "a damaged file that is read is sound")
+        var m: character.Moment = character.at(got, 1.3)
+        yes(s, array.len(struct.borrow(m, field=places)) == skeleton.count(struct.borrow(got, field=bones)), "and can be shown") },
+      err(problem) => {
+        refused = refused + 1
+        if str.len(str.view(problem)) < 5 { yes(s, false, "a refusal says why") } },
+    }
+    i = i + 1
+  }
+  t.note(s, str.view(text.concat("refused: ", str.view(string.from_int(refused)))))
+}
+
+// ---------------------------------------------------------------- motion files
+fn known_motion() -> str effects {} {
+  """HIERARCHY
+ROOT Hips
+{
+  OFFSET 0.0 0.0 0.0
+  CHANNELS 6 Xposition Yposition Zposition Zrotation Xrotation Yrotation
+  JOINT LeftUpLeg
+  {
+    OFFSET 10.0 0.0 0.0
+    CHANNELS 3 Zrotation Xrotation Yrotation
+    JOINT LeftLeg
+    {
+      OFFSET 0.0 -45.0 0.0
+      CHANNELS 3 Zrotation Xrotation Yrotation
+      End Site
+      {
+        OFFSET 0.0 -45.0 0.0
+      }
+    }
+  }
+  JOINT Spine
+  {
+    OFFSET 0.0 60.0 0.0
+    CHANNELS 3 Zrotation Xrotation Yrotation
+    End Site
+    {
+      OFFSET 0.0 20.0 0.0
+    }
+  }
+}
+MOTION
+Frames: 2
+Frame Time: 0.5
+0 95 0 0 0 0  0 0 0  0 0 0  0 0 0
+10 95 20 90 0 0  0 -90 0  0 90 0  0 0 45
+"""
+}
+fn motions(s: ref<t.Suite>, c: ref<character.Character>) -> unit effects {alloc} {
+  match bvh.read(string.copy(known_motion()), "known", 0.0) {
+    err(words) => { let _ = t.fail(s, "a known motion file", "", str.view(words)) },
+    ok(value) => {
+      var m: bvh.Motion = value
+      let bones: ref<skeleton.Skeleton> = struct.borrow(m, field=bones)
+      let _ = t.eq_u64(s, skeleton.count(bones), 4, "four joints")
+      near(s, struct.borrow(m, field=clip).seconds, 0.5, 1.0e-6, "two frames half a second apart")
+      var p: pose.Pose = clip.at(struct.borrow(m, field=clip), bones, 0.5)
+      var places: array<space.Place> = pose.places(bones, p, space.here())
+      // By hand: hips at (10, 95, 20) cm turned 90 about Z, so +X goes to +Y; the thigh starts 10 cm above. It is turned -90 about X inside
+      // that: hanging down (0, -45, 0) becomes (0, 0, 45), which the turn about Z leaves.
+      near(s, space.distance(array.get(places, 1).at, space.vec(0.1, 1.05, 0.2)), 0.0, 1.0e-6, "the thigh")
+      near(s, space.distance(array.get(places, 2).at, space.vec(0.1, 1.05, 0.65)), 0.0, 1.0e-6, "the knee")
+      // The knee turns back by 90, so the shin hangs as the thigh would without its turn: (0, -45, 0) about Z becomes (45, 0, 0).
+      near(s, space.distance(pose.tail_at(bones, p, places, 2), space.vec(0.55, 1.05, 0.65)), 0.0, 1.0e-6, "the end of the shin")
+      near(s, array.borrow(struct.borrow(bones, field=bones), 0).at.y, 0.9, 1.0e-6, "at rest it stands on the ground") },
+  }
+  // Out and in again: every bone where it was, in any unit, also with arms at an angle at rest.
+  let bones: ref<skeleton.Skeleton> = struct.borrow(c, field=bones)
+  var which: u64 = 0
+  loop {
+    if which == 3 { break }
+    let name: str = if which == 0 { "walk" } else if which == 1 { "sit down" } else { "wave" }
+    var walk: clip.Clip = option.unwrap(people.movement(bones, name, 1.75))
+    var out: bvh.Written = match bvh.write(walk, bones, 24.0, if which == 1 { 1.0 } else { 100.0 }) { ok(value) => value, err(words) => {
+      let _ = t.fail(s, "write", "", str.view(words))
+      return () }, }
+    match bvh.read(string.copy(str.view(struct.borrow(out, field=words))), name, if which == 1 { 1.0 } else { 0.0 }) {
+      err(words) => { let _ = t.fail(s, "what was written", "", str.view(words)) },
+      ok(value) => {
+        var m: bvh.Motion = value
+        let theirs: ref<skeleton.Skeleton> = struct.borrow(m, field=bones)
+        var worst: f64 = 0.0
+        var step: f64 = 0.0
+        loop {
+          if step > 24.0 { break }
+          let time: f64 = struct.borrow(m, field=clip).seconds * step / 24.0
+          var a: pose.Pose = clip.at(walk, bones, time)
+          var b: pose.Pose = clip.at(struct.borrow(m, field=clip), theirs, time)
+          var pa: array<space.Place> = pose.places(bones, a, space.here())
+          var pb: array<space.Place> = pose.places(theirs, b, space.here())
+          var i: u64 = 0
+          loop {
+            if i == array.len(pa) { break }
+            let there: u64 = option.unwrap(skeleton.named(theirs, str.view(skeleton.name_of(bones, i))))
+            let d: f64 = space.distance(array.get(pa, i).at, array.get(pb, there).at)
+            if d > worst { worst = d }
+            i = i + 1
+          }
+          step = step + 1.0
+        }
+        // Between frames both mix turns, but split differently between parent and child: a millimetre or two.
+        yes(s, worst < 0.003, str.view(text.concat(name, str.view(number(" out and in again, furthest off in metres: ", worst)))))
+        // And back onto the person.
+        var list: array<retarget.Match> = retarget.matches(theirs, bones)
+        var learnt: clip.Clip = option.unwrap(retarget.taught(struct.borrow(m, field=clip), theirs, bones, list, 24.0, true))
+        worst = 0.0
+        step = 0.0
+        loop {
+          if step > 24.0 { break }
+          let time: f64 = learnt.seconds * step / 24.0
+          var a: pose.Pose = clip.at(walk, bones, time)
+          var b: pose.Pose = clip.at(learnt, bones, time)
+          var pa: array<space.Place> = pose.places(bones, a, space.here())
+          var pb: array<space.Place> = pose.places(bones, b, space.here())
+          let foot: u64 = option.unwrap(skeleton.named(bones, "left_foot"))
+          let d: f64 = space.distance(array.get(pa, foot).at, array.get(pb, foot).at)
+          if d > worst { worst = d }
+          step = step + 1.0
+        }
+        yes(s, worst < 0.03, str.view(text.concat(name, str.view(number(" learnt back from the file, foot off by: ", worst))))) },
+    }
+    which = which + 1
+  }
+}
+fn damaged_motions(s: ref<t.Suite>, seed: u64, times: u64) -> unit effects {alloc} {
+  var r: t.Rand = t.rand(seed + 13)
+  var refused: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i == times { break }
+    let bad: string = spoil(r, known_motion())
+    match bvh.read(bad, "bad", 0.0) {
+      ok(value) => {
+        var m: bvh.Motion = value
+        yes(s, not option.is_some(skeleton.problem(struct.borrow(m, field=bones))) and str.len(clip.problem(struct.borrow(m, field=clip))) == 0, "a damaged motion that is read is sound") },
+      err(_) => { refused = refused + 1 },
+    }
+    i = i + 1
+  }
+  yes(s, refused > times / 4, "many are refused")
+  yes(s, match bvh.read(text.replace(known_motion(), "Frames: 2", "Frames: 900000"), "bad", 0.0) { ok(_) => false, err(_) => true, }, "more frames than numbers")
+  yes(s, match bvh.read(text.replace(known_motion(), "Frames: 2", "Frames: 1e300"), "bad", 0.0) { ok(_) => false, err(_) => true, }, "absurdly many frames")
+  yes(s, match bvh.read(text.replace(known_motion(), "Frame Time: 0.5", "Frame Time: nan"), "bad", 0.0) { ok(_) => false, err(_) => true, }, "a time that is no number")
+  yes(s, match bvh.read(text.replace(known_motion(), "10 95 20", "inf 95 20"), "bad", 0.0) { ok(_) => false, err(_) => true, }, "an infinite place")
+  // Nested deeper than any body.
+  var deep: string = string.copy("HIERARCHY\n")
+  i = 0
+  loop {
+    if i == 5000 { break }
+    string.append(deep, if i == 0 { "ROOT a\n{\nOFFSET 0 0 0\nCHANNELS 0\n" } else { "JOINT a\n{\nOFFSET 0 1 0\nCHANNELS 0\n" })
+    i = i + 1
+  }
+  yes(s, match bvh.read(deep, "deep", 0.0) { ok(_) => false, err(_) => true, }, "joints without end")
+  // Nobody moves: no frames at all.
+  yes(s, match bvh.read(string.copy("HIERARCHY ROOT a { OFFSET 0 0 0 CHANNELS 0 End Site { OFFSET 0 1 0 } } MOTION Frames: 0 Frame Time: 0.1"), "none", 0.0) { ok(_) => true, err(_) => false, }, "a file without frames is a skeleton")
+}
+
+// ---------------------------------------------------------------- glTF
+fn exchange(s: ref<t.Suite>, c: ref<character.Character>) -> unit effects {alloc} {
+  var made: model.Model = match bridge.to_model(c) { ok(value) => value, err(words) => {
+    let _ = t.fail(s, "to a model", "", str.view(words))
+    return () }, }
+  let data: bytes = match write.to_bytes(made) { ok(value) => value, err(words) => {
+    let _ = t.fail(s, "to bytes", "", str.view(words))
+    return () }, }
+  var again: model.Model = match read.from_bytes(bytes.view(data)) { ok(value) => value, err(words) => {
+    let _ = t.fail(s, "from bytes", "", str.view(words))
+    return () }, }
+  var brought: bridge.Brought = match bridge.from_model(again) { ok(value) => value, err(words) => {
+    let _ = t.fail(s, "from a model", "", str.view(words))
+    return () }, }
+  let back: ref<character.Character> = struct.borrow(brought, field=character)
+  let _ = t.eq_u64(s, array.len(struct.borrow(back, field=surfaces)), array.len(struct.borrow(c, field=surfaces)), "as many surfaces")
+  let _ = t.eq_u64(s, array.len(struct.borrow(back, field=clips)), array.len(struct.borrow(c, field=clips)), "as many movements")
+  // The same movement of both, and of the model by its own maths.
+  var a: character.Character = character.copy(c)
+  let _ = struct.replace(a, array.new(), field=rules)
+  let _ = struct.replace(a, array.new(), field=layers)
+  a.volume = 0.0
+  let walk: u64 = option.unwrap(character.clip_named(a, "walk"))
+  let first: u64 = array.borrow(struct.borrow(a, field=clips), walk).id
+  let seconds: f64 = array.borrow(struct.borrow(a, field=clips), walk).seconds
+  let _ = character.add_layer(a, clip.layer(first, 0.0))
+  let second: u64 = array.borrow(struct.borrow(back, field=clips), option.unwrap(character.clip_named(back, "walk"))).id
+  let _ = character.add_layer(back, clip.layer(second, 0.0))
+  near(s, unlike(a, back, seconds), 0.0, 2.0e-6, "through a glTF file it moves the same")
+  var no_bends: array<stance.Bend> = array.new()
+  var no_moulds: array<stance.Mould> = array.new()
+  var which: u64 = 0
+  loop {
+    if which == array.len(struct.borrow(again, field=clips)) { break }
+    if str.eq(str.view(struct.borrow(array.borrow(struct.borrow(again, field=clips), which), field=name)), "walk") { break }
+    which = which + 1
+  }
+  var at: stance.Stance = stance.stance(again, which, 0.4, no_bends, no_moulds)
+  var m: character.Moment = character.at(back, 0.4)
+  var worst: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(again, field=nodes)) { break }
+    let n: ref<model.Node> = array.borrow(struct.borrow(again, field=nodes), i)
+    if (n.mesh != model.NONE) and (n.skin != model.NONE) {
+      var grips: array<space.Place> = stance.grips(again, n.skin, at)
+      let p: ref<model.Part> = array.borrow(struct.borrow(array.borrow(struct.borrow(again, field=meshes), n.mesh), field=parts), 0)
+      var none: array<f32> = array.new()
+      var theirs: stance.Shape = stance.bent(p, none, grips)
+      let mine: u64 = surface_named(back, str.view(struct.borrow(n, field=name)))
+      var ours: skin.Shape = character.shape(back, m, mine)
+      var v: u64 = 0
+      loop {
+        if v * 3 >= array.len(struct.borrow(theirs, field=positions)) { break }
+        let d: f64 = space.distance(skin.point_at(struct.borrow(theirs, field=positions), v), skin.point_at(struct.borrow(ours, field=positions), v))
+        if not (d <= worst) { worst = d }
+        let e: f64 = space.distance(skin.point_at(struct.borrow(theirs, field=normals), v), skin.point_at(struct.borrow(ours, field=normals), v))
+        if not (e <= worst) { worst = e }
+        v = v + 5
+      }
+    }
+    i = i + 1
+  }
+  near(s, worst, 0.0, 1.0e-6, "linear bending is the importer's, places and normals")
+}
+fn surface_named(c: ref<character.Character>, name: str) -> u64 effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(c, field=surfaces)) { return 0 }
+    if str.eq(str.view(struct.borrow(array.borrow(struct.borrow(c, field=surfaces), i), field=name)), name) { return i }
+    i = i + 1
+  }
+  0
+}
+
+// ---------------------------------------------------------------- edits
+type Joint = struct { bone: u64, to: space.Vec, roll: f64, surface: u64 }
+fn do_move(c: ref<character.Character>, j: ref<Joint>) -> result<unit, string> effects {alloc} { edits.move_joint(c, j.bone, j.to) }
+fn do_roll(c: ref<character.Character>, j: ref<Joint>) -> result<unit, string> effects {alloc} { edits.set_roll(c, j.bone, j.roll) }
+fn do_remove(c: ref<character.Character>, j: ref<Joint>) -> result<unit, string> effects {alloc} { edits.remove_bone(c, j.bone) }
+fn do_smooth(c: ref<character.Character>, j: ref<Joint>) -> result<unit, string> effects {alloc} { edits.smooth_weights(c, j.surface, 2) }
+fn do_limit(c: ref<character.Character>, j: ref<Joint>) -> result<unit, string> effects {alloc} { edits.set_limits(c, j.bone, true, space.turn(-j.roll, -10.0, -10.0), space.turn(j.roll, 10.0, 10.0)) }
+fn do_pose(c: ref<character.Character>, j: ref<Joint>) -> result<unit, string> effects {alloc} {
+  match edits.keep_moment(c, "kept", j.roll * 0.01) { ok(_) => result.ok(()), err(words) => result.err(words), }
+}
+fn do_nonsense(c: ref<character.Character>, j: ref<Joint>) -> result<unit, string> effects {alloc} {
+  // Half an edit, then a character that is not sound.
+  c.volume = 0.3
+  let first: ref<solve.Rule> = array.borrow(struct.borrow(c, field=rules), 0)
+  first.bone = 999999
+  result.ok(())
+}
+fn told(c: ref<character.Character>) -> string effects {alloc} { match file.encode(c) { ok(words) => words, err(words) => words, } }
+fn editing(s: ref<t.Suite>, seed: u64) -> unit effects {alloc} {
+  // A roll changes no movement and no surface.
+  var c: character.Character = match people.person("Edited", "man", 1.75, 0.3) { ok(value) => value, err(words) => {
+    let _ = t.fail(s, "a person", "", str.view(words))
+    return () }, }
+  moving(c)
+  let before: character.Character = character.copy(c)
+  var plain: character.Character = before
+  let elbow: u64 = id_of(c, "right_forearm")
+  yes(s, match edits.set_roll(c, elbow, 77.0) { ok(_) => true, err(_) => false, }, "a roll")
+  near(s, skeleton.roll(struct.borrow(c, field=bones), option.unwrap(skeleton.slot_of(struct.borrow(c, field=bones), elbow))), 77.0, 1.0e-6, "is what was asked for")
+  near(s, unlike(plain, c, 2.0), 0.0, 1.0e-5, "a roll moves nothing, at rest or in motion")
+  // A joint moved at rest moves no surface at rest.
+  let _ = struct.replace(c, array.new(), field=layers)
+  let _ = struct.replace(c, array.new(), field=rules)
+  let _ = struct.replace(plain, array.new(), field=layers)
+  let _ = struct.replace(plain, array.new(), field=rules)
+  yes(s, match edits.move_joint(c, elbow, space.vec(-0.36, 1.2, 0.03)) { ok(_) => true, err(_) => false, }, "a joint moved")
+  near(s, unlike(plain, c, 0.0), 0.0, 1.0e-5, "leaves the surface where it was")
+  var places: array<space.Place> = skeleton.rest_places(struct.borrow(c, field=bones))
+  let upper: u64 = option.unwrap(skeleton.named(struct.borrow(c, field=bones), "right_upper_arm"))
+  near(s, space.distance(space.point(array.get(places, upper), array.borrow(struct.borrow(struct.borrow(c, field=bones), field=bones), upper).tail), space.vec(-0.36, 1.2, 0.03)), 0.0, 1.0e-9, "the upper arm ends there")
+  // A bone taken out.
+  yes(s, match edits.remove_bone(c, id_of(c, "spine")) { ok(_) => true, err(_) => false, }, "a bone taken out of the middle")
+  yes(s, not option.is_some(character.problem(c)), "leaves it sound")
+  near(s, unlike(plain, c, 0.0), 0.0, 1.0e-5, "and the surface where it was")
+
+  // Random edits: undone they give every state back to the letter, done again as well.
+  var r: t.Rand = t.rand(seed + 3)
+  var doc: edits.Document = edits.document(small())
+  var states: array<string> = array.new()
+  array.push(states, told(struct.borrow(doc, field=now)))
+  var refused: u64 = 0
+  var step: u64 = 0
+  loop {
+    if step == 120 { break }
+    let count: u64 = skeleton.count(struct.borrow(struct.borrow(doc, field=now), field=bones))
+    let slot: u64 = t.below(r, count)
+    let x: f64 = t.unit_f64(r) - 0.5
+    let y: f64 = t.unit_f64(r) * 1.75
+    let angle: f64 = t.unit_f64(r) * 160.0
+    var j: Joint = Joint {bone: array.borrow(struct.borrow(struct.borrow(struct.borrow(doc, field=now), field=bones), field=bones), slot).id, to: space.vec(x, y, 0.1 * x), roll: angle,
+      surface: array.borrow(struct.borrow(struct.borrow(doc, field=now), field=surfaces), 0).id}
+    let kind: u64 = t.below(r, 7)
+    if kind == 2 and count < 12 {
+      step = step + 1
+      continue
+    }
+    let now: string = told(struct.borrow(doc, field=now))
+    let outcome: result<unit, string> = if kind == 0 { edits.change<Joint>(doc, "move", "", true, j, do_move) } else if kind == 1 { edits.change<Joint>(doc, "roll", "", true, j, do_roll) }
+      else if kind == 2 { edits.change<Joint>(doc, "remove", "", true, j, do_remove) } else if kind == 3 { edits.change<Joint>(doc, "smooth", "", true, j, do_smooth) }
+      else if kind == 4 { edits.change<Joint>(doc, "limit", "", false, j, do_limit) } else if kind == 5 { edits.change<Joint>(doc, "pose", "", false, j, do_pose) }
+      else { if array.len(struct.borrow(struct.borrow(doc, field=now), field=rules)) == 0 { result.err(string.copy("no rule left")) } else { edits.change<Joint>(doc, "nonsense", "", false, j, do_nonsense) } }
+    match outcome {
+      ok(_) => {
+        yes(s, kind != 6, "nonsense is not taken")
+        array.push(states, told(struct.borrow(doc, field=now))) },
+      err(_) => {
+        refused = refused + 1
+        yes(s, str.eq(str.view(told(struct.borrow(doc, field=now))), str.view(now)), "a refused edit leaves nothing behind") },
+    }
+    step = step + 1
+  }
+  let made: u64 = array.len(states)
+  yes(s, made > 60 and refused > 5, "enough was done and refused")
+  var i: u64 = made
+  loop {
+    if i == 1 { break }
+    i = i - 1
+    yes(s, option.is_some(edits.undo(doc)), "undo")
+    if not str.eq(str.view(told(struct.borrow(doc, field=now))), str.view(array.borrow(states, i - 1))) { yes(s, false, "undone it is as before") }
+  }
+  yes(s, not option.is_some(edits.undo(doc)) and not edits.unsaved(doc), "all the way back")
+  i = 0
+  loop {
+    if i == made - 1 { break }
+    i = i + 1
+    yes(s, option.is_some(edits.redo(doc)), "redo")
+    if not str.eq(str.view(told(struct.borrow(doc, field=now))), str.view(array.borrow(states, i))) { yes(s, false, "done again it is as after") }
+  }
+  // A drag is one step.
+  let held: u64 = array.len(struct.borrow(doc, field=past))
+  i = 0
+  loop {
+    if i == 5 { break }
+    let n: f64 = cast.float(i)
+    var j: Joint = Joint {bone: array.borrow(struct.borrow(struct.borrow(struct.borrow(doc, field=now), field=bones), field=bones), 0).id, to: space.vec(0.0, 0.9 + 0.01 * n, 0.0), roll: 0.0, surface: 0}
+    let _ = edits.change<Joint>(doc, "drag", "drag", true, j, do_move)
+    i = i + 1
+  }
+  let _ = t.eq_u64(s, array.len(struct.borrow(doc, field=past)), held + 1, "a drag is one step")
+}
+
+pub fn main(args: view<str>) -> i32 effects {alloc, env, fs.meta, fs.write, io.write, time} {
+  let seed: u64 = if view.len(args) > 1 { match text.parse_u64(view.get(args, 1)) { some(value) => value, none => 1, } } else { 1 }
+  let times: u64 = if view.len(args) > 2 { match text.parse_u64(view.get(args, 2)) { some(value) => value, none => 1500, } } else { 1500 }
+  var s: t.Suite = t.suite("scene3d rig files", false)
+  var c: character.Character = match people.person("Adult", "man", 1.75, 0.5) { ok(value) => value, err(_) => { return 1 }, }
+  moving(c)
+  if t.start(s, "a character in a file") { files(s, c) }
+  let _ = t.done(s)
+  if t.start(s, "damaged character files") { damage(s, seed, times) }
+  let _ = t.done(s)
+  if t.start(s, "motion files") { motions(s, c) }
+  let _ = t.done(s)
+  if t.start(s, "damaged motion files") { damaged_motions(s, seed, times * 4) }
+  let _ = t.done(s)
+  if t.start(s, "glTF there and back") { exchange(s, c) }
+  let _ = t.done(s)
+  if t.start(s, "edits and undo") { editing(s, seed) }
+  let _ = t.done(s)
+  t.conclude(s, "", 64)
+}

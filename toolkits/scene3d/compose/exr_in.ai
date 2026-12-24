@@ -1,0 +1,256 @@
+// Reads OpenEXR pictures: one part, in rows, with whole, half or full floats, not compressed or packed without loss by runs or by deflate
+// (one or sixteen rows at a time). Written from the published description of the file layout. The renderers of this toolkit write full
+// floats without packing (studio/exr.ai); the rest is for pictures from elsewhere.
+module toolkit.scene3d.compose.exr_in
+import "plane.ai" as plane
+import std.float as fl
+import std.format.deflate_portable as inflate
+
+type Channel = struct { name: string, sort: u64, x_step: u64, y_step: u64 }
+type Reader = struct { at: u64, bad: bool }
+
+fn byte_at(d: view<byte>, i: u64) -> u64 effects {} {
+  if i >= view.len(d) { return 0 }
+  let b: u8 = cast.bits(view.get(d, i))
+  cast.wrap(b)
+}
+fn whole(d: view<byte>, r: ref<Reader>, size: u64) -> u64 effects {} {
+  if r.at + size > view.len(d) {
+    r.bad = true
+    return 0
+  }
+  var v: u64 = 0
+  var k: u64 = size
+  loop {
+    if k == 0 { break }
+    k -= 1
+    v = v * 256 + byte_at(d, r.at + k)
+  }
+  r.at += size
+  v
+}
+fn words(d: view<byte>, r: ref<Reader>) -> string effects {alloc} {
+  let from: u64 = r.at
+  loop {
+    if whole(d, r, 1) == 0 or r.bad or r.at - from > 255 { break }
+  }
+  if r.at <= from { return string.new() }
+  match str.from_bytes(view.slice(d, from, r.at - 1)) { some(v) => string.copy(v), none => string.new(), }
+}
+fn signed(v: u64) -> i64 effects {} { if v >= 2147483648 { cast.wrap(v) - 4294967296 } else { cast.wrap(v) } }
+// Half floats: 1 sign, 5 exponent, 10 fraction.
+pub fn half(v: u64) -> f64 effects {} {
+  let sign: f64 = if v >= 32768 { -1.0 } else { 1.0 }
+  let e: u64 = (v >> 10) & 31
+  let m: f64 = plane.count_f(v & 1023)
+  if e == 0 { return sign * m / 16777216.0 }
+  if e == 31 { return if m == 0.0 { sign * 1.0e30 } else { 0.0 } }
+  sign * (1.0 + m / 1024.0) * fl.pow(2.0, plane.count_f(e) - 15.0)
+}
+// Undoes what was done before packing: each byte was written as its difference from the one before, and even and odd bytes apart.
+fn unmixed(d: view<byte>) -> array<byte> effects {alloc} {
+  var plain: array<u8> = array.new()
+  var last: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i == view.len(d) { break }
+    last = if i == 0 { byte_at(d, 0) } else { (last + byte_at(d, i) + 128) & 255 }
+    array.push(plain, cast.wrap(last))
+    i += 1
+  }
+  let middle: u64 = (array.len(plain) + 1) / 2
+  var out: array<byte> = array.new()
+  i = 0
+  loop {
+    if i == array.len(plain) { break }
+    let b: u8 = array.get(plain, if i % 2 == 0 { i / 2 } else { middle + i / 2 })
+    array.push(out, cast.bits(b))
+    i += 1
+  }
+  out
+}
+fn runs(d: view<byte>, most: u64) -> array<byte> effects {alloc} {
+  var out: array<byte> = array.new()
+  var i: u64 = 0
+  loop {
+    if i >= view.len(d) or array.len(out) >= most { break }
+    let n: u64 = byte_at(d, i)
+    i += 1
+    var k: u64 = 0
+    if n >= 128 {
+      // So many bytes as they are.
+      loop {
+        if k == 256 - n or i >= view.len(d) { break }
+        array.push(out, view.get(d, i))
+        i += 1
+        k += 1
+      }
+    } else if i < view.len(d) {
+      loop {
+        if k > n { break }
+        array.push(out, view.get(d, i))
+        k += 1
+      }
+      i += 1
+    }
+  }
+  out
+}
+// Which of a pixel's numbers a channel holds: 0 to 3 colours and cover, 4 distance, 5 object number, 9 none of these.
+fn role(name: str) -> u64 effects {} {
+  if str.eq(name, "R") { return 0 }
+  if str.eq(name, "G") { return 1 }
+  if str.eq(name, "B") { return 2 }
+  if str.eq(name, "A") { return 3 }
+  if str.eq(name, "depth.Z") or str.eq(name, "Z") { return 4 }
+  if str.eq(name, "id.Y") { return 5 }
+  if str.eq(name, "Y") { return 6 }
+  9
+}
+/// The picture of a file: its colours as light, and distances and object numbers when it has them. A distance of 0 or less says that there
+/// is nothing; it is read as infinitely far.
+pub fn decode(d: view<byte>) -> result<plane.Plane, string> effects {alloc} {
+  var r: Reader = Reader {at: 0, bad: false}
+  if whole(d, r, 4) != 20000630 { return result.err("this is no EXR file") }
+  let version: u64 = whole(d, r, 4)
+  if version & 255 != 2 { return result.err("this kind of EXR file is not known") }
+  if version & 512 != 0 { return result.err("EXR files in tiles are not read, only in rows") }
+  if version & 6144 != 0 { return result.err("EXR files of several parts are not read") }
+  var channels: array<Channel> = array.new()
+  var packing: u64 = 99
+  var x0: i64 = 0
+  var y0: i64 = 0
+  var x1: i64 = -1
+  var y1: i64 = -1
+  loop {
+    let name: string = words(d, r)
+    if str.len(str.view(name)) == 0 { break }
+    let sort: string = words(d, r)
+    let size: u64 = whole(d, r, 4)
+    let next: u64 = r.at + size
+    if r.bad or next > view.len(d) { return result.err("the EXR file is cut off") }
+    let n: str = str.view(name)
+    if str.eq(n, "channels") {
+      loop {
+        let one: string = words(d, r)
+        if str.len(str.view(one)) == 0 { break }
+        let kind: u64 = whole(d, r, 4)
+        let _ = whole(d, r, 4)
+        let sx: u64 = whole(d, r, 4)
+        let sy: u64 = whole(d, r, 4)
+        if r.bad or kind > 2 { return result.err("the EXR file is damaged: its channels make no sense") }
+        if sx != 1 or sy != 1 { return result.err("EXR files with channels of different sizes are not read") }
+        array.push(channels, Channel {name: one, sort: kind, x_step: sx, y_step: sy})
+      }
+    } else if str.eq(n, "compression") { packing = whole(d, r, 1) } else if str.eq(n, "dataWindow") {
+      x0 = signed(whole(d, r, 4))
+      y0 = signed(whole(d, r, 4))
+      x1 = signed(whole(d, r, 4))
+      y1 = signed(whole(d, r, 4))
+    }
+    r.at = next
+  }
+  if x1 < x0 or y1 < y0 or x1 - x0 >= 65536 or y1 - y0 >= 65536 or array.len(channels) == 0 { return result.err("the EXR file does not say how large its picture is, or has no channels") }
+  if packing > 3 { return result.err("this EXR file is packed in a way that is not read; none, RLE, ZIPS and ZIP are") }
+  let wide: u64 = cast.wrap(x1 - x0 + 1)
+  let high: u64 = cast.wrap(y1 - y0 + 1)
+  var row_bytes: u64 = 0
+  var have: array<bool> = array.repeat(false, 7)
+  var i: u64 = 0
+  loop {
+    if i == array.len(channels) { break }
+    let c: ref<Channel> = array.borrow(channels, i)
+    row_bytes += wide * (if c.sort == 1 { 2 } else { 4 })
+    let to: u64 = role(str.view(struct.borrow(c, field=name)))
+    if to < 7 { array.set(have, to, true) }
+    i += 1
+  }
+  let grey: bool = array.get(have, 6) and not array.get(have, 0)
+  if not grey and not array.get(have, 0) and not array.get(have, 1) and not array.get(have, 2) { return result.err("the EXR file has no colours (R, G, B or Y)") }
+  let each: u64 = if packing == 3 { 16 } else { 1 }
+  let blocks: u64 = (high + each - 1) / each
+  let table: u64 = r.at
+  if table + blocks * 8 > view.len(d) { return result.err("the EXR file is cut off") }
+  var out: plane.Plane = plane.clear(wide, high)
+  if array.get(have, 4) { out.far = array.repeat(1.0e30, wide * high) }
+  if array.get(have, 5) { out.ids = array.repeat(0, wide * high) }
+  if not array.get(have, 3) {
+    i = 0
+    loop {
+      if i == wide * high { break }
+      array.set(out.px, i * 4 + 3, 1.0)
+      i += 1
+    }
+  }
+  var b: u64 = 0
+  loop {
+    if b == blocks { break }
+    r.at = table + b * 8
+    r.at = whole(d, r, 8)
+    let first: i64 = signed(whole(d, r, 4)) - y0
+    let size: u64 = whole(d, r, 4)
+    if r.bad or first < 0 or r.at + size > view.len(d) { return result.err("the EXR file is cut off or damaged") }
+    let top: u64 = cast.wrap(first)
+    if top >= high { return result.err("the EXR file is damaged: a row lies outside the picture") }
+    let rows: u64 = if top + each > high { high - top } else { each }
+    let raw: view<byte> = view.slice(d, r.at, r.at + size)
+    // Packed blocks that would not have become smaller are written as they are.
+    let packed: bool = packing != 0 and size < rows * row_bytes
+    var open: array<byte> = array.new()
+    if packed {
+      if packing == 1 {
+        var plain: array<byte> = runs(raw, rows * row_bytes)
+        open = unmixed(array.view(plain))
+      } else {
+        match inflate.inflate_zlib(raw, rows * row_bytes) {
+          ok(v) => { open = unmixed(bytes.view(v)) },
+          err(_) => { return result.err("the EXR file is damaged: a packed row cannot be opened") },
+        }
+      }
+    }
+    if not packed { open = array.copy(raw) }
+    let data: view<byte> = array.view(open)
+    if view.len(data) < rows * row_bytes { return result.err("the EXR file is damaged: a row is too short") }
+    var at: Reader = Reader {at: 0, bad: false}
+    var y: u64 = top
+    loop {
+      if y == top + rows { break }
+      var c: u64 = 0
+      loop {
+        if c == array.len(channels) { break }
+        let one: ref<Channel> = array.borrow(channels, c)
+        let to: u64 = role(str.view(struct.borrow(one, field=name)))
+        let sort: u64 = one.sort
+        var x: u64 = 0
+        if to > 6 { at.at += wide * (if sort == 1 { 2 } else { 4 }) } else {
+          loop {
+            if x == wide { break }
+            let bits: u64 = whole(data, at, if sort == 1 { 2 } else { 4 })
+            let pixel: u64 = y * wide + x
+            if to == 5 {
+              let f: f32 = cast.bits(low(bits))
+              array.set(out.ids, pixel, if sort == 0 { low(bits) } else { cast.sat(plane.real(f)) })
+            } else {
+              let f: f32 = cast.bits(low(bits))
+              let v: f64 = if sort == 1 { half(bits) } else if sort == 2 { plane.real(f) } else { plane.count_f(bits) }
+              let good: f64 = if fl.is_finite(v) { v } else { 0.0 }
+              if to == 4 { array.set(out.far, pixel, cast.float(if fl.is_finite(v) and v > 0.0 { v } else { 1.0e30 })) } else if to == 6 {
+                if grey {
+                  array.set(out.px, pixel * 4, cast.float(good))
+                  array.set(out.px, pixel * 4 + 1, cast.float(good))
+                  array.set(out.px, pixel * 4 + 2, cast.float(good))
+                }
+              } else { array.set(out.px, pixel * 4 + to, cast.float(good)) }
+            }
+            x += 1
+          }
+        }
+        c += 1
+      }
+      y += 1
+    }
+    b += 1
+  }
+  result.ok(out)
+}
+fn low(v: u64) -> u32 effects {} { cast.wrap(v) }

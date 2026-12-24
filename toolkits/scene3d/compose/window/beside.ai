@@ -1,0 +1,232 @@
+// Work beside the window for the Compositing page (editor/work.ai): one picture of the plan for the page or as a file, and the whole film. All of
+// it on the processor. The film is made in pieces of a few pictures, one a turn, so that the bar moves and Stop works; at the end the pieces
+// are joined without being pressed a second time, and get their sound.
+module toolkit.scene3d.compose.window.beside
+import "../../editor/work.ai" as work
+import "../make.ai" as make
+import "../plan.ai" as plan
+import "../plane.ai" as plane
+import "../reading.ai" as reading
+import "../sound.ai" as sound
+import "../store.ai" as store
+import std.files as files
+import std.media.ffmpeg as ffmpeg
+import std.path as path
+import std.process as proc
+import std.text as text
+
+pub const SIZE: str = "compose.size"
+pub const PICTURE: str = "compose.picture"
+pub const STILL: str = "compose.still"
+pub const FILM: str = "compose.film"
+const PIECE: u64 = 24
+
+pub fn run_order(wanted: work.Order own) -> work.Answer effects {alloc, env, fs.meta, fs.read, fs.write, io.write, process, thread, time} {
+  var o: work.Order = wanted
+  let kind: string = string.copy(str.view(struct.borrow(o, field=kind)))
+  let made: result<work.Answer, string> = if str.eq(str.view(kind), SIZE) { size(o) } else if str.eq(str.view(kind), PICTURE) { picture(o) } else if str.eq(str.view(kind), STILL) { still(o) } else { film(o) }
+  match made {
+    ok(v) => v,
+    err(why) => {
+      var out: work.Answer = work.failed(o, str.view(why))
+      let words: string = string.copy(str.view(struct.borrow(o, field=words)))
+      out.words = words
+      out },
+  }
+}
+// The words of an order: so many lines, then the plan.
+fn cut(words: str, lines: u64) -> result<array<string>, string> effects {alloc} {
+  var out: array<string> = array.new()
+  var from: u64 = 0
+  loop {
+    if array.len(out) == lines { break }
+    let at: u64 = match str.find(str.slice(words, from, str.len(words)), "\n") { some(v) => from + v, none => { return result.err("an order without its plan") }, }
+    array.push(out, string.copy(str.slice(words, from, at)))
+    from = at + 1
+  }
+  array.push(out, string.copy(str.slice(words, from, str.len(words))))
+  result.ok(out)
+}
+fn number(words: ref<string>) -> u64 effects {} { match text.parse_u64(str.view(words)) { some(v) => v, none => 0, } }
+fn made(source: str, scale: f64, frame: u64) -> result<plane.Plane, string> effects {alloc, env, fs.meta, fs.read, io.write, process, time} {
+  var p: plan.Plan = try reading.read(source)
+  let last: u64 = p.frames - 1
+  var m: make.Maker = try make.begin(p, "", scale)
+  let out: result<plane.Plane, string> = make.picture(m, if frame > last { last } else { frame })
+  make.end(m)
+  out
+}
+// words: anything in one line, then the file; both come back. The answer: five numbers, see `found`.
+pub type Found = struct { wide: u64, high: u64, frames: u64, fps: f64, sound: bool }
+fn size(o: ref<work.Order>) -> result<work.Answer, string> effects {alloc, env, fs.meta, fs.read, io.write, process, time} {
+  var parts: array<string> = try cut(str.view(struct.borrow(o, field=words)), 1)
+  let file: string = string.copy(str.view(array.borrow(parts, 1)))
+  var out: work.Answer = work.answer(o)
+  let data: ref<array<byte>> = struct.borrow(out, field=data)
+  if text.ends_with(str.view(text.lower_ascii(str.view(file))), ".exr") {
+    var table: array<f32> = plane.table()
+    let p: plane.Plane = try store.read(str.view(file), table)
+    put_u32(data, p.wide)
+    put_u32(data, p.high)
+  } else {
+    let a: store.About = try store.about(str.view(file))
+    put_u32(data, a.wide)
+    put_u32(data, a.high)
+    put_u32(data, a.frames)
+    put_u32(data, cast.sat(float.round(a.fps * 1000000.0)))
+    put_u32(data, if a.sound { 1 } else { 0 })
+  }
+  let words: string = string.copy(str.view(struct.borrow(o, field=words)))
+  out.words = words
+  result.ok(out)
+}
+fn u32_at(data: view<byte>, at: u64) -> u64 effects {} {
+  if at + 4 > view.len(data) { return 0 }
+  let v: u32 = view.read_u32_le(data, at)
+  cast.wrap(v)
+}
+pub fn found(data: view<byte>) -> Found effects {} {
+  Found {wide: u32_at(data, 0), high: u32_at(data, 4), frames: u32_at(data, 8), fps: plane.count_f(u32_at(data, 12)) / 1000000.0, sound: u32_at(data, 16) == 1}
+}
+// words: the number of the picture, how wide it shall be, the plan. The answer: width and height, then its pixels.
+fn picture(o: ref<work.Order>) -> result<work.Answer, string> effects {alloc, env, fs.meta, fs.read, io.write, process, time} {
+  var parts: array<string> = try cut(str.view(struct.borrow(o, field=words)), 2)
+  var p: plan.Plan = try reading.read(str.view(array.borrow(parts, 2)))
+  let scale: f64 = plane.count_f(number(array.borrow(parts, 1))) / plane.count_f(p.width)
+  var one: plane.Plane = try made(str.view(array.borrow(parts, 2)), plane.held(scale), number(array.borrow(parts, 0)))
+  var out: work.Answer = work.answer(o)
+  put_u32(struct.borrow(out, field=data), one.wide)
+  put_u32(struct.borrow(out, field=data), one.high)
+  let pixels: array<byte> = plane.to_bytes(one, false, false)
+  let data: ref<array<byte>> = struct.borrow(out, field=data)
+  array.reserve(data, 8 + array.len(pixels))
+  var i: u64 = 0
+  loop {
+    if i == array.len(pixels) { break }
+    array.push(data, array.get(pixels, i))
+    i += 1
+  }
+  let words: string = string.copy(str.view(struct.borrow(o, field=words)))
+  out.words = words
+  result.ok(out)
+}
+fn put_u32(out: ref<array<byte>>, v: u64) -> unit effects {alloc} {
+  var i: u64 = 0
+  loop {
+    if i == 4 { break }
+    let b: u8 = cast.wrap(v >> (i * 8))
+    array.push(out, cast.bits(b))
+    i += 1
+  }
+}
+// words: the number of the picture, the file, the plan.
+fn still(o: ref<work.Order>) -> result<work.Answer, string> effects {alloc, env, fs.meta, fs.read, fs.write, io.write, process, time} {
+  var parts: array<string> = try cut(str.view(struct.borrow(o, field=words)), 2)
+  var one: plane.Plane = try made(str.view(array.borrow(parts, 2)), 1.0, number(array.borrow(parts, 0)))
+  try store.write(one, str.view(array.borrow(parts, 1)), true)
+  var out: work.Answer = work.answer(o)
+  let to: string = string.copy(str.view(array.borrow(parts, 1)))
+  out.words = to
+  result.ok(out)
+}
+
+// ---------------------------------------------------------------- the film
+fn piece_name(to: str, i: u64) -> string effects {alloc} {
+  var out: string = string.copy(to)
+  string.append(out, ".piece-")
+  string.append(out, string.from_int(i))
+  string.append(out, ".mp4")
+  out
+}
+fn beside_it(to: str, tail: str) -> string effects {alloc} { text.concat(to, tail) }
+/// Takes away what a film that was not finished has left. words: those of its order.
+pub fn sweep(words: str) -> unit effects {alloc, fs.write} {
+  var parts: array<string> = match cut(words, 2) { ok(v) => v, err(_) => { return () }, }
+  let to: string = string.copy(str.view(array.borrow(parts, 1)))
+  let done: u64 = number(array.borrow(parts, 0))
+  var i: u64 = 0
+  loop {
+    if i > done / PIECE { break }
+    let _ = files.remove(str.view(piece_name(str.view(to), i)))
+    i += 1
+  }
+  let _ = files.remove(str.view(beside_it(str.view(to), ".pieces.txt")))
+  let _ = files.remove(str.view(beside_it(str.view(to), ".pieces.wav")))
+  let _ = files.remove(str.view(beside_it(str.view(to), ".pieces.mp4")))
+}
+fn put(film: ref<store.Film>, _frame: u64, data: view<byte>) -> result<unit, string> effects {alloc, fs.write, io.write, process, time} { store.add_picture(film, data) }
+// words: how many pictures are done, the file, the plan.
+fn film(o: ref<work.Order>) -> result<work.Answer, string> effects {alloc, env, fs.meta, fs.read, fs.write, io.write, process, thread, time} {
+  let words: string = string.copy(str.view(struct.borrow(o, field=words)))
+  let out: result<work.Answer, string> = piece(o, str.view(words))
+  if not result.is_ok(out) { sweep(str.view(words)) }
+  out
+}
+fn piece(o: ref<work.Order>, words: str) -> result<work.Answer, string> effects {alloc, env, fs.meta, fs.read, fs.write, io.write, process, thread, time} {
+  var parts: array<string> = try cut(words, 2)
+  let done: u64 = number(array.borrow(parts, 0))
+  let to: string = string.copy(str.view(array.borrow(parts, 1)))
+  let source: string = string.copy(str.view(array.borrow(parts, 2)))
+  var p: plan.Plan = try reading.read(str.view(source))
+  let all: u64 = p.frames
+  var out: work.Answer = work.answer(o)
+  out.all = all + PIECE
+  if done < all {
+    let last: u64 = if done + PIECE < all { done + PIECE } else { all }
+    var m: make.Maker = try make.begin(p, "", 1.0)
+    var one: store.Film = try store.begin(str.view(piece_name(str.view(to), done / PIECE)), m.wide, m.high, m.fps, "", 15, true)
+    let made: result<unit, string> = make.run<store.Film>(m, done, last, 4, one, put)
+    make.end(m)
+    match made { ok(_) => {}, err(why) => {
+        store.abandon(one)
+        return result.err(why) }, }
+    try store.finish(one)
+    var next: string = string.from_int(last)
+    string.append(next, str.slice(words, str.len(str.view(array.borrow(parts, 0))), str.len(words)))
+    out.words = next
+    out.done = last
+    out.finished = false
+    return result.ok(out)
+  }
+  // All pieces are there: one film of them.
+  var list: string = string.new()
+  var i: u64 = 0
+  loop {
+    if i * PIECE >= all { break }
+    // The list lies beside them.
+    string.append(list, "file '")
+    string.append(list, str.view(text.replace(str.view(path.basename(str.view(piece_name(str.view(to), i)))), "'", "'\\''")))
+    string.append(list, "'\n")
+    i += 1
+  }
+  let list_name: string = beside_it(str.view(to), ".pieces.txt")
+  match files.write_text(str.view(list_name), str.view(list)) { ok(_) => {}, err(why) => { return result.err(string.copy(str.view(files.error_text(why)))) }, }
+  let joined: string = beside_it(str.view(to), ".pieces.mp4")
+  var argv: array<string> = [ffmpeg.ffmpeg_program(), "-nostdin", "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i"]
+  array.push(argv, string.copy(str.view(list_name)))
+  let sounds: bool = array.len(p.sounds) > 0
+  if sounds {
+    let wav: string = beside_it(str.view(to), ".pieces.wav")
+    var mixed: sound.Mixed = try sound.mix(p, "")
+    try sound.write(struct.borrow(mixed, field=track), str.view(wav))
+    array.push(argv, "-i")
+    array.push(argv, wav)
+  }
+  let more: array<str> = ["-c:v", "copy", "-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart"]
+  i = 0
+  loop {
+    if i == array.len(more) { break }
+    array.push(argv, string.copy(array.get(more, i)))
+    i += 1
+  }
+  array.push(argv, string.copy(str.view(joined)))
+  match proc.output(argv, 65536, 600000) {
+    ok(ran) => { if not proc.success(ran.status) { return result.err(text.concat("the pieces of the film could not be joined: ", ran.stderr)) } },
+    err(why) => { return result.err(string.copy(str.view(files.error_text(why)))) },
+  }
+  match files.rename(str.view(joined), str.view(to)) { ok(_) => {}, err(why) => { return result.err(string.copy(str.view(files.error_text(why)))) }, }
+  sweep(words)
+  out.words = to
+  out.done = all + PIECE
+  result.ok(out)
+}

@@ -1,0 +1,497 @@
+// A bounding volume hierarchy over boxes: built once for the triangles of a mesh, and once more for the
+// placed copies of a scene. Binned surface-area heuristic (Wald, "On fast construction of SAH-based bounding
+// volume hierarchies", 2007), two children per node.
+//
+// A node is 16 words and holds the boxes of its two children, so a ray reads one node to choose between them:
+//   0-2 lower corner of child 0, 3 code of child 0, 4-6 its upper corner, 7 code of child 1,
+//   8-10 lower corner of child 1, 11 unused, 12-14 its upper corner, 15 unused.
+// A code is a node's number, or LEAF | (count - 1) << 28 | first for `count` entries of `order` from `first`.
+// The root is a code as well, so a tree of a few boxes is one leaf and has no nodes.
+//
+// No tree is deeper than MOST_DEPTH: past SAH_DEPTH levels the boxes are halved by number.
+module toolkit.scene3d.studio.bvh
+import std.tasks as tasks
+
+pub const LEAF: u32 = 2147483648
+pub const NODE_WORDS: u64 = 16
+pub const MOST_DEPTH: u64 = 60
+const SAH_DEPTH: u64 = 30
+const BINS: u64 = 16
+const FAR_AWAY: f32 = 3.0e38
+
+pub type Tree = struct { nodes: array<u32>, order: array<u32>, root: u32, depth: u64 }
+
+// Six numbers of a box, then six of the box around the middles of what it holds.
+type Extent = struct { x0: f32, y0: f32, z0: f32, x1: f32, y1: f32, z1: f32, a0: f32, b0: f32, c0: f32, a1: f32, b1: f32, c1: f32 }
+type Part = struct { start: u64, end: u64, depth: u64, parent: u64, side: u64, extent: Extent }
+
+fn below(a: f32, b: f32) -> f32 effects {} { if a < b { a } else { b } }
+fn above(a: f32, b: f32) -> f32 effects {} { if a > b { a } else { b } }
+fn half(x: f32, y: f32, z: f32) -> f32 effects {} { if x < 0.0 { 0.0 } else { x * y + y * z + z * x } }
+
+// Half the surface of the box whose six numbers start at `at`; nothing for an empty one.
+fn surface(v: ref<array<f32>>, at: u64) -> f32 effects {} {
+  half(array.get(v, at + 3) - array.get(v, at), array.get(v, at + 4) - array.get(v, at + 1), array.get(v, at + 5) - array.get(v, at + 2))
+}
+fn empty_box(v: ref<array<f32>>, at: u64) -> unit effects {} {
+  var i: u64 = 0
+  loop {
+    if i == 3 { break }
+    array.set(v, at + i, FAR_AWAY)
+    array.set(v, at + 3 + i, -FAR_AWAY)
+    i = i + 1
+  }
+  ()
+}
+fn nothing() -> Extent effects {} {
+  Extent { x0: FAR_AWAY, y0: FAR_AWAY, z0: FAR_AWAY, x1: -FAR_AWAY, y1: -FAR_AWAY, z1: -FAR_AWAY,
+    a0: FAR_AWAY, b0: FAR_AWAY, c0: FAR_AWAY, a1: -FAR_AWAY, b1: -FAR_AWAY, c1: -FAR_AWAY }
+}
+// Items are ITEM words: the box, the number of the thing in it, one unused. They are moved, not their
+// numbers, so every pass reads memory in order.
+const ITEM: u64 = 8
+
+// The extent of items [start, end).
+fn around(items: ref<array<f32>>, start: u64, end: u64) -> Extent effects {} {
+  var x0: f32 = FAR_AWAY
+  var y0: f32 = FAR_AWAY
+  var z0: f32 = FAR_AWAY
+  var x1: f32 = -FAR_AWAY
+  var y1: f32 = -FAR_AWAY
+  var z1: f32 = -FAR_AWAY
+  var a0: f32 = FAR_AWAY
+  var b0: f32 = FAR_AWAY
+  var c0: f32 = FAR_AWAY
+  var a1: f32 = -FAR_AWAY
+  var b1: f32 = -FAR_AWAY
+  var c1: f32 = -FAR_AWAY
+  let v: view<f32> = array.view(items)
+  var at: u64 = start * ITEM
+  loop {
+    if at >= end * ITEM { break }
+    let lx: f32 = view.get(v, at)
+    let ly: f32 = view.get(v, at + 1)
+    let lz: f32 = view.get(v, at + 2)
+    let hx: f32 = view.get(v, at + 3)
+    let hy: f32 = view.get(v, at + 4)
+    let hz: f32 = view.get(v, at + 5)
+    x0 = below(x0, lx)
+    y0 = below(y0, ly)
+    z0 = below(z0, lz)
+    x1 = above(x1, hx)
+    y1 = above(y1, hy)
+    z1 = above(z1, hz)
+    let a: f32 = lx * 0.5 + hx * 0.5
+    let b: f32 = ly * 0.5 + hy * 0.5
+    let c: f32 = lz * 0.5 + hz * 0.5
+    a0 = below(a0, a)
+    b0 = below(b0, b)
+    c0 = below(c0, c)
+    a1 = above(a1, a)
+    b1 = above(b1, b)
+    c1 = above(c1, c)
+    at = at + ITEM
+  }
+  Extent { x0: x0, y0: y0, z0: z0, x1: x1, y1: y1, z1: z1, a0: a0, b0: b0, c0: c0, a1: a1, b1: b1, c1: c1 }
+}
+
+fn bin_of(middle: f32, low: f32, scale: f32) -> u64 effects {} {
+  let bin: u64 = cast.sat((middle - low) * scale)
+  if bin >= BINS { BINS - 1 } else { bin }
+}
+// Bins per unit along an axis; 0 when the middles all lie together.
+fn spread(low: f32, high: f32) -> f32 effects {} {
+  let wide: f32 = high - low
+  if not (wide > 0.0) { return 0.0 }
+  let scale: f32 = 15.999 / wide
+  if scale < FAR_AWAY { scale } else { 0.0 }
+}
+fn join(v: ref<array<f32>>, at: u64, w: ref<array<f32>>, from: u64) -> unit effects {} {
+  var i: u64 = 0
+  loop {
+    if i == 3 { break }
+    array.set(v, at + i, below(array.get(v, at + i), array.get(w, from + i)))
+    array.set(v, at + 3 + i, above(array.get(v, at + 3 + i), array.get(w, from + 3 + i)))
+    i = i + 1
+  }
+  ()
+}
+fn stretch(v: ref<array<f32>>, at: u64, lx: f32, ly: f32, lz: f32, hx: f32, hy: f32, hz: f32) -> unit effects {} {
+  array.set(v, at, below(array.get(v, at), lx))
+  array.set(v, at + 1, below(array.get(v, at + 1), ly))
+  array.set(v, at + 2, below(array.get(v, at + 2), lz))
+  array.set(v, at + 3, above(array.get(v, at + 3), hx))
+  array.set(v, at + 4, above(array.get(v, at + 4), hy))
+  array.set(v, at + 5, above(array.get(v, at + 5), hz))
+  ()
+}
+
+type Bins = struct { boxes: array<f32>, held: array<u64>, right: array<f32>, grown: array<f32> }
+fn bins() -> Bins effects {alloc} {
+  Bins { boxes: array.repeat(0.0, 3 * BINS * 6), held: array.repeat(0, 3 * BINS), right: array.repeat(0.0, BINS), grown: array.repeat(0.0, 6) }
+}
+type Cut = struct { axis: u64, bin: u64 }
+const AXIS_LEAF: u64 = 3
+const AXIS_HALVES: u64 = 4
+
+// Where to cut a part: an axis and the first bin of its right side, or no cut, or a cut by number.
+fn choose(items: ref<array<f32>>, part: Part, most: u64, b: ref<Bins>) -> Cut effects {} {
+  let n: u64 = part.end - part.start
+  if n == 1 { return Cut { axis: AXIS_LEAF, bin: 0 } }
+  let otherwise: Cut = Cut { axis: if n <= most { AXIS_LEAF } else { AXIS_HALVES }, bin: 0 }
+  if part.depth >= SAH_DEPTH { return otherwise }
+  let e: Extent = part.extent
+  let sx: f32 = spread(e.a0, e.a1)
+  let sy: f32 = spread(e.b0, e.b1)
+  let sz: f32 = spread(e.c0, e.c1)
+  let boxes: ref<array<f32>> = struct.borrow(b, field=boxes)
+  let held: ref<array<u64>> = struct.borrow(b, field=held)
+  let right: ref<array<f32>> = struct.borrow(b, field=right)
+  let grown: ref<array<f32>> = struct.borrow(b, field=grown)
+  var i: u64 = 0
+  loop {
+    if i == 3 * BINS { break }
+    empty_box(boxes, i * 6)
+    array.set(held, i, 0)
+    i = i + 1
+  }
+  let v: view<f32> = array.view(items)
+  var at: u64 = part.start * ITEM
+  loop {
+    if at >= part.end * ITEM { break }
+    let lx: f32 = view.get(v, at)
+    let ly: f32 = view.get(v, at + 1)
+    let lz: f32 = view.get(v, at + 2)
+    let hx: f32 = view.get(v, at + 3)
+    let hy: f32 = view.get(v, at + 4)
+    let hz: f32 = view.get(v, at + 5)
+    let p: u64 = bin_of(lx * 0.5 + hx * 0.5, e.a0, sx)
+    let q: u64 = BINS + bin_of(ly * 0.5 + hy * 0.5, e.b0, sy)
+    let r: u64 = 2 * BINS + bin_of(lz * 0.5 + hz * 0.5, e.c0, sz)
+    stretch(boxes, p * 6, lx, ly, lz, hx, hy, hz)
+    stretch(boxes, q * 6, lx, ly, lz, hx, hy, hz)
+    stretch(boxes, r * 6, lx, ly, lz, hx, hy, hz)
+    array.set(held, p, array.get(held, p) + 1)
+    array.set(held, q, array.get(held, q) + 1)
+    array.set(held, r, array.get(held, r) + 1)
+    at = at + ITEM
+  }
+  let whole: f32 = half(e.x1 - e.x0, e.y1 - e.y0, e.z1 - e.z0)
+  let amount: f32 = cast.float(n)
+  var best: f32 = if n <= most { amount * whole } else { FAR_AWAY }
+  var chosen: Cut = otherwise
+  var axis: u64 = 0
+  loop {
+    if axis == 3 { break }
+    empty_box(grown, 0)
+    var seen: u64 = 0
+    var k: u64 = BINS - 1
+    loop {
+      if k == 0 { break }
+      join(grown, 0, boxes, (axis * BINS + k) * 6)
+      seen = seen + array.get(held, axis * BINS + k)
+      let weight: f32 = cast.float(seen)
+      array.set(right, k, surface(grown, 0) * weight)
+      k = k - 1
+    }
+    empty_box(grown, 0)
+    seen = 0
+    k = 1
+    loop {
+      if k == BINS { break }
+      join(grown, 0, boxes, (axis * BINS + k - 1) * 6)
+      seen = seen + array.get(held, axis * BINS + k - 1)
+      if seen > 0 and seen < n {
+        let weight: f32 = cast.float(seen)
+        let cost: f32 = whole + surface(grown, 0) * weight + array.get(right, k)
+        if cost < best {
+          best = cost
+          chosen = Cut { axis: axis, bin: k }
+        }
+      }
+      k = k + 1
+    }
+    axis = axis + 1
+  }
+  chosen
+}
+
+// Reorders a part so that its left side comes first; gives where the right side starts.
+fn divide(items: ref<array<f32>>, part: Part, cut: Cut) -> u64 effects {} {
+  if cut.axis == AXIS_HALVES { return part.start + (part.end - part.start) / 2 }
+  let e: Extent = part.extent
+  let low: f32 = if cut.axis == 0 { e.a0 } else if cut.axis == 1 { e.b0 } else { e.c0 }
+  let high: f32 = if cut.axis == 0 { e.a1 } else if cut.axis == 1 { e.b1 } else { e.c1 }
+  let scale: f32 = spread(low, high)
+  var front: u64 = part.start
+  var back: u64 = part.end
+  loop {
+    if front == back { break }
+    let at: u64 = front * ITEM + cut.axis
+    if bin_of(array.get(items, at) * 0.5 + array.get(items, at + 3) * 0.5, low, scale) < cut.bin { front = front + 1 } else {
+      back = back - 1
+      var k: u64 = 0
+      loop {
+        if k == ITEM { break }
+        array.swap(items, front * ITEM + k, back * ITEM + k)
+        k = k + 1
+      }
+    }
+  }
+  front
+}
+
+fn put_node(nodes: ref<array<u32>>) -> u64 effects {alloc} {
+  let node: u64 = array.len(nodes) / NODE_WORDS
+  var i: u64 = 0
+  loop {
+    if i == NODE_WORDS { break }
+    array.push(nodes, 0)
+    i = i + 1
+  }
+  node
+}
+fn put_child(nodes: ref<array<u32>>, node: u64, side: u64, e: Extent, code: u32) -> unit effects {} {
+  let at: u64 = node * NODE_WORDS + side * 8
+  array.set(nodes, at, cast.bits(e.x0))
+  array.set(nodes, at + 1, cast.bits(e.y0))
+  array.set(nodes, at + 2, cast.bits(e.z0))
+  array.set(nodes, at + 4, cast.bits(e.x1))
+  array.set(nodes, at + 5, cast.bits(e.y1))
+  array.set(nodes, at + 6, cast.bits(e.z1))
+  array.set(nodes, node * NODE_WORDS + 3 + side * 4, code)
+  ()
+}
+
+const NOWHERE: u64 = 18446744073709551615
+
+// The tree of a whole item array, starting `depth` levels down.
+fn grow(items: array<f32> own, depth: u64, most: u64) -> Tree effects {alloc} {
+  var held: array<f32> = items
+  let count: u64 = array.len(held) / ITEM
+  var nodes: array<u32> = array.new()
+  var root: u32 = LEAF
+  var deepest: u64 = depth
+  var parts: array<Part> = array.new()
+  var room: Bins = bins()
+  if count > 0 { array.push(parts, Part { start: 0, end: count, depth: depth, parent: NOWHERE, side: 0, extent: around(held, 0, count) }) }
+  loop {
+    let part: Part = match array.pop(parts) { some(value) => value, none => { break }, }
+    if part.depth > deepest { deepest = part.depth }
+    let cut: Cut = choose(held, part, most, room)
+    var code: u32 = 0
+    if cut.axis == AXIS_LEAF {
+      let first: u32 = cast.wrap(part.start)
+      let more: u32 = cast.wrap(part.end - part.start - 1)
+      code = LEAF | (more << 28) | first
+    } else {
+      let split: u64 = divide(held, part, cut)
+      let node: u64 = put_node(nodes)
+      code = cast.wrap(node)
+      array.push(parts, Part { start: split, end: part.end, depth: part.depth + 1, parent: node, side: 1, extent: around(held, split, part.end) })
+      array.push(parts, Part { start: part.start, end: split, depth: part.depth + 1, parent: node, side: 0, extent: around(held, part.start, split) })
+    }
+    if part.parent == NOWHERE { root = code } else { put_child(nodes, part.parent, part.side, part.extent, code) }
+  }
+  Tree { nodes: nodes, order: numbers_of(held), root: root, depth: deepest }
+}
+fn numbers_of(items: ref<array<f32>>) -> array<u32> effects {alloc} {
+  let count: u64 = array.len(items) / ITEM
+  var order: array<u32> = array.new()
+  array.reserve(order, count)
+  var i: u64 = 0
+  loop {
+    if i == count { break }
+    array.push(order, cast.bits(array.get(items, i * ITEM + 6)))
+    i = i + 1
+  }
+  order
+}
+
+// Boxes as `grow` moves them about.
+fn items_of(boxes: view<f32>) -> array<f32> effects {alloc} {
+  let count: u64 = view.len(boxes) / 6
+  var items: array<f32> = array.new()
+  array.reserve(items, count * ITEM)
+  var i: u64 = 0
+  loop {
+    if i == count { break }
+    let number: u32 = cast.wrap(i)
+    array.push(items, view.get(boxes, i * 6))
+    array.push(items, view.get(boxes, i * 6 + 1))
+    array.push(items, view.get(boxes, i * 6 + 2))
+    array.push(items, view.get(boxes, i * 6 + 3))
+    array.push(items, view.get(boxes, i * 6 + 4))
+    array.push(items, view.get(boxes, i * 6 + 5))
+    array.push(items, cast.bits(number))
+    array.push(items, 0.0)
+    i = i + 1
+  }
+  items
+}
+/// The trees of many meshes, the same as `build` gives for each: the small ones at the same time, each on one thread, the large ones one after the
+/// other, as each of those is divided among all threads by itself.
+pub fn build_many(lists: ref<array<array<f32>>>, most: u64) -> array<Tree> effects {alloc, thread} {
+  let count: u64 = array.len(lists)
+  var out: array<Tree> = array.new()
+  var small: array<u64> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == count { break }
+    let one: view<f32> = array.view(array.borrow(lists, i))
+    if view.len(one) / 6 < APART {
+      array.push(small, i)
+      array.push(out, Tree { nodes: [], order: [], root: LEAF, depth: 0 })
+    } else { array.push(out, build(one, most)) }
+    i = i + 1
+  }
+  var made: array<Tree> = array.new()
+  task.scope {
+    var handles: array<task<Tree>> = array.new()
+    i = 0
+    loop {
+      if i == array.len(small) { break }
+      let items: array<f32> = items_of(array.view(array.borrow(lists, array.get(small, i))))
+      let depth: u64 = 0
+      array.push(handles, task.spawn(items, depth, most, fn=grow))
+      i = i + 1
+    }
+    loop {
+      if array.len(handles) == 0 { break }
+      array.push(made, tasks.join_index<Tree>(handles, 0))
+    }
+  }
+  // They come back as 0, n - 1, n - 2, ... (see build); taken from the end that is 1, 2, ..., n - 1 and then 0.
+  i = 1
+  loop {
+    match array.pop(made) { some(tree) => {
+      let at: u64 = array.get(small, if i < array.len(small) { i } else { 0 })
+      let _ = ref.swap(array.borrow(out, at), tree)
+    }, none => { break }, }
+    i = i + 1
+  }
+  out
+}
+// boxes: six finite numbers each, lower corner then upper. most: the largest leaf, 1 to 8. Large trees are
+// divided on this thread until the parts are small, and the parts grow on the task pool; the tree is the
+// same whatever the number of processors.
+pub fn build(boxes: view<f32>, most: u64) -> Tree effects {alloc, thread} {
+  let count: u64 = view.len(boxes) / 6
+  var items: array<f32> = items_of(boxes)
+  if count < APART { return grow(items, 0, most) }
+  var i: u64 = 0
+  // The top of the tree; parts of fewer than count / 64 items are left to tasks.
+  let small: u64 = if count / 64 > 4096 { count / 64 } else { 4096 }
+  var nodes: array<u32> = array.new()
+  var parts: array<Part> = [Part { start: 0, end: count, depth: 0, parent: NOWHERE, side: 0, extent: around(items, 0, count) }]
+  var later: array<Part> = array.new()
+  var room: Bins = bins()
+  loop {
+    let part: Part = match array.pop(parts) { some(value) => value, none => { break }, }
+    if part.end - part.start <= small {
+      array.push(later, part)
+      continue
+    }
+    let split: u64 = divide(items, part, choose(items, part, most, room))
+    let node: u64 = put_node(nodes)
+    if part.parent != NOWHERE { put_child(nodes, part.parent, part.side, part.extent, cast.wrap(node)) }
+    array.push(parts, Part { start: split, end: part.end, depth: part.depth + 1, parent: node, side: 1, extent: around(items, split, part.end) })
+    array.push(parts, Part { start: part.start, end: split, depth: part.depth + 1, parent: node, side: 0, extent: around(items, part.start, split) })
+  }
+  var made: array<Tree> = array.new()
+  task.scope {
+    var handles: array<task<Tree>> = array.new()
+    i = 0
+    loop {
+      if i == array.len(later) { break }
+      let part: Part = array.get(later, i)
+      let mine: array<f32> = array.copy(view.slice(array.view(items), part.start * ITEM, part.end * ITEM))
+      array.push(handles, task.spawn(mine, part.depth, most, fn=grow))
+      i = i + 1
+    }
+    loop {
+      if array.len(handles) == 0 { break }
+      array.push(made, tasks.join_index<Tree>(handles, 0))
+    }
+  }
+  var order: array<u32> = array.repeat(0, count)
+  var deepest: u64 = 0
+  // join_index fills the hole with the last handle, so the results come back as 0, n-1, n-2, ...
+  i = 0
+  loop {
+    if i == array.len(made) { break }
+    let part: Part = array.get(later, if i == 0 { 0 } else { array.len(made) - i })
+    let one: ref<Tree> = array.borrow(made, i)
+    if one.depth > deepest { deepest = one.depth }
+    let first_node: u32 = cast.wrap(array.len(nodes) / NODE_WORDS)
+    let first_item: u32 = cast.wrap(part.start)
+    put_child(nodes, part.parent, part.side, part.extent, moved(one.root, first_node, first_item))
+    var k: u64 = 0
+    loop {
+      if k == array.len(struct.borrow(one, field=nodes)) { break }
+      let word: u32 = array.get(struct.borrow(one, field=nodes), k)
+      array.push(nodes, if k % 16 == 3 or k % 16 == 7 { moved(word, first_node, first_item) } else { word })
+      k = k + 1
+    }
+    k = 0
+    loop {
+      if k == part.end - part.start { break }
+      array.set(order, part.start + k, array.get(struct.borrow(one, field=order), k))
+      k = k + 1
+    }
+    i = i + 1
+  }
+  Tree { nodes: nodes, order: order, root: 0, depth: deepest }
+}
+const APART: u64 = 65536
+
+// A code after its tree is put behind others: nodes and entries counted from there.
+pub fn moved(code: u32, nodes: u32, entries: u32) -> u32 effects {} { if code & LEAF != 0 { code + entries } else { code + nodes } }
+
+// The same tree around boxes that have moved. Children come after their parent, so one pass from the back
+// is enough. Gives the sum of all node surfaces, which tells how much worse the tree has become.
+pub fn refit(tree: ref<Tree>, boxes: view<f32>) -> f64 effects {alloc} {
+  let count: u64 = array.len(struct.borrow(tree, field=nodes)) / NODE_WORDS
+  var covers: array<f32> = array.repeat(0.0, count * 6)
+  var mine: array<f32> = array.repeat(0.0, 6)
+  var sum: f64 = 0.0
+  var node: u64 = count
+  loop {
+    if node == 0 { break }
+    node = node - 1
+    empty_box(covers, node * 6)
+    var side: u64 = 0
+    loop {
+      if side == 2 { break }
+      let code: u32 = array.get(struct.borrow(tree, field=nodes), node * NODE_WORDS + 3 + side * 4)
+      empty_box(mine, 0)
+      if code & LEAF != 0 {
+        let first: u64 = cast.wrap(code & 268435455)
+        let more: u64 = cast.wrap((code >> 28) & 7)
+        var i: u64 = first
+        loop {
+          if i > first + more { break }
+          let item: u64 = cast.wrap(array.get(struct.borrow(tree, field=order), i))
+          stretch(mine, 0, view.get(boxes, item * 6), view.get(boxes, item * 6 + 1), view.get(boxes, item * 6 + 2),
+            view.get(boxes, item * 6 + 3), view.get(boxes, item * 6 + 4), view.get(boxes, item * 6 + 5))
+          i = i + 1
+        }
+      } else {
+        let child: u64 = cast.wrap(code)
+        join(mine, 0, covers, child * 6)
+      }
+      var k: u64 = 0
+      loop {
+        if k == 3 { break }
+        array.set(struct.borrow(tree, field=nodes), node * NODE_WORDS + side * 8 + k, cast.bits(array.get(mine, k)))
+        array.set(struct.borrow(tree, field=nodes), node * NODE_WORDS + side * 8 + 4 + k, cast.bits(array.get(mine, 3 + k)))
+        k = k + 1
+      }
+      join(covers, node * 6, mine, 0)
+      side = side + 1
+    }
+    let part: f64 = cast.float(surface(covers, node * 6))
+    sum = sum + part
+  }
+  sum
+}

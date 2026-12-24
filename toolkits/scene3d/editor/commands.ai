@@ -1,0 +1,977 @@
+// Every command of the editor, in one table: its name for scripts and settings, its words in a menu, its
+// key, and what it does. A new command is a new line here; menus, keys, the command line and tests find it
+// by themselves. What only a program with files, windows or a GPU can do is left as the session's `wish`.
+module toolkit.scene3d.editor.commands
+import "../space.ai" as space
+import "../actor.ai" as actor
+import "../free.ai" as free
+import "../scene.ai" as scene
+import "../motion.ai" as motion
+import "document.ai" as document
+import "edits.ai" as edits
+import "keys.ai" as keys
+import "props.ai" as props
+import "pick.ai" as pick
+import "navigate.ai" as navigate
+import "handles.ai" as handles
+import "session.ai" as session
+import "../buildings/looks.ai" as surfaces
+import "snapping.ai" as snapping
+import std.float as fl
+import std.text as text
+import std.widgets as w
+
+pub type Command = struct { name: string, menu: string, label: string, key: string, run: fn(ref<session.Session>) -> unit effects {alloc} }
+
+// ---------------------------------------------------------------- file and changes
+// These have nothing of their own to do: the command's name becomes the wish (see `run`).
+pub fn wish(s: ref<session.Session>) -> unit effects {alloc} { session.ask(s, "?", "") }
+
+fn undo(s: ref<session.Session>) -> unit effects {alloc} {
+  let had: bool = session.active(s) != 0
+  match document.undo(session.doc(s)) { some(what) => { session.say(s, text.concat("Undone: ", what)) }, none => { session.say(s, "Nothing to undo.") }, }
+  session.settle(s)
+  if had { session.choose_before(s) }
+}
+fn redo(s: ref<session.Session>) -> unit effects {alloc} {
+  let had: bool = session.active(s) != 0
+  match document.redo(session.doc(s)) { some(what) => { session.say(s, text.concat("Done again: ", what)) }, none => { session.say(s, "Nothing to do again.") }, }
+  session.settle(s)
+  if had { session.choose_before(s) }
+}
+fn list_chosen(s: ref<session.Session>) -> array<u64> effects {alloc} { array.copy(array.view(struct.borrow(s, field=chosen))) }
+fn duplicate(s: ref<session.Session>) -> unit effects {alloc} {
+  let old: array<u64> = list_chosen(s)
+  if array.len(old) == 0 { session.complain(s, "Choose something to copy first.") }
+  if array.len(old) == 0 { return }
+  match edits.duplicate_all(session.doc(s), old) {
+    ok(made) => {
+      session.choose_none(s)
+      let _ = struct.replace(s, made, field=chosen) },
+    err(words) => { session.complain(s, words) },
+  }
+  session.settle(s)
+}
+fn remove(s: ref<session.Session>) -> unit effects {alloc} {
+  if array.len(struct.borrow(s, field=marks)) > 0 {
+    remove_keys(s)
+    return
+  }
+  let old: array<u64> = list_chosen(s)
+  if array.len(old) == 0 { session.complain(s, "Choose something to delete first.") }
+  if array.len(old) == 0 { return }
+  match edits.remove_all(session.doc(s), old) { ok(words) => { if str.len(str.view(words)) > 0 { session.complain(s, words) } }, err(words) => { session.complain(s, words) }, }
+  session.settle(s)
+}
+fn choose_all(s: ref<session.Session>) -> unit effects {alloc} {
+  session.choose_none(s)
+  var list: u64 = 0
+  loop {
+    if (list == scene.CAMERAS) { break }
+    var slot: u64 = 0
+    loop {
+      if slot == scene.count(session.world(s), list) { break }
+      let id: u64 = scene.id_at(session.world(s), list, slot)
+      array.push(struct.borrow(s, field=chosen), id)
+      slot = slot + 1
+    }
+    list = list + 1
+  }
+}
+fn choose_none(s: ref<session.Session>) -> unit effects {alloc} {
+  session.choose_none(s)
+  let _ = struct.replace(s, array.new(), field=marks)
+  ()
+}
+fn hide(s: ref<session.Session>) -> unit effects {alloc} {
+  let now: string = match props.read(session.world(s), session.active(s), "hidden", s.time) { ok(value) => value, err(_) => {
+      session.complain(s, "Choose a thing or a person to hide.")
+      return }, }
+  // Everything that is chosen, as the last one goes, and in one step.
+  let hidden: bool = str.eq(str.view(now), "yes")
+  let old: array<u64> = list_chosen(s)
+  let mark: u64 = session.doc(s).mark
+  var i: u64 = 0
+  loop {
+    if i == array.len(old) { break }
+    let id: u64 = array.get(old, i)
+    i = i + 1
+    if not result.is_ok(props.read(session.world(s), id, "hidden", s.time)) { continue }
+    let when: keys.Moment = session.moment(s)
+    let _ = session.took(s, edits.set(session.doc(s), id, "hidden", if hidden { "no" } else { "yes" }, when, ""))
+  }
+  document.together(session.doc(s), mark, if hidden { "Show things" } else { "Hide things" })
+}
+
+// ---------------------------------------------------------------- adding
+// A free place on the floor near the middle of the view.
+pub fn spot(s: ref<session.Session>) -> space.Vec effects {} {
+  let target: space.Vec = s.orbit.target
+  let many: f64 = cast.float(scene.count(session.world(s), scene.OBJECTS) + scene.count(session.world(s), scene.ACTORS))
+  let step: f64 = fl.fmod(many, 5.0) * 0.35 - 0.7
+  space.vec(fl.round((target.x + step) * 10.0) / 10.0, 0.0, fl.round(target.z * 10.0) / 10.0)
+}
+// The same, but free: beside whatever stands there, in the room the camera of the shot looks into, unless one looks somewhere far from it.
+// around: how much room it needs to each side. open_air: it does not go into a building.
+pub fn free_spot(s: ref<session.Session>, around: f64, high: f64, open_air: bool) -> space.Vec effects {alloc} { free_spot_at(s, option.none(), around, high, open_air) }
+// at: a better place to begin looking from than where the camera looks.
+fn free_spot_at(s: ref<session.Session>, at_first: option<space.Vec>, around: f64, high: f64, open_air: bool) -> space.Vec effects {alloc} {
+  var want: space.Vec = space.flat(s.orbit.target)
+  let shot: option<u64> = session.shot_slot(s)
+  match shot { some(slot) => { match free.looked_at(session.world(s), slot) { some(at) => {
+      if fl.hypot(at.x - want.x, at.z - want.z) < 8.0 { want = at } }, none => {}, } }, none => {}, }
+  match at_first { some(at) => { want = at }, none => {}, }
+  let ask: free.Ask = free.Ask {want: want, around: around, high: high, far: if open_air { 45.0 } else { 6.0 }, indoors: not open_air, shot: shot, off_road: not open_air and not option.is_some(at_first)}
+  let found: space.Vec = free.near(session.world(s), ask)
+  space.vec(fl.round(found.x * 100.0) / 100.0, fl.round(found.y * 1000.0) / 1000.0, fl.round(found.z * 100.0) / 100.0)
+}
+fn added(s: ref<session.Session>, outcome: result<u64, string> own) -> unit effects {alloc} {
+  match outcome {
+    ok(id) => {
+      session.settle(s)
+      session.choose(s, id) },
+    err(words) => { session.complain(s, words) },
+  }
+  session.settle(s)
+}
+fn add_kind(s: ref<session.Session>, kind: str) -> unit effects {alloc} {
+  let at: space.Vec = if scene.is_shape(kind) { free_spot(s, if str.eq(kind, "plane") { 0.5 } else { 0.4 }, 0.8, false) } else { spot(s) }
+  added(s, edits.add_object(session.doc(s), kind, at))
+}
+fn add_box(s: ref<session.Session>) -> unit effects {alloc} { add_kind(s, "box") }
+fn add_cylinder(s: ref<session.Session>) -> unit effects {alloc} { add_kind(s, "cylinder") }
+fn add_ball(s: ref<session.Session>) -> unit effects {alloc} { add_kind(s, "sphere") }
+fn add_post(s: ref<session.Session>) -> unit effects {alloc} { add_kind(s, "capsule") }
+fn add_panel(s: ref<session.Session>) -> unit effects {alloc} { add_kind(s, "plane") }
+fn add_group(s: ref<session.Session>) -> unit effects {alloc} { add_kind(s, "group") }
+fn add_room(s: ref<session.Session>) -> unit effects {alloc} { add_kind(s, "room") }
+fn add_furniture(s: ref<session.Session>, kind: str) -> unit effects {alloc} {
+  let at: space.Vec = free_spot(s, if str.eq(kind, "chair") { 0.35 } else { 0.8 }, 0.9, false)
+  added(s, edits.add_furniture(session.doc(s), kind, at))
+}
+fn add_light(s: ref<session.Session>, kind: str) -> unit effects {alloc} {
+  let at: space.Vec = spot(s)
+  added(s, edits.add_light(session.doc(s), kind, at))
+  if not s.trouble { session.say(s, "Lights are seen in the realistic view and in renders. They shine downward until you turn them.") }
+}
+fn add_bulb(s: ref<session.Session>) -> unit effects {alloc} { add_light(s, "point") }
+fn add_spot(s: ref<session.Session>) -> unit effects {alloc} { add_light(s, "spot") }
+fn add_flat_light(s: ref<session.Session>) -> unit effects {alloc} { add_light(s, "area") }
+fn add_table(s: ref<session.Session>) -> unit effects {alloc} { add_furniture(s, "table") }
+fn add_round_table(s: ref<session.Session>) -> unit effects {alloc} { add_furniture(s, "round table") }
+fn add_chair(s: ref<session.Session>) -> unit effects {alloc} { add_furniture(s, "chair") }
+fn add_actor(s: ref<session.Session>) -> unit effects {alloc} {
+  let at: space.Vec = free_spot_at(s, beside_door(s), 0.4, 1.8, false)
+  let camera: option<space.Vec> = camera_at(s)
+  // They look toward the camera, and two of them a little at each other.
+  var other: u64 = 0
+  var near: f64 = 3.0
+  var i: u64 = 0
+  loop {
+    if i == scene.count(session.world(s), scene.ACTORS) { break }
+    let one: ref<scene.Actor> = array.borrow(struct.borrow(session.world(s), field=actors), i)
+    let far: f64 = fl.hypot(one.at.x - at.x, one.at.z - at.z)
+    let id: u64 = one.id
+    let there: space.Vec = one.at
+    if far < near and not free.apart(session.world(s), at, there) {
+      near = far
+      other = id
+    }
+    i = i + 1
+  }
+  var yaw: f64 = toward(camera, at)
+  var other_yaw: f64 = 0.0
+  match scene.slot_of(session.world(s), scene.ACTORS, other) { some(slot) => {
+      let one: ref<scene.Actor> = array.borrow(struct.borrow(session.world(s), field=actors), slot)
+      let there: space.Vec = one.at
+      let now: f64 = one.yaw
+      yaw = partly(yaw, heading(at, there))
+      other_yaw = partly(now, heading(there, at))
+      // Only somebody who still stands as they were put in is turned.
+      if scene.count(session.world(s), scene.ACTORS) != 1 or fl.abs(now - toward(camera, there)) > 0.6 or not idle(session.world(s), other) { other = 0 } }, none => {}, }
+  added(s, edits.add_person(session.doc(s), at, yaw, other, other_yaw))
+}
+// Beside the driver's door of the chosen car, for somebody who is to get in; none when nothing with wheels is chosen.
+fn beside_door(s: ref<session.Session>) -> option<space.Vec> effects {alloc} {
+  let id: u64 = session.active(s)
+  let slot: u64 = match scene.slot_of(session.world(s), scene.OBJECTS, id) { some(v) => v, none => { return option.none() }, }
+  if not edits.has_wheels(session.world(s), id) { return option.none() }
+  let words: string = scene.note(session.world(s), id, "library")
+  // NAME|w,h,d
+  var parts: array<string> = text.split(str.view(words), "|")
+  if array.len(parts) < 2 { return option.none() }
+  var sizes: array<string> = text.split(str.view(array.borrow(parts, 1)), ",")
+  let wide: f64 = match text.parse_f64(str.view(array.borrow(sizes, 0))) { some(v) => v, none => { return option.none() }, }
+  let place: space.Place = motion.object_place(session.world(s), slot, s.time)
+  option.some(space.point(place, space.vec(wide * 0.5 + 0.55, 0.0, 0.2)))
+}
+fn heading(from: space.Vec, to: space.Vec) -> f64 effects {} { fl.round(space.degrees(fl.atan2(to.x - from.x, to.z - from.z))) }
+fn camera_at(s: ref<session.Session>) -> option<space.Vec> effects {} {
+  let camera: u64 = session.shot_camera(s)
+  match scene.slot_of(session.world(s), scene.CAMERAS, camera) { some(slot) => option.some(array.borrow(struct.borrow(session.world(s), field=cameras), slot).at), none => option.none(), }
+}
+fn toward(camera: option<space.Vec>, at: space.Vec) -> f64 effects {} { match camera { some(there) => heading(at, there), none => 0.0, } }
+// Half of the way from one heading to another, by the shorter side.
+fn partly(from: f64, to: f64) -> f64 effects {} {
+  var way: f64 = fl.fmod(to - from, 360.0)
+  if way > 180.0 { way = way - 360.0 }
+  if way < -180.0 { way = way + 360.0 }
+  fl.round(from + way * 0.5)
+}
+fn idle(w: ref<scene.Scene>, who: u64) -> bool effects {} {
+  var i: u64 = 0
+  loop {
+    if i == scene.count(w, scene.WALKS) { break }
+    if array.borrow(struct.borrow(w, field=walks), i).actor == who { return false }
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == scene.count(w, scene.TRACKS) { return true }
+    if array.borrow(struct.borrow(w, field=tracks), i).target == who { return false }
+    i = i + 1
+  }
+  true
+}
+// A camera where the view stands now.
+fn add_camera(s: ref<session.Session>) -> unit effects {alloc} {
+  let at: space.Vec = navigate.place(s.orbit).at
+  let target: space.Vec = s.orbit.target
+  added(s, edits.add_camera(session.doc(s), at, target))
+}
+// The chosen camera, else the shot's, else any; 0 without one.
+fn some_camera(s: ref<session.Session>) -> u64 effects {} {
+  if (session.active_list(s) == scene.CAMERAS) { return session.active(s) }
+  let camera: u64 = session.shot_camera(s)
+  if camera == 0 and scene.count(session.world(s), scene.CAMERAS) > 0 { return scene.id_at(session.world(s), scene.CAMERAS, 0) }
+  camera
+}
+fn add_shot(s: ref<session.Session>) -> unit effects {alloc} {
+  let camera: u64 = some_camera(s)
+  if camera == 0 {
+    session.complain(s, "A shot needs a camera. Add a camera first.")
+    return
+  }
+  match edits.add_shot(session.doc(s), camera) {
+    ok(id) => {
+      session.settle(s)
+      session.choose_shot(s, id) },
+    err(words) => { session.complain(s, words) },
+  }
+  session.settle(s)
+}
+
+// ---------------------------------------------------------------- what people do
+fn person_among(s: ref<session.Session>) -> u64 effects {} {
+  var i: u64 = 0
+  var who: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(s, field=chosen)) or who != 0 { break }
+    let id: u64 = array.get(struct.borrow(s, field=chosen), i)
+    match scene.find(session.world(s), id) {
+      some(found) => {
+        if (found.list == scene.ACTORS) { who = id }
+        if keys.is_event(found.list) { who = keys.event_actor(session.world(s), found.list, found.slot) } },
+      none => {},
+    }
+    i = i + 1
+  }
+  who
+}
+fn person(s: ref<session.Session>) -> u64 effects {alloc} {
+  let who: u64 = person_among(s)
+  if who == 0 { session.complain(s, "Choose a person first.") }
+  who
+}
+// The other thing that is chosen together with the person, if any.
+fn other(s: ref<session.Session>, who: u64) -> u64 effects {} {
+  var i: u64 = 0
+  var found: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(s, field=chosen)) { break }
+    let id: u64 = array.get(struct.borrow(s, field=chosen), i)
+    if id != who {
+      match scene.find(session.world(s), id) { some(place) => { if (place.list <= scene.ACTORS) { found = id } }, none => {}, }
+    }
+    i = i + 1
+  }
+  found
+}
+fn root_of(s: ref<session.Session>, who: u64) -> space.Place effects {alloc} {
+  match scene.slot_of(session.world(s), scene.ACTORS, who) {
+    some(slot) => {
+      let figure: motion.Figure = motion.figure_at(session.world(s), slot, s.time)
+      figure.root },
+    none => space.here(),
+  }
+}
+fn act_walk(s: ref<session.Session>) -> unit effects {alloc} {
+  let who: u64 = person(s)
+  if who == 0 { return }
+  let to: space.Vec = space.point(root_of(s, who), space.vec(0.0, 0.0, 1.5))
+  let when: keys.Moment = session.moment(s)
+  added(s, edits.add_walk(session.doc(s), who, to, when))
+  if not s.trouble { session.say(s, "The walk begins now. Drag its end to where the person should go.") }
+}
+fn act_pose(s: ref<session.Session>, pose: str) -> unit effects {alloc} {
+  let who: u64 = person(s)
+  if who == 0 { return }
+  let when: keys.Moment = session.moment(s)
+  added(s, edits.add_pose(session.doc(s), who, pose, when))
+}
+fn act_stand(s: ref<session.Session>) -> unit effects {alloc} { act_pose(s, "stand") }
+fn act_sit(s: ref<session.Session>) -> unit effects {alloc} { act_pose(s, "sit") }
+fn act_point(s: ref<session.Session>) -> unit effects {alloc} { act_pose(s, "point") }
+// Somebody who sits, lies or kneels raises an arm; the pose for the whole body would make them stand up through the table.
+fn act_wave(s: ref<session.Session>) -> unit effects {alloc} { if is_low(s) { act_pose(s, "hand-up") } else { act_pose(s, "wave") } }
+fn is_low(s: ref<session.Session>) -> bool effects {alloc} {
+  let who: u64 = person(s)
+  let slot: u64 = match scene.slot_of(session.world(s), scene.ACTORS, who) { some(value) => value, none => { return false }, }
+  var now: string = string.copy(str.view(struct.borrow(array.borrow(struct.borrow(session.world(s), field=actors), slot), field=pose)))
+  var since: f64 = -1.0
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(session.world(s), field=poses)) { break }
+    let one: ref<scene.Pose> = array.borrow(struct.borrow(session.world(s), field=poses), i)
+    let name: str = str.view(struct.borrow(one, field=pose))
+    // Poses of the arms alone go on top of how somebody sits.
+    if one.actor == who and one.start <= s.time and one.start >= since and (str.eq(name, "stand") or is_down(name) or str.eq(name, "wave") or str.eq(name, "point") or str.eq(name, "reach")) {
+      since = one.start
+      now = string.copy(name)
+    }
+    i = i + 1
+  }
+  is_down(str.view(now))
+}
+fn is_down(name: str) -> bool effects {} { str.eq(name, "sit") or str.eq(name, "sit-up") or str.eq(name, "lie") or str.eq(name, "kneel") or str.eq(name, "crouch") }
+fn act_hold(s: ref<session.Session>) -> unit effects {alloc} { act_pose(s, "reach") }
+fn act_reach(s: ref<session.Session>) -> unit effects {alloc} {
+  let who: u64 = person(s)
+  if who == 0 { return }
+  let target: u64 = other(s, who)
+  let left: bool = match s.joint { some(joint) => joint >= 4 and joint <= 6, none => false, }
+  let to: space.Vec = space.point(root_of(s, who), space.vec(if left { 0.15 } else { -0.15 }, 1.0, 0.45))
+  let when: keys.Moment = session.moment(s)
+  added(s, edits.add_reach(session.doc(s), who, left, target, to, when))
+  if target == 0 and not s.trouble { session.say(s, "Drag the point to reach for, or choose a thing at the right.") }
+}
+fn act_look(s: ref<session.Session>) -> unit effects {alloc} {
+  let who: u64 = person(s)
+  if who == 0 { return }
+  let target: u64 = other(s, who)
+  let to: space.Vec = space.point(root_of(s, who), space.vec(1.0, 1.4, 1.5))
+  let when: keys.Moment = session.moment(s)
+  added(s, edits.add_look(session.doc(s), who, target, to, false, when))
+  if target == 0 and not s.trouble { session.say(s, "Drag the point to look at, or choose a thing or person at the right.") }
+}
+fn act_look_ahead(s: ref<session.Session>) -> unit effects {alloc} {
+  let who: u64 = person(s)
+  if who == 0 { return }
+  let when: keys.Moment = session.moment(s)
+  added(s, edits.add_look(session.doc(s), who, 0, space.zero(), true, when))
+}
+
+// Two chosen things put together: first the one that moves, then the one it goes to.
+fn belong(s: ref<session.Session>, how: str, one: u64, target: u64, ask: str) -> unit effects {alloc} {
+  if one == 0 or target == 0 or one == target {
+    session.complain(s, ask)
+    return
+  }
+  let start: f64 = s.time
+  let span: keys.Span = session.shot_span(s)
+  let left: f64 = span.start + span.duration - start
+  if session.took(s, edits.belong(session.doc(s), how, one, target, start, if left < 0.1 { 0.1 } else { left })) { session.say(s, "Done.") }
+}
+fn act_sit_on(s: ref<session.Session>) -> unit effects {alloc} {
+  let who: u64 = person_among(s)
+  belong(s, "sit on", who, other(s, who), "Choose a person and a chair, with Shift held for the second.")
+}
+fn act_face(s: ref<session.Session>) -> unit effects {alloc} {
+  let who: u64 = person_among(s)
+  belong(s, "face", who, other(s, who), "Choose a person and what they should turn to, with Shift held for the second.")
+}
+fn act_beside(s: ref<session.Session>) -> unit effects {alloc} {
+  let who: u64 = person_among(s)
+  belong(s, "stand beside", who, other(s, who), "Choose two people, with Shift held for the second. The first one moves.")
+}
+fn act_hold_thing(s: ref<session.Session>) -> unit effects {alloc} {
+  let who: u64 = person_among(s)
+  belong(s, "hold", other(s, who), who, "Choose a person and the thing they carry, with Shift held for the second.")
+}
+fn act_put_on(s: ref<session.Session>) -> unit effects {alloc} {
+  let many: u64 = array.len(struct.borrow(s, field=chosen))
+  let one: u64 = if many == 2 { array.get(struct.borrow(s, field=chosen), 0) } else { 0 }
+  let target: u64 = if many == 2 { array.get(struct.borrow(s, field=chosen), 1) } else { 0 }
+  belong(s, "put on", one, target, "Choose the thing and then, with Shift held, what it goes on top of.")
+}
+
+// ---------------------------------------------------------------- tools
+fn use_tool(s: ref<session.Session>, tool: u64) -> unit effects {} {
+  s.hands_off = false
+  s.tool = tool
+  s.changes = s.changes + 1
+}
+fn tool_move(s: ref<session.Session>) -> unit effects {alloc} { use_tool(s, handles.MOVE) }
+fn tool_turn(s: ref<session.Session>) -> unit effects {alloc} { use_tool(s, handles.TURN) }
+fn tool_size(s: ref<session.Session>) -> unit effects {alloc} { use_tool(s, handles.SIZE) }
+fn drag_move(s: ref<session.Session>) -> unit effects {alloc} { s.start_drag = handles.MOVE }
+fn drag_turn(s: ref<session.Session>) -> unit effects {alloc} { s.start_drag = handles.TURN }
+fn drag_size(s: ref<session.Session>) -> unit effects {alloc} { s.start_drag = handles.SIZE }
+fn own_way(s: ref<session.Session>) -> unit effects {alloc} {
+  s.own_way = not s.own_way
+  s.changes = s.changes + 1
+}
+fn snap(s: ref<session.Session>) -> unit effects {alloc} {
+  s.snap = not s.snap
+  s.changes = s.changes + 1
+}
+fn snap_to(s: ref<session.Session>) -> unit effects {alloc} {
+  let n: ref<snapping.State> = struct.borrow(s, field=snaps)
+  n.on = not n.on
+  s.changes = s.changes + 1
+}
+fn aim_along(s: ref<session.Session>) -> unit effects {alloc} {
+  s.aim_along = not s.aim_along
+  s.changes = s.changes + 1
+}
+
+// ---------------------------------------------------------------- the view
+// The free view's own angle of view, which it may have left for a camera's.
+fn usual(o: navigate.Orbit) -> navigate.Orbit effects {} {
+  navigate.Orbit {target: o.target, yaw: o.yaw, pitch: o.pitch, distance: o.distance, fov_y: navigate.start().fov_y, flat: o.flat}
+}
+fn side(s: ref<session.Session>, yaw: f64, pitch: f64) -> unit effects {} {
+  s.orbit = navigate.toward(usual(s.orbit), yaw, pitch)
+  // Straight sides are seen flat, until the view is turned.
+  if s.orbit.flat == 0 { s.orbit.flat = 1 }
+  s.through = 0
+  s.changes = s.changes + 1
+}
+fn realistic(s: ref<session.Session>) -> unit effects {alloc} {
+  s.realistic = not s.realistic
+  if s.realistic and boarded_up(s) { return () }
+  session.say(s, if s.realistic { "Realistic: it gets cleaner while nothing changes. Clips for video programs still show blocks." } else if s.lit { "Lit." } else { "Blocks." })
+}
+// Seen with light, and dark for want of glass? Then that is said.
+fn boarded_up(s: ref<session.Session>) -> bool effects {alloc} {
+  let eye: motion.Eye = session.looking(s, 16.0, 9.0).eye
+  if not surfaces.is_boarded_up(session.world(s), eye.place.at) { return false }
+  session.say(s, "The window panes are still solid: press Real surfaces on Build, and daylight comes in.")
+  true
+}
+fn lit(s: ref<session.Session>) -> unit effects {alloc} {
+  if session.is_lit(s) {
+    blocks(s)
+    return ()
+  }
+  s.lit = true
+  s.realistic = false
+  if boarded_up(s) { return () }
+  session.say(s, "Lit: materials, sun and lamps, quick enough to work in. Clips for video programs still show blocks.")
+}
+fn blocks(s: ref<session.Session>) -> unit effects {alloc} {
+  s.lit = false
+  s.realistic = false
+  session.say(s, "Blocks.")
+}
+fn flat(s: ref<session.Session>) -> unit effects {alloc} {
+  s.orbit.flat = if s.orbit.flat == 0 { 2 } else { 0 }
+  s.through = 0
+  s.changes = s.changes + 1
+}
+fn view_front(s: ref<session.Session>) -> unit effects {alloc} { side(s, 0.0, 0.0) }
+fn view_back(s: ref<session.Session>) -> unit effects {alloc} { side(s, 180.0, 0.0) }
+fn view_right(s: ref<session.Session>) -> unit effects {alloc} { side(s, 90.0, 0.0) }
+fn view_left(s: ref<session.Session>) -> unit effects {alloc} { side(s, -90.0, 0.0) }
+fn view_top(s: ref<session.Session>) -> unit effects {alloc} { side(s, 0.0, 90.0) }
+fn view_camera(s: ref<session.Session>) -> unit effects {alloc} {
+  if s.through != 0 { s.through = 0 } else {
+    let camera: u64 = some_camera(s)
+    if camera == 0 { session.complain(s, "There is no camera to look through yet. Add one first.") }
+    s.through = camera
+  }
+  s.changes = s.changes + 1
+}
+fn bring(s: ref<session.Session>, chosen: array<u64> own) -> unit effects {alloc} {
+  var ids: array<u64> = chosen
+  let ball: pick.Ball = pick.ball(session.world(s), ids, s.time)
+  s.through = 0
+  s.orbit = navigate.frame(usual(s.orbit), ball.middle, ball.radius, s.view_aspect)
+  s.changes = s.changes + 1
+}
+// Every scene that comes is looked at as its first shot does (session.replace). One that was opened from a file is then seen whole, when it is
+// larger than a room or stands elsewhere; in a landscape, which nobody can see whole, the people are.
+pub fn see_opened(s: ref<session.Session>) -> unit effects {alloc} {
+  var ids: array<u64> = array.new()
+  let all: pick.Ball = pick.ball(session.world(s), ids, s.time)
+  let near: bool = all.radius < 9.0 and space.distance(all.middle, navigate.start().target) < 5.0
+  if not all.any or near { return }
+  if all.radius > 80.0 {
+    var i: u64 = 0
+    loop {
+      if i == scene.count(session.world(s), scene.ACTORS) { break }
+      array.push(ids, scene.id_at(session.world(s), scene.ACTORS, i))
+      i = i + 1
+    }
+    if array.len(ids) == 0 { return }
+    let people: pick.Ball = pick.ball(session.world(s), ids, s.time)
+    s.orbit = navigate.frame(usual(s.orbit), people.middle, if people.radius < 3.0 { 3.0 } else { people.radius }, s.view_aspect)
+    return
+  }
+  bring(s, ids)
+}
+fn view_frame(s: ref<session.Session>) -> unit effects {alloc} { bring(s, list_chosen(s)) }
+fn view_all(s: ref<session.Session>) -> unit effects {alloc} { bring(s, array.new()) }
+fn show_grid(s: ref<session.Session>) -> unit effects {alloc} {
+  s.grid = not s.grid
+  s.changes = s.changes + 1
+}
+fn show_paths(s: ref<session.Session>) -> unit effects {alloc} {
+  s.paths = not s.paths
+  s.changes = s.changes + 1
+}
+fn show_names(s: ref<session.Session>) -> unit effects {alloc} {
+  s.names = not s.names
+  s.changes = s.changes + 1
+}
+fn show_walls(s: ref<session.Session>) -> unit effects {alloc} {
+  s.cutaway = not s.cutaway
+  s.changes = s.changes + 1
+}
+fn show_map(s: ref<session.Session>) -> unit effects {alloc} {
+  s.map = not s.map
+  s.changes = s.changes + 1
+}
+fn steer(s: ref<session.Session>) -> unit effects {alloc} {
+  s.steer = not s.steer
+  session.say(s, if s.steer { "Moving about while looking through a camera now moves that camera." } else { "Moving about while looking through a camera leaves the camera where it is." })
+  s.changes = s.changes + 1
+}
+// The camera of the shot goes where the view stands.
+fn camera_to_view(s: ref<session.Session>) -> unit effects {alloc} {
+  let camera: u64 = some_camera(s)
+  if camera == 0 {
+    session.complain(s, "There is no camera yet. Add one first.")
+    return
+  }
+  let at: space.Vec = navigate.place(s.orbit).at
+  let target: space.Vec = s.orbit.target
+  let when: keys.Moment = session.moment(s)
+  let _ = session.took(s, edits.stand_camera(session.doc(s), camera, at, target, when, ""))
+  s.through = camera
+}
+// The camera of the shot looks at the chosen thing.
+fn camera_aim(s: ref<session.Session>) -> unit effects {alloc} {
+  let camera: u64 = session.shot_camera(s)
+  let target: u64 = other(s, camera)
+  if camera == 0 or target == 0 {
+    session.complain(s, "Choose the thing or person to aim at first.")
+    return
+  }
+  let at: space.Vec = match scene.slot_of(session.world(s), scene.ACTORS, target) {
+    some(slot) => {
+      var figure: motion.Figure = motion.figure_at(session.world(s), slot, s.time)
+      let height: f64 = figure.height
+      actor.face_middle(struct.borrow(figure, field=places), height) },
+    none => {
+      var ids: array<u64> = [target]
+      pick.ball(session.world(s), ids, s.time).middle },
+  }
+  let when: keys.Moment = session.moment(s)
+  let _ = session.took(s, edits.aim(session.doc(s), camera, at, when, ""))
+  ()
+}
+
+fn follow(s: ref<session.Session>) -> unit effects {alloc} {
+  s.follows = not s.follows
+  if s.follows and str.len(str.view(struct.borrow(session.doc(s), field=path))) == 0 {
+    session.say(s, "Changes from outside are followed as soon as this scene has a file: save it first.")
+  } else { session.say(s, if s.follows { "What another program changes in this scene's file appears here by itself, as long as nothing is unsaved here." } else { "Changes from outside are not followed any more." }) }
+  s.changes = s.changes + 1
+}
+
+// ---------------------------------------------------------------- time
+pub fn play(s: ref<session.Session>) -> unit effects {alloc} {
+  s.playing = not s.playing
+  if not s.playing { session.go_to(s, s.time) }
+  if s.playing and s.time >= session.last_time(s) - 0.0001 { s.time = session.shot_span(s).start }
+  s.changes = s.changes + 1
+}
+fn step(s: ref<session.Session>, frames: f64) -> unit effects {} {
+  s.playing = false
+  let rate: f64 = session.fps(s)
+  let time: f64 = session.on_frame(s, s.time)
+  let wish: f64 = time + frames / rate
+  // Not past the last frame or before the first of the shot; whoever stands outside it, by a click on the time line, comes back in.
+  let first: f64 = session.shot_span(s).start
+  let last: f64 = session.last_time(s)
+  session.go_to(s, if wish > last { last } else if wish < first { first } else { wish })
+}
+fn step_back(s: ref<session.Session>) -> unit effects {alloc} { step(s, -1.0) }
+fn step_on(s: ref<session.Session>) -> unit effects {alloc} { step(s, 1.0) }
+fn go_first(s: ref<session.Session>) -> unit effects {alloc} {
+  s.playing = false
+  session.go_to(s, session.shot_span(s).start)
+}
+fn go_last(s: ref<session.Session>) -> unit effects {alloc} {
+  s.playing = false
+  session.go_to(s, session.last_time(s))
+}
+fn go_key(s: ref<session.Session>, on: bool) -> unit effects {alloc} {
+  s.playing = false
+  let times: array<f64> = keys.times_of(session.world(s), session.active(s))
+  let now: f64 = s.time
+  var best: f64 = -1.0
+  var i: u64 = 0
+  loop {
+    if i == array.len(times) { break }
+    let t: f64 = array.get(times, i)
+    if on and t - keys.NEAR > now and (best < 0.0 or t < best) { best = t }
+    if not on and t + keys.NEAR < now and t > best { best = t }
+    i = i + 1
+  }
+  if best < 0.0 { session.say(s, "There is no keyframe on that side.") } else { s.time = best }
+  s.changes = s.changes + 1
+}
+fn key_before(s: ref<session.Session>) -> unit effects {alloc} { go_key(s, false) }
+fn key_after(s: ref<session.Session>) -> unit effects {alloc} { go_key(s, true) }
+fn repeat(s: ref<session.Session>) -> unit effects {alloc} {
+  s.repeat = not s.repeat
+  s.changes = s.changes + 1
+}
+fn record(s: ref<session.Session>) -> unit effects {alloc} {
+  s.record = not s.record
+  session.say(s, if s.record { "Recording: every change is kept as a keyframe at the time shown." } else { "Not recording: only things that already have keyframes get more." })
+  s.changes = s.changes + 1
+}
+fn whole_frames(s: ref<session.Session>) -> unit effects {alloc} {
+  s.whole_frames = not s.whole_frames
+  s.changes = s.changes + 1
+}
+fn add_keys(s: ref<session.Session>) -> unit effects {alloc} {
+  let old: array<u64> = list_chosen(s)
+  if array.len(old) == 0 { session.complain(s, "Choose a thing, a person or a camera first.") }
+  let joint: option<u64> = s.joint
+  let time: f64 = s.time
+  let mark: u64 = session.doc(s).mark
+  var i: u64 = 0
+  loop {
+    if i == array.len(old) {
+      document.together(session.doc(s), mark, "Set keyframes")
+      break
+    }
+    if session.took(s, edits.add_keys(session.doc(s), array.get(old, i), joint, time)) { session.say(s, "Keyframe set.") }
+    i = i + 1
+  }
+}
+fn chosen_marks(s: ref<session.Session>) -> array<keys.Mark> effects {alloc} {
+  let marks: array<keys.Mark> = array.copy(array.view(struct.borrow(s, field=marks)))
+  if array.len(marks) == 0 { session.complain(s, "Choose keyframes on the time line first.") }
+  marks
+}
+fn copy_keys(s: ref<session.Session>) -> unit effects {alloc} {
+  var marks: array<keys.Mark> = chosen_marks(s)
+  if array.len(marks) == 0 { return }
+  let lifted: array<keys.Lifted> = keys.copy(session.world(s), marks)
+  let many: u64 = array.len(lifted)
+  let _ = struct.replace(s, lifted, field=lifted)
+  session.say(s, text.concat(string.from_int(many), " keyframes copied. They are pasted at the time shown."))
+}
+fn paste_on(s: ref<session.Session>, target: u64) -> unit effects {alloc} {
+  if array.len(struct.borrow(s, field=lifted)) == 0 {
+    session.complain(s, "Copy some keyframes first.")
+    return
+  }
+  let time: f64 = s.time
+  var lifted: array<keys.Lifted> = struct.replace(s, array.new(), field=lifted)
+  match edits.paste_keys(session.doc(s), lifted, time, target) {
+    ok(marks) => { let _ = struct.replace(s, marks, field=marks) },
+    err(words) => { session.complain(s, words) },
+  }
+  let _ = struct.replace(s, lifted, field=lifted)
+  session.settle(s)
+}
+fn paste_keys(s: ref<session.Session>) -> unit effects {alloc} { paste_on(s, 0) }
+// The copied keyframes on the thing that is chosen now, instead of on the one they came from.
+fn paste_keys_here(s: ref<session.Session>) -> unit effects {alloc} {
+  if session.active(s) == 0 { session.complain(s, "Choose what should get the copied keyframes.") } else { paste_on(s, session.active(s)) }
+}
+fn remove_keys(s: ref<session.Session>) -> unit effects {alloc} {
+  var marks: array<keys.Mark> = chosen_marks(s)
+  if array.len(marks) == 0 { return }
+  let _ = session.took(s, edits.remove_keys(session.doc(s), marks))
+  ()
+}
+
+// ---------------------------------------------------------------- the table
+pub fn put(out: ref<array<Command>>, name: str, menu: str, label: str, key: str, run: fn(ref<session.Session>) -> unit effects {alloc}) -> unit effects {alloc} {
+  array.push(out, Command {name: string.copy(name), menu: string.copy(menu), label: string.copy(label), key: string.copy(key), run: run})
+}
+pub fn table() -> array<Command> effects {alloc} {
+  var out: array<Command> = array.new()
+  put(out, "new", "File", "New scene...", "Ctrl+N", wish)
+  put(out, "open", "File", "Open...", "Ctrl+O", wish)
+  put(out, "save", "File", "Save", "Ctrl+S", wish)
+  put(out, "save as", "File", "Save as...", "Ctrl+Shift+S", wish)
+  put(out, "follow", "File", "Follow changes from outside", "", follow)
+  put(out, "export clip", "File", "Export this shot as a clip...", "Ctrl+E", wish)
+  put(out, "export room", "File", "Export a picture of the empty room...", "", wish)
+  put(out, "export all", "File", "Export all shots as separate clips...", "", wish)
+  put(out, "export joined", "File", "Export all shots as one clip with cuts...", "", wish)
+  put(out, "send shot", "File", "Send this shot", "", wish)
+  put(out, "send shots", "File", "Send all shots", "", wish)
+  put(out, "send joined", "File", "Send all shots as one clip with cuts", "", wish)
+  put(out, "stop export", "File", "Stop the export", "", wish)
+  put(out, "quit", "File", "Close the editor", "", wish)
+  put(out, "undo", "Edit", "Undo", "Ctrl+Z", undo)
+  put(out, "redo", "Edit", "Do again", "Ctrl+Shift+Z", redo)
+  put(out, "rename", "Edit", "Rename", "F2", wish)
+  put(out, "duplicate", "Edit", "Make a copy", "Shift+D", duplicate)
+  put(out, "delete", "Edit", "Delete", "Delete", remove)
+  put(out, "hide", "Edit", "Hide or show", "H", hide)
+  put(out, "choose all", "Edit", "Choose everything", "Ctrl+A", choose_all)
+  put(out, "choose none", "Edit", "Choose nothing", "", choose_none)
+  put(out, "shortcuts", "Edit", "Change the keys...", "", wish)
+  put(out, "settings", "Edit", "Settings...", "", wish)
+  put(out, "drag move", "Tools", "Move with the pointer", "G", drag_move)
+  put(out, "drag turn", "Tools", "Turn with the pointer", "R", drag_turn)
+  put(out, "drag size", "Tools", "Size with the pointer", "S", drag_size)
+  put(out, "tool move", "Tools", "Move handles", "1", tool_move)
+  put(out, "tool turn", "Tools", "Turn handles", "2", tool_turn)
+  put(out, "tool size", "Tools", "Size handles", "3", tool_size)
+  put(out, "own directions", "Tools", "Handles follow the thing's own directions", "", own_way)
+  put(out, "snap", "Tools", "Move and turn in steps", "", snap)
+  put(out, "snap to", "Tools", "Snap to other things while moving", "", snap_to)
+  put(out, "add actor", "Add", "Person", "", add_actor)
+  put(out, "add camera", "Add", "Camera where the view is", "", add_camera)
+  put(out, "add shot", "Add", "Shot", "", add_shot)
+  put(out, "add room", "Add", "Room", "", add_room)
+  put(out, "add table", "Add", "Table", "", add_table)
+  put(out, "add round table", "Add", "Round table", "", add_round_table)
+  put(out, "add chair", "Add", "Chair", "", add_chair)
+  put(out, "add bulb", "Add", "Bulb (light)", "", add_bulb)
+  put(out, "add spot", "Add", "Spot light", "", add_spot)
+  put(out, "add flat light", "Add", "Flat light", "", add_flat_light)
+  put(out, "add box", "Add", "Box", "", add_box)
+  put(out, "add cylinder", "Add", "Cylinder", "", add_cylinder)
+  put(out, "add ball", "Add", "Ball", "", add_ball)
+  put(out, "add post", "Add", "Rounded post", "", add_post)
+  put(out, "add panel", "Add", "Flat panel", "", add_panel)
+  put(out, "add group", "Add", "Group", "", add_group)
+  put(out, "walk", "Act", "Walk to a point", "", act_walk)
+  put(out, "reach", "Act", "Reach for something", "", act_reach)
+  put(out, "look", "Act", "Look at something", "", act_look)
+  put(out, "look ahead", "Act", "Look straight ahead", "", act_look_ahead)
+  put(out, "pose stand", "Pose", "Stand", "", act_stand)
+  put(out, "pose sit", "Pose", "Sit", "", act_sit)
+  put(out, "pose point", "Pose", "Point", "", act_point)
+  put(out, "pose wave", "Pose", "Wave", "", act_wave)
+  put(out, "pose reach", "Pose", "Hold an arm out", "", act_hold)
+  put(out, "sit on", "Act", "Sit on the chosen chair from the start", "", act_sit_on)
+  put(out, "face", "Act", "Turn to the chosen thing from the start", "", act_face)
+  put(out, "stand beside", "Act", "Stand beside the other person from the start", "", act_beside)
+  put(out, "carry", "Act", "Carry the chosen thing", "", act_hold_thing)
+  put(out, "put on", "Act", "Put on top of the other thing", "", act_put_on)
+  put(out, "camera move", "Camera", "Ready moves and framings...", "", wish)
+  put(out, "camera to view", "Camera", "Put the camera where the view is", "", camera_to_view)
+  put(out, "camera aim", "Camera", "Aim the camera at what is chosen", "", camera_aim)
+  put(out, "aim along", "Camera", "The aim goes along when a camera is moved", "", aim_along)
+  put(out, "steer", "Camera", "Moving about moves the camera looked through", "", steer)
+  put(out, "play", "Time", "Play or stop", "Space", play)
+  put(out, "step back", "Time", "One frame back", "Left", step_back)
+  put(out, "step on", "Time", "One frame on", "Right", step_on)
+  put(out, "first frame", "Time", "To the start of the shot", "Home", go_first)
+  put(out, "last frame", "Time", "To the end of the shot", "End", go_last)
+  put(out, "key before", "Time", "To the keyframe before", "Down", key_before)
+  put(out, "key after", "Time", "To the next keyframe", "Up", key_after)
+  put(out, "repeat", "Time", "Play over and over", "", repeat)
+  put(out, "record", "Time", "Record changes as keyframes", "", record)
+  put(out, "add key", "Time", "Set a keyframe", "I", add_keys)
+  put(out, "copy keys", "Time", "Copy keyframes", "Ctrl+C", copy_keys)
+  put(out, "paste keys", "Time", "Paste keyframes", "Ctrl+V", paste_keys)
+  put(out, "paste keys here", "Time", "Paste keyframes on what is chosen", "Ctrl+Shift+V", paste_keys_here)
+  put(out, "delete keys", "Time", "Delete keyframes", "", remove_keys)
+  put(out, "whole frames", "Time", "Keep to whole frames", "", whole_frames)
+  put(out, "view camera", "View", "Through the camera, or back", "0", view_camera)
+  put(out, "view front", "View", "From the front", "5", view_front)
+  put(out, "view back", "View", "From the back", "6", view_back)
+  put(out, "view right", "View", "From the right", "7", view_right)
+  put(out, "view left", "View", "From the left", "8", view_left)
+  put(out, "view top", "View", "From above", "9", view_top)
+  put(out, "blocks", "View", "Blocks, as video programs see them", "", blocks)
+  put(out, "lit", "View", "Lit, with materials and light, to work in", "Shift+Z", lit)
+  put(out, "realistic", "View", "Realistic, with materials and light", "Z", realistic)
+  put(out, "flat", "View", "Flat, without perspective", "4", flat)
+  put(out, "frame", "View", "Bring what is chosen into view", "F", view_frame)
+  put(out, "frame all", "View", "Bring everything into view", "Shift+F", view_all)
+  put(out, "grid", "View", "Floor grid", "", show_grid)
+  put(out, "paths", "View", "Camera and walking paths", "", show_paths)
+  put(out, "open walls", "View", "Leave away the walls in front", "", show_walls)
+  put(out, "names", "View", "Names", "", show_names)
+  put(out, "map", "View", "Map from above", "M", show_map)
+  put(out, "try view", "View", "Try the 3D picture again", "", wish)
+  put(out, "text larger", "View", "Larger text", "Ctrl+=", wish)
+  put(out, "text smaller", "View", "Smaller text", "Ctrl+-", wish)
+  put(out, "theme", "View", "Light or dark window", "", wish)
+  put(out, "how to", "Help", "How to", "F1", wish)
+  put(out, "about", "Help", "About Aurora 3D", "", wish)
+  out
+}
+pub fn find(table: ref<array<Command>>, name: str) -> option<u64> effects {} {
+  var i: u64 = 0
+  var found: option<u64> = option.none()
+  loop {
+    if i == array.len(table) { break }
+    if str.eq(str.view(struct.borrow(array.borrow(table, i), field=name)), name) { found = option.some(i) }
+    i = i + 1
+  }
+  found
+}
+pub fn run(table: ref<array<Command>>, s: ref<session.Session>, name: str) -> bool effects {alloc} {
+  let index: u64 = match find(table, name) { some(value) => value, none => { return false }, }
+  let act: fn(ref<session.Session>) -> unit effects {alloc} = struct.get(array.borrow(table, index), field=run)
+  act(s)
+  if str.eq(str.view(struct.borrow(s, field=wish)), "?") { session.ask(s, name, "") }
+  true
+}
+// Whether a command that switches something is switched on, for its mark in a menu.
+pub fn is_on(s: ref<session.Session>, name: str) -> bool effects {} {
+  if str.eq(name, "own directions") { return s.own_way }
+  if str.eq(name, "follow") { return s.follows }
+  if str.eq(name, "snap") { return s.snap }
+  if str.eq(name, "snap to") { return struct.borrow(s, field=snaps).on }
+  if str.eq(name, "aim along") { return s.aim_along }
+  if str.eq(name, "steer") { return s.steer }
+  if str.eq(name, "play") { return s.playing }
+  if str.eq(name, "repeat") { return s.repeat }
+  if str.eq(name, "record") { return s.record }
+  if str.eq(name, "whole frames") { return s.whole_frames }
+  if str.eq(name, "view camera") { return s.through != 0 }
+  if str.eq(name, "blocks") { return not session.has_light(s) }
+  if str.eq(name, "lit") { return session.is_lit(s) }
+  if str.eq(name, "realistic") { return s.realistic }
+  if str.eq(name, "flat") { return s.orbit.flat != 0 and s.through == 0 }
+  if str.eq(name, "grid") { return s.grid }
+  if str.eq(name, "paths") { return s.paths }
+  if str.eq(name, "names") { return s.names }
+  if str.eq(name, "open walls") { return s.cutaway }
+  if str.eq(name, "map") { return s.map }
+  if str.eq(name, "tool move") { return not s.hands_off and s.tool == handles.MOVE }
+  if str.eq(name, "tool turn") { return not s.hands_off and s.tool == handles.TURN }
+  if str.eq(name, "tool size") { return not s.hands_off and s.tool == handles.SIZE }
+  false
+}
+
+// ---------------------------------------------------------------- keys
+fn key_code(word: str) -> u32 effects {} {
+  if str.eq(word, "Delete") { return w.key_delete() }
+  if str.eq(word, "Space") { return w.key_space() }
+  if str.eq(word, "Left") { return w.key_left() }
+  if str.eq(word, "Right") { return w.key_right() }
+  if str.eq(word, "Up") { return w.key_up() }
+  if str.eq(word, "Down") { return w.key_down() }
+  if str.eq(word, "Home") { return w.key_home() }
+  if str.eq(word, "End") { return w.key_end() }
+  if str.eq(word, "Insert") { return w.key_insert() }
+  if str.eq(word, "Backspace") { return w.key_backspace() }
+  if str.len(word) > 1 and str.starts_with(word, "F") {
+    let number: u64 = match text.parse_u64(str.slice(word, 1, str.len(word))) { some(value) => value, none => 0, }
+    if number >= 1 and number <= 12 {
+      let past: u32 = cast.wrap(number - 1)
+      return w.key_f1() + past
+    }
+  }
+  if str.len(word) == 1 {
+    let raw: view<byte> = str.bytes(word)
+    let small: u8 = cast.bits(text.ascii_lower(view.get(raw, 0)))
+    return cast.wrap(small)
+  }
+  0
+}
+// A key as people write it: "Ctrl+Shift+Z", "Delete", "F2", "Left", "0". None when it is not one.
+pub fn parse_key(words: str) -> option<w.KeyPress> effects {alloc} {
+  var parts: array<string> = text.split(words, "+")
+  var out: w.KeyPress = w.KeyPress {code: 0, shift: false, control: false}
+  var i: u64 = 0
+  loop {
+    if i == array.len(parts) { break }
+    let word: string = text.trim(array.borrow(parts, i))
+    if str.eq(word, "Ctrl") { out.control = true } else if str.eq(word, "Shift") { out.shift = true } else { out.code = key_code(word) }
+    i = i + 1
+  }
+  if out.code == 0 { option.none() } else { option.some(out) }
+}
+// The command a pressed key means, or none.
+pub fn for_key(table: ref<array<Command>>, press: w.KeyPress) -> option<u64> effects {alloc} {
+  var i: u64 = 0
+  var found: option<u64> = option.none()
+  loop {
+    if i == array.len(table) { break }
+    match parse_key(struct.borrow(array.borrow(table, i), field=key)) {
+      some(key) => { if key.code == w.letter(press.code) and key.shift == press.shift and key.control == press.control { found = option.some(i) } },
+      none => {},
+    }
+    i = i + 1
+  }
+  found
+}
+// What a pressed key does: its own command, or Do again for Ctrl+Y, which many people know, as long as nobody gave that key to another.
+pub fn meant(table: ref<array<Command>>, press: w.KeyPress) -> option<u64> effects {alloc} {
+  let own_one: option<u64> = for_key(table, press)
+  if option.is_some(own_one) { return own_one }
+  match parse_key("Ctrl+Y") {
+    some(key) => if key.code == w.letter(press.code) and press.control and not press.shift { find(table, "redo") } else { option.none() },
+    none => option.none(),
+  }
+}
+// The keys as text for a settings file, one "name = key" on a line. read_keys answers what it could not
+// use, as sentences, and uses the rest.
+pub fn keys_text(table: ref<array<Command>>) -> string effects {alloc} {
+  var out: string = string.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(table) { break }
+    string.append(out, struct.borrow(array.borrow(table, i), field=name))
+    string.append(out, " = ")
+    string.append(out, struct.borrow(array.borrow(table, i), field=key))
+    string.append(out, "\n")
+    i = i + 1
+  }
+  out
+}
+pub fn set_key(table: ref<array<Command>>, name: str, key: str) -> result<unit, string> effects {alloc} {
+  let index: u64 = match find(table, name) { some(value) => value, none => { return result.err(text.concat("There is no command called ", name)) }, }
+  let clean: string = text.trim(key)
+  if str.len(clean) > 0 {
+    let press: w.KeyPress = match parse_key(clean) { some(value) => value, none => {
+        return result.err(text.concat(clean, " is not a key. Write for example Ctrl+D, F5, Delete or G.")) }, }
+    match for_key(table, press) {
+      some(taken) => { if taken != index {
+          return result.err(text.concat(text.concat(clean, " is already the key for: "), struct.borrow(array.borrow(table, taken), field=label))) } },
+      none => {},
+    }
+  }
+  let _ = ref.swap(struct.borrow(array.borrow(table, index), field=key), clean)
+  result.ok(())
+}
+pub fn read_keys(table: ref<array<Command>>, words: str) -> array<string> effects {alloc} {
+  var bad: array<string> = array.new()
+  var lines: array<string> = text.lines(words)
+  // First free every key that is named, so that two commands can change places.
+  var round: u64 = 0
+  loop {
+    if round == 2 { break }
+    var i: u64 = 0
+    loop {
+      if i == array.len(lines) { break }
+      var parts: array<string> = text.split(array.borrow(lines, i), " =")
+      if array.len(parts) == 2 {
+        let outcome: result<unit, string> = if round == 0 { set_key(table, array.borrow(parts, 0), "") } else { set_key(table, array.borrow(parts, 0), array.borrow(parts, 1)) }
+        match outcome { ok(_) => {}, err(problem) => { if round == 1 { array.push(bad, problem) } }, }
+      }
+      i = i + 1
+    }
+    round = round + 1
+  }
+  bad
+}

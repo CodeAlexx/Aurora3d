@@ -1,0 +1,729 @@
+// The way a camera went, from places followed through its film (follow.ai). A few key pictures are chosen where the view has moved on; two of
+// them with a good look from the side give a first piece of the world (pair.ai), and the others join one at a time where they fit what is
+// known (Snavely and others, "Photo tourism", 2006; Schoenberger and Frahm, 2016), everything being put right together again and again (bundle.ai).
+// Then every picture between the keys finds its camera among the known places. What moves by itself does not fit any one way of the
+// camera and falls out.
+//
+// It says plainly when there is no answer: a camera that only turns shows nothing of how far away things are, a blurred or bare
+// picture gives nothing to follow. For a turning camera the turns are still given.
+module toolkit.scene3d.match.solve
+import "../space.ai" as space
+import "numbers.ai" as numbers
+import "lens.ai" as lens
+import "follow.ai" as follow
+import "pair.ai" as pair
+import "bundle.ai" as bundle
+import std.float as fl
+import std.math as math
+
+pub const FAILED: u64 = 0
+pub const SOLVED: u64 = 1
+pub const TURNS: u64 = 2
+pub const STILL: u64 = 3
+// eyes: one for each picture from `first` on; good: which of them were found by themselves (the others lie between their neighbours). points: places of the
+// world, with the track each comes from. spread: how far places fall from where they were seen, in pixels (root mean square). angle: how far the look at a
+// place turned over the film, in degrees, for the middle one of all places. strays: tracks that did not fit, moving things and mistakes. share:
+// how much of what was followed fits. The size of it all is free here: the first two keys used are 1 apart.
+pub type Move = struct { kind: u64, first: u64, lens: lens.Lens, eyes: array<bundle.Eye>, good: array<bool>, points: array<space.Vec>, from_track: array<u64>, spread: f64, focal_off: f64,
+  angle: f64, strays: u64, share: f64, why: string }
+// What is known: focal in pixels (0: not), off as a share; bend, and how far that may be off.
+pub type Wish = struct { focal: f64 = 0.0, focal_off: f64 = 0.01, bend_known: bool = false, bend: f64 = 0.0, bend_off: f64 = 0.02, seed: u64 = 1 }
+// Thousands of followed places are off in the same way as their neighbours, so together they are not as sure as their number says: what is known
+// beforehand counts this many times as much, and the spread that comes out is this many times as large.
+const TOGETHER: f64 = 3.0
+
+fn refuse(first: u64, l: lens.Lens, why: str) -> Move effects {alloc} {
+  Move {kind: FAILED, first: first, lens: l, eyes: array.new(), good: array.new(), points: array.new(), from_track: array.new(), spread: 0.0, focal_off: 1.0, angle: 0.0, strays: 0, share: 0.0, why: string.copy(why)}
+}
+pub fn nothing(first: u64) -> Move effects {alloc} { refuse(first, lens.straight(16.0, 9.0, 16.0), "") }
+fn clear<T>(a: ref<array<T>>) -> unit effects {alloc} { loop { match array.pop(a) { some(_) => {}, none => { break }, } } }
+
+// ---------------------------------------------------------------- keys
+// How far, in the middle, what is seen in both pictures has moved; -1 when hardly anything is.
+type Went = struct { far: f64, both: u64, of: u64 }
+fn went(f: ref<follow.Follower>, a: u64, b: u64) -> Went effects {alloc} {
+  var list: array<f64> = array.new()
+  var here: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i == array.len(f.tracks) { break }
+    let t: ref<follow.Track> = array.borrow(f.tracks, i)
+    i += 1
+    if t.first > a { break }
+    match follow.place_at(t, a) { some(p) => { here += 1
+      match follow.place_at(t, b) { some(q) => { array.push(list, lens.apart(p, q)) }, none => {}, } }, none => {}, }
+  }
+  Went {far: if array.len(list) < 8 { -1.0 } else { numbers.median(list) }, both: array.len(list), of: here}
+}
+fn keys_of(f: ref<follow.Follower>, first: u64, last: u64) -> array<u64> effects {alloc} {
+  var step: f64 = 0.018 * numbers.whole(f.wide)
+  loop {
+    var out: array<u64> = [first]
+    var k: u64 = first + 1
+    var held: u64 = first
+    loop {
+      if k > last { break }
+      let w: Went = went(f, held, k)
+      if w.far < 0.0 or w.far > step or w.both * 10 < w.of * 5 or k == last {
+        array.push(out, k)
+        held = k
+      }
+      k += 1
+    }
+    if array.len(out) <= 64 { return out }
+    step = step * 1.4
+  }
+  array.new()
+}
+
+// ---------------------------------------------------------------- what is known so far
+// have[t]: place[t] of track t is known. eyes and stands are for keys. out: seeings that are wrong, by track and key: track * keys + key.
+type State = struct { lens: lens.Lens, keys: array<u64>, eyes: array<bundle.Eye>, stands: array<bool>, have: array<bool>, place: array<space.Vec>, out: array<bool>, focal_off: f64, spread: f64 }
+fn spot_in(f: ref<follow.Follower>, s: ref<State>, track: u64, key: u64) -> option<lens.Spot> effects {} { follow.place_at(array.borrow(f.tracks, track), array.get(s.keys, key)) }
+
+// The looks at everything seen from two pictures.
+type Both = struct { a: array<space.Vec>, b: array<space.Vec>, tracks: array<u64> }
+fn both(f: ref<follow.Follower>, l: lens.Lens, a: u64, b: u64) -> Both effects {alloc} {
+  var out: Both = Both {a: array.new(), b: array.new(), tracks: array.new()}
+  var i: u64 = 0
+  loop {
+    if i == array.len(f.tracks) { break }
+    let t: ref<follow.Track> = array.borrow(f.tracks, i)
+    if t.first > a { break }
+    match follow.place_at(t, a) { some(p) => { match follow.place_at(t, b) { some(q) => {
+      array.push(out.a, lens.toward(l, p))
+      array.push(out.b, lens.toward(l, q))
+      array.push(out.tracks, i) }, none => {}, } }, none => {}, }
+    i += 1
+  }
+  out
+}
+fn new_state(f: ref<follow.Follower>, keys: ref<array<u64>>, l: lens.Lens) -> State effects {alloc} {
+  let n: u64 = array.len(f.tracks)
+  let k: u64 = array.len(keys)
+  State {lens: l, keys: array.copy(array.view(keys)), eyes: array.repeat(bundle.Eye {turn: space.still(), at: space.zero()}, k), stands: array.repeat(false, k),
+    have: array.repeat(false, n), place: array.repeat(space.zero(), n), out: array.repeat(false, n * k), focal_off: 1.0, spread: 0.0}
+}
+
+// Places of tracks that two or more standing keys see from different sides.
+fn find_places(f: ref<follow.Follower>, s: ref<State>, angle: f64, limit: f64) -> unit effects {alloc} {
+  let k: u64 = array.len(s.keys)
+  var eyes: array<bundle.Eye> = array.new()
+  var at: array<lens.Spot> = array.new()
+  var t: u64 = 0
+  loop {
+    if t == array.len(f.tracks) { break }
+    if not array.get(s.have, t) {
+      clear(eyes)
+      clear(at)
+      var j: u64 = 0
+      loop {
+        if j == k { break }
+        if array.get(s.stands, j) and not array.get(s.out, t * k + j) { match spot_in(f, s, t, j) { some(p) => {
+          array.push(eyes, array.get(s.eyes, j))
+          array.push(at, p) }, none => {}, } }
+        j += 1
+      }
+      if array.len(eyes) >= 2 { match bundle.cross_point(eyes, at, s.lens) { some(found) => {
+        if found.angle >= angle and found.miss < limit {
+          array.set(s.have, t, true)
+          array.set(s.place, t, found.at)
+        } }, none => {}, } }
+    }
+    t += 1
+  }
+}
+// Everything put right together, then what still does not fit is taken out.
+fn together(f: ref<follow.Follower>, s: ref<State>, w: bundle.Wish, strict: f64) -> f64 effects {alloc} {
+  let k: u64 = array.len(s.keys)
+  var eyes: array<bundle.Eye> = array.new()
+  var number: array<u64> = array.repeat(0, k)
+  var j: u64 = 0
+  loop {
+    if j == k { break }
+    if array.get(s.stands, j) {
+      array.set(number, j, array.len(eyes))
+      array.push(eyes, array.get(s.eyes, j))
+    }
+    j += 1
+  }
+  var points: array<space.Vec> = array.new()
+  var tracks: array<u64> = array.new()
+  var seen: array<bundle.Seen> = array.new()
+  var key_of: array<u64> = array.new()
+  var t: u64 = 0
+  loop {
+    if t == array.len(f.tracks) { break }
+    if array.get(s.have, t) {
+      var any: bool = false
+      j = 0
+      loop {
+        if j == k { break }
+        if array.get(s.stands, j) and not array.get(s.out, t * k + j) { match spot_in(f, s, t, j) { some(p) => {
+          array.push(seen, bundle.Seen {eye: array.get(number, j), point: array.len(points), at: p})
+          array.push(key_of, j)
+          any = true }, none => {}, } }
+        j += 1
+      }
+      if any {
+        array.push(points, array.get(s.place, t))
+        array.push(tracks, t)
+      }
+    }
+    t += 1
+  }
+  if array.len(points) < 6 { return 1.0e300 }
+  let got: bundle.Outcome = bundle.adjust(eyes, points, seen, s.lens, w)
+  s.lens = got.lens
+  if w.free_lens { s.focal_off = got.focal_off * TOGETHER }
+  j = 0
+  loop {
+    if j == k { break }
+    if array.get(s.stands, j) { array.set(s.eyes, j, array.get(eyes, array.get(number, j))) }
+    j += 1
+  }
+  var misses: array<f64> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(seen) { break }
+    let one: bundle.Seen = array.get(seen, i)
+    array.push(misses, bundle.miss(s.lens, array.get(eyes, one.eye), array.get(points, one.point), one.at))
+    i += 1
+  }
+  let limit: f64 = numbers.most(strict, 4.5 * numbers.median(misses))
+  var left: array<u64> = array.repeat(0, array.len(points))
+  var sum: f64 = 0.0
+  var count: f64 = 0.0
+  i = 0
+  loop {
+    if i == array.len(seen) { break }
+    let one: bundle.Seen = array.get(seen, i)
+    let m: f64 = array.get(misses, i)
+    if m > limit { array.set(s.out, array.get(tracks, one.point) * k + array.get(key_of, i), true) } else {
+      array.set(left, one.point, array.get(left, one.point) + 1)
+      sum = sum + m * m
+      count = count + 1.0
+    }
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == array.len(points) { break }
+    let track: u64 = array.get(tracks, i)
+    array.set(s.place, track, array.get(points, i))
+    if array.get(left, i) < 2 or not space.finite(array.get(points, i)) { array.set(s.have, track, false) }
+    i += 1
+  }
+  s.spread = fl.sqrt(sum / numbers.most(count, 1.0))
+  got.cost
+}
+
+// ---------------------------------------------------------------- the first two
+type Start = struct { a: u64, b: u64, move: pair.Move, worth: f64 }
+// Pairs of keys with much to see in both and a good look from the side, best first.
+fn starts(f: ref<follow.Follower>, keys: ref<array<u64>>, l: lens.Lens, seed: u64) -> array<Start> effects {alloc} {
+  let k: u64 = array.len(keys)
+  var rough: array<Start> = array.new()
+  let step: u64 = 1 + k / 8
+  var a: u64 = 0
+  loop {
+    if a + 1 >= k { break }
+    var b: u64 = a + 1
+    loop {
+      if b >= k { break }
+      let set: Both = both(f, l, array.get(keys, a), array.get(keys, b))
+      let n: u64 = array.len(set.tracks)
+      if n < 24 { break }
+      var held: Both = set
+      let turned: pair.Turned = pair.only_turn(held.a, held.b, 1.5 / l.focal, 60, seed + a * 100 + b)
+      var off: array<f64> = array.copy(array.view(turned.off))
+      let px: f64 = numbers.median(off) * l.focal
+      array.push(rough, Start {a: a, b: b, move: pair.Move {turn: turned.turn, shift: space.zero()}, worth: numbers.least(px, 0.05 * l.width) * fl.sqrt(numbers.whole(n))})
+      b += 1 + (b - a) / 3
+    }
+    a += step
+  }
+  var out: array<Start> = array.new()
+  var tries: u64 = 0
+  loop {
+    if tries == 5 or array.len(rough) == 0 { break }
+    tries += 1
+    var top: u64 = 0
+    var i: u64 = 0
+    loop {
+      if i == array.len(rough) { break }
+      if array.get(rough, i).worth > array.get(rough, top).worth { top = i }
+      i += 1
+    }
+    var one: Start = array.get(rough, top)
+    array.set(rough, top, Start {a: one.a, b: one.b, move: one.move, worth: -1.0})
+    if one.worth <= 0.0 { break }
+    var set: Both = both(f, l, array.get(keys, one.a), array.get(keys, one.b))
+    match pair.find(set.a, set.b, 1.2 / l.focal, 500, seed + tries) {
+      some(best) => {
+        // How far apart the looks are, for the middle one of the pairs that agree.
+        var angles: array<f64> = array.new()
+        i = 0
+        loop {
+          if i == array.len(set.tracks) { break }
+          if array.get(best.within, i) {
+            let u: space.Vec = space.unit_or(space.turned(best.move.turn, array.get(set.a, i)), space.zero())
+            let v: space.Vec = space.unit_or(array.get(set.b, i), space.zero())
+            array.push(angles, space.degrees(2.0 * fl.asin(space.clamp(0.5 * space.distance(u, v), 0.0, 1.0))))
+          }
+          i += 1
+        }
+        one.move = best.move
+        one.worth = numbers.whole(best.count) * numbers.least(numbers.median(angles), 8.0)
+        array.push(out, one)
+      },
+      none => {},
+    }
+  }
+  // Best first.
+  var i: u64 = 0
+  loop {
+    if i + 1 >= array.len(out) { break }
+    var j: u64 = i + 1
+    loop {
+      if j == array.len(out) { break }
+      if array.get(out, j).worth > array.get(out, i).worth { array.swap(out, i, j) }
+      j += 1
+    }
+    i += 1
+  }
+  out
+}
+
+// ---------------------------------------------------------------- one attempt
+pub fn wish_for(w: Wish, l: lens.Lens, free: bool, bend: bool, rounds: u64) -> bundle.Wish effects {} {
+  let known: bool = w.focal > 0.0
+  bundle.Wish {free_lens: free, free_bend: bend and not w.bend_known, still_eyes: false, keep: 0, usual_focal: if known { w.focal } else { 0.8 * lens.long_side(l) },
+    focal_spread: if known { numbers.most(w.focal_off, 0.0005) / TOGETHER } else { 0.6 }, usual_bend: w.bend, bend_spread: numbers.most(w.bend_off, 0.001) / TOGETHER, soft: 1.0, rounds: rounds}
+}
+fn standing(s: ref<State>) -> u64 effects {} {
+  var n: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i == array.len(s.stands) { break }
+    if array.get(s.stands, i) { n += 1 }
+    i += 1
+  }
+  n
+}
+fn known_places(s: ref<State>) -> u64 effects {} {
+  var n: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i == array.len(s.have) { break }
+    if array.get(s.have, i) { n += 1 }
+    i += 1
+  }
+  n
+}
+// What a key sees of the known places.
+type Sight = struct { points: array<space.Vec>, at: array<lens.Spot> }
+fn sight(f: ref<follow.Follower>, s: ref<State>, picture: u64) -> Sight effects {alloc} {
+  var out: Sight = Sight {points: array.new(), at: array.new()}
+  var t: u64 = 0
+  loop {
+    if t == array.len(f.tracks) { break }
+    if array.get(s.have, t) { match follow.place_at(array.borrow(f.tracks, t), picture) { some(p) => {
+      array.push(out.points, array.get(s.place, t))
+      array.push(out.at, p) }, none => {}, } }
+    t += 1
+  }
+  out
+}
+fn grow(f: ref<follow.Follower>, keys: ref<array<u64>>, l: lens.Lens, start: Start, w: Wish) -> State effects {alloc} {
+  let k: u64 = array.len(keys)
+  var s: State = new_state(f, keys, l)
+  array.set(s.stands, start.a, true)
+  array.set(s.stands, start.b, true)
+  // v2 = turn v1 + shift: the second camera stands at -(turn back) shift.
+  array.set(s.eyes, start.b, bundle.Eye {turn: start.move.turn, at: space.times(space.turned(space.back(start.move.turn), start.move.shift), -1.0)})
+  find_places(f, s, 0.8, 3.0)
+  let _ = together(f, s, wish_for(w, l, false, false, 15), 2.5)
+  find_places(f, s, 0.8, 3.0)
+  var since: u64 = 0
+  var gave_up: array<bool> = array.repeat(false, k)
+  loop {
+    // The key that sees most of what is known.
+    var best: u64 = k
+    var most: u64 = 0
+    var j: u64 = 0
+    loop {
+      if j == k { break }
+      if not array.get(s.stands, j) and not array.get(gave_up, j) {
+        // Only next to one that stands, so there is a place to start from.
+        let beside: bool = (j > 0 and array.get(s.stands, if j > 0 { j - 1 } else { 0 })) or (j + 1 < k and array.get(s.stands, if j + 1 < k { j + 1 } else { j }))
+        if beside {
+          let see: Sight = sight(f, s, array.get(keys, j))
+          if array.len(see.points) > most or best == k {
+            most = array.len(see.points)
+            best = j
+          }
+        }
+      }
+      j += 1
+    }
+    if best == k { break }
+    var see: Sight = sight(f, s, array.get(keys, best))
+    let near: u64 = if best > 0 and array.get(s.stands, if best > 0 { best - 1 } else { 0 }) { best - 1 } else { best + 1 }
+    // On from the last two the same way, or where the neighbour stands.
+    var from_eye: bundle.Eye = array.get(s.eyes, near)
+    let stood: bundle.Stood = bundle.stand(see.points, see.at, s.lens, from_eye, 1.0, 3.0, false)
+    if array.len(see.points) >= 8 and stood.count >= 8 and stood.count * 100 >= array.len(see.points) * 40 {
+      array.set(s.stands, best, true)
+      array.set(s.eyes, best, stood.eye)
+      find_places(f, s, 1.0, 3.0)
+      since += 1
+      let n: u64 = standing(s)
+      if since == 4 or n < 6 {
+        since = 0
+        let _ = together(f, s, wish_for(w, l, n > 4, false, 8), 2.5)
+        find_places(f, s, 1.0, 3.0)
+      }
+    } else { array.set(gave_up, best, true) }
+  }
+  var round: u64 = 0
+  loop {
+    if round == 3 { break }
+    // What was thrown out while the lens was still wrong gets another chance.
+    if round == 1 { let _ = struct.replace(s, array.repeat(false, array.len(f.tracks) * k), field=out) }
+    let _ = together(f, s, wish_for(w, l, true, round > 0, 25), if round == 0 { 2.5 } else { 1.5 })
+    find_places(f, s, 1.0, 2.0)
+    round += 1
+  }
+  let _ = together(f, s, wish_for(w, l, true, true, 25), 1.5)
+  s
+}
+// How many seeings an attempt explains: of all that it could.
+type Mark = struct { fits: u64, of: u64 }
+fn mark_of(f: ref<follow.Follower>, s: ref<State>) -> Mark effects {} {
+  let k: u64 = array.len(s.keys)
+  var out: Mark = Mark {fits: 0, of: 0}
+  var t: u64 = 0
+  loop {
+    if t == array.len(f.tracks) { break }
+    var here: u64 = 0
+    var fits: u64 = 0
+    var j: u64 = 0
+    loop {
+      if j == k { break }
+      match spot_in(f, s, t, j) { some(_) => { here += 1
+        if array.get(s.have, t) and array.get(s.stands, j) and not array.get(s.out, t * k + j) { fits += 1 } }, none => {}, }
+      j += 1
+    }
+    if here >= 3 {
+      out.of = out.of + here
+      out.fits = out.fits + fits
+    }
+    t += 1
+  }
+  out
+}
+
+// ---------------------------------------------------------------- a camera that only turns
+// Turns from key to key, then all together with everything at one distance. Returns how many seeings fit, and the state.
+fn turns_only(f: ref<follow.Follower>, keys: ref<array<u64>>, l: lens.Lens, w: Wish) -> State effects {alloc} {
+  let k: u64 = array.len(keys)
+  let far: f64 = 10.0
+  var s: State = new_state(f, keys, l)
+  array.set(s.stands, 0, true)
+  var j: u64 = 1
+  loop {
+    if j >= k { break }
+    var set: Both = both(f, l, array.get(keys, j - 1), array.get(keys, j))
+    let turned: pair.Turned = pair.only_turn(set.a, set.b, 2.5 / l.focal, 100, w.seed + j)
+    array.set(s.eyes, j, bundle.Eye {turn: space.quat_unit(space.then_by(turned.turn, array.get(s.eyes, j - 1).turn)), at: space.zero()})
+    array.set(s.stands, j, true)
+    j += 1
+  }
+  var round: u64 = 0
+  loop {
+    if round == 3 { break }
+    var t: u64 = 0
+    loop {
+      if t == array.len(f.tracks) { break }
+      if not array.get(s.have, t) {
+        var count: u64 = 0
+        var sum: space.Vec = space.zero()
+        j = 0
+        loop {
+          if j == k { break }
+          if not array.get(s.out, t * k + j) { match spot_in(f, s, t, j) { some(p) => { count += 1
+            sum = space.plus(sum, space.unit_or(space.turned(space.back(array.get(s.eyes, j).turn), lens.toward(s.lens, p)), space.zero())) }, none => {}, } }
+          j += 1
+        }
+        if count >= 2 {
+          array.set(s.have, t, true)
+          array.set(s.place, t, space.times(space.unit_or(sum, space.vec(0.0, 0.0, -1.0)), far))
+        }
+      }
+      t += 1
+    }
+    var wish: bundle.Wish = wish_for(w, l, true, round > 0, 25)
+    wish.still_eyes = true
+    wish.keep = 1
+    let _ = together(f, s, wish, if round == 0 { 3.0 } else { 1.5 })
+    round += 1
+  }
+  s
+}
+
+// ---------------------------------------------------------------- all of it
+fn between(a: bundle.Eye, b: bundle.Eye, t: f64) -> bundle.Eye effects {} { bundle.Eye {turn: space.slerp(a.turn, b.turn, t), at: space.between(a.at, b.at, t)} }
+// Every picture from the first to the last key finds its own camera among the known places.
+fn fill_in(f: ref<follow.Follower>, s: ref<State>, first: u64, last: u64, still: bool, out: ref<Move>) -> u64 effects {alloc} {
+  let k: u64 = array.len(s.keys)
+  var found: u64 = 0
+  var p: u64 = first
+  loop {
+    if p > last { break }
+    // The standing keys before and after.
+    var before: u64 = k
+    var after: u64 = k
+    var j: u64 = 0
+    loop {
+      if j == k { break }
+      if array.get(s.stands, j) {
+        if array.get(s.keys, j) <= p { before = j }
+        if array.get(s.keys, j) >= p and after == k { after = j }
+      }
+      j += 1
+    }
+    if before == k { before = after }
+    if after == k { after = before }
+    let ka: u64 = array.get(s.keys, before)
+    let kb: u64 = array.get(s.keys, after)
+    let t: f64 = if kb > ka { (numbers.whole(p) - numbers.whole(ka)) / numbers.whole(kb - ka) } else { 0.0 }
+    var e: bundle.Eye = between(array.get(s.eyes, before), array.get(s.eyes, after), t)
+    var good: bool = ka == p or kb == p
+    if not good {
+      var see: Sight = sight(f, s, p)
+      let stood: bundle.Stood = bundle.stand(see.points, see.at, s.lens, e, 0.7, 2.0, still)
+      if stood.count >= 8 and stood.count * 2 >= array.len(see.points) {
+        e = stood.eye
+        good = true
+      }
+    }
+    if good { found += 1 }
+    array.push(out.eyes, e)
+    array.push(out.good, good)
+    p += 1
+  }
+  found
+}
+fn angles_of(f: ref<follow.Follower>, s: ref<State>) -> f64 effects {alloc} {
+  var list: array<f64> = array.new()
+  let k: u64 = array.len(s.keys)
+  var t: u64 = 0
+  loop {
+    if t == array.len(f.tracks) { break }
+    if array.get(s.have, t) {
+      var one: option<space.Vec> = option.none()
+      var last: space.Vec = space.zero()
+      var j: u64 = 0
+      loop {
+        if j == k { break }
+        if array.get(s.stands, j) and option.is_some(spot_in(f, s, t, j)) {
+          let d: space.Vec = space.unit_or(space.minus(array.get(s.place, t), array.get(s.eyes, j).at), space.zero())
+          if not option.is_some(one) { one = option.some(d) }
+          last = d
+        }
+        j += 1
+      }
+      match one { some(d) => { array.push(list, space.degrees(fl.acos(space.clamp(space.dot(d, last), -1.0, 1.0)))) }, none => {}, }
+    }
+    t += 1
+  }
+  numbers.median(list)
+}
+fn percent(v: f64) -> string effects {alloc} { math.format_fixed(100.0 * v, 0) }
+
+// The pictures from first to last (both counted) of one shot.
+pub fn camera_way(f: ref<follow.Follower>, first: u64, last: u64, w: Wish) -> Move effects {alloc} {
+  let width: f64 = numbers.whole(f.wide)
+  let height: f64 = numbers.whole(f.high)
+  var l: lens.Lens = lens.straight(width, height, if w.focal > 0.0 { w.focal } else { 0.8 * numbers.most(width, height) })
+  l.bend = w.bend
+  if last <= first + 1 { return refuse(first, l, "the shot has fewer than three pictures") }
+  // Is there anything to follow?
+  var corners: array<f64> = array.new()
+  var followed: array<f64> = array.new()
+  var p: u64 = first
+  loop {
+    if p > last { break }
+    let shot: follow.Shot = array.get(f.shots, p)
+    array.push(corners, numbers.whole(shot.corners))
+    if p > first { array.push(followed, numbers.whole(shot.followed)) }
+    p += 1
+  }
+  if numbers.median(corners) < 25.0 { return refuse(first, l, "the picture is too bare: hardly any corners or marks to follow. A shot of a place with more detail is needed; one picture may still do for `scene3d match photo`") }
+  if numbers.quantile(followed, 0.2) < 12.0 { return refuse(first, l, "too little could be followed from picture to picture: the shot is blurred, too fast, or changes too much") }
+  let keys: array<u64> = keys_of(f, first, last)
+  var held: array<u64> = keys
+  let k: u64 = array.len(held)
+  // How far anything moved at all.
+  var most_far: f64 = 0.0
+  var j: u64 = 1
+  loop {
+    if j >= k { break }
+    most_far = numbers.most(most_far, went(f, array.get(held, 0), array.get(held, j)).far)
+    if j == 1 or most_far < 0.0 { most_far = numbers.most(most_far, went(f, array.get(held, j - 1), array.get(held, j)).far) }
+    j += 1
+  }
+  if most_far < 0.0012 * width and k <= 3 {
+    var out: Move = refuse(first, l, "")
+    out.kind = STILL
+    p = first
+    loop {
+      if p > last { break }
+      array.push(out.eyes, bundle.Eye {turn: space.still(), at: space.zero()})
+      array.push(out.good, true)
+      p += 1
+    }
+    out.why = string.copy("the camera stands still: its lens and place can only come from one picture (scene3d match photo)")
+    out.share = 1.0
+    return out
+  }
+  // Lenses to begin with. The fit moves the lens on from there, but not from everywhere to everywhere.
+  var lenses: array<f64> = array.new()
+  if w.focal > 0.0 { array.push(lenses, w.focal) } else {
+    let mm: array<f64> = [28.0, 42.0, 20.0, 65.0]
+    j = 0
+    loop {
+      if j == 4 { break }
+      array.push(lenses, lens.pixels_of(array.get(mm, j), width, height))
+      j += 1
+    }
+  }
+  // Does a turn explain it?
+  var turned: State = new_state(f, held, l)
+  var turned_mark: Mark = Mark {fits: 0, of: 1}
+  j = 0
+  loop {
+    if j == array.len(lenses) { break }
+    var start: lens.Lens = l
+    start.focal = array.get(lenses, j)
+    let one: State = turns_only(f, held, start, w)
+    var mine: State = one
+    let m: Mark = mark_of(f, mine)
+    if m.fits > turned_mark.fits {
+      turned_mark = m
+      turned = mine
+    }
+    j += 1
+  }
+  let turn_share: f64 = numbers.whole(turned_mark.fits) / numbers.most(numbers.whole(turned_mark.of), 1.0)
+  if turn_share > 0.8 and turned.spread < 0.8 {
+    var out: Move = refuse(first, turned.lens, "the camera only turns (or hardly moves): how far away things are cannot be seen from one spot. The turns are found; where it stands is not")
+    out.kind = TURNS
+    out.focal_off = turned.focal_off
+    out.spread = turned.spread
+    out.share = turn_share
+    let _ = fill_in(f, turned, first, last, true, out)
+    collect(f, turned, out)
+    return out
+  }
+  var best: State = new_state(f, held, l)
+  var best_mark: Mark = Mark {fits: 0, of: 1}
+  j = 0
+  loop {
+    if j == array.len(lenses) { break }
+    var start: lens.Lens = l
+    start.focal = array.get(lenses, j)
+    j += 1
+    var firsts: array<Start> = starts(f, held, start, w.seed)
+    var i: u64 = 0
+    loop {
+      if i == array.len(firsts) or i == 2 { break }
+      let one: State = grow(f, held, start, array.get(firsts, i), w)
+      i += 1
+      var mine: State = one
+      let m: Mark = mark_of(f, mine)
+      if m.fits > best_mark.fits + best_mark.fits / 100 {
+        best_mark = m
+        best = mine
+      }
+      // Good enough: nearly all fits and all keys stand.
+      if m.fits * 100 >= m.of * 80 and best.spread < 0.8 { break }
+    }
+    if best_mark.fits * 100 >= best_mark.of * 80 and best.spread < 0.8 { break }
+  }
+  let share: f64 = numbers.whole(best_mark.fits) / numbers.most(numbers.whole(best_mark.of), 1.0)
+  if known_places(best) < 12 or standing(best) * 10 < k * 6 {
+    // Smeared pictures lose most of what is followed from one to the next.
+    var lost: array<f64> = array.new()
+    p = first + 1
+    loop {
+      if p > last { break }
+      let shot: follow.Shot = array.get(f.shots, p)
+      array.push(lost, numbers.whole(shot.followed) / numbers.most(1.0, numbers.whole(shot.tried)))
+      p += 1
+    }
+    if numbers.median(lost) < 0.75 { return refuse(first, l, "what was followed is lost again after a few pictures and fits no way of a camera: the shot is blurred, or too fast") }
+    return refuse(first, l, if turn_share > 0.5 { "the camera turns and hardly moves: not enough to see how far away things are" } else { "no way of a camera fits what was followed: too much moves by itself, or the lens zooms" })
+  }
+  var out: Move = refuse(first, best.lens, "")
+  out.kind = SOLVED
+  out.focal_off = best.focal_off
+  out.spread = best.spread
+  out.share = share
+  let good: u64 = fill_in(f, best, first, last, false, out)
+  collect(f, best, out)
+  out.angle = angles_of(f, best)
+  if good * 10 < (last + 1 - first) * 7 {
+    var line: string = string.copy("only ")
+    string.append(line, percent(numbers.whole(good) / numbers.whole(last + 1 - first)))
+    string.append(line, " percent of the pictures found their camera: too little fits in the others")
+    return refuse(first, best.lens, line)
+  }
+  if share < 0.35 {
+    var line: string = string.copy("only ")
+    string.append(line, percent(share))
+    string.append(line, " percent of what was followed fits one way of the camera: too much moves by itself, or the lens zooms")
+    return refuse(first, best.lens, line)
+  }
+  out
+}
+// The places worth keeping: seen from several keys and from different sides, unless there are too few of those.
+fn collect(f: ref<follow.Follower>, s: ref<State>, out: ref<Move>) -> unit effects {alloc} {
+  let k: u64 = array.len(s.keys)
+  var often: array<u64> = array.new()
+  var good: u64 = 0
+  let enough: u64 = if k / 6 > 4 { k / 6 } else { 4 }
+  var t: u64 = 0
+  loop {
+    if t == array.len(f.tracks) { break }
+    var here: u64 = 0
+    var fits: u64 = 0
+    var j: u64 = 0
+    loop {
+      if j == k { break }
+      if option.is_some(spot_in(f, s, t, j)) {
+        here += 1
+        if array.get(s.stands, j) and not array.get(s.out, t * k + j) { fits += 1 }
+      }
+      j += 1
+    }
+    if array.get(s.have, t) {
+      array.push(often, if fits * 4 >= here * 3 { fits } else { 0 })
+      if fits >= enough and fits * 4 >= here * 3 { good += 1 }
+    } else {
+      array.push(often, 0)
+      if here >= 3 { out.strays = out.strays + 1 }
+    }
+    t += 1
+  }
+  t = 0
+  loop {
+    if t == array.len(f.tracks) { break }
+    if array.get(s.have, t) and (good < 40 or array.get(often, t) >= enough) {
+      array.push(out.points, array.get(s.place, t))
+      array.push(out.from_track, t)
+    }
+    t += 1
+  }
+}

@@ -1,0 +1,874 @@
+// Driving: wheels that do not slip, marks that are met, bodies that lean the right way, trailers, trains, riders and refusals.
+//   airc run toolkits/scene3d/movers/tests/drive_test.ai --mode release -- 7        the seed of the random runs
+module toolkit.scene3d.movers.drive_test
+import "../../space.ai" as space
+import "../../actor.ai" as actor
+import "../../scene.ai" as scene
+import "../../motion.ai" as motion
+import "../../place.ai" as rules
+import "../../file.ai" as file
+import "../../library/catalog.ai" as catalog
+import "../../library/places.ai" as places
+import "../../library/acts.ai" as acts
+import "../go.ai" as go
+import "../aboard.ai" as aboard
+import "../meets.ai" as meets
+import "../again.ai" as again
+import "../../free.ai" as free
+import "../gaits.ai" as gaits
+import "../ship.ai" as ship
+import "../watch.ai" as watch
+import "../../nature/ground.ai" as ground
+import "../../nature/set.ai" as set
+import "../drive.ai" as drive
+import "../frame.ai" as frame
+import "../road.ai" as road
+import std.codec as codec
+import std.float as fl
+import std.testing as t
+import std.text as text
+
+// Like t.near_f64, with the number in the sentence, so that a list of failures says how far off each is.
+fn near(s: ref<t.Suite>, got: f64, want: f64, within: f64, what: str) -> bool effects {alloc} {
+  var words: string = string.copy(what)
+  string.append(words, " [")
+  string.append(words, file.spelled(fl.round(got * 10000.0) / 10000.0))
+  string.append(words, "]")
+  t.near_f64(s, got, want, within, str.view(words))
+}
+fn thing(s: ref<t.Suite>, w: ref<scene.Scene>, kind: str, x: f64, z: f64, yaw: f64) -> u64 effects {alloc} {
+  var items: array<catalog.Item> = catalog.items()
+  match catalog.add(w, array.borrow(items, option.unwrap(catalog.find(items, kind))), str.view(places.free_name(w, kind)), 0, space.zero(), space.vec(x, 0.0, z), yaw) {
+    ok(id) => id, err(failure) => { let _ = t.fail(s, kind, "made", codec.describe(failure))
+      0 }, }
+}
+fn over(s: ref<t.Suite>, r: result<go.Trip, codec.Error> own, what: str) -> f64 effects {alloc} { match r { ok(trip) => trip.finish, err(failure) => { let _ = t.fail(s, what, "driven", codec.describe(failure))
+  0.0 }, } }
+fn place(w: ref<scene.Scene>, id: u64, time: f64) -> space.Place effects {alloc} { motion.object_place(w, option.unwrap(scene.slot_of(w, scene.OBJECTS, id)), time) }
+fn yaw_of(p: space.Place) -> f64 effects {} { space.degrees(fl.atan2(p.z.x, p.z.z)) }
+
+// How far the place where a wheel touches the ground slides, at worst, in metres a second: what the ground sees of its rim.
+pub type Slip = struct { along: f64, across: f64 }
+// The lowest place of a wheel that may lean.
+fn under(p: space.Place, radius: f64) -> space.Vec effects {} {
+  let down: space.Vec = space.vec(0.0, -1.0, 0.0)
+  space.plus(p.at, space.times(space.unit_or(space.minus(down, space.times(p.x, space.dot(down, p.x))), down), radius))
+}
+fn slip(w: ref<scene.Scene>, thing: u64, start: f64, finish: f64) -> Slip effects {alloc} {
+  var f: frame.Frame = match frame.of(w, thing) { ok(value) => value, err(_) => { return Slip {along: 1.0e9, across: 1.0e9} }, }
+  var out: Slip = Slip {along: 0.0, across: 0.0}
+  var i: u64 = 0
+  loop {
+    if i == array.len(f.wheels) { return out }
+    let wheel: frame.Wheel = array.get(f.wheels, i)
+    let slot: u64 = option.unwrap(scene.slot_of(w, scene.OBJECTS, wheel.id))
+    let dt: f64 = 1.0 / 24.0
+    var time: f64 = start
+    loop {
+      if time + dt > finish { break }
+      let a: space.Place = motion.object_place(w, slot, time)
+      let b: space.Place = motion.object_place(w, slot, time + dt)
+      let gone: space.Vec = space.flat(space.minus(under(b, wheel.radius), under(a, wheel.radius)))
+      let axle: space.Vec = space.unit_or(space.flat(space.plus(a.x, b.x)), a.x)
+      let ahead: space.Vec = space.cross(axle, space.vec(0.0, 1.0, 0.0))
+      // Turned about its axle since then, small enough not to be ambiguous here (below half a turn a frame).
+      let sine: f64 = space.dot(space.cross(a.y, b.y), space.unit_or(space.plus(a.x, b.x), a.x))
+      let turn: f64 = fl.atan2(sine, space.dot(a.y, b.y))
+      // Down the road the rim goes by `turn` radii.
+      let rolled: f64 = turn * wheel.radius
+      out.along = road.most_of(out.along, fl.abs(space.dot(gone, ahead) - rolled) / dt)
+      out.across = road.most_of(out.across, fl.abs(space.dot(gone, axle)) / dt)
+      time += dt
+    }
+    i += 1
+  }
+  out
+}
+fn no_slip(s: ref<t.Suite>, w: ref<scene.Scene>, thing: u64, start: f64, finish: f64, within: f64, what: str) -> unit effects {alloc} {
+  let e: Slip = slip(w, thing, start, finish)
+  let _ = near(s, e.along, 0.0, within, str.view(text.concat(what, ": slipping along (m/s)")))
+  let _ = near(s, e.across, 0.0, within, str.view(text.concat(what, ": slipping sideways (m/s)")))
+}
+fn known(s: ref<t.Suite>) -> unit effects {alloc} {
+  var w: scene.Scene = scene.create("drives")
+  let car: u64 = thing(s, w, "car", 0.0, 0.0, 0.0)
+  // To a mark round a bend, arriving in a direction.
+  var o: go.Order = go.order(1.0)
+  array.push(o.places, space.vec(4.0, 0.0, 16.0))
+  array.push(o.places, space.vec(20.0, 0.0, 25.0))
+  o.face = option.some(90.0)
+  o.style.settle = 0.0
+  let end: f64 = over(s, go.to_mark(w, car, o), "a car to a mark")
+  let there: space.Place = place(w, car, end)
+  let _ = near(s, space.distance(there.at, space.vec(20.0, 0.0, 25.0)), 0.0, 0.01, "it stands on the mark")
+  let _ = near(s, yaw_of(there), 90.0, 0.2, "and faces as told")
+  let _ = near(s, space.distance(place(w, car, 1.0).at, space.zero()), 0.0, 1.0e-9, "before it starts it stands where it stood")
+  no_slip(s, w, car, 1.0, end, 0.08, "a car round a bend")
+  // The next order begins there; half a circle brings it back beside where it was, by twice the radius.
+  var u: go.Order = go.order(end + 0.5)
+  let round: f64 = over(s, go.turn(w, car, 180.0, 6.0, 0.0, 0.0, u), "a U-turn")
+  let _ = near(s, space.wrap_degrees(yaw_of(place(w, car, round)) + 90.0), 0.0, 0.2, "a U-turn turns by 180 degrees")
+  no_slip(s, w, car, end + 0.5, round, 0.08, "a U-turn")
+  // Backward.
+  var b: go.Order = go.order(round + 0.2)
+  b.style.back = true
+  let before: space.Place = place(w, car, round)
+  let backed: f64 = over(s, go.straight(w, car, 5.0, b), "backward")
+  let _ = near(s, space.dot(space.minus(place(w, car, backed).at, before.at), before.z), -5.0, 0.01, "backward goes backward")
+  no_slip(s, w, car, round + 0.2, backed, 0.05, "backward")
+  let _ = t.check(s, result.is_ok(scene.problem(w)), "the scene makes sense after three orders")
+  // Parking: 2.2 metres to its left and 8 back, parallel to where it was.
+  var p: scene.Scene = scene.create("parking")
+  let parked: u64 = thing(s, p, "car", 0.0, 0.0, 0.0)
+  let still: f64 = over(s, go.park_beside(p, parked, 2.2, 8.0, go.order(0.0)), "parking")
+  let gap: space.Place = place(p, parked, still)
+  let _ = near(s, gap.at.x, 2.2, 0.02, "parked 2.2 metres to its left")
+  let _ = near(s, gap.at.z, -8.0, 0.02, "8 metres back")
+  let _ = near(s, yaw_of(gap), 0.0, 0.2, "parallel to the road")
+  no_slip(s, p, parked, 0.0, still, 0.08, "parking")
+  // Round in three.
+  var three: scene.Scene = scene.create("three")
+  let bus: u64 = thing(s, three, "bus", 0.0, 0.0, 0.0)
+  let turned: f64 = over(s, go.turn_in_three(three, bus, false, go.order(0.0)), "round in three")
+  let _ = near(s, fl.abs(space.wrap_degrees(yaw_of(place(three, bus, turned)))), 180.0, 0.3, "three goes turn a bus round")
+  no_slip(s, three, bus, 0.0, turned, 0.12, "round in three")
+}
+fn part_place(w: ref<scene.Scene>, id: u64, time: f64) -> space.Place effects {alloc} { place(w, id, time) }
+fn leaning(s: ref<t.Suite>) -> unit effects {alloc} {
+  var w: scene.Scene = scene.create("leans")
+  let car: u64 = thing(s, w, "car", 0.0, 0.0, 0.0)
+  var o: go.Order = go.order(0.0)
+  o.speed = 14.0
+  // A long left-hand bend: left is +X at yaw 0, so the roof goes to -X of the car.
+  let end: f64 = over(s, go.turn(w, car, 120.0, 25.0, 30.0, 0.0, o), "a fast bend")
+  var f: frame.Frame = option.unwrap(match frame.of(w, car) { ok(value) => option.some(value), err(_) => option.none(), })
+  let _ = t.check(s, f.sprung != 0, "a car that has driven has a body on springs")
+  var worst: f64 = 0.0
+  var dip: f64 = 0.0
+  var squat: f64 = 0.0
+  var time: f64 = 0.0
+  loop {
+    if time > end + 0.5 { break }
+    let base: space.Place = place(w, car, time)
+    let body: space.Place = part_place(w, f.sprung, time)
+    let side: f64 = space.degrees(fl.asin(space.dot(body.y, base.x)))
+    worst = road.least(worst, side)
+    dip = road.least(dip, space.dot(body.z, base.y))
+    squat = road.most_of(squat, space.dot(body.z, base.y))
+    time += 0.05
+  }
+  let _ = t.check(s, worst < -1.5 and worst > -7.0, "in a left bend the roof leans right, by some degrees")
+  let _ = t.check(s, dip < -0.02, "braking, the nose dips")
+  let _ = t.check(s, squat > 0.008, "speeding up, the nose rises")
+  // A motorbike leans in, by the angle that balances.
+  let bike: u64 = thing(s, w, "motorbike", 40.0, 0.0, 0.0)
+  var m: go.Order = go.order(0.0)
+  m.speed = 10.0
+  m.to_speed = 10.0
+  let _ = over(s, go.turn(w, bike, 300.0, 20.0, 40.0, 0.0, m), "a motorbike round")
+  var leaned: f64 = 0.0
+  time = 0.0
+  loop {
+    if time > 12.0 { break }
+    leaned = road.most_of(leaned, space.degrees(fl.asin(space.dot(place(w, bike, time).y, space.unit_or(space.cross(space.vec(0.0, 1.0, 0.0), place(w, bike, time).z), space.zero())))))
+    time += 0.05
+  }
+  let _ = near(s, leaned, space.degrees(fl.atan(100.0 / 20.0 / 9.81)), 0.8, "it leans in as far as balances (degrees)")
+}
+fn hanging(s: ref<t.Suite>) -> unit effects {alloc} {
+  var w: scene.Scene = scene.create("trailers")
+  let car: u64 = thing(s, w, "car", 0.0, 0.0, 0.0)
+  let trailer: u64 = thing(s, w, "caravan", 5.0, 9.0, 30.0)
+  var o: go.Order = go.order(0.0)
+  array.push(o.tow, trailer)
+  // Long enough on a circle for the trailer to settle: sin(angle at the hitch) follows from the two radii.
+  let end: f64 = over(s, go.turn(w, car, 400.0, 12.0, 5.0, 0.0, o), "a car with a caravan on a circle")
+  no_slip(s, w, trailer, 0.0, end, 0.08, "a caravan")
+  var a: frame.Frame = option.unwrap(match frame.of(w, car) { ok(value) => option.some(value), err(_) => option.none(), })
+  var b: frame.Frame = option.unwrap(match frame.of(w, trailer) { ok(value) => option.some(value), err(_) => option.none(), })
+  var worst: f64 = 0.0
+  var time: f64 = 0.0
+  loop {
+    if time > end { break }
+    let hook: space.Vec = space.point(place(w, car, time), space.vec(0.0, 0.0, a.low.z))
+    let eye: space.Vec = space.point(place(w, trailer, time), space.vec(0.0, 0.0, b.high.z))
+    worst = road.most_of(worst, space.distance(hook, eye))
+    time += 0.11
+  }
+  let _ = near(s, worst, 0.0, 0.02, "the hitch holds")
+  let hitch_radius: f64 = fl.sqrt(12.0 * 12.0 + (a.low.z - a.back) * (a.low.z - a.back))
+  let behind: f64 = b.high.z - b.back
+  let want: f64 = fl.sqrt(hitch_radius * hitch_radius - behind * behind)
+  let at: space.Place = place(w, trailer, end * 0.75)
+  let front: space.Place = place(w, car, end * 0.75)
+  let mid: space.Vec = space.point(front, space.vec(12.0, 0.0, a.back))
+  let axle: space.Vec = space.point(at, space.vec(0.0, 0.0, b.back))
+  let _ = near(s, space.distance(axle, mid), want, 0.06, "on a circle its axle runs on the circle geometry says")
+  // A train: every bogie of every car on the same line.
+  var r: scene.Scene = scene.create("train")
+  let engine: u64 = thing(s, r, "locomotive", 0.0, 0.0, 0.0)
+  var second: u64 = thing(s, r, "carriage", 30.0, 0.0, 0.0)
+  let third: u64 = thing(s, r, "carriage", 60.0, 0.0, 0.0)
+  var line: go.Order = go.order(0.0)
+  array.push(line.tow, second)
+  array.push(line.tow, third)
+  let done: f64 = over(s, go.turn(r, engine, 60.0, 80.0, 10.0, 30.0, line), "a train")
+  no_slip(s, r, third, 0.0, done, 0.08, "the last carriage")
+  let gap: f64 = space.distance(place(r, engine, done * 0.6).at, place(r, second, done * 0.6).at)
+  let _ = t.check(s, gap > 10.0 and gap < 22.0, "the carriage is coupled right behind")
+}
+fn riding(s: ref<t.Suite>) -> unit effects {alloc} {
+  var w: scene.Scene = scene.create("riders")
+  let bike: u64 = thing(s, w, "bicycle", 0.0, 0.0, 0.0)
+  let who: u64 = option.unwrap(match scene.add_actor(w, scene.person("Ana", 1.7, space.zero(), 0.0)) { ok(id) => option.some(id), err(_) => option.none(), })
+  let _ = t.check(s, result.is_ok(rules.sit_at(w, who, bike, "seat")), "she sits on the bicycle")
+  var o: go.Order = go.order(0.5)
+  array.push(o.places, space.vec(3.0, 0.0, 14.0))
+  array.push(o.places, space.vec(14.0, 0.0, 22.0))
+  o.speed = 4.0
+  let end: f64 = over(s, go.to_mark(w, bike, o), "a ride")
+  no_slip(s, w, bike, 0.5, end, 0.1, "a bicycle")
+  var f: frame.Frame = option.unwrap(match frame.of(w, bike) { ok(value) => option.some(value), err(_) => option.none(), })
+  let _ = t.check(s, f.crank != 0 and f.steering != 0, "cranks and handlebars are parts of their own")
+  var hand: f64 = 0.0
+  var foot: f64 = 0.0
+  var knee: f64 = 0.0
+  var low: f64 = 10.0
+  var time: f64 = 1.5
+  loop {
+    if time > end - 1.5 { break }
+    var figure: motion.Figure = motion.figure_at(w, 0, time)
+    let palm: space.Vec = actor.grip(figure.places, actor.LEFT_ARM, 1.7)
+    let bar: space.Place = place(w, catalog.part_of(w, bike, "handlebar"), time)
+    let half: f64 = array.borrow(w.objects, option.unwrap(scene.slot_of(w, scene.OBJECTS, catalog.part_of(w, bike, "handlebar")))).size.y * 0.5 - 0.06
+    hand = road.most_of(hand, road.least(space.distance(palm, space.point(bar, space.vec(0.0, half, 0.0))), space.distance(palm, space.point(bar, space.vec(0.0, -half, 0.0)))))
+    let pedal: u64 = option.unwrap(scene.slot_of(w, scene.OBJECTS, catalog.part_of(w, bike, "pedal")))
+    let toe: space.Vec = actor.under_foot(figure.places, actor.LEFT_LEG, 1.7, 0.06 * 1.7)
+    foot = road.most_of(foot, space.distance(toe, motion.object_place(w, pedal, time).at))
+    let height: f64 = array.get(figure.places, actor.LEFT_LEG + 1).at.y
+    knee = road.most_of(knee, height)
+    low = road.least(low, height)
+    time += 0.043
+  }
+  let _ = near(s, hand, 0.0, 0.04, "her hand stays on the bars")
+  let _ = near(s, foot, 0.0, 0.05, "her foot stays on its pedal")
+  let _ = t.check(s, knee - low > 0.15, "her knees go up and down")
+  // Somebody in a car goes along; a second order keeps them in.
+  let car: u64 = thing(s, w, "car", 30.0, 0.0, 0.0)
+  let ben: u64 = option.unwrap(match scene.add_actor(w, scene.person("Ben", 1.8, space.zero(), 0.0)) { ok(id) => option.some(id), err(_) => option.none(), })
+  let _ = t.check(s, result.is_ok(rules.sit_at(w, ben, car, "seat")), "Ben sits in the car")
+  let _ = over(s, go.straight(w, car, 40.0, go.order(0.0)), "off")
+  // Half way he turns off instead.
+  let last: f64 = over(s, go.turn(w, car, 90.0, 12.0, 0.0, 5.0, go.order(3.0)), "and round")
+  var ben_at: motion.Figure = motion.figure_at(w, 1, last + 0.2)
+  let seat: rules.Spot = option.unwrap(match rules.anchor(w, car, "seat", last + 0.2) { ok(value) => option.some(value), err(_) => option.none(), })
+  let _ = near(s, space.distance(space.flat(array.get(ben_at.places, actor.HIPS).at), space.flat(seat.at)), 0.0, 0.1, "after two orders he still sits on his seat")
+  no_slip(s, w, car, 0.0, last, 0.1, "a car told something else on its way")
+}
+// First the drive, then who is in it: whichever way they get there, they go along; and whoever is taken out stays where they are put.
+fn afterwards(s: ref<t.Suite>) -> unit effects {alloc} {
+  var kinds: array<string> = text.split("car|bicycle|motorbike|spaceship", "|")
+  var k: u64 = 0
+  loop {
+    if k == array.len(kinds) { break }
+    let kind: string = string.copy(str.view(array.borrow(kinds, k)))
+    k += 1
+    var w: scene.Scene = scene.create("afterwards")
+    let id: u64 = thing(s, w, str.view(kind), 0.0, 0.0, 0.0)
+    let ana: u64 = option.unwrap(match scene.add_actor(w, scene.person("Ana", 1.7, space.vec(9.0, 0.0, 0.0), 0.0)) { ok(value) => option.some(value), err(_) => option.none(), })
+    var end: f64 = 0.0
+    if str.eq(str.view(kind), "spaceship") {
+      var o: go.Order = go.order(0.5)
+      array.push(o.places, space.vec(10.0, 20.0, 60.0))
+      end = over(s, ship.fly(w, id, o, ship.plain()), "a flight")
+    } else { end = over(s, go.straight(w, id, 12.0, go.order(0.5)), str.view(kind)) }
+    let _ = t.check(s, result.is_ok(aboard.placed(w, ana, rules.sit_at(w, ana, id, "seat"))), str.view(text.concat("Ana gets her seat afterwards: ", str.view(kind))))
+    // Her hips and the seat, all the way.
+    var least: f64 = 9.0
+    var most: f64 = 0.0
+    var i: u64 = 0
+    loop {
+      if i > 20 { break }
+      let time: f64 = (end + 0.5) * cast.float(i) / 20.0
+      var figure: motion.Figure = motion.figure_at(w, 0, time)
+      let seat: rules.Spot = option.unwrap(match rules.anchor(w, id, "seat", time) { ok(value) => option.some(value), err(_) => option.none(), })
+      let off: f64 = space.distance(array.get(figure.places, actor.HIPS).at, seat.at)
+      least = road.least(least, off)
+      most = road.most_of(most, off)
+      i += 1
+    }
+    let _ = near(s, most - least, 0.0, 0.05, str.view(text.concat(str.view(kind), ": she stays on it all the way")))
+    let _ = t.eq_u64(s, left(w, end), 0, "nobody is left behind")
+    // Out again, by placing her elsewhere.
+    let ben: u64 = option.unwrap(match scene.add_actor(w, scene.person("Ben", 1.8, space.vec(-6.0, 0.0, 3.0), 0.0)) { ok(value) => option.some(value), err(_) => option.none(), })
+    let _ = t.check(s, result.is_ok(aboard.placed(w, ana, rules.stand_beside(w, ana, ben, 0.8))), "and beside Ben")
+    let _ = near(s, space.distance(motion.ground_place(w, 0, end), motion.ground_place(w, 0, 0.0)), 0.0, 1.0e-6, str.view(text.concat(str.view(kind), ": she stays there while it leaves")))
+    let _ = t.check(s, result.is_ok(scene.problem(w)), "the scene makes sense")
+    // Put in by hand, without anybody knowing: then it is said.
+    if str.eq(str.view(kind), "car") {
+      let _ = rules.sit_at(w, ana, id, "seat")
+      let _ = t.eq_u64(s, left(w, end), 1, "somebody left behind is told")
+    }
+  }
+  // She had a walk before she got her seat: it ends, before or after the drive alike.
+  var round: u64 = 0
+  loop {
+    if round == 2 { break }
+    var g: scene.Scene = scene.create("walked")
+    let to: u64 = thing(s, g, "car", 0.0, 0.0, 0.0)
+    let amy: u64 = option.unwrap(match scene.add_actor(g, scene.person("Amy", 1.7, space.vec(5.0, 0.0, 0.0), 0.0)) { ok(value) => option.some(value), err(_) => option.none(), })
+    let _ = scene.add_walk(g, scene.Walk {id: 0, actor: amy, start: 0.0, duration: 2.0, path: [8.0, 3.0], face: option.none(), step: 0.0})
+    if round == 1 { let _ = over(s, go.straight(g, to, 12.0, go.order(2.5)), "off") }
+    let _ = rules.sit_at(g, amy, to, "seat")
+    let _ = t.eq_u64(s, told(g, 9.0, "slides sitting"), 1, "sliding along on a seat is told")
+    let _ = t.check(s, result.is_ok(aboard.placed(g, amy, result.ok(()))), "placed")
+    if round == 0 { let _ = over(s, go.straight(g, to, 12.0, go.order(2.5)), "off") }
+    let _ = t.eq_u64(s, told(g, 9.0, "slides sitting"), 0, "no more")
+    let car_goes: f64 = space.distance(motion.object_place(g, 0, 9.0).at, motion.object_place(g, 0, 0.0).at)
+    let _ = near(s, space.distance(motion.ground_place(g, 0, 9.0), motion.ground_place(g, 0, 0.0)), car_goes, 0.01, "she goes as far as the car")
+    let _ = near(s, space.distance(motion.ground_place(g, 0, 2.0), motion.ground_place(g, 0, 0.0)), 0.0, 1.0e-6, "and sits still until then")
+    round += 1
+  }
+  // Getting out is no sliding, and stays when she is seated once more.
+  var h: scene.Scene = scene.create("out")
+  let cab: u64 = thing(s, h, "car", 0.0, 0.0, 0.0)
+  let una: u64 = option.unwrap(match scene.add_actor(h, scene.person("Una", 1.7, space.vec(5.0, 0.0, 0.0), 0.0)) { ok(value) => option.some(value), err(_) => option.none(), })
+  let _ = rules.sit_at(h, una, cab, "seat")
+  let _ = t.check(s, result.is_ok(acts.get_out(h, una, cab, "seat", 3.0, true)), "she gets out")
+  let steps: u64 = array.len(h.walks)
+  let _ = t.eq_u64(s, told(h, 9.0, "slides sitting"), 0, "getting out is told as nothing")
+  let _ = aboard.placed(h, una, rules.sit_at(h, una, cab, "seat"))
+  let _ = t.eq_u64(s, array.len(h.walks), steps, "and stays")
+  // A bus of blocks has no seats, and says so.
+  var u: scene.Scene = scene.create("no seats")
+  let bus: u64 = thing(s, u, "bus", 0.0, 0.0, 0.0)
+  let zoe: u64 = option.unwrap(match scene.add_actor(u, scene.person("Zoe", 1.7, space.vec(4.0, 0.0, 1.0), 0.0)) { ok(value) => option.some(value), err(_) => option.none(), })
+  match rules.sit_at(u, zoe, bus, "seat") { ok(_) => { let _ = t.fail(s, "a bus without seats", "refused", string.copy("sat on")) }, err(why) => { let _ = t.contains(s, str.view(codec.describe(why)), "which has no seats", "it says why") }, }
+  // She walks up and gets in after the bus has been told when to leave.
+  var v: scene.Scene = scene.create("in time")
+  let car: u64 = thing(s, v, "car", 0.0, 0.0, 0.0)
+  let eve: u64 = option.unwrap(match scene.add_actor(v, scene.person("Eve", 1.7, space.vec(4.0, 0.0, 1.0), -90.0)) { ok(value) => option.some(value), err(_) => option.none(), })
+  let end: f64 = over(s, go.straight(v, car, 20.0, go.order(9.0)), "off at nine")
+  let sat: f64 = match aboard.joined(v, eve, acts.get_in(v, eve, car, "seat", 0.5, true)) { ok(time) => time, err(why) => { let _ = t.fail(s, "she gets in", "done", codec.describe(why))
+    0.0 }, }
+  let _ = t.check(s, sat > 1.0 and sat < 9.0, "she is in before it leaves")
+  let _ = t.check(s, motion.ground_place(v, 0, end).z > 17.0, "and goes along")
+}
+// How far her hips are from the seat.
+fn off_seat(w: ref<scene.Scene>, slot: u64, thing: u64, name: str, time: f64) -> f64 effects {alloc} {
+  var figure: motion.Figure = motion.figure_at(w, slot, time)
+  let seat: rules.Spot = option.unwrap(match rules.anchor(w, thing, name, time) { ok(value) => option.some(value), err(_) => option.none(), })
+  space.distance(array.get(figure.places, actor.HIPS).at, seat.at)
+}
+// The car is turned and moved with people in it: one from the start, one who gets in later. A horse with a rider as well.
+fn put_elsewhere(s: ref<t.Suite>) -> unit effects {alloc} {
+  var w: scene.Scene = scene.create("elsewhere")
+  let car: u64 = thing(s, w, "car", 0.0, 0.0, 0.0)
+  let me: u64 = option.unwrap(match scene.add_actor(w, scene.person("Me", 1.75, space.vec(3.0, 0.0, 0.0), 0.0)) { ok(value) => option.some(value), err(_) => option.none(), })
+  let friend: u64 = option.unwrap(match scene.add_actor(w, scene.person("Friend", 1.65, space.vec(-3.0, 0.0, 1.0), 0.0)) { ok(value) => option.some(value), err(_) => option.none(), })
+  let ben: u64 = option.unwrap(match scene.add_actor(w, scene.person("Ben", 1.7, space.vec(0.0, 0.0, 9.0), 0.0)) { ok(value) => option.some(value), err(_) => option.none(), })
+  let _ = aboard.placed(w, me, rules.sit_at(w, me, car, "seat"))
+  let _ = t.check(s, result.is_ok(aboard.joined(w, friend, acts.get_in(w, friend, car, "seat 2", 0.0, true))), "the friend gets in")
+  let first: f64 = off_seat(w, 0, car, "seat", 0.0)
+  let second: f64 = off_seat(w, 1, car, "seat 2", 9.0)
+  var before: scene.Scene = scene.copy(w)
+  let e: ref<scene.Object> = array.borrow(w.objects, option.unwrap(scene.slot_of(w, scene.OBJECTS, car)))
+  e.at = space.vec(12.0, 0.0, -4.0)
+  e.turn = space.yaw(90.0)
+  aboard.went(w, before)
+  let _ = near(s, off_seat(w, 0, car, "seat", 0.0), first, 0.02, "who sat in it from the start still does")
+  let _ = near(s, off_seat(w, 1, car, "seat 2", 9.0), second, 0.02, "who gets in later gets into it there")
+  let _ = near(s, space.distance(motion.ground_place(w, 1, 0.0), space.vec(-3.0, 0.0, 1.0)), 0.0, 1.0e-6, "from where they stood")
+  let _ = near(s, space.distance(motion.ground_place(w, 2, 0.0), space.vec(0.0, 0.0, 9.0)), 0.0, 1.0e-6, "somebody else stays")
+  let end: f64 = over(s, go.straight(w, car, 12.0, go.order(9.0)), "and off")
+  let _ = near(s, off_seat(w, 0, car, "seat", end), first, 0.05, "the driver goes along")
+  let _ = near(s, off_seat(w, 1, car, "seat 2", end), second, 0.05, "the friend too")
+  // The mark stands on the frame before she is in: she goes along all the same.
+  var u: scene.Scene = scene.create("a frame early")
+  let cab: u64 = thing(s, u, "car", 0.0, 0.0, 0.0)
+  let eve: u64 = option.unwrap(match scene.add_actor(u, scene.person("Eve", 1.7, space.vec(3.0, 0.0, 0.0), 0.0)) { ok(value) => option.some(value), err(_) => option.none(), })
+  let _ = aboard.joined(u, eve, acts.get_in(u, eve, cab, "seat", 0.0, true))
+  let seated: f64 = array.borrow(u.walks, array.len(u.walks) - 1).start + array.borrow(u.walks, array.len(u.walks) - 1).duration
+  let gone: f64 = over(s, go.straight(u, cab, 12.0, go.order(seated - 0.02)), "a frame early")
+  let _ = near(s, off_seat(u, 0, cab, "seat", gone), first, 0.05, "she is on her seat at the end")
+  let _ = t.check(s, not result.is_ok(go.straight(u, cab, 12.0, go.order(seated - 0.5))), "half a second early is told")
+  // Moved together with it, by the same change: not twice.
+  before = scene.copy(w)
+  let c: ref<scene.Object> = array.borrow(w.objects, option.unwrap(scene.slot_of(w, scene.OBJECTS, car)))
+  let d: ref<scene.Actor> = array.borrow(w.actors, 0)
+  let was: space.Vec = d.at
+  c.at = space.plus(c.at, space.vec(0.0, 0.0, 2.0))
+  d.at = space.plus(was, space.vec(0.0, 0.0, 2.0))
+  aboard.went(w, before)
+  let _ = near(s, space.distance(array.borrow(w.actors, 0).at, space.plus(was, space.vec(0.0, 0.0, 2.0))), 0.0, 1.0e-9, "chosen together they are moved once")
+  var v: scene.Scene = scene.create("saddle")
+  let horse: u64 = thing(s, v, "horse", 0.0, 0.0, 0.0)
+  let ana: u64 = option.unwrap(match scene.add_actor(v, scene.person("Ana", 1.7, space.zero(), 0.0)) { ok(value) => option.some(value), err(_) => option.none(), })
+  let _ = t.check(s, result.is_ok(gaits.mount(v, horse, ana, 0.0)), "she mounts")
+  let undo: space.Place = option.unwrap(space.inverse(motion.object_place(v, 0, 0.0)))
+  let there: space.Vec = space.point(undo, motion.ground_place(v, 0, 0.0))
+  before = scene.copy(v)
+  let h: ref<scene.Object> = array.borrow(v.objects, 0)
+  h.at = space.vec(5.0, 0.0, 5.0)
+  h.turn = space.yaw(-60.0)
+  aboard.went(v, before)
+  let again: space.Vec = space.point(option.unwrap(space.inverse(motion.object_place(v, 0, 0.0))), motion.ground_place(v, 0, 0.0))
+  let _ = near(s, space.distance(there, again), 0.0, 0.01, "she sits on the horse where it stands now")
+}
+fn left(w: ref<scene.Scene>, end: f64) -> u64 effects {alloc} { told(w, end, "left behind") }
+fn told(w: ref<scene.Scene>, end: f64, what: str) -> u64 effects {alloc} {
+  var out: u64 = 0
+  var seen: array<watch.Seen> = watch.look(w, 0.0, end)
+  var i: u64 = 0
+  loop {
+    if i == array.len(seen) { return out }
+    if str.eq(str.view(struct.borrow(array.borrow(seen, i), field=code)), what) { out += 1 }
+    i += 1
+  }
+  out
+}
+// Ways as people click them: beside it, behind it, a change of lane in a few metres. It finds one it can drive, near the places, and says so.
+fn clicked(s: ref<t.Suite>, seed: u64) -> unit effects {alloc} {
+  var kinds: array<string> = text.split("car|sports-car|bus|truck|motorbike", "|")
+  var ways: array<string> = text.split("9,0|-9,0|4,1|3,6;3,20|-3.5,7;-3.5,16;0,26|0,-9|2,-10|0,-9;12,4|6,12;-6,20;6,28|1.5,2|14,-3", "|")
+  var g: t.Rand = t.rand(seed)
+  var k: u64 = 0
+  loop {
+    if k == array.len(kinds) { break }
+    let kind: string = string.copy(str.view(array.borrow(kinds, k)))
+    k += 1
+    var n: u64 = 0
+    loop {
+      if n == array.len(ways) + 20 { break }
+      var w: scene.Scene = scene.create("clicked")
+      let id: u64 = thing(s, w, str.view(kind), 0.0, 0.0, 0.0)
+      var o: go.Order = go.order(0.0)
+      var told_: string = string.copy(str.view(kind))
+      string.append(told_, " ")
+      if n < array.len(ways) {
+        var places: array<string> = text.split(str.view(array.borrow(ways, n)), ";")
+        string.append(told_, str.view(array.borrow(ways, n)))
+        var i: u64 = 0
+        loop {
+          if i == array.len(places) { break }
+          var pair: array<string> = text.split(str.view(array.borrow(places, i)), ",")
+          array.push(o.places, space.vec(option.unwrap(text.parse_f64(str.view(array.borrow(pair, 0)))), 0.0, option.unwrap(text.parse_f64(str.view(array.borrow(pair, 1))))))
+          i += 1
+        }
+      } else {
+        // Anywhere within twenty metres, one or two places.
+        var i: u64 = 0
+        loop {
+          if i > n % 2 { break }
+          let p: space.Vec = space.vec(20.0 * t.unit_f64(g) - 10.0, 0.0, 40.0 * t.unit_f64(g) - 15.0)
+          string.append(told_, str.view(file.spelled(fl.round(p.x * 10.0) / 10.0)))
+          string.append(told_, ",")
+          string.append(told_, str.view(file.spelled(fl.round(p.z * 10.0) / 10.0)))
+          string.append(told_, ";")
+          if space.length(p) > 1.0 { array.push(o.places, p) }
+          i += 1
+        }
+      }
+      n += 1
+      if array.len(o.places) == 0 { continue }
+      let trip: go.Trip = match go.to_mark(w, id, o) { ok(v) => v, err(why) => { let _ = t.fail(s, str.view(told_), "a way", codec.describe(why))
+        continue }, }
+      let slot: u64 = option.unwrap(scene.slot_of(w, scene.OBJECTS, id))
+      let last: space.Vec = array.get(o.places, array.len(o.places) - 1)
+      let _ = t.check(s, space.length(space.flat(space.minus(motion.object_place(w, slot, trip.finish).at, last))) < 0.9, str.view(text.concat(str.view(told_), ": ends on the last place")))
+      var i: u64 = 0
+      loop {
+        if i + 1 >= array.len(o.places) { break }
+        var least: f64 = 1.0e9
+        var m: u64 = 0
+        loop {
+          if m > 400 { break }
+          least = road.least(least, space.length(space.flat(space.minus(motion.object_place(w, slot, trip.finish * cast.float(m) / 400.0).at, array.get(o.places, i)))))
+          m += 1
+        }
+        let _ = t.check(s, least < 2.0, str.view(text.concat(str.view(told_), ": passes near the others")))
+        i += 1
+      }
+      // Its nose goes where its wheels roll: the back axle never slides sideways.
+      var f: frame.Frame = option.unwrap(match frame.of(w, id) { ok(v) => option.some(v), err(_) => option.none(), })
+      var worst: f64 = 0.0
+      var turned: f64 = 0.0
+      var m: u64 = 1
+      loop {
+        let time: f64 = 0.05 * cast.float(m)
+        if time >= trip.finish { break }
+        let a: space.Place = motion.object_place(w, slot, time - 0.05)
+        let b: space.Place = motion.object_place(w, slot, time)
+        let step: space.Vec = space.minus(space.point(b, space.vec(0.0, 0.0, f.back)), space.point(a, space.vec(0.0, 0.0, f.back)))
+        worst = road.most_of(worst, fl.abs(space.dot(space.flat(step), space.unit_or(space.flat(space.plus(a.x, b.x)), space.vec(1.0, 0.0, 0.0)))) / 0.05)
+        let along: f64 = space.length(space.flat(step))
+        if along > 0.05 { turned = road.most_of(turned, fl.abs(space.radians(space.wrap_degrees(space.degrees(fl.atan2(b.z.x, b.z.z) - fl.atan2(a.z.x, a.z.z))))) / along) }
+        m += 1
+      }
+      let _ = t.check(s, worst < 0.12, str.view(text.concat(str.view(told_), text.concat(": sideways, metres a second ", str.view(file.spelled(worst))))))
+      let most: f64 = fl.tan(space.radians(f.kind.lock)) / (f.front - f.back)
+      if f.kind.lock < 89.0 { let _ = t.check(s, turned < 1.15 * most, str.view(text.concat(str.view(told_), text.concat(": no tighter than its wheels turn, times ", str.view(file.spelled(turned / most)))))) }
+    }
+  }
+  // What it says, and where it backs out.
+  var w: scene.Scene = scene.create("said")
+  let id: u64 = thing(s, w, "sports-car", 0.0, 0.0, 0.0)
+  var o: go.Order = go.order(0.0)
+  array.push(o.places, space.vec(3.0, 0.0, 6.0))
+  array.push(o.places, space.vec(3.0, 0.0, 20.0))
+  match go.to_mark(w, id, o) { ok(trip) => { let _ = t.check(s, trip.softer and not trip.reversed, "softer bends") }, err(why) => { let _ = t.fail(s, "a lane", "ok", codec.describe(why)) }, }
+  var v: scene.Scene = scene.create("back")
+  let car: u64 = thing(s, v, "car", 0.0, 0.0, 0.0)
+  var b: go.Order = go.order(0.0)
+  array.push(b.places, space.vec(0.0, 0.0, -9.0))
+  match go.to_mark(v, car, b) { ok(trip) => {
+    let _ = t.check(s, trip.reversed, "it backs out")
+    let _ = t.check(s, motion.object_place(v, 0, trip.finish).z.z > 0.99, "and still looks where it looked") }, err(why) => { let _ = t.fail(s, "back", "ok", codec.describe(why)) }, }
+}
+// In a street 10.7 metres wide between kerbs: a place beside the car is got to on the road, and what it goes over or through is told.
+fn in_a_street(s: ref<t.Suite>) -> unit effects {alloc} {
+  var places: array<string> = text.split("4,0|-4,0|3.9,1.5|3.5,6|0,-9|3.3,-3", "|")
+  var k: u64 = 0
+  loop {
+    if k == array.len(places) + 3 { break }
+    var w: scene.Scene = scene.create("street")
+    let car: u64 = thing(s, w, "sports-car", 0.0, 0.0, 0.0)
+    let _ = scene.add_object(w, scene.object("S-road 1", "box", space.vec(10.7, 0.3, 80.0), space.vec(0.0, -0.15, 0.0)))
+    let _ = scene.add_object(w, scene.object("S-kerb 1", "box", space.vec(0.15, 0.3, 80.0), space.vec(5.42, -0.03, 0.0)))
+    let _ = scene.add_object(w, scene.object("S-kerb 2", "box", space.vec(0.15, 0.3, 80.0), space.vec(-5.42, -0.03, 0.0)))
+    let _ = scene.add_object(w, scene.object("S-lane mark", "box", space.vec(0.1, 0.004, 80.0), space.vec(0.0, 0.004, 0.0)))
+    let _ = thing(s, w, "car", 4.3, 14.0, 0.0)
+    var a: string = string.new()
+    if k < array.len(places) { a = string.copy(str.view(array.borrow(places, k))) } else { a = string.copy(if k == array.len(places) { "8,9" } else if k == array.len(places) + 1 { "4.2,13" } else { "0,30" }) }
+    var pair: array<string> = text.split(str.view(a), ",")
+    var o: go.Order = go.order(0.0)
+    let to: space.Vec = space.vec(option.unwrap(text.parse_f64(str.view(array.borrow(pair, 0)))), 0.0, option.unwrap(text.parse_f64(str.view(array.borrow(pair, 1)))))
+    array.push(o.places, to)
+    let trip: go.Trip = match go.to_mark(w, car, o) { ok(v) => v, err(why) => { let _ = t.fail(s, str.view(a), "a way", codec.describe(why))
+      k += 1
+      continue }, }
+    let said: string = meets.told(w, car, 0.0, trip.finish)
+    var out_by: f64 = 0.0
+    var m: u64 = 0
+    loop {
+      if m > 200 { break }
+      out_by = road.most_of(out_by, fl.abs(motion.object_place(w, 0, trip.finish * cast.float(m) / 200.0).at.x))
+      m += 1
+    }
+    string.append(a, " (farthest aside ")
+    string.append(a, str.view(file.spelled(fl.round(out_by * 100.0) / 100.0)))
+    string.append(a, ", metres driven ")
+    string.append(a, str.view(file.spelled(fl.round(trip.long))))
+    string.append(a, ")")
+    if k < array.len(places) {
+      let _ = t.eq_str(s, str.view(said), "", str.view(text.concat("stays on the road to ", str.view(a))))
+      let _ = t.check(s, trip.long < 40.0, str.view(text.concat("without a long way round to ", str.view(a))))
+      let _ = t.check(s, space.length(space.flat(space.minus(motion.object_place(w, 0, trip.finish).at, to))) < 0.9, "and gets there")
+    } else if k == array.len(places) { let _ = t.eq_str(s, str.view(said), "This way goes over the kerb.", "the kerb is told") }
+    else if k == array.len(places) + 1 { let _ = t.contains(s, str.view(said), "through car", "the parked car is told") }
+    else { let _ = t.eq_str(s, str.view(said), "", "past the parked car nothing is told") }
+    k += 1
+  }
+}
+// Two who are told to sit in a car get a seat each, and a car that is added on a road stands in its lane.
+fn comes_in(s: ref<t.Suite>) -> unit effects {alloc} {
+  var w: scene.Scene = scene.create("in")
+  let car: u64 = thing(s, w, "sports-car", 0.0, 0.0, 0.0)
+  let me: u64 = option.unwrap(match scene.add_actor(w, scene.person("Me", 1.75, space.vec(3.0, 0.0, 0.0), 0.0)) { ok(v) => option.some(v), err(_) => option.none(), })
+  let friend: u64 = option.unwrap(match scene.add_actor(w, scene.person("Friend", 1.65, space.vec(-3.0, 0.0, 0.0), 0.0)) { ok(v) => option.some(v), err(_) => option.none(), })
+  let _ = t.check(s, result.is_ok(aboard.seat_free(w, me, car)) and result.is_ok(aboard.seat_free(w, friend, car)), "both sit")
+  let _ = t.check(s, off_seat(w, 0, car, "seat", 0.0) < 0.3 and off_seat(w, 1, car, "seat 2", 0.0) < 0.3, "each on a seat of their own")
+  let _ = t.check(s, result.is_ok(aboard.seat_free(w, me, car)) and off_seat(w, 0, car, "seat", 0.0) < 0.3, "who is told again keeps the seat")
+  var v: scene.Scene = scene.create("lane")
+  let _ = scene.add_object(v, scene.object("S-road 1", "box", space.vec(60.0, 0.3, 10.7), space.vec(0.0, -0.27, 0.0)))
+  let _ = thing(s, v, "car", 0.0, -4.3, 90.0)
+  let _ = thing(s, v, "car", 2.0, 1.6, 90.0)
+  match free.in_lane(v, space.zero(), 1.96, 4.6, 1.2, -90.0) { some(l) => {
+    let _ = near(s, l.at.z, -1.63, 0.03, "in the lane that goes the way it looks, clear of the parked car")
+    let _ = near(s, l.yaw, -90.0, 0.01, "along the road")
+    let _ = near(s, l.at.y, -0.12, 0.01, "on it") }, none => { let _ = t.fail(s, "a lane", "one", string.copy("none")) }, }
+  match free.in_lane(v, space.zero(), 1.96, 4.6, 1.2, 90.0) { some(l) => { let _ = t.check(s, l.at.z > 1.5 and fl.abs(l.at.x - 2.0) > 4.4, "behind or before the one that stands in the other") }, none => { let _ = t.fail(s, "a lane", "one", string.copy("none")) }, }
+  let _ = t.check(s, not option.is_some(free.in_lane(v, space.vec(0.0, 0.0, 20.0), 1.96, 4.6, 1.2, 90.0)), "none beside the road")
+}
+// Something stands in the lane: a small swerve round it when wished for, and none where that will not do.
+fn swerves(s: ref<t.Suite>) -> unit effects {alloc} {
+  var kinds: array<string> = text.split("car|sports-car|bus|motorbike", "|")
+  var k: u64 = 0
+  loop {
+    if k == array.len(kinds) * 5 { break }
+    let kind: string = string.copy(str.view(array.borrow(kinds, k / 5)))
+    let what: u64 = k % 5
+    k += 1
+    var w: scene.Scene = scene.create("swerve")
+    let id: u64 = thing(s, w, str.view(kind), -1.6, 0.0, 0.0)
+    let _ = scene.add_object(w, scene.object("S-road 1", "box", space.vec(10.7, 0.3, 160.0), space.vec(0.0, -0.15, 40.0)))
+    let _ = scene.add_object(w, scene.object("S-kerb 1", "box", space.vec(0.15, 0.3, 160.0), space.vec(5.42, -0.03, 40.0)))
+    let _ = scene.add_object(w, scene.object("S-kerb 2", "box", space.vec(0.15, 0.3, 160.0), space.vec(-5.42, -0.03, 40.0)))
+    // 0 a car in the lane, 1 the same and nobody asked for a swerve, 2 a wall right across, 3 where the way ends, 4 one parked at the side.
+    if what == 2 { let _ = scene.add_object(w, scene.object("Wall", "box", space.vec(12.0, 2.0, 0.3), space.vec(0.0, 1.0, 25.0))) }
+    else { let _ = thing(s, w, "van", if what == 4 { 4.3 } else { -1.4 }, if what == 3 { 50.0 } else { 25.0 }, 0.0) }
+    var o: go.Order = go.order(0.0)
+    o.swerve = what != 1
+    array.push(o.places, space.vec(-1.6, 0.0, 50.0))
+    let named: string = text.concat(str.view(kind), text.concat(" ", str.view(string.from_int(what))))
+    let trip: go.Trip = match go.to_mark(w, id, o) { ok(v) => v, err(why) => { let _ = t.fail(s, str.view(named), "a way", codec.describe(why))
+      continue }, }
+    let said: string = meets.told(w, id, 0.0, trip.finish)
+    let _ = t.check(s, trip.swerved == (what == 0), str.view(text.concat(str.view(named), ": swerves or not")))
+    if what == 0 or what == 4 { let _ = t.eq_str(s, str.view(said), "", str.view(text.concat(str.view(named), ": meets nothing"))) }
+    else { let _ = t.contains(s, str.view(said), if what == 2 { "through Wall" } else { "through van" }, str.view(text.concat(str.view(named), ": it is told"))) }
+    let slot: u64 = option.unwrap(scene.slot_of(w, scene.OBJECTS, id))
+    let _ = near(s, motion.object_place(w, slot, trip.finish).at.x, -1.6, 0.25, str.view(text.concat(str.view(named), ": back in its lane")))
+    var most: f64 = 0.0
+    var i: u64 = 0
+    loop {
+      if i > 200 { break }
+      most = road.most_of(most, fl.abs(motion.object_place(w, slot, trip.finish * cast.float(i) / 200.0).at.x + 1.6))
+      i += 1
+    }
+    let _ = t.check(s, if what == 0 { most > 1.0 and most < 3.5 } else { most < 0.2 }, str.view(text.concat(str.view(named), text.concat(": metres aside ", str.view(file.spelled(most))))))
+  }
+}
+// Its way is made and people sit in it; then something is put into the lane, as another street does.
+fn changed_round_it(s: ref<t.Suite>) -> unit effects {alloc} {
+  var k: u64 = 0
+  loop {
+    if k == 4 { break }
+    var w: scene.Scene = scene.create("changed")
+    let car: u64 = thing(s, w, "sports-car", 0.0, 0.0, 0.0)
+    let me: u64 = option.unwrap(match scene.add_actor(w, scene.person("Me", 1.75, space.vec(3.0, 0.0, 0.0), 0.0)) { ok(v) => option.some(v), err(_) => option.none(), })
+    let _ = aboard.seat_free(w, me, car)
+    var o: go.Order = go.order(1.0)
+    array.push(o.places, space.vec(1.0, 0.0, 25.0))
+    array.push(o.places, space.vec(0.0, 0.0, 50.0))
+    let end: f64 = over(s, go.to_mark(w, car, o), "its way")
+    if k == 3 { let _ = over(s, go.straight(w, car, 6.0, go.order(end + 0.5)), "and on") }
+    let _ = t.eq_str(s, str.view(again.mended(w)), "", "nothing in the way at first")
+    let was: string = match file.encode(w) { ok(words) => words, err(_) => string.new(), }
+    let _ = again.mended(w)
+    let _ = t.check(s, str.eq(str.view(match file.encode(w) { ok(words) => words, err(_) => string.copy("?"), }), str.view(was)), "and then nothing is changed")
+    if k == 1 { let _ = scene.add_object(w, scene.object("Wall", "box", space.vec(30.0, 2.0, 0.3), space.vec(0.0, 1.0, 26.0))) } else if k != 2 { let _ = thing(s, w, "van", 1.0, 26.0, 0.0) }
+    let said: string = again.mended(w)
+    let slot: u64 = option.unwrap(scene.slot_of(w, scene.OBJECTS, car))
+    if k == 0 {
+      let _ = t.eq_str(s, str.view(said), "sports-car swerves now round what stands in its way.", "it swerves")
+      let _ = t.eq_str(s, str.view(meets.told(w, car, 1.0, end)), "", "and meets nothing any more")
+      // It slows down in the bends.
+      let _ = near(s, space.length(space.flat(space.minus(motion.object_place(w, slot, end + 2.5).at, space.vec(0.0, 0.0, 50.0)))), 0.0, 0.3, "ends where it ended, at most a little later")
+      let _ = t.check(s, off_seat(w, 0, car, "seat", 0.5 * end) < 0.3 and off_seat(w, 0, car, "seat", end) < 0.3, "whoever sits in it still does")
+    } else if k == 1 { let _ = t.eq_str(s, str.view(said), "sports-car: this way goes through Wall.", "a wall is told") }
+    else if k == 2 { let _ = t.eq_str(s, str.view(said), "", "nothing put there, nothing told") }
+    else { let _ = t.contains(s, str.view(said), "sports-car: this way goes through van", "when it goes on afterwards it is only told") }
+    let _ = t.check(s, result.is_ok(scene.problem(w)), "the scene makes sense")
+    k += 1
+  }
+}
+// A camera that stands loses the car; one that follows does not.
+fn leaves(s: ref<t.Suite>) -> unit effects {alloc} {
+  var w: scene.Scene = scene.create("leaves")
+  let car: u64 = thing(s, w, "car", 0.0, 0.0, 0.0)
+  let _ = over(s, go.straight(w, car, 40.0, go.order(0.0)), "off")
+  let camera: u64 = option.unwrap(match scene.add_camera(w, scene.camera("Eye", space.vec(14.0, 1.6, 6.0), space.vec(0.0, 0.8, 6.0), 28.0)) { ok(v) => option.some(v), err(_) => option.none(), })
+  let _ = scene.add_shot(w, scene.shot("Shot", camera, 0.0))
+  match aboard.leaves_at(w, 0, car) { some(time) => { let _ = t.check(s, time > 0.8 and time < 4.0, str.view(text.concat("it leaves at ", str.view(file.spelled(time))))) }, none => { let _ = t.fail(s, "it leaves", "a time", string.copy("none")) }, }
+  let _ = scene.set_key(w, camera, "aim", 0.0, "linear", [0.0, 0.8, 6.0])
+  let _ = scene.set_key(w, camera, "aim", 5.0, "linear", [0.0, 0.8, 40.0])
+  let _ = t.check(s, not option.is_some(aboard.leaves_at(w, 0, car)), "a camera that turns after it is not told off")
+  var v: scene.Scene = scene.create("stays")
+  let bus: u64 = thing(s, v, "bus", 0.0, 0.0, 0.0)
+  let still: u64 = option.unwrap(match scene.add_camera(v, scene.camera("Eye", space.vec(30.0, 2.0, 5.0), space.vec(0.0, 0.8, 5.0), 24.0)) { ok(id) => option.some(id), err(_) => option.none(), })
+  let _ = scene.add_shot(v, scene.shot("Shot", still, 0.0))
+  let _ = over(s, go.straight(v, bus, 8.0, go.order(0.0)), "a little")
+  let _ = t.check(s, not option.is_some(aboard.leaves_at(v, 0, bus)), "one that stays in the picture is not told of")
+}
+// Over hills: every wheel on the ground, the trailer on its hitch, the mark still met, and a deck over the ground left alone.
+fn hilly(s: ref<t.Suite>, seed: u64) -> unit effects {alloc} {
+  var w: scene.Scene = scene.create("hills")
+  var settings: string = string.copy("cover=meadow hills=3 size=70 seed=")
+  string.append(settings, string.from_int(seed))
+  let land: u64 = option.unwrap(match set.add_ground(w, "Land", 0, space.zero(), 0.0, 400.0, 400.0, str.view(settings)) { ok(id) => option.some(id), err(_) => option.none(), })
+  var lands: array<ground.Standing> = ground.grounds(w)
+  let _ = t.eq_u64(s, array.len(lands), 1, "there is a ground")
+  var kinds: array<string> = text.split("car|truck|motorbike|scooter", "|")
+  var k: u64 = 0
+  loop {
+    if k == array.len(kinds) { break }
+    let kind: string = string.copy(str.view(array.borrow(kinds, k)))
+    let id: u64 = thing(s, w, str.view(kind), -60.0 + 40.0 * cast.float(k), -90.0, 0.0)
+    k += 1
+    var o: go.Order = go.order(0.0)
+    array.push(o.places, space.vec(-50.0 + 40.0 * cast.float(k - 1), 0.0, -20.0))
+    let mark: space.Vec = space.vec(-60.0 + 40.0 * cast.float(k - 1), 0.0, 60.0)
+    array.push(o.places, mark)
+    let end: f64 = over(s, go.to_mark(w, id, o), str.view(kind))
+    wheels_down(s, w, lands, id, end, str.view(kind))
+    near(s, space.distance(space.flat(place(w, id, end).at), mark), 0.0, 0.05, str.view(text.concat(str.view(kind), " meets its mark")))
+  }
+  // A car with a caravan.
+  let car: u64 = thing(s, w, "car", 120.0, -80.0, 0.0)
+  let van: u64 = thing(s, w, "caravan", 120.0, -90.0, 0.0)
+  var o: go.Order = go.order(0.0)
+  array.push(o.places, space.vec(130.0, 0.0, 0.0))
+  array.push(o.places, space.vec(110.0, 0.0, 70.0))
+  o.tow = [van]
+  let end: f64 = over(s, go.to_mark(w, car, o), "a caravan over hills")
+  wheels_down(s, w, lands, van, end, "a caravan")
+  var f: frame.Frame = option.unwrap(match frame.of(w, car) { ok(value) => option.some(value), err(_) => option.none(), })
+  var g: frame.Frame = option.unwrap(match frame.of(w, van) { ok(value) => option.some(value), err(_) => option.none(), })
+  var apart: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == 60 { break }
+    let time: f64 = end * cast.float(i) / 60.0
+    apart = road.most_of(apart, space.distance(space.point(place(w, car, time), space.vec(0.0, 0.0, f.low.z)), space.point(place(w, van, time), space.vec(0.0, 0.0, g.high.z))))
+    i += 1
+  }
+  near(s, apart, 0.0, 0.12, "the caravan stays on its hitch")
+  // On a deck 6 metres over the ground it stays level.
+  let up: u64 = thing(s, w, "car", 0.0, 120.0, 0.0)
+  let e: ref<scene.Object> = array.borrow(w.objects, option.unwrap(scene.slot_of(w, scene.OBJECTS, up)))
+  e.at = space.vec(0.0, 40.0, 120.0)
+  let there: f64 = over(s, go.straight(w, up, 30.0, go.order(0.0)), "on a deck")
+  near(s, place(w, up, there).at.y, 40.0, 0.001, "what drives on a deck stays on it")
+  let _ = t.check(s, result.is_ok(scene.problem(w)) and land != 0, "the scene makes sense")
+}
+fn wheels_down(s: ref<t.Suite>, w: ref<scene.Scene>, lands: ref<array<ground.Standing>>, id: u64, end: f64, what: str) -> unit effects {alloc} {
+  var f: frame.Frame = option.unwrap(match frame.of(w, id) { ok(value) => option.some(value), err(_) => option.none(), })
+  var off: f64 = 0.0
+  var climbs: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i > 80 { break }
+    let here: space.Place = place(w, id, end * cast.float(i) / 80.0)
+    climbs = road.most_of(climbs, fl.abs(space.degrees(fl.asin(here.z.y))))
+    var k: u64 = 0
+    loop {
+      if k == array.len(f.wheels) { break }
+      let wheel: frame.Wheel = array.get(f.wheels, k)
+      let p: space.Vec = space.point(here, space.vec(wheel.at.x, 0.0, wheel.at.z))
+      match ground.height_in(lands, p.x, p.z) { some(y) => { off = road.most_of(off, fl.abs(p.y - y)) }, none => { off = 99.0 }, }
+      k += 1
+    }
+    i += 1
+  }
+  // Four wheels on ground that is bent like a saddle cannot all touch it.
+  near(s, off, 0.0, 0.08, str.view(text.concat(what, ": its wheels are on the ground")))
+  let _ = t.check(s, climbs > 1.0, str.view(text.concat(text.concat(what, " goes up and down, degrees: "), str.view(file.spelled(climbs)))))
+}
+fn refusals(s: ref<t.Suite>) -> unit effects {alloc} {
+  var w: scene.Scene = scene.create("refusals")
+  let car: u64 = thing(s, w, "car", 0.0, 0.0, 0.0)
+  let bus: u64 = thing(s, w, "bus", 20.0, 0.0, 0.0)
+  let nan: f64 = 0.0 / 0.0
+  var i: u64 = 0
+  loop {
+    if i == 14 { break }
+    var o: go.Order = go.order(0.0)
+    var refused: bool = false
+    var trial: scene.Scene = scene.copy(w)
+    if i == 0 { array.push(o.places, space.zero()) }
+    if i == 1 { array.push(o.places, space.vec(1.0, 0.0, 2.0))
+      o.face = option.some(180.0) }
+    if i == 2 { array.push(o.places, space.vec(nan, 0.0, 2.0)) }
+    if i == 3 { o.start = nan
+      array.push(o.places, space.vec(0.0, 0.0, 20.0)) }
+    if i == 4 { o.start = -1.0
+      array.push(o.places, space.vec(0.0, 0.0, 20.0)) }
+    if i == 5 { o.seconds = 0.5
+      array.push(o.places, space.vec(0.0, 0.0, 60.0)) }
+    if i == 6 { o.speed = -3.0
+      array.push(o.places, space.vec(0.0, 0.0, 20.0)) }
+    if i == 7 { o.speed = nan
+      array.push(o.places, space.vec(0.0, 0.0, 20.0)) }
+    if i < 8 or i == 13 { refused = not result.is_ok(go.to_mark(trial, if i == 13 { 9999 } else { car }, o)) }
+    if i == 8 { refused = not result.is_ok(go.straight(trial, car, nan, o)) }
+    if i == 9 { refused = not result.is_ok(go.straight(trial, car, 1.0e9, o)) }
+    if i == 10 { refused = not result.is_ok(go.park_beside(trial, car, 2.2, 1.0, o)) }
+    if i == 11 { array.push(o.tow, car)
+      refused = not result.is_ok(go.straight(trial, car, 10.0, o)) }
+    if i == 12 { refused = not result.is_ok(go.turn(trial, bus, 180.0, 2.0, 0.0, 0.0, o)) }
+    let _ = t.check(s, refused, str.view(text.concat("refused: ", str.view(string.from_int(i)))))
+    i += 1
+  }
+}
+fn random(s: ref<t.Suite>, seed: u64) -> unit effects {alloc} {
+  var r: t.Rand = t.rand(seed)
+  var kinds: array<string> = text.split("car|van|bus|truck|motorbike|bicycle", "|")
+  var along: f64 = 0.0
+  var across: f64 = 0.0
+  var mark: f64 = 0.0
+  var driven: u64 = 0
+  var trial: u64 = 0
+  loop {
+    if trial == 60 { break }
+    trial += 1
+    var w: scene.Scene = scene.create("random")
+    let id: u64 = thing(s, w, str.view(array.borrow(kinds, t.below(r, 6))), 0.0, 0.0, 360.0 * t.unit_f64(r))
+    var o: go.Order = go.order(2.0 * t.unit_f64(r))
+    o.speed = 2.0 + 8.0 * t.unit_f64(r)
+    o.style.back = t.below(r, 4) == 0
+    o.style.rough = t.unit_f64(r)
+    let here: space.Place = place(w, id, 0.0)
+    let sign: f64 = if o.style.back { -1.0 } else { 1.0 }
+    var i: u64 = 0
+    var far: f64 = 0.0
+    var end: space.Vec = space.zero()
+    loop {
+      if i == 3 { break }
+      far += 14.0 + 20.0 * t.unit_f64(r)
+      end = space.point(here, space.vec(12.0 * t.unit_f64(r) - 6.0, 0.0, sign * far))
+      array.push(o.places, end)
+      i += 1
+    }
+    match go.to_mark(w, id, o) {
+      ok(trip) => {
+        driven += 1
+        let e: Slip = slip(w, id, o.start, trip.finish)
+        along = road.most_of(along, e.along)
+        across = road.most_of(across, e.across)
+        mark = road.most_of(mark, space.distance(place(w, id, trip.finish).at, end))
+        if not result.is_ok(scene.problem(w)) { let _ = t.fail(s, "a driven scene", "sound", "broken") }
+        match file.encode(w) { ok(words) => { if str.len(str.view(words)) > 3000000 { let _ = t.fail(s, "a scene file", "small", "large") } }, err(_) => { let _ = t.fail(s, "a scene file", "written", "refused") }, } },
+      err(_) => {},
+    }
+  }
+  let _ = t.check(s, driven > 40, "most random ways can be driven")
+  let _ = near(s, along, 0.0, 0.15, "random drives: slipping along (m/s)")
+  let _ = near(s, across, 0.0, 0.15, "random drives: slipping sideways (m/s)")
+  let _ = near(s, mark, 0.0, 0.02, "random drives end on their marks")
+}
+pub fn main(args: view<str>) -> i32 effects {alloc, env, fs.meta, fs.write, io.write, time} {
+  let seed: u64 = if view.len(args) > 1 { match text.parse_u64(view.get(args, 1)) { some(value) => value, none => 7, } } else { 7 }
+  var s: t.Suite = t.suite("scene3d movers: driving", false)
+  if t.start(s, "marks, turns, parking") { known(s) }
+  let _ = t.done(s)
+  if t.start(s, "leaning") { leaning(s) }
+  let _ = t.done(s)
+  if t.start(s, "trailers and trains") { hanging(s) }
+  let _ = t.done(s)
+  if t.start(s, "riders and passengers") { riding(s) }
+  let _ = t.done(s)
+  if t.start(s, "first the drive, then who is in it") { afterwards(s) }
+  let _ = t.done(s)
+  if t.start(s, "put elsewhere with people in it") { put_elsewhere(s) }
+  let _ = t.done(s)
+  if t.start(s, "ways as they are clicked") { clicked(s, seed) }
+  let _ = t.done(s)
+  if t.start(s, "in a street") { in_a_street(s) }
+  let _ = t.done(s)
+  if t.start(s, "coming in") { comes_in(s) }
+  let _ = t.done(s)
+  if t.start(s, "something in the lane") { swerves(s) }
+  let _ = t.done(s)
+  if t.start(s, "something new in the way") { changed_round_it(s) }
+  let _ = t.done(s)
+  if t.start(s, "out of the picture") { leaves(s) }
+  let _ = t.done(s)
+  if t.start(s, "over hills") { hilly(s, seed) }
+  let _ = t.done(s)
+  if t.start(s, "refusals") { refusals(s) }
+  let _ = t.done(s)
+  if t.start(s, "random drives") { random(s, seed) }
+  let _ = t.done(s)
+  t.conclude(s, "", 64)
+}

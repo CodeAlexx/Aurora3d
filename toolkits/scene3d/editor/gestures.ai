@@ -1,0 +1,658 @@
+// What pointer, wheel and keys do in the 3D view: moving about, choosing, handles, pulling a hand, and the
+// move, turn and size keys. One gesture runs at a time; it either ends as one step to undo or is taken
+// back exactly. Places are pixels of the view from its top left corner.
+module toolkit.scene3d.editor.gestures
+import "../space.ai" as space
+import "../scene.ai" as scene
+import "../motion.ai" as motion
+import "document.ai" as document
+import "edits.ai" as edits
+import "keys.ai" as keys
+import "looks.ai" as looks
+import "props.ai" as props
+import "pick.ai" as pick
+import "body.ai" as body
+import "navigate.ai" as navigate
+import "handles.ai" as handles
+import "session.ai" as session
+import "snap_land.ai" as snap_land
+import "snapping.ai" as snapping
+import "spots.ai" as spots
+import std.float as fl
+import std.text as text
+import std.widgets as w
+
+pub const IDLE: u64 = 0
+pub const ORBIT: u64 = 1
+pub const PAN: u64 = 2
+pub const FLY: u64 = 3
+// A handle, or a thing itself, dragged with the left button held.
+pub const DRAG: u64 = 4
+// Started with a key: follows the pointer until a click, Enter or a typed number and Enter.
+pub const KEYED: u64 = 5
+pub const PRESS: u64 = 6
+pub const BOX: u64 = 7
+
+pub const LEFT: u64 = 1
+pub const MIDDLE: u64 = 2
+pub const RIGHT: u64 = 3
+
+pub type Mods = struct { shift: bool, control: bool, alt: bool }
+// size of the view in pixels; scale: pixels for one point of the interface (1 on an ordinary screen).
+pub type Area = struct { width: f64, height: f64, scale: f64 }
+// before: the scene as the drag found it. x, y: the pointer; vx, vy: where it counts as being, which falls
+// behind while Shift makes the movement fine. piece: the very thing under the pointer; under is the whole it belongs to. about: what a turn goes around. held: keys down while flying.
+// near: the pointer is at what is chosen (kept only in the realistic view, scenery.follow).
+pub type Gesture = struct { kind: u64, from_x: f64, from_y: f64, x: f64, y: f64, vx: f64, vy: f64, grab: option<handles.Grab>,
+  before: option<scene.Scene>, about: space.Vec, tool_before: u64, typed: string, under: u64, under_aim: bool, under_joint: option<u64>, was_chosen: bool, hot: u64,
+  click_x: f64, click_y: f64, clicked: u64, held: array<u32>, moved: bool, shown: handles.Change, piece: u64, near: bool }
+
+pub fn none() -> Gesture effects {alloc} {
+  Gesture {kind: IDLE, from_x: 0.0, from_y: 0.0, x: 0.0, y: 0.0, vx: 0.0, vy: 0.0, grab: option.none(), before: option.none(),
+    about: space.zero(), tool_before: handles.MOVE, typed: string.new(), under: 0, under_aim: false, under_joint: option.none(), was_chosen: false,
+    hot: handles.NONE, click_x: -1000.0, click_y: -1000.0, clicked: 0, held: array.new(), moved: false, shown: handles.no_change(), piece: 0, near: false}
+}
+pub fn reach_of(a: Area) -> f64 effects {} { 88.0 * a.scale }
+fn grab_of(a: Area) -> f64 effects {} { 9.0 * a.scale }
+fn slack(a: Area) -> f64 effects {} { 4.0 * a.scale }
+pub fn busy(g: ref<Gesture>) -> bool effects {} { g.kind != IDLE }
+pub fn changing(g: ref<Gesture>) -> bool effects {} { g.kind == DRAG or g.kind == KEYED }
+
+// ---------------------------------------------------------------- what is under the pointer
+// Cameras, lights, the points cameras aim at and the points of walks, reaches and looks are marks of a few pixels.
+pub type Mark = struct { id: u64, aim: bool, at: space.Vec }
+pub fn marks(s: ref<session.Session>) -> array<Mark> effects {alloc} {
+  var out: array<Mark> = array.new()
+  var slot: u64 = 0
+  loop {
+    if slot == scene.count(session.world(s), scene.CAMERAS) { break }
+    let id: u64 = scene.id_at(session.world(s), scene.CAMERAS, slot)
+    if id != s.through {
+      array.push(out, Mark {id: id, aim: false, at: motion.camera_at(session.world(s), slot, s.time, 16.0, 9.0, true).place.at})
+    }
+    if session.is_chosen(s, id) { array.push(out, Mark {id: id, aim: true, at: props.aim(session.world(s), slot, s.time)}) }
+    slot = slot + 1
+  }
+  slot = 0
+  loop {
+    if slot == scene.count(session.world(s), scene.OBJECTS) { break }
+    let id: u64 = scene.id_at(session.world(s), scene.OBJECTS, slot)
+    if looks.is_light(session.world(s), id) { array.push(out, Mark {id: id, aim: false, at: motion.object_place(session.world(s), slot, s.time).at}) }
+    slot = slot + 1
+  }
+  var list: u64 = scene.WALKS
+  loop {
+    if (list > scene.LOOKS) { break }
+    slot = 0
+    loop {
+      if (list == scene.POSES) or slot == scene.count(session.world(s), list) { break }
+      let id: u64 = scene.id_at(session.world(s), list, slot)
+      let who: u64 = keys.event_actor(session.world(s), list, slot)
+      if (session.is_chosen(s, id) or session.is_chosen(s, who)) and points(s, list, slot) {
+        array.push(out, Mark {id: id, aim: false, at: props.position(session.world(s), scene.Found {list: list, slot: slot}, s.time)})
+      }
+      slot = slot + 1
+    }
+    list = list + 1
+  }
+  out
+}
+// Does it go to a place of its own, and not to a thing?
+fn points(s: ref<session.Session>, list: u64, slot: u64) -> bool effects {} {
+  if (list == scene.WALKS) { return array.len(struct.borrow(array.borrow(struct.borrow(session.world(s), field=walks), slot), field=path)) >= 2 }
+  if (list == scene.REACHES) { return struct.get(array.borrow(struct.borrow(session.world(s), field=reaches), slot), field=target) == 0 }
+  let one: scene.Look = array.get(struct.borrow(session.world(s), field=looks), slot)
+  one.target == 0 and not one.ahead
+}
+fn mark_at(s: ref<session.Session>, v: handles.View, x: f64, y: f64, near: f64) -> option<Mark> effects {alloc} {
+  let all: array<Mark> = marks(s)
+  var best: option<Mark> = option.none()
+  var gap: f64 = near
+  var i: u64 = 0
+  loop {
+    if i == array.len(all) { break }
+    let one: Mark = array.get(all, i)
+    match handles.project(v, one.at) {
+      some(p) => { let away: f64 = fl.hypot(p.x - x, p.y - y)
+        if away < gap and p.depth > 0.4 {
+          gap = away
+          best = option.some(one)
+        } },
+      none => {},
+    }
+    i = i + 1
+  }
+  best
+}
+fn shot_for_view(s: ref<session.Session>) -> option<u64> effects {} { if s.through == 0 { option.none() } else { session.shot_slot(s) } }
+
+// ---------------------------------------------------------------- moving about
+// While looking through a camera, moving about leaves it and goes on from the same place; or, when the
+// session steers, moves the camera itself.
+fn leave_camera(s: ref<session.Session>, a: Area) -> unit effects {} {
+  if s.through == 0 { return }
+  s.orbit = camera_orbit(s, a)
+  if not s.steer { s.through = 0 }
+}
+fn camera_orbit(s: ref<session.Session>, a: Area) -> navigate.Orbit effects {} {
+  let look: session.Looking = session.looking(s, a.width, a.height)
+  match scene.slot_of(session.world(s), scene.CAMERAS, s.through) {
+    some(slot) => {
+      let eye: space.Place = motion.camera_at(session.world(s), slot, s.time, 16.0, 9.0, true).place
+      navigate.from_eye(eye, space.distance(eye.at, props.aim(session.world(s), slot, s.time)), look.eye.fov_y) },
+    none => s.orbit,
+  }
+}
+fn navigated(s: ref<session.Session>, to: navigate.Orbit) -> unit effects {alloc} {
+  s.orbit = navigate.Orbit {target: to.target, yaw: to.yaw, pitch: to.pitch, distance: to.distance, fov_y: if s.through == 0 { s.orbit.fov_y } else { to.fov_y }, flat: if s.through == 0 { to.flat } else { 0 }}
+  if s.through != 0 and s.steer {
+    let when: keys.Moment = session.moment(s)
+    let camera: u64 = s.through
+    let _ = session.took(s, edits.stand_camera(session.doc(s), camera, navigate.place(to).at, to.target, when, "steer"))
+  }
+  s.changes = s.changes + 1
+}
+pub fn wheel(s: ref<session.Session>, g: ref<Gesture>, a: Area, x: f64, y: f64, notches: f64) -> unit effects {alloc} {
+  if changing(g) { return }
+  leave_camera(s, a)
+  navigated(s, navigate.zoom(s.orbit, notches, x / a.width, y / a.height, a.width / a.height))
+}
+
+// Fly on by real time while the right button is held: W A S D along the view, E up and Q down.
+pub fn fly_on(s: ref<session.Session>, g: ref<Gesture>, seconds: f64, fast: bool) -> bool effects {alloc} {
+  if g.kind != FLY or array.len(struct.borrow(g, field=held)) == 0 { return false }
+  let speed: f64 = (if fast { 9.0 } else { 3.0 }) * seconds
+  let right: f64 = (if is_held(g, 100) { 1.0 } else { 0.0 }) - (if is_held(g, 97) { 1.0 } else { 0.0 })
+  let ahead: f64 = (if is_held(g, 119) { 1.0 } else { 0.0 }) - (if is_held(g, 115) { 1.0 } else { 0.0 })
+  let up: f64 = (if is_held(g, 101) { 1.0 } else { 0.0 }) - (if is_held(g, 113) { 1.0 } else { 0.0 })
+  g.moved = true
+  navigated(s, navigate.fly(s.orbit, right * speed, up * speed, ahead * speed))
+  true
+}
+fn is_held(g: ref<Gesture>, code: u32) -> bool effects {} {
+  var i: u64 = 0
+  var found: bool = false
+  loop {
+    if i == array.len(struct.borrow(g, field=held)) { break }
+    if array.get(struct.borrow(g, field=held), i) == code { found = true }
+    i = i + 1
+  }
+  found
+}
+// A key while flying. True when it was one of the flying keys.
+pub fn fly_key(g: ref<Gesture>, code: u32, down: bool) -> bool effects {alloc} {
+  let key: u32 = w.letter(code)
+  if not (key == 119 or key == 97 or key == 115 or key == 100 or key == 113 or key == 101) { return false }
+  if down and g.kind != FLY { return false }
+  var rest: array<u32> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(g, field=held)) { break }
+    if array.get(struct.borrow(g, field=held), i) != key { array.push(rest, array.get(struct.borrow(g, field=held), i)) }
+    i = i + 1
+  }
+  if down { array.push(rest, key) }
+  let _ = struct.replace(g, rest, field=held)
+  true
+}
+
+// ---------------------------------------------------------------- changing what is chosen
+fn begin_change(s: ref<session.Session>, g: ref<Gesture>, a: Area, kind: u64, mode: u64, part: u64, room: bool, x: f64, y: f64) -> bool effects {alloc} {
+  g.tool_before = s.tool
+  s.tool = mode
+  let about: space.Vec = match session.pivot(s) { some(value) => value, none => {
+      s.tool = g.tool_before
+      session.complain(s, "Choose something first.")
+      return false }, }
+  s.playing = false
+  s.short = 0.0
+  let view: handles.View = session.view(s, a.width, a.height)
+  // A camera moved while looking through it has no place in its own picture; a point ahead stands in.
+  let depth: f64 = -space.dot(space.minus(about, view.place.at), view.place.z)
+  let centre: space.Vec = if depth < 0.05 { space.plus(view.place.at, space.times(view.place.z, -3.0)) } else { about }
+  let basis: handles.Basis = if room { handles.room_basis() } else { session.basis(s) }
+  let _ = struct.replace(g, option.some(handles.Grab {mode: mode, part: part, centre: centre, basis: basis, view: view, x: x, y: y}), field=grab)
+  let _ = struct.replace(g, option.some(scene.copy(session.world(s))), field=before)
+  let _ = struct.replace(g, string.new(), field=typed)
+  g.about = about
+  g.kind = kind
+  g.from_x = x
+  g.from_y = y
+  g.x = x
+  g.y = y
+  g.vx = x
+  g.vy = y
+  g.moved = false
+  g.shown = handles.no_change()
+  document.settle(session.doc(s))
+  true
+}
+fn mode_name(mode: u64) -> str effects {} { if (mode == handles.TURN) { "Turn" } else if (mode == handles.SIZE) { "Size" } else { "Move" } }
+fn describe(s: ref<session.Session>, g: ref<Gesture>, grab: handles.Grab, c: handles.Change) -> unit effects {alloc} {
+  var out: string = string.copy(mode_name(grab.mode))
+  if grab.part >= 1 and grab.part <= 3 { string.append(out, if grab.part == 1 { " along X" } else if grab.part == 2 { " along Y" } else { " along Z" }) }
+  if grab.part >= 4 and grab.part <= 6 { string.append(out, if grab.part == 4 { " in the Y Z plane" } else if grab.part == 5 { " level" } else { " in the X Y plane" }) }
+  string.append(out, ": ")
+  if (grab.mode == handles.MOVE) {
+    if grab.part >= 1 and grab.part <= 3 { string.append(out, props.short(fl.round(space.dot(c.move, handles.axis(grab.basis, grab.part)) * 1000.0) / 1000.0)) } else {
+      string.append(out, props.short(fl.round(c.move.x * 1000.0) / 1000.0))
+      string.append(out, ", ")
+      string.append(out, props.short(fl.round(c.move.y * 1000.0) / 1000.0))
+      string.append(out, ", ")
+      string.append(out, props.short(fl.round(c.move.z * 1000.0) / 1000.0))
+    }
+    string.append(out, " m")
+    string.append(out, snapping.told_after(struct.borrow(s, field=snaps), struct.borrow(struct.borrow(s, field=doc), field=world)))
+  } else if (grab.mode == handles.TURN) {
+    string.append(out, props.short(fl.round(c.angle * 10.0) / 10.0))
+    string.append(out, " deg")
+  } else {
+    let k: f64 = if c.factor.x != 1.0 { c.factor.x } else if c.factor.y != 1.0 { c.factor.y } else { c.factor.z }
+    string.append(out, "x ")
+    string.append(out, props.short(fl.round(k * 1000.0) / 1000.0))
+  }
+  if s.short > 0.01 {
+    out = string.copy("The body cannot get there: it stops ")
+    string.append(out, props.short(fl.round(s.short * 100.0)))
+    string.append(out, " cm before the pointer.")
+  }
+  if str.len(str.view(struct.borrow(g, field=typed))) > 0 {
+    string.append(out, "   typed: ")
+    string.append(out, struct.borrow(g, field=typed))
+  }
+  session.say(s, out)
+}
+// Dragged by itself, not by a handle: with snapping it may go anywhere.
+fn is_loose(g: ref<Gesture>) -> bool effects {} { g.kind == DRAG and g.hot == handles.NONE }
+// Make the change the pointer (or the typed number) means now.
+fn follow(s: ref<session.Session>, g: ref<Gesture>, a: Area, mods: Mods) -> unit effects {alloc} {
+  let grab: handles.Grab = match g.grab { some(value) => value, none => { return }, }
+  let number: option<f64> = if str.len(str.view(struct.borrow(g, field=typed))) == 0 { option.none() } else { text.parse_f64(struct.borrow(g, field=typed)) }
+  var change: handles.Change = g.shown
+  match number {
+    some(value) => {
+      snapping.miss(struct.borrow(s, field=snaps))
+      change = handles.exact(grab, value) },
+    none => match handles.drag(grab, reach_of(a), g.vx, g.vy) {
+      some(value) => {
+        let usual: handles.Change = if mods.control != s.snap { handles.snapped(value, grab.basis, s.snap_metres, s.snap_degrees) } else { value }
+        change = snapping.take(struct.borrow(s, field=snaps), grab, value, usual, g.about, g.x, g.y, a.scale, is_loose(g), mods.alt) },
+      none => { return },
+    },
+  }
+  g.moved = true
+  var before: scene.Scene = match struct.replace(g, option.none(), field=before) { some(value) => value, none => { return }, }
+  if session.try_change(s, before, change, g.about) {
+    g.shown = change
+    snap_land.settle(s, grab, is_loose(g) or (grab.part == handles.FREE))
+  }
+  let _ = struct.replace(g, option.some(before), field=before)
+  describe(s, g, grab, change)
+  look_around(s)
+}
+// While one person is moved: the spots near them, and whether letting go would put them on the nearest.
+fn look_around(s: ref<session.Session>) -> unit effects {alloc} {
+  let _ = struct.replace(s, array.new(), field=near)
+  s.landing = false
+  let who: u64 = session.active(s)
+  if snapping.is_on_target(struct.borrow(s, field=snaps)) { return }
+  if s.tool != handles.MOVE or s.record or option.is_some(s.joint) or array.len(struct.borrow(s, field=chosen)) != 1 or (session.active_list(s) != scene.ACTORS) { return }
+  if not spots.stands_still(session.world(s), who) { return }
+  let slot: u64 = match scene.slot_of(session.world(s), scene.ACTORS, who) { some(value) => value, none => { return }, }
+  let at: space.Vec = struct.get(array.borrow(struct.borrow(session.world(s), field=actors), slot), field=at)
+  let found: array<spots.Near> = spots.around(session.world(s), at, 3.0)
+  let _ = struct.replace(s, found, field=near)
+  if array.len(struct.borrow(s, field=near)) == 0 { return }
+  s.landing = struct.get(array.borrow(struct.borrow(s, field=near), 0), field=far) < 0.35
+  if s.landing {
+    let words: string = spots.told(session.world(s), array.borrow(struct.borrow(s, field=near), 0))
+    session.say(s, text.concat("Let go to put them on ", words))
+  }
+}
+fn land(s: ref<session.Session>) -> unit effects {alloc} {
+  if not s.landing or array.len(struct.borrow(s, field=near)) == 0 { return }
+  let who: u64 = session.active(s)
+  var there: array<spots.Near> = struct.replace(s, array.new(), field=near)
+  let words: string = spots.told(session.world(s), array.borrow(there, 0))
+  match spots.land(struct.borrow(struct.borrow(s, field=doc), field=world), who, array.borrow(there, 0)) {
+    ok(_) => { session.say(s, text.concat("On ", words)) },
+    err(_) => {},
+  }
+  s.landing = false
+}
+fn end_change(s: ref<session.Session>, g: ref<Gesture>, keep: bool) -> unit effects {alloc} {
+  let mode: u64 = s.tool
+  s.tool = g.tool_before
+  s.short = 0.0
+  snapping.over(struct.borrow(s, field=snaps))
+  if keep and (mode == handles.MOVE) { land(s) }
+  let _ = struct.replace(s, array.new(), field=near)
+  s.landing = false
+  match struct.replace(g, option.none(), field=before) {
+    some(before) => {
+      if keep { let _ = session.took(s, document.finish(session.doc(s), before, mode_name(mode), "")) } else {
+        document.give_up(session.doc(s), before)
+        session.settle(s)
+        session.say(s, "Put back as it was.")
+      } },
+    none => {},
+  }
+  document.settle(session.doc(s))
+  g.grab = option.none()
+  g.kind = IDLE
+  g.hot = handles.NONE
+  let _ = struct.replace(g, string.new(), field=typed)
+  ()
+}
+// Stop whatever is going on and put things back: Esc, the right button, or the window losing the pointer.
+pub fn cancel(s: ref<session.Session>, g: ref<Gesture>) -> bool effects {alloc} {
+  if g.kind == IDLE { return false }
+  if changing(g) { end_change(s, g, false) }
+  g.kind = IDLE
+  let _ = struct.replace(g, array.new(), field=held)
+  document.settle(session.doc(s))
+  s.changes = s.changes + 1
+  true
+}
+// The drag a key or a button asked for (session.start_drag). It begins where the pointer is.
+pub fn begin_keyed(s: ref<session.Session>, g: ref<Gesture>, a: Area) -> unit effects {alloc} {
+  let mode: u64 = s.start_drag
+  s.start_drag = 0
+  if mode == 0 { return }
+  if changing(g) { end_change(s, g, false) }
+  let tool: u64 = s.tool
+  s.tool = mode
+  let part: u64 = if (mode == handles.TURN) and not session.turns_every_way(s) { 2 } else { handles.FREE }
+  s.tool = tool
+  let _ = begin_change(s, g, a, KEYED, mode, part, false, g.x, g.y)
+  ()
+}
+// Keys while something is being changed. True when the key was used.
+pub fn key(s: ref<session.Session>, g: ref<Gesture>, a: Area, press: w.KeyPress) -> bool effects {alloc} {
+  let code: u32 = w.letter(press.code)
+  if g.kind == FLY { return fly_key(g, code, true) }
+  if code == w.key_escape() { return cancel(s, g) }
+  if not changing(g) { return false }
+  if code == w.key_return() {
+    end_change(s, g, true)
+    return true
+  }
+  let mods: Mods = Mods {shift: press.shift, control: press.control, alt: struct.borrow(s, field=snaps).held}
+  if code >= 120 and code <= 122 and not press.control {
+    let axis: u64 = cast.wrap(code - 119)
+    match g.grab {
+      some(value) => {
+        var grab: handles.Grab = value
+        let wish: u64 = if press.shift and (grab.mode == handles.MOVE) { axis + 3 } else { axis }
+        // The same axis again: in the thing's own directions, then free again.
+        grab.part = if grab.part == wish { handles.FREE } else { wish }
+        g.grab = option.some(grab) },
+      none => {},
+    }
+    follow(s, g, a, mods)
+    return true
+  }
+  let digit: bool = code >= 48 and code <= 57
+  if digit or code == 46 or code == 44 or code == 45 {
+    let mark: str = if digit { let n: u64 = cast.wrap(code - 48)
+        str.slice("0123456789", n, n + 1) } else if code == 45 { "-" } else { "." }
+    string.append(struct.borrow(g, field=typed), mark)
+    follow(s, g, a, mods)
+    return true
+  }
+  if code == w.key_backspace() {
+    let now: string = string.copy(str.view(struct.borrow(g, field=typed)))
+    let size: u64 = str.len(now)
+    let _ = struct.replace(g, string.copy(str.slice(now, 0, if size > 0 { size - 1 } else { 0 })), field=typed)
+    follow(s, g, a, mods)
+    return true
+  }
+  // Undo, save and the rest wait until the drag has ended.
+  true
+}
+
+// ---------------------------------------------------------------- the pointer
+// under: the object number of the picture at the pointer, 0 for none; the renderer knows it.
+pub fn down(s: ref<session.Session>, g: ref<Gesture>, a: Area, button: u64, x: f64, y: f64, mods: Mods, under: u64) -> unit effects {alloc} {
+  if changing(g) {
+    if button == RIGHT { let _ = cancel(s, g) } else if button == LEFT and g.kind == KEYED { end_change(s, g, true) }
+    return
+  }
+  if g.kind != IDLE and button == RIGHT and g.kind != FLY {
+    let _ = cancel(s, g)
+    return
+  }
+  if g.kind != IDLE { return }
+  g.from_x = x
+  g.from_y = y
+  g.x = x
+  g.y = y
+  g.moved = false
+  if button == MIDDLE or (button == LEFT and mods.alt) {
+    leave_camera(s, a)
+    g.kind = if mods.shift { PAN } else { ORBIT }
+    return
+  }
+  if button == RIGHT {
+    leave_camera(s, a)
+    let _ = struct.replace(g, array.new(), field=held)
+    g.kind = FLY
+    return
+  }
+  let v: handles.View = session.view(s, a.width, a.height)
+  match session.pivot(s) {
+    some(centre) => {
+      let part: u64 = handles.hit(v, s.tool, centre, session.basis(s), reach_of(a), grab_of(a), session.turns_every_way(s), x, y)
+      if part != handles.NONE and handles_here(s) {
+        let tool: u64 = s.tool
+        let _ = begin_change(s, g, a, DRAG, tool, part, false, x, y)
+        g.hot = part
+        return
+      } },
+    none => {},
+  }
+  g.piece = under
+  g.under = if session.is_chosen(s, under) { under } else { whole(session.world(s), under) }
+  g.under_aim = false
+  g.under_joint = option.none()
+  match mark_at(s, v, x, y, 13.0 * a.scale) {
+    some(mark) => {
+      g.under = mark.id
+      g.under_aim = mark.aim },
+    none => match scene.slot_of(session.world(s), scene.ACTORS, under) {
+      some(slot) => match pick.part_along(session.world(s), slot, s.time, handles.ray(v, x, y)) {
+        some(hit) => { if body.can_pull(hit.joint) or (hit.joint == 4) or (hit.joint == 7) { g.under_joint = option.some(body.end_of(hit.joint)) } },
+        none => {}, },
+      none => {},
+    },
+  }
+  let here: u64 = g.under
+  g.was_chosen = here != 0 and session.is_chosen(s, here)
+  g.kind = PRESS
+}
+// A size makes no sense for a camera or a point, a turn not for a point.
+pub fn handles_here(s: ref<session.Session>) -> bool effects {} {
+  if s.hands_off { return false }
+  let list: u64 = session.active_list(s)
+  if (s.tool == handles.SIZE) { return list <= scene.ACTORS }
+  if (s.tool == handles.TURN) { return (list <= scene.CAMERAS) and not s.aim }
+  session.has_place(list)
+}
+pub fn move(s: ref<session.Session>, g: ref<Gesture>, a: Area, x: f64, y: f64, mods: Mods) -> unit effects {alloc} {
+  let dx: f64 = x - g.x
+  let dy: f64 = y - g.y
+  g.x = x
+  g.y = y
+  if g.kind == IDLE {
+    let was: u64 = g.hot
+    g.hot = handles.NONE
+    if handles_here(s) and x >= 0.0 and y >= 0.0 and x < a.width and y < a.height {
+      match session.pivot(s) {
+        some(centre) => { g.hot = handles.hit(session.view(s, a.width, a.height), s.tool, centre, session.basis(s), reach_of(a), grab_of(a), session.turns_every_way(s), x, y) },
+        none => {},
+      }
+    }
+    if g.hot != was { s.changes = s.changes + 1 }
+    return
+  }
+  if dx == 0.0 and dy == 0.0 { return }
+  if g.kind == ORBIT { navigated(s, navigate.orbit(s.orbit, dx / a.scale, dy / a.scale)) }
+  if g.kind == PAN { navigated(s, navigate.pan(s.orbit, dx, dy, a.height)) }
+  if g.kind == FLY { navigated(s, navigate.look(s.orbit, dx / a.scale, dy / a.scale)) }
+  if changing(g) {
+    let k: f64 = if mods.shift { 0.1 } else { 1.0 }
+    g.vx = g.vx + dx * k
+    g.vy = g.vy + dy * k
+    follow(s, g, a, mods)
+  }
+  if g.kind == PRESS and fl.hypot(x - g.from_x, y - g.from_y) > slack(a) {
+    if g.was_chosen and not mods.shift and not mods.control { drag_thing(s, g, a, mods) } else { g.kind = BOX }
+  }
+  if g.kind == BOX { s.changes = s.changes + 1 }
+  if g.kind != PRESS { g.moved = true }
+}
+// Something already chosen is dragged by itself: a hand, foot or head is pulled, the rest slides level.
+fn drag_thing(s: ref<session.Session>, g: ref<Gesture>, a: Area, mods: Mods) -> unit effects {alloc} {
+  let from_x: f64 = g.from_x
+  let from_y: f64 = g.from_y
+  let x: f64 = g.x
+  let y: f64 = g.y
+  let single: bool = array.len(struct.borrow(s, field=chosen)) == 1
+  if single { s.aim = g.under_aim }
+  var part: u64 = 5
+  if single and (session.active_list(s) == scene.ACTORS) {
+    s.joint = g.under_joint
+    match g.under_joint { some(joint) => { if body.can_pull(joint) { part = handles.FREE } }, none => {}, }
+  }
+  if begin_change(s, g, a, DRAG, handles.MOVE, part, true, from_x, from_y) {
+    g.x = x
+    g.y = y
+    g.vx = x
+    g.vy = y
+    follow(s, g, a, mods)
+  }
+}
+// Answers true when a box was drawn: then the program gives the numbers inside it to `choose_box`.
+pub fn up(s: ref<session.Session>, g: ref<Gesture>, a: Area, button: u64, x: f64, y: f64, mods: Mods) -> bool effects {alloc} {
+  if g.kind == KEYED { return false }
+  if g.kind == DRAG {
+    if button != LEFT { return false }
+    if g.moved { end_change(s, g, true) } else { end_change(s, g, false)
+      session.say(s, "") }
+    return false
+  }
+  if g.kind == FLY and button != RIGHT { return false }
+  let kind: u64 = g.kind
+  g.kind = IDLE
+  let _ = struct.replace(g, array.new(), field=held)
+  if kind == ORBIT or kind == PAN or kind == FLY { document.settle(session.doc(s)) }
+  if kind == PRESS and button == LEFT { click(s, g, a, x, y, mods) }
+  s.changes = s.changes + 1
+  kind == BOX
+}
+// A leg belongs to its table: the outermost thing that holds this one, short of the room.
+pub fn whole(world: ref<scene.Scene>, id: u64) -> u64 effects {alloc} {
+  var out: u64 = id
+  var steps: u64 = 0
+  loop {
+    let slot: u64 = match scene.slot_of(world, scene.OBJECTS, out) { some(value) => value, none => { break }, }
+    let above: u64 = struct.get(array.borrow(struct.borrow(world, field=objects), slot), field=parent)
+    if above == 0 or steps > 1000 { break }
+    let holder: u64 = match scene.slot_of(world, scene.OBJECTS, above) { some(value) => value, none => { break }, }
+    let kind: string = props.kind_of(world, holder)
+    if str.eq(kind, "room") { break }
+    out = above
+    steps = steps + 1
+  }
+  out
+}
+fn without(hits: array<pick.Hit> own, gone: ref<array<u64>>) -> array<pick.Hit> effects {alloc} {
+  var out: array<pick.Hit> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(hits) { break }
+    if not pick.holds(gone, array.get(hits, i).id) { array.push(out, array.get(hits, i)) }
+    i = i + 1
+  }
+  out
+}
+fn click(s: ref<session.Session>, g: ref<Gesture>, a: Area, x: f64, y: f64, mods: Mods) -> unit effects {alloc} {
+  var id: u64 = g.under
+  var joint: option<u64> = g.under_joint
+  let again: bool = fl.hypot(x - g.click_x, y - g.click_y) <= slack(a) and g.clicked != 0 and session.is_chosen(s, g.clicked) and not g.under_aim
+  if again and not mods.shift {
+    // The next thing behind the one that is chosen; after the last one the first again.
+    let ray: space.Ray = handles.ray(session.view(s, a.width, a.height), x, y)
+    let shot: option<u64> = shot_for_view(s)
+    let time: f64 = s.time
+    var gone: array<u64> = session.cut_away(s, ray.from_point)
+    let hits: array<pick.Hit> = without(pick.along(session.world(s), time, shot, ray), gone)
+    let many: u64 = array.len(hits)
+    var i: u64 = 0
+    if g.clicked != g.piece and whole(session.world(s), g.piece) == g.clicked {
+      // A table is chosen: now the very leg that was clicked.
+      id = g.piece
+      i = many
+    }
+    loop {
+      if i == many { break }
+      if array.get(hits, i).id == g.clicked and many > 1 {
+        let next: pick.Hit = array.get(hits, (i + 1) % many)
+        id = whole(session.world(s), next.id)
+        joint = if (next.joint == 0) or not body.can_pull(next.joint) { option.none() } else { option.some(body.end_of(next.joint)) }
+        break
+      }
+      i = i + 1
+    }
+  }
+  if mods.shift {
+    if id != 0 { session.choose_also(s, id) }
+  } else {
+    session.choose_joint(s, id, joint)
+    s.aim = g.under_aim
+    let _ = struct.replace(s, array.new(), field=marks)
+  }
+  g.click_x = x
+  g.click_y = y
+  g.clicked = id
+}
+// A wall or a floor of a room: a box around people should not take the room along.
+fn is_shell(world: ref<scene.Scene>, id: u64) -> bool effects {alloc} {
+  let slot: u64 = match scene.slot_of(world, scene.OBJECTS, id) { some(value) => value, none => { return false }, }
+  let one: ref<scene.Object> = array.borrow(struct.borrow(world, field=objects), slot)
+  let size: space.Vec = one.size
+  let above: u64 = one.parent
+  let holder: u64 = match scene.slot_of(world, scene.OBJECTS, above) { some(value) => value, none => { return false }, }
+  let kind: string = props.kind_of(world, holder)
+  let thin: u64 = (if size.x < 0.35 { 1 } else { 0 }) + (if size.y < 0.35 { 1 } else { 0 }) + (if size.z < 0.35 { 1 } else { 0 })
+  let long: u64 = (if size.x > 1.2 { 1 } else { 0 }) + (if size.y > 1.2 { 1 } else { 0 }) + (if size.z > 1.2 { 1 } else { 0 })
+  str.eq(kind, "room") and thin == 1 and long == 2
+}
+// inside: the object numbers of the picture in the box. Marks count by their middle.
+pub fn choose_box(s: ref<session.Session>, g: ref<Gesture>, a: Area, inside: ref<array<u64>>, add_to: bool) -> unit effects {alloc} {
+  if not add_to { session.choose_none(s) }
+  var i: u64 = 0
+  loop {
+    if i == array.len(inside) { break }
+    let raw: u64 = array.get(inside, i)
+    let id: u64 = if is_shell(session.world(s), raw) { 0 } else { whole(session.world(s), raw) }
+    if id != 0 and not session.is_chosen(s, id) and option.is_some(scene.find(session.world(s), id)) { array.push(struct.borrow(s, field=chosen), id) }
+    i = i + 1
+  }
+  let v: handles.View = session.view(s, a.width, a.height)
+  let all: array<Mark> = marks(s)
+  i = 0
+  loop {
+    if i == array.len(all) { break }
+    let one: Mark = array.get(all, i)
+    match handles.project(v, one.at) {
+      some(p) => {
+        let across: bool = (p.x >= g.from_x and p.x <= g.x) or (p.x <= g.from_x and p.x >= g.x)
+        let down_in: bool = (p.y >= g.from_y and p.y <= g.y) or (p.y <= g.from_y and p.y >= g.y)
+        if across and down_in and not one.aim and not session.is_chosen(s, one.id) { array.push(struct.borrow(s, field=chosen), one.id) } },
+      none => {},
+    }
+    i = i + 1
+  }
+  s.changes = s.changes + 1
+}

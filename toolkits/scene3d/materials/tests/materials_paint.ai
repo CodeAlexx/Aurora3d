@@ -1,0 +1,289 @@
+// The shared kernel `paint` against the plain one `many`: the same bits for the same request wherever it stands in the list and however the
+// list is cut into batches, nothing written beyond the count that stands on the card; how long it compiles, and how long a whole picture of
+// requests takes. materials_paint. Exit 0: passed, 1: not, 77: no card.
+module toolkit.scene3d.materials.tests.materials_paint
+import "../compile.ai" as compile
+import "../library.ai" as library
+import "../ops_air_kernels.ai" as ops
+import "../paint_air_kernels.ai" as shared
+import "../run.ai" as run
+import "../shelf.ai" as shelf
+import std.float_format as number_words
+import std.gpu as agpu
+
+const EACH: u64 = 96
+const UNTOUCHED: f32 = -7.5
+fn told<T>(outcome: result<T, gpu.error> own) -> result<T, string> effects {alloc} {
+  match outcome { ok(v) => result.ok(v), err(problem) => result.err(string.copy(problem.message)), }
+}
+fn send(context: ref<GpuContext>, stream: ref<GpuStream>, data: view<byte>) -> result<GpuMemory, string> effects {alloc, gpu} {
+  let size: u64 = view.len(data)
+  var made: GpuMemory = try told(gpu.alloc(context, size + 64))
+  var staging: GpuHostMemory = try told(agpu.pinned_bytes(context, data))
+  try told(gpu.copy_h2d_async(stream, made, 0, staging, 0, size))
+  try told(agpu.sync_stream(stream))
+  try told(agpu.close_pinned(staging))
+  result.ok(made)
+}
+fn send_u32(context: ref<GpuContext>, stream: ref<GpuStream>, values: ref<array<u32>>) -> result<GpuMemory, string> effects {alloc, gpu} {
+  match raw_u32(array.view(values)) { some(data) => send(context, stream, data), none => result.err(string.copy("no bytes")), }
+}
+fn raw_u32(values: view<u32>) -> option<view<byte>> from values effects {} { view.cast(values) }
+fn raw_f32(values: view<f32>) -> option<view<byte>> from values effects {} { view.cast(values) }
+fn fetch(context: ref<GpuContext>, stream: ref<GpuStream>, from: ref<GpuMemory>, count: u64) -> result<array<f32>, string> effects {alloc, gpu} {
+  var back: GpuHostMemory = try told(agpu.pinned_empty_f32(context, count))
+  try told(gpu.copy_d2h_async(stream, back, 0, from, 0, count * 4))
+  try told(agpu.sync_stream(stream))
+  let out: array<f32> = try told(agpu.read_pinned_f32(back, count))
+  try told(agpu.close_pinned(back))
+  result.ok(out)
+}
+fn mixed(x: u32) -> u32 effects {} {
+  var h: u32 = x
+  h = h ^ (h >> 16)
+  h = mul.wrap(h, 2246822507)
+  h = h ^ (h >> 13)
+  h = mul.wrap(h, 3266489909)
+  h ^ (h >> 16)
+}
+// A number between low and high from a counter.
+fn some_(n: u64, low: f32, high: f32) -> f32 effects {} {
+  let h: u32 = mixed(cast.wrap(n))
+  let part: f32 = cast.float(h >> 8)
+  low + (high - low) * (part / 16777216.0)
+}
+fn put(points: ref<array<f32>>, a: run.V4) -> unit effects {alloc} {
+  array.push(points, a.x)
+  array.push(points, a.y)
+  array.push(points, a.z)
+  array.push(points, a.w)
+  ()
+}
+fn send_f32(context: ref<GpuContext>, stream: ref<GpuStream>, values: ref<array<f32>>) -> result<GpuMemory, string> effects {alloc, gpu} {
+  match raw_f32(array.view(values)) { some(data) => send(context, stream, data), none => result.err(string.copy("no bytes")), }
+}
+fn ms_since(since: u64) -> f64 effects {time} {
+  let ns: f64 = cast.float(time.monotonic_ns() - since)
+  float.round(ns / 10000.0) / 100.0
+}
+fn work(context: ref<GpuContext>) -> result<bool, string> effects {alloc, gpu, io.write, time} {
+  var stream: GpuStream = try told(agpu.compute_stream(context))
+  let since: u64 = time.monotonic_ns()
+  var one: GpuModule = try told(agpu.compile(context, kernel.unit(shared.paint(contract=true), opencl_options="-cl-intel-256-GRF-per-thread"), "air_scene3d_materials_paint"))
+  io.write("paint compiled in ")
+  io.write(str.view(number_words.repr(ms_since(since))))
+  io.write(" ms (less when the driver has kept it)\n")
+  var plain: GpuModule = try told(agpu.compile(context, kernel.unit(ops.many(contract=true), opencl_options="-cl-intel-256-GRF-per-thread"), "air_scene3d_materials_plain"))
+  // All materials in one buffer, dry ones and, for every third, worn and wet ones.
+  var all: array<library.Entry> = library.list()
+  var codes: array<compile.Code> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(all) { break }
+    let name: string = string.copy(str.view(struct.borrow(array.borrow(all, i), field=name)))
+    match library.material(str.view(name)) {
+      ok(found) => {
+        var g: compile.Graph = found
+        match shelf.made(g, if i % 3 == 0 { "wear=0.5 wetness=0.6" } else { "" }) { ok(c) => array.push(codes, c), err(_) => { return result.err(string.copy(str.view(name))) }, }
+      },
+      err(_) => { return result.err(name) },
+    }
+    i += 1
+  }
+  var buffer: array<u32> = array.new()
+  var starts: array<u32> = shelf.together(codes, buffer)
+  let count: u64 = array.len(codes) * EACH
+  var points: array<f32> = array.new()
+  var who: array<u32> = array.new()
+  i = 0
+  loop {
+    if i == count { break }
+    let n: u64 = i * 16
+    let sideways: u64 = i % 7
+    var normal: run.V4 = run.v4(some_(n, -1.0, 1.0), some_(n + 1, -1.0, 1.0), some_(n + 2, -1.0, 1.0), 0.0)
+    if sideways < 3 { normal = run.v4(if sideways == 0 { 1.0 } else { 0.0 }, if sideways == 1 { 1.0 } else { 0.0 }, if sideways == 2 { -1.0 } else { 0.0 }, 0.0) }
+    let long: f32 = float.sqrt(normal.x * normal.x + normal.y * normal.y + normal.z * normal.z)
+    normal = run.v4(normal.x / long, normal.y / long, normal.z / long, some_(n + 3, -1.0, 1.0))
+    let wide: f32 = float.pow(10.0, some_(n + 4, -4.5, 0.5))
+    let p: run.V4 = run.v4(some_(n + 5, -3.0, 3.0), some_(n + 6, -3.0, 3.0), some_(n + 7, -3.0, 3.0), wide)
+    let low: run.V4 = run.v4(-3.0, -3.0, -3.0, 0.0)
+    let high: run.V4 = run.v4(3.0, 3.0, 3.0, 0.0)
+    let world: run.V4 = run.v4(p.y + 3.0, normal.y, 0.0, 0.0)
+    let tint: run.V4 = run.v4(0.5, 0.3, 0.2, 0.0)
+    put(points, p)
+    put(points, normal)
+    put(points, low)
+    put(points, high)
+    put(points, world)
+    put(points, tint)
+    let start: u32 = array.get(starts, i / EACH)
+    let grain: u32 = cast.wrap(i % 3)
+    let seed: u32 = cast.wrap(i % 5)
+    array.push(who, start)
+    array.push(who, grain)
+    array.push(who, seed)
+    i += 1
+  }
+  var code_there: GpuMemory = try send_u32(context, stream, buffer)
+  var who_there: GpuMemory = try send_u32(context, stream, who)
+  var points_there: GpuMemory = try send_f32(context, stream, points)
+  let many: u32 = cast.wrap(count)
+  var good: bool = true
+  // The plain kernel, in order.
+  var out: GpuMemory = try told(gpu.alloc(context, count * 96))
+  var a: GpuArgs = try told(agpu.arguments(context))
+  try told(agpu.push_memory(a, code_there))
+  try told(agpu.push_memory(a, points_there))
+  try told(agpu.push_memory(a, who_there))
+  try told(agpu.push_memory(a, out))
+  let none_: u32 = 0
+  try told(agpu.push_value(a, none_))
+  try told(agpu.push_value(a, many))
+  try told(agpu.push_value(a, none_))
+  try told(gpu.launch(plain, stream, a, kernel.entry(ops.many, contract=true), cast.wrap((count + 63) / 64), 1, 1, 64, 1, 1, 0))
+  try told(agpu.sync_stream(stream))
+  var wanted: array<f32> = try fetch(context, stream, out, count * 24)
+  // Every request twice and in another order: 7919 has no factor in common with the count.
+  let long: u64 = count * 2
+  var list: array<u32> = array.new()
+  i = 0
+  loop {
+    if i == long { break }
+    array.push(list, cast.wrap(i * 7919 % count))
+    i += 1
+  }
+  var list_there: GpuMemory = try send_u32(context, stream, list)
+  let stop: u64 = long - 137
+  var number_: array<u32> = array.new()
+  array.push(number_, cast.wrap(stop))
+  var counter: GpuMemory = try send_u32(context, stream, number_)
+  let batch: u64 = 9984
+  var empty: array<f32> = array.repeat(UNTOUCHED, batch * 24)
+  var wrong: u64 = 0
+  var beyond: u64 = 0
+  var seen: u64 = 0
+  var from: u64 = 0
+  loop {
+    // One batch more than the count reaches.
+    if from >= long + batch { break }
+    var answers: GpuMemory = try send_f32(context, stream, empty)
+    try paint(context, stream, one, code_there, points_there, who_there, list_there, counter, answers, from, batch, 0)
+    var got: array<f32> = try fetch(context, stream, answers, batch * 24)
+    i = 0
+    loop {
+      if i == batch { break }
+      let k: u64 = from + i
+      var c: u64 = 0
+      loop {
+        if c == 24 { break }
+        let theirs: u32 = cast.bits(array.get(got, i * 24 + c))
+        if k < stop {
+          let request: u64 = cast.wrap(array.get(list, k))
+          let ours: u32 = cast.bits(array.get(wanted, request * 24 + c))
+          if ours != theirs { wrong += 1 }
+        } else {
+          let mark: u32 = cast.bits(UNTOUCHED)
+          if mark != theirs { beyond += 1 }
+        }
+        c += 1
+      }
+      if k < stop { seen += 1 }
+      i += 1
+    }
+    try told(gpu.memory_close(answers))
+    from += batch
+  }
+  io.write(str.view(string.from_int(seen)))
+  io.write(" of a list of ")
+  io.write(str.view(string.from_int(long)))
+  io.write(" in batches of ")
+  io.write(str.view(string.from_int(batch)))
+  io.write(": numbers that differ from the plain kernel's: ")
+  io.write(str.view(string.from_int(wrong)))
+  io.write(", written beyond the count: ")
+  io.write(str.view(string.from_int(beyond)))
+  io.write("\n")
+  if wrong + beyond != 0 or seen != stop { good = false }
+  // As many requests as 1920 x 1080 has places, all materials mixed, in batches of 262144; and the same with nothing to do.
+  let whole: u64 = 2073600
+  var large: array<u32> = array.new()
+  array.reserve(large, whole)
+  i = 0
+  loop {
+    if i == whole { break }
+    // Neighbours are mostly of one material, as in a picture.
+    array.push(large, cast.wrap(i / 64 % count))
+    i += 1
+  }
+  var large_there: GpuMemory = try send_u32(context, stream, large)
+  let room_: u64 = 262144
+  var answers: GpuMemory = try told(gpu.alloc(context, room_ * 96))
+  var way: u64 = 0
+  loop {
+    if way == 3 { break }
+    var limit: array<u32> = array.new()
+    array.push(limit, if way == 2 { 0 } else { 2073600 })
+    var limit_there: GpuMemory = try send_u32(context, stream, limit)
+    var best: f64 = 1.0e9
+    var again: u64 = 0
+    loop {
+      if again == 5 { break }
+      let began: u64 = time.monotonic_ns()
+      from = 0
+      loop {
+        if from >= whole { break }
+        try paint(context, stream, one, code_there, points_there, who_there, large_there, limit_there, answers, from, room_, if way == 1 { 3 } else { 0 })
+        from += room_
+      }
+      let took: f64 = ms_since(began)
+      if took < best { best = took }
+      again += 1
+    }
+    io.write(if way == 0 { "a whole picture of requests, all materials, everything: " } else if way == 1 { "the same without the finest and without bumps: " } else { "the same with a count of 0: " })
+    io.write(str.view(number_words.repr(best)))
+    io.write(" ms\n")
+    way += 1
+  }
+  result.ok(good)
+}
+fn paint(context: ref<GpuContext>, stream: ref<GpuStream>, made: ref<GpuModule>, code: ref<GpuMemory>, points: ref<GpuMemory>, who: ref<GpuMemory>, list: ref<GpuMemory>, counter: ref<GpuMemory>, out: ref<GpuMemory>,
+    first: u64, room: u64, flags: u32) -> result<unit, string> effects {alloc, gpu} {
+  var a: GpuArgs = try told(agpu.arguments(context))
+  try told(agpu.push_memory(a, code))
+  try told(agpu.push_memory(a, points))
+  try told(agpu.push_memory(a, who))
+  try told(agpu.push_memory(a, list))
+  try told(agpu.push_memory(a, counter))
+  try told(agpu.push_memory(a, out))
+  let from: u32 = cast.wrap(first)
+  let many: u32 = cast.wrap(room)
+  try told(agpu.push_value(a, from))
+  try told(agpu.push_value(a, many))
+  try told(agpu.push_value(a, flags))
+  try told(gpu.launch(made, stream, a, kernel.entry(shared.paint, contract=true), cast.wrap((room + 255) / 256), 1, 1, 256, 1, 1, 0))
+  try told(agpu.sync_stream(stream))
+  result.ok(())
+}
+pub fn main(args: view<str>) -> i32 effects {alloc, gpu, io.write, time} {
+  let opened: result<GpuContext, gpu.error> = agpu.open(0)
+  match opened {
+    err(_) => {
+      io.write("no card\n")
+      77
+    },
+    ok(found) => {
+      var context: GpuContext = found
+      match work(context) {
+        ok(good) => {
+          io.write(if good { "passed\n" } else { "FAILED\n" })
+          if good { 0 } else { 1 }
+        },
+        err(problem) => {
+          io.write(str.view(problem))
+          io.write("\n")
+          1
+        },
+      }
+    },
+  }
+}

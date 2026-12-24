@@ -1,0 +1,540 @@
+// Pictures of a material for renderers that take pictures: colour, roughness and bump, that repeat without a seam. Several rows at a time on
+// other threads. They are kept in a folder under a name that says everything they depend on, so each is made once on every computer and
+// never used for anything else.
+//
+// How the seam goes away: things laid in rows (bricks, boards, tiles, cloth, stripes) get a picture that is a whole number of them wide and
+// high; and over the first eighth of the picture everything fades from what would lie beyond its far end into what lies at its beginning.
+module toolkit.scene3d.materials.pictures
+import "../studio/look.ai" as look
+import "compile.ai" as compile
+import "graph.ai" as graph
+import "picture.ai" as picture
+import "run.ai" as run
+import "shelf.ai" as shelf
+import std.float_format as number_words
+import std.codec as codec
+import std.draw as draw
+import std.files as files
+import std.image.png_tools as png
+import std.path as path
+import std.tasks as tasks
+import std.text as text
+
+/// Raise this when the same material gives another picture than before: old ones are then made again.
+pub const MAKE: str = "3"
+
+// across, up: the metres it shows. wide, high: in texels. merged: the coat differs from place to place (water, grime), which one number for the
+// whole thing cannot say, so its shine is in the roughness picture and the thing gets no coat. metals: some of it is metal and some not. deep: metres from black to white of the bump.
+pub type Set = struct { across: f64, up: f64, wide: u64, high: u64, colour: draw.Surface, rough: draw.Surface, bump: draw.Surface, metal: draw.Surface, metals: bool, deep: f64, merged: bool, like: look.Material }
+/// Work that is done bit by bit: `begin`, `go_on` until it says true, `finish`. So a window can show how far it is and stop.
+pub type Work = struct { words: array<u32>, across: f64, up: f64, wide: u64, high: u64, extra: u64, lying: bool, white: bool, merged: bool, done: u64, texels: array<byte>, like: look.Material }
+
+fn op_at(words: ref<array<u32>>, i: u64) -> u32 effects {} { array.get(words, compile.HEADER + i * 8) }
+fn number_at(words: ref<array<u32>>, i: u64, k: u64) -> f64 effects {} {
+  let v: f32 = cast.bits(array.get(words, compile.HEADER + i * 8 + 2 + k))
+  cast.float(v)
+}
+type Beat = struct { x: f64, y: f64 }
+// How often the first regular thing in it repeats, right and up; 0 for not at all.
+fn beat_of(words: ref<array<u32>>) -> Beat effects {} {
+  let count: u64 = cast.wrap(array.get(words, 1))
+  var i: u64 = 0
+  var out: Beat = Beat {x: 0.0, y: 0.0}
+  loop {
+    if i == count { break }
+    let w0: u32 = op_at(words, i)
+    let op: u32 = w0 & 255
+    let kind: u32 = w0 >> 24
+    if op == 5 {
+      let long: f64 = number_at(words, i, 0)
+      let tall: f64 = number_at(words, i, 1)
+      if kind == 2 {
+        // Herringbone comes back after two lengths both ways.
+        let whole: f64 = 2.0 * float.round(long / tall) * tall
+        return Beat {x: whole, y: whole}
+      }
+      if kind == 3 { return Beat {x: long, y: long * 1.7320508075688772} }
+      if kind == 1 { return Beat {x: long, y: tall} }
+      // Rows that begin a part of a length further: so many rows until that is a whole length.
+      let step: f64 = number_at(words, i, 3)
+      var rows: f64 = 1.0
+      loop {
+        if rows >= 12.0 { break }
+        let off: f64 = step * rows
+        if float.abs(off - float.round(off)) < 0.011 { break }
+        rows += 1.0
+      }
+      return Beat {x: long, y: tall * rows}
+    }
+    if op == 6 {
+      let many: f64 = if kind == 0 { 2.0 } else if kind == 1 { 3.0 } else if kind == 2 { 5.0 } else if kind == 3 { 1.0 } else { 4.0 }
+      return Beat {x: number_at(words, i, 0) * many, y: number_at(words, i, 1) * many}
+    }
+    if op == 10 {
+      let size: f64 = number_at(words, i, 0)
+      let turn: f64 = number_at(words, i, 1)
+      if float.abs(float.sin(turn)) < 0.01 { out.x = size }
+      if float.abs(float.cos(turn)) < 0.01 { out.y = size }
+    }
+    i += 1
+  }
+  out
+}
+// The whole number of beats nearest to the wish.
+fn fitted(wish: f64, beat: f64) -> f64 effects {} {
+  if beat <= 0.0 { return wish }
+  let many: f64 = float.round(wish / beat)
+  if many < 1.0 { beat } else { many * beat }
+}
+fn has_op(words: ref<array<u32>>, wanted: u32) -> bool effects {} {
+  let count: u64 = cast.wrap(array.get(words, 1))
+  var i: u64 = 0
+  var found: bool = false
+  loop {
+    if i == count { break }
+    let w0: u32 = op_at(words, i)
+    if w0 & 255 == wanted { found = true }
+    // A coat that a step changes in places.
+    if wanted == 27 and w0 & 255 == 22 and (w0 >> 8) & 255 == 5 { found = true }
+    i += 1
+  }
+  found
+}
+// Tells the bricks after how many of them the picture begins again, so that a tile is the same one on both sides of its seam. In the long
+// list and in the short one.
+fn come_again(words: ref<array<u32>>, x: f64, y: f64) -> unit effects {} {
+  let one: u64 = cast.wrap(array.get(words, 1))
+  let two: u64 = cast.wrap(array.get(words, 2))
+  var i: u64 = 0
+  loop {
+    if i == one + two { break }
+    let w0: u32 = op_at(words, i)
+    if w0 & 255 == 5 {
+      let kind: u32 = w0 >> 24
+      let long: f64 = number_at(words, i, 0)
+      let tall: f64 = number_at(words, i, 1)
+      let right: f64 = float.round(if kind == 2 { x / tall } else { x / long })
+      let up: f64 = float.round(if kind == 3 { y / (long * 1.7320508075688772) } else { y / tall })
+      // Whole numbers of them only, and no more than there is room for.
+      if right >= 1.0 and up >= 1.0 and right < 4096.0 and up < 4096.0 {
+        let both: f32 = cast.float(right + up * 4096.0)
+        array.set(words, compile.HEADER + i * 8 + 6, cast.bits(both))
+      }
+    }
+    i += 1
+  }
+}
+/// across: about how many metres it should show; texels: along its longer side. lying: as a floor, so that water stands on it. white: the
+/// picture is to be multiplied with the thing's own colour, so the thing's own colour is white here (the control own_colour).
+pub fn begin(code: ref<compile.Code>, across: f64, texels: u64, lying: bool, white: bool) -> Work effects {alloc} {
+  let words: ref<array<u32>> = struct.borrow(code, field=words)
+  let beat: Beat = beat_of(words)
+  let x: f64 = fitted(across, beat.x)
+  let y: f64 = fitted(if beat.x > 0.0 and beat.y <= 0.0 { x } else { across }, beat.y)
+  let long: f64 = if x > y { x } else { y }
+  let step: f64 = long / cast.float(texels)
+  let wide: u64 = cast.sat(float.round(x / step))
+  let high: u64 = cast.sat(float.round(y / step))
+  var like: look.Material = shelf.like(code)
+  let merged: bool = has_op(words, 27)
+  var mine: array<u32> = array.copy(array.view(words))
+  come_again(mine, x, y)
+  Work {words: mine, across: x, up: y, wide: if wide < 8 { 8 } else { wide }, high: if high < 8 { 8 } else { high }, extra: texels / 8, lying: lying, white: white, merged: merged, done: 0, texels: array.new(), like: like}
+}
+const ROWS: u64 = 16
+type Strip = struct { first: u64, texels: array<byte> }
+fn put_f32(out: ref<array<byte>>, v: f32) -> unit effects {alloc} {
+  let bits: u32 = cast.bits(v)
+  var i: u32 = 0
+  loop {
+    if i == 4 { break }
+    let one: u8 = cast.wrap(bits >> (i * 8))
+    array.push(out, cast.bits(one))
+    i += 1
+  }
+}
+fn f32_at(data: view<byte>, at: u64) -> f32 effects {} { cast.bits(view.read_u32_le(data, at)) }
+fn real(n: u64) -> f32 effects {} { cast.float(n) }
+type Texel = struct { r: f32, g: f32, b: f32, rough: f32, metal: f32, height: f32 }
+fn seen(w: ref<Work>, room: ref<run.Room>, x: u64, y: u64) -> Texel effects {} {
+  let step_x: f32 = cast.float(w.across / cast.float(w.wide))
+  let step_y: f32 = cast.float(w.up / cast.float(w.high))
+  let px: f32 = (real(x) + 0.5) * step_x
+  // Row 0 is the top one: rows go downward, metres upward.
+  let py: f32 = (real(w.high + w.extra - y) - 0.5) * step_y
+  let tint: run.V4 = if w.white { run.v4(0.7, 0.7, 0.7, 0.0) } else { run.v4(0.4, 0.4, 0.4, 0.0) }
+  let far: f32 = 1000.0
+  let words: view<u32> = array.view(struct.borrow(w, field=words))
+  if w.lying { run.surface(words, 0, run.v4(px, 0.0, -py, step_x), run.v4(0.0, 1.0, 0.0, 0.0), run.v4(-far, -far, -far, 0.0), run.v4(far, 0.0, far, 0.0), run.v4(0.0, 1.0, 1000.0, 1000.0), 0, 1, tint, 2, room) } else {
+    run.surface(words, 0, run.v4(px, py, 0.0, step_x), run.v4(0.0, 0.0, 1.0, 0.0), run.v4(-far, -far, -far, 0.0), run.v4(far, far, 0.0, 0.0), run.v4(1.0, 0.0, 1000.0, 1000.0), 0, 1, tint, 2, room) }
+  let o: ref<array<f32>> = struct.borrow(room, field=o)
+  var rough: f32 = array.get(o, 3)
+  if w.merged {
+    let coat: f32 = array.get(o, 5)
+    rough = rough + (array.get(o, 6) - rough) * coat
+  }
+  // The renderer multiplies with the thing's colour; a little headroom is left for what is lighter than the paint.
+  let by: f32 = if w.white { 1.0 / 0.7 } else { 1.0 }
+  Texel {r: array.get(o, 0) * by, g: array.get(o, 1) * by, b: array.get(o, 2) * by, rough: rough, metal: array.get(o, 4), height: array.get(o, 19)}
+}
+fn between(a: Texel, b: Texel, t: f32) -> Texel effects {} {
+  Texel {r: a.r + (b.r - a.r) * t, g: a.g + (b.g - a.g) * t, b: a.b + (b.b - a.b) * t, rough: a.rough + (b.rough - a.rough) * t, metal: a.metal + (b.metal - a.metal) * t, height: a.height + (b.height - a.height) * t}
+}
+fn eased(i: u64, over: u64) -> f32 effects {} {
+  if i >= over { return 1.0 }
+  let t: f32 = (real(i) + 0.5) / real(over)
+  t * t * (3.0 - 2.0 * t)
+}
+fn curved(x: f32) -> u8 effects {} {
+  let v: f32 = if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x }
+  let s: f32 = if v <= 0.0031308 { v * 12.92 } else { 1.055 * float.pow(v, 0.41666667) - 0.055 }
+  cast.sat(float.floor(s * 255.0 + 0.5))
+}
+fn straight(x: f32) -> u8 effects {} { cast.sat(float.floor(x * 255.0 + 0.5)) }
+fn strip(first: u64, wanted: Work own) -> Strip effects {alloc} {
+  var w: Work = wanted
+  var room: run.Room = run.room()
+  var out: array<byte> = array.new()
+  var y: u64 = first
+  loop {
+    if y == first + ROWS or y == w.high { break }
+    let ty: f32 = eased(y, w.extra)
+    var x: u64 = 0
+    loop {
+      if x == w.wide { break }
+      let tx: f32 = eased(x, w.extra)
+      var one: Texel = seen(w, room, x, y)
+      if tx < 1.0 { one = between(seen(w, room, x + w.wide, y), one, tx) }
+      if ty < 1.0 {
+        // Rows go downward, so what lies beyond the lower end is further down.
+        var other: Texel = seen(w, room, x, y + w.high)
+        if tx < 1.0 { other = between(seen(w, room, x + w.wide, y + w.high), other, tx) }
+        one = between(other, one, ty)
+      }
+      array.push(out, cast.bits(curved(one.r)))
+      array.push(out, cast.bits(curved(one.g)))
+      array.push(out, cast.bits(curved(one.b)))
+      array.push(out, cast.bits(straight(one.rough)))
+      array.push(out, cast.bits(straight(one.metal)))
+      put_f32(out, one.height)
+      x += 1
+    }
+    y += 1
+  }
+  Strip {first: first, texels: out}
+}
+fn bare(w: ref<Work>) -> Work effects {alloc} {
+  Work {words: array.copy(array.view(struct.borrow(w, field=words))), across: w.across, up: w.up, wide: w.wide, high: w.high, extra: w.extra, lying: w.lying, white: w.white, merged: w.merged, done: 0, texels: array.new(),
+    like: look.Material {name: string.new()}}
+}
+/// Goes on for about so many milliseconds on so many threads. True when all rows are there.
+pub fn go_on(w: ref<Work>, threads: u64, milliseconds: u64) -> bool effects {alloc, thread, time} {
+  let until: u64 = time.monotonic_ns() + milliseconds * 1000000
+  loop {
+    if w.done >= w.high { break }
+    var strips: array<Strip> = array.new()
+    task.scope {
+      var handles: array<task<Strip>> = array.new()
+      var first: u64 = w.done
+      loop {
+        if array.len(handles) >= threads * 2 or first >= w.high { break }
+        let mine: Work = bare(w)
+        array.push(handles, task.spawn(first, mine, fn=strip))
+        first += ROWS
+      }
+      loop {
+        if array.len(handles) == 0 { break }
+        array.push(strips, tasks.join_index<Strip>(handles, 0))
+      }
+    }
+    loop {
+      if array.len(strips) == 0 { break }
+      var next: u64 = 0
+      var i: u64 = 0
+      loop {
+        if i == array.len(strips) { break }
+        if array.borrow(strips, i).first < array.borrow(strips, next).first { next = i }
+        i += 1
+      }
+      array.swap(strips, next, array.len(strips) - 1)
+      match array.pop(strips) { some(one) => {
+          let part: Strip = one
+          let data: view<byte> = array.view(part.texels)
+          var k: u64 = 0
+          loop {
+            if k == view.len(data) { break }
+            array.push(struct.borrow(w, field=texels), view.get(data, k))
+            k += 1
+          }
+        }, none => { break }, }
+      w.done += ROWS
+    }
+    if time.monotonic_ns() >= until { break }
+  }
+  w.done >= w.high
+}
+pub fn finish(w: ref<Work>) -> Set effects {alloc} {
+  let count: u64 = w.wide * w.high
+  let all: view<byte> = array.view(struct.borrow(w, field=texels))
+  var low: f32 = 1000000.0
+  var high: f32 = -1000000.0
+  var i: u64 = 0
+  loop {
+    if i == count { break }
+    let h: f32 = f32_at(all, i * 9 + 5)
+    if h < low { low = h }
+    if h > high { high = h }
+    i += 1
+  }
+  let deep: f32 = if high - low < 0.0000001 { 0.0000001 } else { high - low }
+  var colour: array<byte> = array.new()
+  var rough: array<byte> = array.new()
+  var bump: array<byte> = array.new()
+  var metal: array<byte> = array.new()
+  var least: u8 = 255
+  var most: u8 = 0
+  array.reserve(colour, count * 3)
+  array.reserve(rough, count * 3)
+  array.reserve(bump, count * 3)
+  i = 0
+  loop {
+    if i == count { break }
+    let r: byte = view.get(all, i * 9 + 3)
+    let shiny: byte = view.get(all, i * 9 + 4)
+    let level: u8 = cast.bits(shiny)
+    if level < least { least = level }
+    if level > most { most = level }
+    let h: byte = cast.bits(straight((f32_at(all, i * 9 + 5) - low) / deep))
+    var c: u64 = 0
+    loop {
+      if c == 3 { break }
+      array.push(colour, view.get(all, i * 9 + c))
+      array.push(rough, r)
+      array.push(bump, h)
+      array.push(metal, shiny)
+      c += 1
+    }
+    i += 1
+  }
+  let empty: look.Material = look.Material {name: string.new()}
+  Set {across: w.across, up: w.up, wide: w.wide, high: w.high, colour: surface(colour, w.wide, w.high), rough: surface(rough, w.wide, w.high), bump: surface(bump, w.wide, w.high), metal: surface(metal, w.wide, w.high), metals: most > least and most - least > 20,
+    deep: if high - low < 0.0000002 { 0.0 } else { cast.float(deep) }, merged: w.merged, like: struct.replace(w, empty, field=like)}
+}
+fn surface(data: array<byte> own, wide: u64, high: u64) -> draw.Surface effects {alloc} {
+  let held: bytes = bytes.from_array(data)
+  match draw.surface_from_rgb24(cast.wrap(wide), cast.wrap(high), bytes.view(held)) { some(made) => made, none => draw.empty_surface(), }
+}
+
+// ---- The folder ---------------------------------------------------------------------------------------------------------------------
+
+/// Where pictures are kept on this computer: AIR/scene3d-materials beside the person's other local program data. Empty when there is no such place.
+pub fn usual_folder() -> string effects {alloc, env} {
+  match env.get("LOCALAPPDATA") { some(base) => { if str.len(base) > 0 { return path.join(path.join(base, "AIR"), "scene3d-materials") } }, none => {}, }
+  match env.get("XDG_CACHE_HOME") { some(base) => { if str.len(base) > 0 { return path.join(path.join(base, "air"), "scene3d-materials") } }, none => {}, }
+  match env.get("HOME") { some(base) => { if str.len(base) > 0 { return path.join(path.join(base, ".cache"), "air/scene3d-materials") } }, none => {}, }
+  string.new()
+}
+fn hash(words: str, first: u64) -> u64 effects {} {
+  var h: u64 = first
+  let data: view<byte> = str.bytes(words)
+  var i: u64 = 0
+  loop {
+    if i == view.len(data) { break }
+    let c: u8 = cast.bits(view.get(data, i))
+    let wide: u64 = cast.wrap(c)
+    h = mul.wrap(h ^ wide, 1099511628211)
+    i += 1
+  }
+  h ^ (h >> 29)
+}
+/// The name that pictures of this have: two hashes over the steps and controls (not where boxes stand in the editor), the size and
+/// the version of this file and of the interpreter.
+pub fn name_of(code: ref<compile.Code>, across: f64, texels: u64, lying: bool, white: bool) -> string effects {alloc} {
+  var said: string = string.copy(MAKE)
+  string.append(said, if lying { " lying " } else { " " })
+  string.append(said, if white { "white " } else { "" })
+  string.append(said, str.view(number_words.repr(across)))
+  string.append(said, " ")
+  string.append(said, str.view(string.from_int(texels)))
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(code, field=words)) { break }
+    string.append(said, " ")
+    string.append(said, str.view(string.from_int(array.get(struct.borrow(code, field=words), i))))
+    i += 1
+  }
+  var out: string = string.from_int(hash(str.view(said), 14695981039346656037))
+  string.append(out, "-")
+  string.append(out, str.view(string.from_int(hash(str.view(said), 1469598103934665603))))
+  out
+}
+fn exists(name: str) -> bool effects {alloc, fs.meta} { match files.metadata(name) { ok(_) => true, err(_) => false, } }
+// Under another name first, so that a file with the right name is always a whole one, also when two programs make it at once.
+fn put(name: str, what: ref<draw.Surface>) -> bool effects {alloc, fs.meta, fs.write, time} {
+  if exists(name) { return true }
+  let nothing: array<png.TextEntry> = []
+  match png.encode_rgba_compressed(what, nothing) { ok(data) => put_bytes(name, bytes.view(data)), err(_) => false, }
+}
+fn put_bytes(name: str, data: view<byte>) -> bool effects {alloc, fs.meta, fs.write, time} {
+  var part: string = string.copy(name)
+  string.append(part, ".")
+  string.append(part, str.view(string.from_int(time.monotonic_ns())))
+  string.append(part, ".part")
+  match files.write_new_bytes(str.view(part), data) { ok(_) => {}, err(_) => { return false }, }
+  match files.rename_new(str.view(part), name) { ok(_) => true, err(_) => {
+      let _ = files.remove(str.view(part))
+      exists(name) }, }
+}
+/// The same without looking at the pictures themselves: the file that says what they are is written last.
+pub fn promised(folder: str, name: str) -> option<look.Material> effects {alloc, fs.read} {
+  let words: string = match files.read_text(str.view(text.concat(str.view(path.join(folder, name)), ".json"))) { ok(v) => v, err(_) => { return option.none() }, }
+  match look.Material_decode(str.view(words)) {
+    ok(v) => {
+      var made: look.Material = v
+      made.picture = path.join(folder, str.view(struct.borrow(made, field=picture)))
+      made.roughness_picture = path.join(folder, str.view(struct.borrow(made, field=roughness_picture)))
+      if has(struct.borrow(made, field=bump_picture)) { made.bump_picture = path.join(folder, str.view(struct.borrow(made, field=bump_picture))) }
+      if has(struct.borrow(made, field=metal_picture)) { made.metal_picture = path.join(folder, str.view(struct.borrow(made, field=metal_picture))) }
+      option.some(made)
+    },
+    err(_) => option.none(),
+  }
+}
+/// The look material that shows these pictures, when they are all in the folder already.
+pub fn kept(folder: str, name: str) -> option<look.Material> effects {alloc, fs.meta, fs.read} {
+  let stem: string = path.join(folder, name)
+  let words: string = match files.read_text(str.view(text.concat(str.view(stem), ".json"))) { ok(v) => v, err(_) => { return option.none() }, }
+  var made: look.Material = match look.Material_decode(str.view(words)) { ok(v) => v, err(_) => { return option.none() }, }
+  // Names in the file are without the folder, which may have moved.
+  let colour: string = path.join(folder, str.view(struct.borrow(made, field=picture)))
+  let rough: string = path.join(folder, str.view(struct.borrow(made, field=roughness_picture)))
+  let bump: string = string.copy(str.view(struct.borrow(made, field=bump_picture)))
+  if not exists(str.view(colour)) or not exists(str.view(rough)) { return option.none() }
+  if str.len(str.view(bump)) > 0 {
+    let whole: string = path.join(folder, str.view(bump))
+    if not exists(str.view(whole)) { return option.none() }
+    made.bump_picture = whole
+  }
+  let metal: string = string.copy(str.view(struct.borrow(made, field=metal_picture)))
+  if str.len(str.view(metal)) > 0 {
+    let whole: string = path.join(folder, str.view(metal))
+    if not exists(str.view(whole)) { return option.none() }
+    made.metal_picture = whole
+  }
+  made.picture = colour
+  made.roughness_picture = rough
+  option.some(made)
+}
+/// Puts finished pictures into the folder.
+pub fn keep(s: ref<Set>, folder: str, name: str) -> result<look.Material, string> effects {alloc, fs.meta, fs.read, fs.write, time} {
+  let _ = files.mkdirs(folder)
+  let stem: string = path.join(folder, name)
+  let failed: string = text.concat("Pictures of a material could not be written into ", folder)
+  if not put(str.view(text.concat(str.view(stem), "-colour.png")), struct.borrow(s, field=colour)) { return result.err(failed) }
+  if not put(str.view(text.concat(str.view(stem), "-rough.png")), struct.borrow(s, field=rough)) { return result.err(failed) }
+  if s.deep > 0.0 { if not put(str.view(text.concat(str.view(stem), "-bump.png")), struct.borrow(s, field=bump)) { return result.err(failed) } }
+  if s.metals { if not put(str.view(text.concat(str.view(stem), "-metal.png")), struct.borrow(s, field=metal)) { return result.err(failed) } }
+  let empty: look.Material = look.Material {name: string.new()}
+  var made: look.Material = struct.replace(s, empty, field=like)
+  made.colour = string.copy("#ffffff")
+  made.picture = text.concat(name, "-colour.png")
+  made.roughness_picture = text.concat(name, "-rough.png")
+  made.picture_size = s.across
+  made.metal = if made.metal > 0.5 { 1.0 } else { 0.0 }
+  if s.metals { made.metal_picture = text.concat(name, "-metal.png") }
+  if s.merged { made.coat = 0.0 }
+  if s.deep > 0.0 {
+    made.bump_picture = text.concat(name, "-bump.png")
+    made.bump = s.deep
+  }
+  let words: string = match look.Material_encode(made) { ok(v) => v, err(_) => { return result.err(failed) }, }
+  // Last, because it says that the others are there.
+  if not put_bytes(str.view(text.concat(str.view(stem), ".json")), str.bytes(str.view(words))) { return result.err(failed) }
+  match kept(folder, name) { some(whole) => result.ok(whole), none => result.err(failed), }
+}
+fn told(p: codec.Error own) -> string effects {alloc} {
+  var held: codec.Error = p
+  codec.message(held)
+}
+/// How many metres a picture should show for this material, when nobody says.
+pub fn usual_across(g: ref<graph.Graph>) -> f64 effects {} { if g.view > 2.0 { 12.0 } else if g.view > 0.5 { 4.0 } else if g.view > 0.25 { 2.0 } else if g.view > 0.1 { 1.0 } else { 0.5 } }
+/// What `ready` would make: the compiled material and the name of its pictures. For work that is done bit by bit elsewhere.
+pub type Plan = struct { code: compile.Code, across: f64, white: bool, lying: bool, name: string }
+pub fn plan(g: ref<graph.Graph>, settings: str, across: f64, texels: u64, lying: bool) -> result<Plan, string> effects {alloc} {
+  var controls: array<graph.Control> = compile.controls_of(g)
+  match compile.set_controls(controls, settings) { ok(_) => {}, err(p) => { return result.err(told(p)) }, }
+  let white: bool = match graph.control_at(controls, "own_colour") { some(at) => match text.parse_f64(str.view(struct.borrow(array.borrow(controls, at), field=value))) { some(v) => v > 0.999, none => false, }, none => false, }
+  var code: compile.Code = match compile.compile(g, controls) { ok(v) => v, err(p) => { return result.err(told(p)) }, }
+  let far: f64 = if across > 0.0 { across } else { usual_across(g) }
+  let name: string = name_of(code, far, texels, lying, white)
+  result.ok(Plan {code: code, across: far, white: white, lying: lying, name: name})
+}
+/// The pictures of a material as a look material, from the folder or made now. settings: its controls, `wear=0.3 colour=#884422`. across 0: as usual.
+pub fn ready(g: ref<graph.Graph>, settings: str, across: f64, texels: u64, lying: bool, folder: str, threads: u64) -> result<look.Material, string> effects {alloc, fs.meta, fs.read, fs.write, thread, time} {
+  var p: Plan = try plan(g, settings, across, texels, lying)
+  match kept(folder, str.view(struct.borrow(p, field=name))) { some(there) => {
+      var one: look.Material = there
+      if p.white { one.colour = string.new() }
+      return result.ok(one) }, none => {}, }
+  picture.average(struct.borrow(p, field=code))
+  var w: Work = begin(struct.borrow(p, field=code), p.across, texels, lying, p.white)
+  loop { if go_on(w, threads, 100000) { break } }
+  var s: Set = finish(w)
+  var made: look.Material = try keep(s, folder, str.view(struct.borrow(p, field=name)))
+  if p.white { made.colour = string.new() }
+  result.ok(made)
+}
+
+// ---- Looks ---------------------------------------------------------------------------------------------------------------------------
+
+fn take(to: ref<string>, from: str) -> unit effects {alloc} { if str.len(str.view(to)) == 0 { let _ = ref.swap(to, string.copy(from)) } }
+fn over(mine: f64, made: f64) -> f64 effects {} { if mine >= 0.0 { mine } else { made } }
+// What the look says itself stays; the rest comes from the material that was made.
+pub fn fill(m: ref<look.Material>, made: ref<look.Material>) -> unit effects {alloc} {
+  if str.eq(str.view(struct.borrow(m, field=colour)), "-") { m.colour = string.copy(str.view(struct.borrow(made, field=colour))) }
+  take(struct.borrow(m, field=picture), str.view(struct.borrow(made, field=picture)))
+  take(struct.borrow(m, field=roughness_picture), str.view(struct.borrow(made, field=roughness_picture)))
+  take(struct.borrow(m, field=bump_picture), str.view(struct.borrow(made, field=bump_picture)))
+  take(struct.borrow(m, field=metal_picture), str.view(struct.borrow(made, field=metal_picture)))
+  take(struct.borrow(m, field=sheen_colour), str.view(struct.borrow(made, field=sheen_colour)))
+  m.roughness = over(m.roughness, made.roughness)
+  m.metal = over(m.metal, made.metal)
+  m.coat = over(m.coat, made.coat)
+  m.coat_roughness = over(m.coat_roughness, made.coat_roughness)
+  m.coat_index = over(m.coat_index, made.coat_index)
+  m.bump = over(m.bump, made.bump)
+  m.picture_size = made.picture_size
+  m.sheen = over(m.sheen, made.sheen)
+  m.sheen_roughness = over(m.sheen_roughness, made.sheen_roughness)
+  m.stretch = over(m.stretch, made.stretch)
+  m.skin = over(m.skin, made.skin)
+  m.glass = over(m.glass, made.glass)
+  m.index = over(m.index, made.index)
+}
+pub fn has(words: ref<string>) -> bool effects {} { str.len(str.view(words)) > 0 }
+/// Makes the pictures of every material of a look that names a `surface`, or takes them from the folder, and fills them in. Its picture_size
+/// is how many metres they show (left out: as usual for that material). One that names a surface and a picture or a pattern of its own
+/// is refused, because only one of them could be seen.
+pub fn dress(l: ref<look.Look>, folder: str, threads: u64) -> result<unit, string> effects {alloc, fs.meta, fs.read, fs.write, thread, time} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(l, field=materials)) { break }
+    let m: ref<look.Material> = array.borrow(struct.borrow(l, field=materials), i)
+    i += 1
+    if not has(struct.borrow(m, field=surface)) { continue }
+    let name: string = string.copy(str.view(struct.borrow(m, field=name)))
+    if has(struct.borrow(m, field=picture)) or has(struct.borrow(m, field=roughness_picture)) or has(struct.borrow(m, field=bump_picture)) or has(struct.borrow(m, field=metal_picture)) or has(struct.borrow(m, field=normal_picture)) or has(struct.borrow(m, field=pattern)) {
+      return result.err(text.concat(text.concat("The material ", str.view(name)), " names a surface and a picture or pattern as well; only one of them can be seen.")) }
+    if str.len(folder) == 0 { return result.err("There is no folder on this computer to keep the pictures of materials in.") }
+    let surface_: string = string.copy(str.view(struct.borrow(m, field=surface)))
+    let read: result<graph.Graph, codec.Error> = if str.starts_with(str.view(surface_), "{") { compile.read(str.view(surface_)) } else { shelf.open_(str.view(surface_)) }
+    var g: graph.Graph = match read { ok(v) => v, err(p) => { return result.err(text.concat(text.concat(text.concat("The material ", str.view(name)), ": "), str.view(told(p)))) }, }
+    let settings: string = string.copy(str.view(struct.borrow(m, field=surface_controls)))
+    let across: f64 = if m.picture_size > 0.0 { m.picture_size } else { 0.0 }
+    var made: look.Material = match ready(g, str.view(settings), across, 2048, shelf.lies(g), folder, threads) { ok(v) => v, err(p) => { return result.err(text.concat(text.concat(text.concat("The material ", str.view(name)), ": "), str.view(p))) }, }
+    fill(m, made)
+    // Threads and tufts are high enough to hide each other near by.
+    if m.relief < 0.0 and (str.eq(str.view(struct.borrow(g, field=family)), "fabric") or str.eq(str.view(struct.borrow(g, field=family)), "carpet")) { m.relief = 1.0 }
+  }
+  result.ok(())
+}

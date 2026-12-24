@@ -1,0 +1,615 @@
+// Clips, pictures and shot packages, made piece by piece between redraws of a window. A job works on its own
+// copy of the scene, so a person can go on editing; whatever goes wrong here never touches the document.
+module toolkit.scene3d.editor.export
+import "../movers/large.ai" as large
+import "../clip.ai" as clip
+import "../frame.ai" as frame
+import "../gltf/library.ai" as library
+import "../profile.ai" as profile
+import "../prompt.ai" as prompt
+import "../render.ai" as render
+import "../nature/garden.ai" as garden
+import "../sample.ai" as sample
+import "../scene.ai" as scene
+import "moving.ai" as moving
+import "package.ai" as package
+import "../passes.ai" as passes
+import "stage.ai" as stage
+import "lit.ai" as lit
+import "photos.ai" as photos
+import "../fluids/show.ai" as show
+import "../studio/film.ai" as film
+import std.cabi as foreign
+import std.codec as codec
+import std.files as files
+import std.float as fl
+import std.media.ffmpeg as ffmpeg
+import std.path as path
+import std.system as system
+import std.text as text
+
+const CLIP: u64 = 1
+const PICTURE: u64 = 2
+const ROOM: u64 = 3
+const SEAL: u64 = 4
+const JOINED: u64 = 5
+const WORDS: u64 = 6
+// In a SEAL task: the package holds every shot.
+const ALL: u64 = 18446744073709551615
+// folder: the package it belongs to, or empty. frames: how many pictures it takes.
+type Task = struct { kind: u64, shot: u64, path: string, folder: string, frames: u64 }
+// made: finished files and packages. open_folder: a package that is not sealed yet.
+pub type Job = struct { world: scene.Scene, scene_path: string, layout: profile.Profile, tasks: array<Task>, at: u64, frame: u64, clip: option<clip.Clip>,
+  done: u64, total: u64, made: array<string>, title: string, replaces: string,
+  real: option<film.Wanted>, photo: photos.Photo, lit: bool, sim: string, reel: option<moving.Reel>,
+  plain: option<scene.Scene>, beside: bool, order: u64, told: option<string>, trouble: string, guided: array<u64>, dressed: bool, gave_way: bool }
+// plain: the scene without the shapes only the clip has: the words are written from it, or the detailed cars would be built once more for them.
+// gave_way: the last step was left to the window, which had to be laid out again.
+// beside: the words are written beside the window (telling.ai): order is that work, told its answer, trouble why there is none.
+// sim: the file with the movement of what falls (moving.ai); reel: it, open.
+// real: the pictures are realistic ones of this quality instead of blocks; photo: how far the present one is. lit: they are drawn as the lit view
+// is (lit.ai), at once, and `real` only says that they have materials and light.
+pub type State = enum { Working, Finished, Failed(string) }
+
+// ---------------------------------------------------------------- the video program
+fn set_windows(library: ref<CAbiLibrary>, name: str, value: str) -> result<i32, cabi.error> effects {alloc, ffi} {
+  cabi.call(library, name, value, symbol="SetEnvironmentVariableA")
+}
+fn point_at(name: str, value: str) -> bool effects {alloc, env, ffi} {
+  if not str.eq(system.platform(), "windows") { return false }
+  var library: CAbiLibrary = match foreign.open("C:/Windows/System32/kernel32.dll") { ok(value) => value, err(_) => { return false }, }
+  let fine: bool = match set_windows(library, name, value) { ok(answer) => answer != 0, err(_) => false, }
+  let _ = foreign.close(library)
+  fine
+}
+fn beside(name: str) -> option<string> effects {alloc, env, fs.meta, fs.read} {
+  let own_path: string = match system.executable_path() { ok(value) => value, err(_) => { return option.none() }, }
+  let file: string = path.join(path.dirname(text.replace(own_path, "\\", "/")), if str.eq(system.platform(), "windows") { text.concat(name, ".exe") } else { string.copy(name) })
+  match files.is_file(file) { ok(there) => if there { option.some(file) } else { option.none() }, err(_) => option.none(), }
+}
+// Clips are written with FFmpeg: AIR_FFMPEG and AIR_FFPROBE, then PATH, then the folder of this program.
+// The answer is what to tell a person when it is nowhere.
+pub fn video_program() -> result<unit, string> effects {alloc, env, ffi, fs.meta, fs.read} {
+  var name: str = "ffmpeg"
+  var round: u64 = 0
+  loop {
+    if round == 2 { break }
+    let found: result<string, string> = if round == 0 { ffmpeg.find_ffmpeg() } else { ffmpeg.find_ffprobe() }
+    let have: bool = result.is_ok(found)
+    if not have {
+      let set: bool = match beside(name) { some(file) => point_at(if round == 0 { "AIR_FFMPEG" } else { "AIR_FFPROBE" }, file), none => false, }
+      if not set {
+        var words: string = string.copy("Clips need the program ")
+        string.append(words, name)
+        string.append(words, ", and it was not found. Put it in the folder of this editor, or set ")
+        string.append(words, if round == 0 { "AIR_FFMPEG" } else { "AIR_FFPROBE" })
+        string.append(words, " to its full path. Pictures can be exported without it.")
+        return result.err(words)
+      }
+    }
+    name = "ffprobe"
+    round = round + 1
+  }
+  result.ok(())
+}
+
+// ---------------------------------------------------------------- making a job
+fn create(world: ref<scene.Scene>, scene_path: str, layout: ref<profile.Profile>, title: str) -> result<Job, string> effects {alloc} {
+  let copy: profile.Profile = match profile.encode(layout) {
+    ok(words) => match profile.decode(words) { ok(value) => value, err(problem) => { return result.err(codec.describe(problem)) }, },
+    err(problem) => { return result.err(codec.describe(problem)) },
+  }
+  result.ok(Job {world: scene.copy(world), scene_path: string.copy(scene_path), layout: copy, tasks: array.new(), at: 0, frame: 0, clip: option.none(),
+    done: 0, total: 0, made: array.new(), title: string.copy(title), replaces: string.new(), real: option.none(), photo: photos.nothing(), lit: false, sim: string.new(), reel: option.none(),
+    plain: option.none(), beside: false, order: 0, told: option.none(), trouble: string.new(), guided: array.new(), dressed: false, gave_way: false})
+}
+fn add_task(job: ref<Job>, kind: u64, shot: u64, file: str, folder: str, frames: u64) -> unit effects {alloc} {
+  array.push(struct.borrow(job, field=tasks), Task {kind: kind, shot: shot, path: string.copy(file), folder: string.copy(folder), frames: frames})
+  job.total = job.total + frames
+}
+// Clips of blocks show large vehicles and animals in their real shape (movers/large.ai): in this job's own copy of the scene, before it begins.
+pub fn real_shapes(job: ref<Job>) -> unit effects {alloc} {
+  var shots: array<u64> = array.new()
+  var every: bool = false
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(job, field=tasks)) { break }
+    let one: ref<Task> = array.borrow(struct.borrow(job, field=tasks), i)
+    if (one.kind == JOINED) { every = true }
+    if (one.kind == CLIP) { array.push(shots, one.shot) }
+    i = i + 1
+  }
+  if every {
+    shots = array.new()
+    i = 0
+    loop {
+      if i == scene.count(struct.borrow(job, field=world), scene.SHOTS) { break }
+      array.push(shots, i)
+      i = i + 1
+    }
+  }
+  let before: scene.Scene = scene.copy(struct.borrow(job, field=world))
+  if large.prepare(struct.borrow(job, field=world), shots) > 0 {
+    let _ = struct.replace(job, option.some(before), field=plain)
+    job.guided = shots
+  }
+  ()
+}
+// Are the real shapes still to be made beside the window (telling.ai)? An animal takes more than a second, and a clip begins with its first picture.
+pub fn needs_shapes(job: ref<Job>) -> bool effects {} { job.beside and not job.dressed and array.len(job.guided) > 0 }
+// Words that are to be written next, beside the window: a package's description, or the prompt beside a joined clip.
+pub type Due = struct { world: scene.Scene, scene_path: string, shots: array<u64>, clip: string, seal: bool, realistic: bool }
+pub fn needs_words(job: ref<Job>) -> bool effects {} {
+  let have: bool = match struct.borrow(job, field=told) { some(_) => true, none => false, }
+  if not job.beside or have or job.at >= array.len(struct.borrow(job, field=tasks)) { return false }
+  let kind: u64 = array.borrow(struct.borrow(job, field=tasks), job.at).kind
+  (kind == SEAL) or (kind == WORDS)
+}
+pub fn due(job: ref<Job>) -> Due effects {alloc} {
+  let one: ref<Task> = array.borrow(struct.borrow(job, field=tasks), job.at)
+  let seal: bool = one.kind == SEAL
+  let shot: u64 = one.shot
+  var shots: array<u64> = if not seal or shot == ALL { every(struct.borrow(job, field=world)) } else { [shot] }
+  let name: string = if seal { string.copy("clip.mp4") } else { path.basename(str.view(array.borrow(struct.borrow(job, field=made), 0))) }
+  let world: scene.Scene = match struct.borrow(job, field=plain) { some(p) => scene.copy(p), none => scene.copy(struct.borrow(job, field=world)), }
+  Due {world: world, scene_path: string.copy(str.view(struct.borrow(job, field=scene_path))), shots: shots, clip: name, seal: seal, realistic: option.is_some(job.real)}
+}
+// Slow in a large scene. In any thread.
+pub fn written(d: ref<Due>, layout: ref<profile.Profile>) -> result<string, string> effects {alloc, fs.meta, fs.read} {
+  let world: ref<scene.Scene> = struct.borrow(d, field=world)
+  let shots: ref<array<u64>> = struct.borrow(d, field=shots)
+  let name: str = str.view(struct.borrow(d, field=clip))
+  if d.seal { return package.describe(world, str.view(struct.borrow(d, field=scene_path)), shots, layout, name, "room.png", "frame0.png", d.realistic) }
+  result.ok(prompt.draft_as(world, shots, layout, name, d.realistic))
+}
+fn words_now(job: ref<Job>) -> result<string, string> effects {alloc, fs.meta, fs.read} {
+  match struct.replace(job, option.none(), field=told) { some(words) => { return result.ok(words) }, none => {}, }
+  var d: Due = due(job)
+  written(d, struct.borrow(job, field=layout))
+}
+fn frames_of(world: ref<scene.Scene>, shot: u64) -> u64 effects {} { scene.frames(array.borrow(struct.borrow(world, field=shots), shot)) }
+fn even(world: ref<scene.Scene>, shot: u64) -> result<unit, string> effects {alloc} {
+  let one: ref<scene.Shot> = array.borrow(struct.borrow(world, field=shots), shot)
+  if one.width % 2 == 0 and one.height % 2 == 0 { return result.ok(()) }
+  var words: string = string.copy(str.view(struct.borrow(one, field=name)))
+  string.append(words, " is ")
+  string.append(words, string.from_int(one.width))
+  string.append(words, " x ")
+  string.append(words, string.from_int(one.height))
+  string.append(words, ". A clip needs an even width and height.")
+  result.err(words)
+}
+pub fn one_clip(world: ref<scene.Scene>, layout: ref<profile.Profile>, shot: u64, file: str) -> result<Job, string> effects {alloc, fs.meta} {
+  try even(world, shot)
+  var job: Job = try create(world, "", layout, "Exporting the clip")
+  add_task(job, CLIP, shot, file, "", frames_of(world, shot))
+  beside_old(job)
+  result.ok(job)
+}
+pub fn room_picture(world: ref<scene.Scene>, layout: ref<profile.Profile>, shot: u64, file: str) -> result<Job, string> effects {alloc, fs.meta} {
+  var job: Job = try create(world, "", layout, "Exporting the empty room")
+  add_task(job, ROOM, shot, file, "", 1)
+  beside_old(job)
+  result.ok(job)
+}
+// Every shot as its own clip in a folder, named after the shots. The folder is made when it is not there.
+pub fn all_clips(world: ref<scene.Scene>, layout: ref<profile.Profile>, folder: str) -> result<Job, string> effects {alloc, fs.meta, fs.write} {
+  match files.mkdirs(folder) { ok(_) => {}, err(problem) => { return result.err(text.concat("The folder cannot be made: ", files.error_text(problem))) }, }
+  var job: Job = try create(world, "", layout, "Exporting all shots")
+  var used: array<string> = array.new()
+  var shot: u64 = 0
+  loop {
+    if shot == scene.count(world, scene.SHOTS) { break }
+    try even(world, shot)
+    let stem: string = package.plain_name(scene.name_at(world, scene.SHOTS, shot))
+    var number: u64 = 1
+    var file: string = string.new()
+    loop {
+      file = path.join(folder, text.concat(if number == 1 { string.copy(stem) } else { text.concat(text.concat(stem, "-"), string.from_int(number)) }, ".mp4"))
+      let taken: bool = match files.exists(file) { ok(value) => value, err(_) => false, }
+      if not taken and not contains(used, file) { break }
+      number = number + 1
+    }
+    array.push(used, string.copy(file))
+    add_task(job, CLIP, shot, file, "", frames_of(world, shot))
+    shot = shot + 1
+  }
+  if job.total == 0 { return result.err("There is no shot yet. Add one first.") }
+  result.ok(job)
+}
+fn contains(list: ref<array<string>>, word: str) -> bool effects {} {
+  var i: u64 = 0
+  var found: bool = false
+  loop {
+    if i == array.len(list) { break }
+    if str.eq(array.borrow(list, i), word) { found = true }
+    i = i + 1
+  }
+  found
+}
+// All shots after one another in one clip; a cut where one ends.
+pub fn joined_clip(world: ref<scene.Scene>, layout: ref<profile.Profile>, file: str) -> result<Job, string> effects {alloc, fs.meta} {
+  if scene.count(world, scene.SHOTS) == 0 { return result.err("There is no shot yet. Add one first.") }
+  var total: u64 = 0
+  var shot: u64 = 0
+  let first: ref<scene.Shot> = array.borrow(struct.borrow(world, field=shots), 0)
+  let width: u64 = first.width
+  let height: u64 = first.height
+  let rate: f64 = first.fps
+  loop {
+    if shot == scene.count(world, scene.SHOTS) { break }
+    try even(world, shot)
+    let one: ref<scene.Shot> = array.borrow(struct.borrow(world, field=shots), shot)
+    if one.width != width or one.height != height or one.fps != rate {
+      return result.err(text.concat(str.view(struct.borrow(one, field=name)), " has another size or frame rate than the first shot. One clip needs the same for all shots."))
+    }
+    total = total + scene.frames(one)
+    shot = shot + 1
+  }
+  var job: Job = try create(world, "", layout, "Exporting one clip with cuts")
+  add_task(job, JOINED, 0, file, "", total)
+  beside_old(job)
+  // The prompt with the times of the cuts goes beside the clip.
+  add_task(job, WORDS, 0, text.concat(str.slice(file, 0, str.len(file) - 4), ".txt"), "", 0)
+  result.ok(job)
+}
+// All shots as one clip in one package; the prompt names the time of every cut.
+pub fn send_joined(world: ref<scene.Scene>, scene_path: str, layout: ref<profile.Profile>, under: str) -> result<Job, string> effects {alloc, fs.meta, fs.write, time} {
+  let whole: Job = try joined_clip(world, layout, "clip.mp4")
+  var job: Job = try create(world, scene_path, layout, "Sending one clip with cuts")
+  let folder: string = try package.folder(under, str.view(struct.borrow(world, field=name)), "all shots")
+  add_task(job, JOINED, 0, path.join(folder, "clip.mp4"), folder, whole.total)
+  add_task(job, ROOM, 0, path.join(folder, "room.png"), folder, 1)
+  add_task(job, PICTURE, 0, path.join(folder, "frame0.png"), folder, 1)
+  add_task(job, SEAL, ALL, path.join(folder, "shot.json"), folder, 0)
+  result.ok(job)
+}
+// A file that is there already was agreed to be replaced: the new one is made beside it and takes its place
+// only when it is complete.
+fn beside_old(job: ref<Job>) -> unit effects {alloc, fs.meta} {
+  let file: string = string.copy(str.view(struct.borrow(array.borrow(struct.borrow(job, field=tasks), 0), field=path)))
+  let there: bool = match files.exists(file) { ok(value) => value, err(_) => false, }
+  if not there { return }
+  let ending: string = path.extension(file)
+  let dotted: string = if str.starts_with(ending, ".") { string.copy(ending) } else { text.concat(".", ending) }
+  let fresh: string = text.concat(text.concat(str.slice(file, 0, str.len(file) - str.len(dotted)), ".new"), dotted)
+  let _ = struct.replace(array.borrow(struct.borrow(job, field=tasks), 0), fresh, field=path)
+  let _ = struct.replace(job, file, field=replaces)
+  ()
+}
+// One package folder for each of these shots under `under`; a shot longer than one pass of the video program is there whole and in passes.
+pub fn send(whole: ref<scene.Scene>, scene_path: str, layout: ref<profile.Profile>, wanted: ref<array<u64>>, under: str) -> result<Job, string> effects {alloc, fs.write, time} {
+  var parted: passes.Split = try passes.with_passes(whole, wanted, layout)
+  let world: ref<scene.Scene> = struct.borrow(parted, field=world)
+  let shots: ref<array<u64>> = struct.borrow(parted, field=shots)
+  if array.len(shots) == 0 { return result.err("There is no shot yet. Add one first.") }
+  var i: u64 = 0
+  loop {
+    if i == array.len(shots) { break }
+    try even(world, array.get(shots, i))
+    i = i + 1
+  }
+  var job: Job = try create(world, scene_path, layout, "Sending the shots")
+  i = 0
+  loop {
+    if i == array.len(shots) { break }
+    let shot: u64 = array.get(shots, i)
+    let folder: string = match package.folder(under, str.view(struct.borrow(world, field=name)), scene.name_at(world, scene.SHOTS, shot)) {
+      ok(made) => made,
+      err(problem) => {
+        drop_folders(job)
+        return result.err(problem) },
+    }
+    add_task(job, CLIP, shot, path.join(folder, "clip.mp4"), folder, frames_of(world, shot))
+    add_task(job, ROOM, shot, path.join(folder, "room.png"), folder, 1)
+    add_task(job, PICTURE, shot, path.join(folder, "frame0.png"), folder, 1)
+    add_task(job, SEAL, shot, path.join(folder, "shot.json"), folder, 0)
+    i = i + 1
+  }
+  result.ok(job)
+}
+
+// ---------------------------------------------------------------- working
+fn built(job: ref<Job>, lib: ref<library.Library>, shot: u64, number: u64, people: bool) -> result<frame.Frame, string> effects {alloc, fs.read} {
+  let world: ref<scene.Scene> = struct.borrow(job, field=world)
+  // Blocks show the sky of an outdoor scene as every other clip of the toolkit does; the realistic renderer has its own.
+  let blocks: bool = match struct.borrow(job, field=real) { some(_) => false, none => true, }
+  garden.for_film(struct.borrow(lib, field=garden), blocks)
+  garden.with_leaves(struct.borrow(lib, field=garden), not blocks)
+  let time: f64 = scene.shot_time(array.borrow(struct.borrow(world, field=shots), shot), number)
+  var fallen: option<scene.Scene> = try moving.people_in(struct.borrow(job, field=reel), world, time)
+  let outcome: result<frame.Frame, codec.Error> = moving.build(fallen, world, lib, shot, number, people)
+  garden.for_film(struct.borrow(lib, field=garden), false)
+  garden.with_leaves(struct.borrow(lib, field=garden), false)
+  let made: frame.Frame = match outcome { ok(value) => value, err(problem) => { return result.err(codec.describe(problem)) }, }
+  var picture: frame.Frame = made
+  match struct.borrow(job, field=reel) {
+    some(reel) => { let _ = try moving.lay_on(reel, fallen, struct.borrow(job, field=world), picture, time, option.some(shot), people) },
+    none => {},
+  }
+  if blocks { match struct.borrow(job, field=reel) { some(reel) => { let _ = moving.plain_water(reel, struct.borrow(job, field=world)) }, none => {}, } }
+  match struct.borrow(job, field=reel) { some(reel) => { let _ = try moving.lay_water(reel, struct.borrow(job, field=world), picture, time, false) }, none => {}, }
+  // Fire and smoke are plain shapes in a clip of blocks; the realistic renderer has the real ones (photos.ai).
+  if blocks { match struct.borrow(job, field=reel) { some(reel) => match struct.borrow(reel, field=air) { some(air) => { let _ = try show.to_blocks(air, picture, time) }, none => {}, }, none => {}, } }
+  result.ok(picture)
+}
+// The shot's own shape, 1280 pixels on its long side.
+fn large(shot: ref<scene.Shot>) -> array<u32> effects {alloc} {
+  let wide: f64 = cast.float(shot.width)
+  let high: f64 = cast.float(shot.height)
+  let k: f64 = 1280.0 / (if wide > high { wide } else { high })
+  [cast.sat(fl.round(wide * k * 0.5) * 2.0), cast.sat(fl.round(high * k * 0.5) * 2.0)]
+}
+fn problem_text(problem: clip.Problem own) -> string effects {alloc} {
+  var held: clip.Problem = problem
+  clip.message(held)
+}
+fn picture_task(job: ref<Job>, lib: ref<library.Library>, held: ref<stage.Gpu>, task: u64) -> result<unit, string> effects {alloc, fs.meta, fs.read, fs.write, gpu, time} {
+  let one: ref<Task> = array.borrow(struct.borrow(job, field=tasks), task)
+  let shot: u64 = one.shot
+  let room: bool = one.kind == ROOM
+  let file: string = string.copy(str.view(struct.borrow(one, field=path)))
+  var picture: frame.Frame = try built(job, lib, shot, 0, not room)
+  let entry: ref<scene.Shot> = array.borrow(struct.borrow(struct.borrow(job, field=world), field=shots), shot)
+  let size: array<u32> = if room { large(entry) } else { [cast.sat(entry.width), cast.sat(entry.height)] }
+  let renderer: ref<render.Renderer> = match struct.borrow(held, field=renderer) { some(value) => value, none => { return result.err("There is no 3D renderer.") }, }
+  match clip.export_png(struct.borrow(held, field=context), renderer, file, picture, array.get(size, 0), array.get(size, 1), if room { 5 } else { 3 }) {
+    ok(_) => result.ok(()),
+    err(problem) => result.err(problem_text(problem)),
+  }
+}
+// Which shot and frame the clip's frame `number` is; a joined clip runs through all of them.
+fn clip_picture(job: ref<Job>, lib: ref<library.Library>, task: u64) -> result<frame.Frame, string> effects {alloc, fs.read} {
+  let one: ref<Task> = array.borrow(struct.borrow(job, field=tasks), task)
+  var shot: u64 = one.shot
+  var number: u64 = job.frame
+  if (one.kind == JOINED) {
+    loop {
+      let many: u64 = frames_of(struct.borrow(job, field=world), shot)
+      if number < many { break }
+      number = number - many
+      shot = shot + 1
+    }
+  }
+  built(job, lib, shot, number, true)
+}
+// ---------------------------------------------------------------- realistic pictures
+// The next piece of one: true when it is ready in the second renderer (stage.Gpu.maker).
+fn real_piece(job: ref<Job>, lib: ref<library.Library>, held: ref<stage.Gpu>, want: film.Wanted, which: photos.Which) -> result<bool, string>
+    effects {alloc, fs.read, gpu, thread, time} {
+  if job.lit {
+    try stage.wake_lit_maker(held)
+    return match struct.borrow(held, field=lit_maker) {
+      some(l) => match struct.borrow(held, field=renderer) {
+        some(renderer) => lit.piece(l, struct.borrow(held, field=context), renderer, struct.borrow(job, field=world), lib, struct.borrow(job, field=reel), which, 10),
+        none => result.err("There is no 3D renderer."), },
+      none => result.err("There is no lit view."),
+    }
+  }
+  try stage.wake_maker(held)
+  match struct.borrow(held, field=maker) {
+    some(s) => photos.piece(struct.borrow(job, field=photo), struct.borrow(held, field=context), s, struct.borrow(job, field=world), lib, struct.borrow(job, field=reel), which, want, 10),
+    none => result.err("There is no realistic renderer."),
+  }
+}
+fn real_added(held: ref<stage.Gpu>, open: ref<clip.Clip>, drawn: bool) -> result<unit, string> effects {alloc, gpu, process, time} {
+  if drawn {
+    let renderer: ref<render.Renderer> = match struct.borrow(held, field=renderer) { some(value) => value, none => { return result.err("There is no 3D renderer.") }, }
+    return match clip.add_drawn(struct.borrow(held, field=context), renderer, open) { ok(_) => result.ok(()), err(problem) => result.err(problem_text(problem)), }
+  }
+  match struct.borrow(held, field=maker) { some(s) => photos.into_clip(struct.borrow(held, field=context), s, open), none => result.err("There is no realistic renderer."), }
+}
+// Which shot and which of its frames the clip's frame is.
+type Spot = struct { shot: u64, number: u64 }
+fn spot_of(job: ref<Job>, task: u64) -> Spot effects {} {
+  let one: ref<Task> = array.borrow(struct.borrow(job, field=tasks), task)
+  var out: Spot = Spot {shot: one.shot, number: job.frame}
+  if (one.kind == JOINED) {
+    loop {
+      let many: u64 = frames_of(struct.borrow(job, field=world), out.shot)
+      if out.number < many { break }
+      out.number = out.number - many
+      out.shot = out.shot + 1
+    }
+  }
+  out
+}
+fn clip_step(job: ref<Job>, lib: ref<library.Library>, held: ref<stage.Gpu>, task: u64) -> result<bool, string> effects {alloc, env, fs.meta, fs.read, fs.write, gpu, io.write, process, thread, time} {
+  let shot: u64 = struct.get(array.borrow(struct.borrow(job, field=tasks), task), field=shot)
+  let frames: u64 = struct.get(array.borrow(struct.borrow(job, field=tasks), task), field=frames)
+  let file: string = string.copy(str.view(struct.borrow(array.borrow(struct.borrow(job, field=tasks), task), field=path)))
+  if job.frame == 0 and not job.photo.begun and not clip_open(job) {
+    let entry: ref<scene.Shot> = array.borrow(struct.borrow(struct.borrow(job, field=world), field=shots), shot)
+    let wanted: clip.Settings = photos.clip_settings(entry, cast.sat(entry.width), cast.sat(entry.height), frames)
+    match clip.begin(struct.borrow(held, field=context), file, wanted) {
+      // Opening the encoder takes long enough for a step of its own.
+      ok(open) => {
+        let _ = struct.replace(job, option.some(open), field=clip)
+        return result.ok(false) },
+      err(problem) => { return result.err(problem_text(problem)) },
+    }
+  }
+  let real: option<film.Wanted> = job.real
+  match real {
+    some(want) => {
+      let where: Spot = spot_of(job, task)
+      let wide: u32 = cast.sat(struct.get(array.borrow(struct.borrow(struct.borrow(job, field=world), field=shots), where.shot), field=width))
+      let high: u32 = cast.sat(struct.get(array.borrow(struct.borrow(struct.borrow(job, field=world), field=shots), where.shot), field=height))
+      let drawn: bool = job.lit
+      // The first picture of a shot follows none.
+      if not try real_piece(job, lib, held, want, photos.Which {shot: where.shot, number: where.number, people: true, wide: wide, high: high, follows: where.number > 0}) { return result.ok(false) }
+      match struct.borrow(job, field=clip) { some(open) => { let _ = try real_added(held, open, drawn) }, none => { return result.err("The clip is closed.") }, }
+      return frame_done(job, frames) },
+    none => {},
+  }
+  var picture: frame.Frame = try clip_picture(job, lib, task)
+  let renderer: ref<render.Renderer> = match struct.borrow(held, field=renderer) { some(value) => value, none => { return result.err("There is no 3D renderer.") }, }
+  let added: result<unit, clip.Problem> = match struct.borrow(job, field=clip) {
+    some(open) => clip.add_frame(struct.borrow(held, field=context), renderer, open, picture),
+    none => { return result.err("The clip is closed.") },
+  }
+  match added { ok(_) => {}, err(problem) => { return result.err(problem_text(problem)) }, }
+  frame_done(job, frames)
+}
+// One picture more is in the clip; true when it was the last and the file is finished.
+fn frame_done(job: ref<Job>, frames: u64) -> result<bool, string> effects {alloc, env, fs.meta, fs.write, gpu, io.write, process, time} {
+  job.frame = job.frame + 1
+  job.done = job.done + 1
+  if job.frame < frames { return result.ok(false) }
+  match struct.replace(job, option.none(), field=clip) {
+    some(open) => match clip.finish(open) { ok(_) => result.ok(true), err(problem) => result.err(problem_text(problem)), },
+    none => result.err("The clip is closed."),
+  }
+}
+fn every(world: ref<scene.Scene>) -> array<u64> effects {alloc} {
+  var out: array<u64> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == scene.count(world, scene.SHOTS) { break }
+    array.push(out, i)
+    i = i + 1
+  }
+  out
+}
+// The finished new file takes the place of the old one.
+fn take_place(job: ref<Job>, file: str) -> result<string, string> effects {alloc, fs.write} {
+  let old: string = string.copy(str.view(struct.borrow(job, field=replaces)))
+  if str.len(old) == 0 { return result.ok(string.copy(file)) }
+  let _ = struct.replace(job, string.new(), field=replaces)
+  match files.rename(file, old) {
+    ok(_) => result.ok(old),
+    err(problem) => {
+      var words: string = string.copy("The old file could not be replaced (is it open somewhere?). The new one is ")
+      string.append(words, file)
+      string.append(words, ". ")
+      string.append(words, files.error_text(problem))
+      result.err(words) },
+  }
+}
+fn one_step(job: ref<Job>, lib: ref<library.Library>, held: ref<stage.Gpu>) -> result<unit, string> effects {alloc, env, fs.meta, fs.read, fs.write, gpu, io.write, process, thread, time} {
+  let at: u64 = job.at
+  let one: ref<Task> = array.borrow(struct.borrow(job, field=tasks), at)
+  let kind: u64 = one.kind
+  let shot: u64 = one.shot
+  let file: string = string.copy(str.view(struct.borrow(one, field=path)))
+  let folder: string = string.copy(str.view(struct.borrow(one, field=folder)))
+  if (kind == SEAL) {
+    let words: string = try words_now(job)
+    try package.seal(folder, words)
+    array.push(struct.borrow(job, field=made), folder)
+    job.at = at + 1
+    return result.ok(())
+  }
+  if (kind == WORDS) {
+    let words: string = try words_now(job)
+    match files.write_text(file, words) { ok(_) => {}, err(problem) => { return result.err(text.concat("The prompt cannot be written: ", files.error_text(problem))) }, }
+    array.push(struct.borrow(job, field=made), file)
+    job.at = at + 1
+    return result.ok(())
+  }
+  if (kind == CLIP) or (kind == JOINED) {
+    let whole: bool = try clip_step(job, lib, held, at)
+    if not whole { return result.ok(()) }
+  } else {
+    let real: option<film.Wanted> = job.real
+    match real {
+      some(want) => {
+        let entry: ref<scene.Shot> = array.borrow(struct.borrow(struct.borrow(job, field=world), field=shots), shot)
+        let room: bool = kind == ROOM
+        let size: array<u32> = if room { large(entry) } else { [cast.sat(entry.width), cast.sat(entry.height)] }
+        if not try real_piece(job, lib, held, want, photos.Which {shot: shot, number: 0, people: not room, wide: array.get(size, 0), high: array.get(size, 1), follows: false}) { return result.ok(()) }
+        if job.lit {
+          let renderer: ref<render.Renderer> = match struct.borrow(held, field=renderer) { some(value) => value, none => { return result.err("There is no 3D renderer.") }, }
+          match clip.save_png(struct.borrow(held, field=context), renderer, file) { ok(_) => {}, err(problem) => { return result.err(problem_text(problem)) }, }
+        } else { match struct.borrow(held, field=maker) { some(s) => { let _ = try film.save_png(struct.borrow(held, field=context), s, file) }, none => {}, } } },
+      none => { let _ = try picture_task(job, lib, held, at) },
+    }
+    job.done = job.done + 1
+  }
+  if str.len(folder) == 0 {
+    let final_name: string = try take_place(job, file)
+    array.push(struct.borrow(job, field=made), final_name)
+  }
+  job.frame = 0
+  job.at = at + 1
+  result.ok(())
+}
+// Is the job's clip open, and with it a video encoder? See renders.clip_open: only one at a time on a machine.
+pub fn clip_open(job: ref<Job>) -> bool effects {} { match struct.borrow(job, field=clip) { some(_) => true, none => false, } }
+fn next_opens(job: ref<Job>) -> bool effects {} {
+  if clip_open(job) or job.at >= array.len(struct.borrow(job, field=tasks)) { return false }
+  let kind: u64 = struct.get(array.borrow(struct.borrow(job, field=tasks), job.at), field=kind)
+  (kind == CLIP) or (kind == JOINED)
+}
+// may_open: no encoder is open anywhere else; until then the job waits before its next clip.
+// Work for about this long and come back. After Finished or Failed the job is over.
+pub fn step(job: ref<Job>, view: ref<stage.Stage>, budget_ns: u64, may_open: bool) -> State effects {alloc, env, fs.meta, fs.read, fs.write, gpu, io.write, process, thread, time} {
+  let start: u64 = time.monotonic_ns()
+  // The renderer's last picture is no longer the view's.
+  view.drawn = false
+  var answer: State = State.Working
+  if str.len(str.view(struct.borrow(job, field=trouble))) > 0 {
+    let why: string = string.copy(str.view(struct.borrow(job, field=trouble)))
+    clear(job)
+    return State.Failed(why)
+  }
+  // The encoder and the realistic renderer are still being prepared.
+  if view.warming { return State.Working }
+  // What falls, cloth and hair have to be worked out for this very scene.
+  let open_yet: bool = match struct.borrow(job, field=reel) { some(_) => true, none => false, }
+  if not open_yet {
+    match moving.reel_for(struct.borrow(job, field=world), str.view(struct.borrow(job, field=sim))) {
+      ok(reel) => { let _ = struct.replace(job, option.some(reel), field=reel) },
+      err(problem) => {
+        clear(job)
+        return State.Failed(problem) },
+    }
+  }
+  if needs_shapes(job) { return State.Working }
+  // Nobody goes into a clip as a stand-in.
+  if not stage.people_ready(view, struct.borrow(job, field=world)) {
+    let _ = stage.make_people(view, struct.borrow(job, field=world), budget_ns)
+    return State.Working
+  }
+  loop {
+    if job.at == array.len(struct.borrow(job, field=tasks)) {
+      answer = State.Finished
+      break
+    }
+    if not may_open and next_opens(job) { break }
+    if needs_words(job) { break }
+    let outcome: result<unit, string> = match struct.borrow(view, field=gpu) {
+      some(held) => one_step(job, struct.borrow(view, field=lib), held),
+      none => result.err(string.copy(str.view(struct.borrow(view, field=trouble)))),
+    }
+    match outcome {
+      ok(_) => {},
+      err(problem) => {
+        clear(job)
+        answer = State.Failed(problem)
+        break },
+    }
+    if time.monotonic_ns() - start >= budget_ns { break }
+  }
+  answer
+}
+// Stop: the clip that is being made goes, and so does a package that is not complete. Finished files stay.
+pub fn cancel(job: ref<Job>) -> unit effects {alloc, fs.write, gpu, process, time} { clear(job) }
+fn clear(job: ref<Job>) -> unit effects {alloc, fs.write, gpu, process, time} {
+  match struct.replace(job, option.none(), field=clip) { some(open) => { clip.abandon(open) }, none => {}, }
+  drop_folders(job)
+}
+fn drop_folders(job: ref<Job>) -> unit effects {alloc, fs.write} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(job, field=tasks)) { break }
+    let one: ref<Task> = array.borrow(struct.borrow(job, field=tasks), i)
+    let folder: string = string.copy(str.view(struct.borrow(one, field=folder)))
+    if str.len(folder) > 0 and not contains(struct.borrow(job, field=made), folder) {
+      let _ = files.remove(string.copy(str.view(struct.borrow(one, field=path))))
+      if (one.kind == SEAL) { let _ = files.remove(folder) }
+    }
+    i = i + 1
+  }
+  job.at = array.len(struct.borrow(job, field=tasks))
+}

@@ -1,0 +1,492 @@
+// Putting charts side by side on a square picture: all with the same number of texels to a metre, none nearer to another than the margin,
+// as large as they will go. Each chart is turned to the narrowest box round it and drawn on a grid with the margin round it; the largest
+// goes first, each to the lowest free place it fits, also into hollows of others (after the packing of Levy and others, 2002, with
+// whole rows of the grid compared at once).
+module toolkit.scene3d.paint.pack
+import "../space.ai" as space
+import "../model/body.ai" as body
+import "../model/tree.ai" as tree
+import "flatten.ai" as flatten
+import "surface.ai" as surface
+import std.float as fl
+
+// Rows of bits: `words` to a row.
+type Grid = struct { side: u64, words: u64, bits: array<u64> }
+// A chart: its triangles as three corners of the body each, its box in metres after turning, and how it was turned.
+type Tile = struct { tris: array<u32>, cos: f64, sin: f64, low_x: f64, low_y: f64, wide: f64, high: f64 }
+// The shape of a chart on the grid. left, right: the first and last set bit of each row, right before left in an empty one.
+type Stamp = struct { words: u64, rows: u64, columns: u64, bits: array<u64>, left: array<u32>, right: array<u32> }
+
+pub type Packed = struct { uvs: array<body.Uv>, per_metre: f64 }
+
+// size and margin in texels. The space between two charts is at least the margin, to the rim at least half of it.
+pub fn pack(b: ref<body.Body>, f: ref<flatten.Flat>, size: u64, margin: f64) -> result<Packed, string> effects {alloc} {
+  if not surface.fits_size(size) { return result.err("a picture is 64, 128, 256, 512, 1024, 2048, 4096 or 8192 texels wide") }
+  if not (margin >= 1.0 and margin <= body.count_f(size) / 16.0) { return result.err("the margin goes from 1 texel to a sixteenth of the picture") }
+  var t: surface.Triangles = surface.triangles(b)
+  var tiles: array<Tile> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == f.charts { break }
+    array.push(tiles, Tile {tris: array.new(), cos: 1.0, sin: 0.0, low_x: 0.0, low_y: 0.0, wide: 0.0, high: 0.0})
+    i += 1
+  }
+  var area: f64 = 0.0
+  i = 0
+  loop {
+    if i == array.len(t.faces) { break }
+    let c: u64 = body.at32(f.chart, body.at32(t.faces, i))
+    let to: ref<Tile> = array.borrow(tiles, c)
+    var k: u64 = 0
+    loop {
+      if k == 3 { break }
+      array.push(to.tris, array.get(t.corners, i * 3 + k))
+      k += 1
+    }
+    let p: u64 = body.at32(t.corners, i * 3)
+    let q: u64 = body.at32(t.corners, i * 3 + 1)
+    let r: u64 = body.at32(t.corners, i * 3 + 2)
+    area += fl.abs((array.get(f.u, q) - array.get(f.u, p)) * (array.get(f.v, r) - array.get(f.v, p)) - (array.get(f.u, r) - array.get(f.u, p)) * (array.get(f.v, q) - array.get(f.v, p))) * 0.5
+    i += 1
+  }
+  if not (area > 0.0) or not fl.is_finite(area) { return result.err("the body has no area to lay out") }
+  var longest: f64 = 0.0
+  var keys: array<u64> = array.new()
+  var order: array<u32> = array.new()
+  i = 0
+  loop {
+    if i == array.len(tiles) { break }
+    narrow(array.borrow(tiles, i), f)
+    boxed(array.borrow(tiles, i), f)
+    longest = body.greater(longest, array.borrow(tiles, i).wide)
+    i += 1
+  }
+  // Largest first: by the longer side and the area of the box together.
+  i = 0
+  loop {
+    if i == array.len(tiles) { break }
+    let one: ref<Tile> = array.borrow(tiles, i)
+    let worth: f64 = 0.5 * one.wide / longest + 0.5 * fl.sqrt(one.wide * one.high) / longest
+    let key: u64 = cast.sat((1.0 - worth) * 1.0e12)
+    array.push(keys, key)
+    array.push(order, body.slim(i))
+    i += 1
+  }
+  tree.sort(keys, order)
+  let side: f64 = body.count_f(size)
+  // A cell is 1 texel for small pictures and few charts, else a 512th or a 256th of the side.
+  let cells: u64 = if size <= 256 { size } else if array.len(tiles) > 1500 { 256 } else { 512 }
+  let cell: f64 = side / body.count_f(cells)
+  // First as if nothing were lost, then smaller until all have room.
+  // Drawing very many triangles takes long, so a body of those begins where it will probably end.
+  let many: bool = array.len(t.faces) > 50000
+  var scale: f64 = fl.sqrt(side * side * (if many { 0.72 } else { 0.97 }) / area)
+  let most: f64 = (side - margin - cell) / longest
+  if scale > most { scale = most }
+  var tries: u64 = 0
+  loop {
+    if tries == 160 { return result.err(if margin > 2.0 { "there are too many pieces for a picture of this size; take a larger one or a smaller margin" } else { "there are too many pieces for a picture of this size" }) }
+    match place_all(tiles, order, f, cells, cell, scale, margin) {
+      some(spots) => {
+        var at: array<Spot> = spots
+        return result.ok(written(b, tiles, at, f, side, cell, scale, margin)) },
+      none => {},
+    }
+    // Quicker down when it is hopeless.
+    scale = scale * (if tries < 24 { 0.97 } else { 0.9 })
+    tries += 1
+  }
+  result.err("")
+}
+// Where a chart went, in cells; over: turned a quarter as well.
+type Spot = struct { x: u64, y: u64, over: bool }
+
+// The turn that gives the narrowest box, along one of the sides of the outline round all points; the long side lies across.
+fn narrow(t: ref<Tile>, f: ref<flatten.Flat>) -> unit effects {alloc} {
+  var x: array<f64> = array.new()
+  var y: array<f64> = array.new()
+  outline(t, f, x, y)
+  let n: u64 = array.len(x)
+  var best: f64 = 1.0e300
+  var i: u64 = 0
+  loop {
+    if i == n { break }
+    let j: u64 = (i + 1) % n
+    let dx: f64 = array.get(x, j) - array.get(x, i)
+    let dy: f64 = array.get(y, j) - array.get(y, i)
+    let long: f64 = fl.hypot(dx, dy)
+    let c: f64 = if long > 0.0 { dx / long } else { 1.0 }
+    let s: f64 = if long > 0.0 { -dy / long } else { 0.0 }
+    var low_x: f64 = 1.0e300
+    var low_y: f64 = 1.0e300
+    var high_x: f64 = -1.0e300
+    var high_y: f64 = -1.0e300
+    var k: u64 = 0
+    loop {
+      if k == n { break }
+      let px: f64 = c * array.get(x, k) - s * array.get(y, k)
+      let py: f64 = s * array.get(x, k) + c * array.get(y, k)
+      low_x = body.lesser(low_x, px)
+      low_y = body.lesser(low_y, py)
+      high_x = body.greater(high_x, px)
+      high_y = body.greater(high_y, py)
+      k += 1
+    }
+    let here: f64 = (high_x - low_x) * (high_y - low_y)
+    // Equal ones differ in the last digits; the first stays unless another is really better, so that the same body packs the same way.
+    if here < best * 0.999999 {
+      best = here
+      t.cos = c
+      t.sin = s
+      // A quarter turn, (x, y) to (y, -x), when that is what makes it lie.
+      if high_y - low_y > high_x - low_x {
+        t.cos = s
+        t.sin = -c
+      }
+    }
+    i += 1
+  }
+}
+// The box round every point after the turn: the outline may be off by a rounding.
+fn boxed(t: ref<Tile>, f: ref<flatten.Flat>) -> unit effects {} {
+  var high_x: f64 = -1.0e300
+  var high_y: f64 = -1.0e300
+  t.low_x = 1.0e300
+  t.low_y = 1.0e300
+  var i: u64 = 0
+  loop {
+    if i == array.len(t.tris) { break }
+    let c: u64 = body.at32(t.tris, i)
+    let x: f64 = turned_x(t, array.get(f.u, c), array.get(f.v, c))
+    let y: f64 = turned_y(t, array.get(f.u, c), array.get(f.v, c))
+    t.low_x = body.lesser(t.low_x, x)
+    t.low_y = body.lesser(t.low_y, y)
+    high_x = body.greater(high_x, x)
+    high_y = body.greater(high_y, y)
+    i += 1
+  }
+  t.wide = high_x - t.low_x
+  t.high = high_y - t.low_y
+}
+fn turned_x(t: ref<Tile>, x: f64, y: f64) -> f64 effects {} { t.cos * x - t.sin * y }
+fn turned_y(t: ref<Tile>, x: f64, y: f64) -> f64 effects {} { t.sin * x + t.cos * y }
+// The corners of the hull round a chart, counter-clockwise (Andrew, 1979).
+fn outline(t: ref<Tile>, f: ref<flatten.Flat>, x: ref<array<f64>>, y: ref<array<f64>>) -> unit effects {alloc} {
+  var px: array<f64> = array.new()
+  var py: array<f64> = array.new()
+  var i: u64 = 0
+  var low: f64 = 1.0e300
+  var high: f64 = -1.0e300
+  var low_y: f64 = 1.0e300
+  var high_y: f64 = -1.0e300
+  loop {
+    if i == array.len(t.tris) { break }
+    let u: f64 = array.get(f.u, body.at32(t.tris, i))
+    let v: f64 = array.get(f.v, body.at32(t.tris, i))
+    array.push(px, u)
+    array.push(py, v)
+    low_y = body.lesser(low_y, v)
+    high_y = body.greater(high_y, v)
+    low = body.lesser(low, u)
+    high = body.greater(high, u)
+    i += 1
+  }
+  // Sorted by x to a billionth of the width, then by y where that is the same.
+  let n: u64 = array.len(px)
+  let k: f64 = if high > low { 1073741823.0 / (high - low) } else { 0.0 }
+  let up: f64 = if high_y > low_y { 4294967295.0 / (high_y - low_y) } else { 0.0 }
+  var keys: array<u64> = array.new()
+  var order: array<u32> = array.new()
+  i = 0
+  loop {
+    if i == n { break }
+    let across: u64 = cast.sat(fl.round((array.get(px, i) - low) * k))
+    let along: u64 = cast.sat((array.get(py, i) - low_y) * up)
+    array.push(keys, (across << 32) | along)
+    array.push(order, body.slim(i))
+    i += 1
+  }
+  tree.sort(keys, order)
+  var pass: u64 = 0
+  loop {
+    if pass == 2 { break }
+    let base: u64 = array.len(x)
+    i = 0
+    loop {
+      if i == n { break }
+      let p: u64 = body.at32(order, if pass == 0 { i } else { n - 1 - i })
+      let ax: f64 = array.get(px, p)
+      let ay: f64 = array.get(py, p)
+      loop {
+        let m: u64 = array.len(x)
+        if m < base + 2 { break }
+        let ux: f64 = array.get(x, m - 1) - array.get(x, m - 2)
+        let uy: f64 = array.get(y, m - 1) - array.get(y, m - 2)
+        if ux * (ay - array.get(y, m - 2)) - uy * (ax - array.get(x, m - 2)) > 0.0 { break }
+        let _ = array.pop(x)
+        let _ = array.pop(y)
+      }
+      array.push(x, ax)
+      array.push(y, ay)
+      i += 1
+    }
+    // The last of each half is the first of the other.
+    let _ = array.pop(x)
+    let _ = array.pop(y)
+    pass += 1
+  }
+  if array.len(x) == 0 {
+    array.push(x, array.get(px, 0))
+    array.push(y, array.get(py, 0))
+  }
+}
+// The same stamp turned a quarter: (x, y) goes to (rows - 1 - y, x).
+fn quarter(s: ref<Stamp>) -> Stamp effects {alloc} {
+  let words: u64 = s.rows / 64 + 1
+  var out: Stamp = Stamp {words: words, rows: s.columns, columns: s.rows, bits: array.repeat(0, words * s.columns), left: array.repeat(body.slim(s.rows), s.columns), right: array.repeat(0, s.columns)}
+  var y: u64 = 0
+  loop {
+    if y == s.rows { break }
+    let to: u64 = s.rows - 1 - y
+    var x: u64 = body.at32(s.left, y)
+    loop {
+      if x > body.at32(s.right, y) or x >= s.columns { break }
+      if array.get(s.bits, y * s.words + x / 64) >> (x % 64) & 1 == 1 {
+        array.set(out.bits, x * words + to / 64, array.get(out.bits, x * words + to / 64) | (1 << (to % 64)))
+        if to < body.at32(out.left, x) { array.set(out.left, x, body.slim(to)) }
+        if to > body.at32(out.right, x) { array.set(out.right, x, body.slim(to)) }
+      }
+      x += 1
+    }
+    y += 1
+  }
+  out
+}
+fn stamp(t: ref<Tile>, f: ref<flatten.Flat>, cell: f64, scale: f64, margin: f64) -> Stamp effects {alloc} {
+  let room: f64 = margin * 0.5 / cell
+  let k: f64 = scale / cell
+  let w: f64 = t.wide * k + room * 2.0
+  let h: f64 = t.high * k + room * 2.0
+  let columns: u64 = surface.at_least_0(w) + 1
+  let rows: u64 = surface.at_least_0(h) + 1
+  let words: u64 = columns / 64 + 1
+  var out: Stamp = Stamp {words: words, rows: rows, columns: columns, bits: array.repeat(0, words * rows), left: array.repeat(body.slim(columns), rows), right: array.repeat(0, rows)}
+  var i: u64 = 0
+  loop {
+    if i == array.len(t.tris) { break }
+    let a: Dot = dot(t, f, body.at32(t.tris, i), k, room)
+    let b: Dot = dot(t, f, body.at32(t.tris, i + 1), k, room)
+    let c: Dot = dot(t, f, body.at32(t.tris, i + 2), k, room)
+    mark(out, a, b, c, room)
+    i += 3
+  }
+  out
+}
+type Dot = struct { x: f64, y: f64 }
+fn dot(t: ref<Tile>, f: ref<flatten.Flat>, c: u64, k: f64, room: f64) -> Dot effects {} {
+  Dot {x: (turned_x(t, array.get(f.u, c), array.get(f.v, c)) - t.low_x) * k + room, y: (turned_y(t, array.get(f.u, c), array.get(f.v, c)) - t.low_y) * k + room}
+}
+// Every cell that comes within `room` of the triangle, perhaps a few more: nothing is missed when a straight line keeps them apart by more.
+type Run = struct { low: f64, high: f64 }
+fn mark(s: ref<Stamp>, a: Dot, b: Dot, c: Dot, room: f64) -> unit effects {} {
+  let x0: f64 = body.lesser(a.x, body.lesser(b.x, c.x)) - room
+  let x1: f64 = body.greater(a.x, body.greater(b.x, c.x)) + room
+  let y1: u64 = surface.at_least_0(body.greater(a.y, body.greater(b.y, c.y)) + room)
+  let turn: f64 = (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y)
+  var y: u64 = surface.at_least_0(body.lesser(a.y, body.lesser(b.y, c.y)) - room)
+  loop {
+    if y > y1 or y >= s.rows { break }
+    // The middles of the cells of this row that are not wholly past any side.
+    var run: Run = Run {low: fl.floor(x0) + 0.5, high: fl.floor(x1) + 0.5}
+    if turn != 0.0 {
+      let my: f64 = body.count_f(y) + 0.5
+      run = inside(a, b, turn, my, room, run)
+      run = inside(b, c, turn, my, room, run)
+      run = inside(c, a, turn, my, room, run)
+    }
+    if run.low <= run.high {
+      let first: u64 = surface.at_least_0(fl.ceil(run.low - 0.5))
+      var last: u64 = surface.at_least_0(run.high - 0.5)
+      if last >= s.columns { last = s.columns - 1 }
+      if first <= last {
+        if first < body.at32(s.left, y) { array.set(s.left, y, body.slim(first)) }
+        if last > body.at32(s.right, y) { array.set(s.right, y, body.slim(last)) }
+        var w: u64 = first / 64
+        loop {
+          if w > last / 64 { break }
+          let from_bit: u64 = if w == first / 64 { first % 64 } else { 0 }
+          let to_bit: u64 = if w == last / 64 { last % 64 } else { 63 }
+          let bits: u64 = (18446744073709551615 << from_bit) & (18446744073709551615 >> (63 - to_bit))
+          array.set(s.bits, y * s.words + w, array.get(s.bits, y * s.words + w) | bits)
+          w += 1
+        }
+      }
+    }
+    y += 1
+  }
+}
+// What of a row is not farther out than `room` beyond the side from a to b, with half a cell to spare.
+fn inside(a: Dot, b: Dot, turn: f64, my: f64, room: f64, run: Run) -> Run effects {} {
+  let sign: f64 = if turn > 0.0 { 1.0 } else { -1.0 }
+  let dx: f64 = (b.x - a.x) * sign
+  let dy: f64 = (b.y - a.y) * sign
+  let long: f64 = fl.hypot(dx, dy)
+  if long == 0.0 { return run }
+  // Inward by dx (y - ay) - dy (x - ax), over the length.
+  let spare: f64 = room * long + (fl.abs(dx) + fl.abs(dy)) * 0.5 + dx * (my - a.y)
+  if fl.abs(dy) < long * 1.0e-12 { return if spare < 0.0 { Run {low: 1.0, high: 0.0} } else { run } }
+  let edge: f64 = a.x + spare / dy
+  if dy > 0.0 { Run {low: run.low, high: body.lesser(run.high, edge)} } else { Run {low: body.greater(run.low, edge), high: run.high} }
+}
+fn place_all(tiles: ref<array<Tile>>, order: ref<array<u32>>, f: ref<flatten.Flat>, cells: u64, cell: f64, scale: f64, margin: f64) -> option<array<Spot>> effects {alloc} {
+  var g: Grid = Grid {side: cells, words: cells / 64, bits: array.repeat(0, cells * (cells / 64))}
+  if cells < 64 { g.words = 1 }
+  var spots: array<Spot> = array.repeat(Spot {x: 0, y: 0, over: false}, array.len(tiles))
+  // Rows above this one are full from side to side.
+  var full: u64 = 0
+  // Charts come in falling size, so many small ones of nearly one shape go in a row: whoever has the size of the last looks on from there.
+  var last_rows: u64 = 0
+  var last_columns: u64 = 0
+  var last_y: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i == array.len(order) { break }
+    let which: u64 = body.at32(order, i)
+    var flat: Stamp = stamp(array.borrow(tiles, which), f, cell, scale, margin)
+    let alike: bool = flat.rows == last_rows and flat.columns == last_columns
+    let start: u64 = if alike and last_y > full { last_y } else { full }
+    var found: option<Spot> = find(g, flat, start, cells)
+    let floor_y: u64 = match found { some(s) => s.y + flat.rows, none => cells + 1, }
+    // Upright only when that ends lower.
+    if flat.columns != flat.rows {
+      var up: Stamp = quarter(flat)
+      match find(g, up, start, floor_y - 1) {
+        some(s) => {
+          press(g, up, s.x, s.y)
+          array.set(spots, which, Spot {x: s.x, y: s.y, over: true})
+          last_y = s.y
+          last_rows = flat.rows
+          last_columns = flat.columns
+          i += 1
+          continue },
+        none => {},
+      }
+    }
+    match found {
+      some(s) => {
+        press(g, flat, s.x, s.y)
+        array.set(spots, which, s)
+        last_y = s.y
+        last_rows = flat.rows
+        last_columns = flat.columns },
+      none => { return option.none() },
+    }
+    loop {
+      if full == cells { break }
+      var w: u64 = 0
+      loop {
+        if w == g.words or array.get(g.bits, full * g.words + w) != 18446744073709551615 { break }
+        w += 1
+      }
+      if w < g.words { break }
+      full += 1
+    }
+    i += 1
+  }
+  option.some(spots)
+}
+// The lowest free place from row `start` on whose last row is before `end`, and the leftmost there.
+fn find(g: ref<Grid>, s: ref<Stamp>, start: u64, end: u64) -> option<Spot> effects {} {
+  if s.columns > g.side { return option.none() }
+  var y: u64 = start
+  loop {
+    if y + s.rows > end { return option.none() }
+    var x: u64 = 0
+    loop {
+      if x + s.columns > g.side { break }
+      let skip: u64 = clash(g, s, x, y)
+      if skip == 0 { return option.some(Spot {x: x, y: y, over: false}) }
+      x += skip
+    }
+    y += 1
+  }
+  option.none()
+}
+// 0 when the stamp fits here, else how far right it can be moved at once: past the end of what is in the way of a row's first bits.
+fn clash(g: ref<Grid>, s: ref<Stamp>, x: u64, y: u64) -> u64 effects {} {
+  let word: u64 = x / 64
+  let shift: u64 = x % 64
+  var r: u64 = 0
+  loop {
+    if r == s.rows { return 0 }
+    var hit: bool = false
+    var w: u64 = 0
+    var carry: u64 = 0
+    loop {
+      if w == s.words { break }
+      let bits: u64 = array.get(s.bits, r * s.words + w)
+      let here: u64 = (bits << shift) | carry
+      carry = if shift == 0 { 0 } else { bits >> (64 - shift) }
+      if word + w < g.words { if array.get(g.bits, (y + r) * g.words + word + w) & here != 0 { hit = true } }
+      w += 1
+    }
+    if carry != 0 and word + w < g.words { if array.get(g.bits, (y + r) * g.words + word + w) & carry != 0 { hit = true } }
+    if hit {
+      // The run of taken cells over the first bit of this row, if there is one, must be passed whole.
+      let first: u64 = x + body.at32(s.left, r)
+      var c: u64 = first
+      loop {
+        if c >= g.side { break }
+        let v: u64 = array.get(g.bits, (y + r) * g.words + c / 64) >> (c % 64)
+        if v & 1 == 0 { break }
+        c += if v == 18446744073709551615 >> (c % 64) { 64 - c % 64 } else { 1 }
+      }
+      return if c > first { c - first } else { 1 }
+    }
+    r += 1
+  }
+  0
+}
+fn press(g: ref<Grid>, s: ref<Stamp>, x: u64, y: u64) -> unit effects {} {
+  let shift: u64 = x % 64
+  var r: u64 = 0
+  loop {
+    if r == s.rows { break }
+    let base: u64 = (y + r) * g.words + x / 64
+    let end: u64 = (y + r + 1) * g.words
+    var carry: u64 = 0
+    var w: u64 = 0
+    loop {
+      if w == s.words + 1 or base + w == end { break }
+      let bits: u64 = if w < s.words { array.get(s.bits, r * s.words + w) } else { 0 }
+      array.set(g.bits, base + w, array.get(g.bits, base + w) | (bits << shift) | carry)
+      carry = if shift == 0 { 0 } else { bits >> (64 - shift) }
+      w += 1
+    }
+    r += 1
+  }
+}
+fn written(b: ref<body.Body>, tiles: ref<array<Tile>>, spots: ref<array<Spot>>, f: ref<flatten.Flat>, side: f64, cell: f64, scale: f64, margin: f64) -> Packed effects {alloc} {
+  var out: array<body.Uv> = array.repeat(body.no_uv(), body.corner_count(b))
+  let room: f64 = margin * 0.5 / cell
+  var i: u64 = 0
+  loop {
+    if i == array.len(tiles) { break }
+    let t: ref<Tile> = array.borrow(tiles, i)
+    let s: Spot = array.get(spots, i)
+    var j: u64 = 0
+    loop {
+      if j == array.len(t.tris) { break }
+      let c: u64 = body.at32(t.tris, j)
+      let flat: Dot = dot(t, f, c, scale / cell, room)
+      // A quarter turn as `quarter` makes it: the stamp was so many whole rows high.
+      let rows: f64 = body.count_f(surface.at_least_0(t.high * scale / cell + room * 2.0) + 1)
+      let d: Dot = if s.over { Dot {x: rows - flat.y, y: flat.x} } else { flat }
+      // The grid is counted from below, like v.
+      array.set(out, c, body.Uv {u: cast.float(space.clamp((d.x + body.count_f(s.x)) * cell / side, 0.0, 1.0)), v: cast.float(space.clamp((d.y + body.count_f(s.y)) * cell / side, 0.0, 1.0))})
+      j += 1
+    }
+    i += 1
+  }
+  Packed {uvs: out, per_metre: scale}
+}

@@ -1,0 +1,499 @@
+// The part of a graph that is the same whatever it is a graph of: boxes with fields (steps), controls that a person turns, sums over
+// those controls, and a list of the kinds there are. Materials are the first to use it (compile.ai); scattering and effects can use the
+// same text form, checks and editor with kinds of their own.
+module toolkit.scene3d.materials.graph
+import "../studio/look.ai" as look
+import std.float_format as number_words
+import std.codec as codec
+import std.text as text
+
+// Something to turn: a number from low to high, or a colour as #rrggbb.
+pub type Control = struct { name: string, value: string, low: f64 = 0.0, high: f64 = 1.0, says: string = "" } derive codec(strict)
+
+// ---- The file of a material ----
+// It lives here because a file's form can only be derived beside the records in it.
+
+// What comes out where the surface is worn away. fades: 0 when it comes off in flakes, 1 when it wears thin little by little.
+pub type Under = struct { colour: string, rough: string = "0.6", metal: string = "0", fades: string = "0" } derive codec(strict)
+// relief: how far the surface's own ups and downs go, in metres (for wear, and for where water stands). soaks: 0 for what takes up no
+// water, 1 for bare earth. layout, groups: where people have put the boxes in an editor (`tile@120,40;...`) and which belong together
+// (`paint:mask,colour#1;...`); nothing is worked out from them. view: how many metres a small picture of it shows.
+pub type Graph = struct { schema: string, version: u64, name: string, family: string = "", says: string = "", controls: array<Control>, under: Under,
+  relief: string = "0.001", soaks: string = "0", steps: array<string>,
+  layout: string = "", groups: string = "", view: f64 = 0.4 } derive codec(strict)
+
+/// What a graph has under it that is no surface: nothing. `under`, `relief`, `soaks` and `view` belong to materials.
+pub fn nothing_under() -> Under effects {alloc} { Under {colour: string.new()} }
+// The file of a graph that is no surface: without what belongs to one.
+type Bare = struct { schema: string, version: u64, name: string, says: string = "", controls: array<Control>, steps: array<string>, layout: string = "", groups: string = "" } derive codec(strict)
+/// Reads a graph that is no surface. What it means is not looked at yet (Set.problem).
+pub fn read_bare(source: str, schema: str) -> result<Graph, codec.Error> effects {alloc} {
+  var b: Bare = try Bare_decode(source)
+  if not str.eq(str.view(struct.borrow(b, field=schema)), schema) { return result.err(wrong("schema", schema, str.view(struct.borrow(b, field=schema)))) }
+  if b.version != 1 { return result.err(wrong("version", "1", str.view(string.from_int(b.version)))) }
+  result.ok(Graph {schema: struct.replace(b, string.new(), field=schema), version: b.version, name: struct.replace(b, string.new(), field=name), says: struct.replace(b, string.new(), field=says),
+    controls: struct.replace(b, array.new(), field=controls), under: nothing_under(), steps: struct.replace(b, array.new(), field=steps), layout: struct.replace(b, string.new(), field=layout), groups: struct.replace(b, string.new(), field=groups)})
+}
+pub fn write_bare(g: ref<Graph>) -> result<string, codec.Error> effects {alloc} {
+  var controls: array<Control> = array.new()
+  var steps: array<string> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(g, field=controls)) { break }
+    array.push(controls, copy_control(array.borrow(struct.borrow(g, field=controls), i)))
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(g, field=steps)) { break }
+    array.push(steps, string.copy(str.view(array.borrow(struct.borrow(g, field=steps), i))))
+    i += 1
+  }
+  let b: Bare = Bare {schema: string.copy(str.view(struct.borrow(g, field=schema))), version: g.version, name: string.copy(str.view(struct.borrow(g, field=name))), says: string.copy(str.view(struct.borrow(g, field=says))),
+    controls: controls, steps: steps, layout: string.copy(str.view(struct.borrow(g, field=layout))), groups: string.copy(str.view(struct.borrow(g, field=groups)))}
+  Bare_encode(b)
+}
+
+fn wrong(path: str, expected: str, actual: str) -> codec.Error effects {alloc} { codec.error(codec.Code.Range, path, expected, actual) }
+
+// ---- Kinds ----
+
+/// The lines of a text, in one way through it.
+pub fn lines_of(source: str) -> array<string> effects {alloc} {
+  let data: view<byte> = str.bytes(source)
+  var out: array<string> = array.new()
+  var from: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i == view.len(data) { break }
+    let c: u8 = cast.bits(view.get(data, i))
+    if c == 10 {
+      array.push(out, string.copy(str.slice(source, from, i)))
+      from = i + 1
+    }
+    i += 1
+  }
+  array.push(out, string.copy(str.slice(source, from, view.len(data))))
+  out
+}
+
+// For an editor: a kind, what it makes (p place, r value, o surface) and its fields with their usual, lowest and highest values.
+pub type Field = struct { name: string, slot: string, usual: string, low: f64, high: f64, choices: string }
+pub type Kind = struct { name: string, op: u32, variant: u32, makes: u64, sort: string, fields: array<Field> }
+
+fn whole_of(words: str) -> u64 effects {} { match text.parse_u64(words) { some(v) => v, none => 0, } }
+fn real_of(words: str) -> f64 effects {alloc} { match text.parse_f64(words) { some(v) => v, none => 0.0, } }
+/// Reads a list of kinds, one to a line: name, number, variant, how many values it makes, its sort, then the fields as
+/// name=slot:usual:lowest:highest (compile.ai has one). Whoever has other kinds (scattering, effects) keeps a list of their own.
+pub fn kinds_from(list: str) -> array<Kind> effects {alloc} {
+  var out: array<Kind> = array.new()
+  var lines: array<string> = lines_of(list)
+  var i: u64 = 0
+  loop {
+    if i == array.len(lines) { break }
+    var parts: array<string> = text.split(str.view(array.borrow(lines, i)), " ")
+    var fields: array<Field> = array.new()
+    var j: u64 = 5
+    loop {
+      if j >= array.len(parts) { break }
+      let word: string = string.copy(str.view(array.borrow(parts, j)))
+      let eq_at: u64 = option.unwrap(str.find(str.view(word), "="))
+      var bits: array<string> = text.split(str.slice(str.view(word), eq_at + 1, str.len(str.view(word))), ":")
+      let count: u64 = array.len(bits)
+      let slot: string = string.copy(str.view(array.borrow(bits, 0)))
+      let choice: bool = str.eq(str.view(slot), "in")
+      array.push(fields, Field {name: string.copy(str.slice(str.view(word), 0, eq_at)), slot: slot,
+        usual: if count > 1 { string.copy(str.view(array.borrow(bits, 1))) } else { string.copy("") },
+        low: if count == 4 { real_of(str.view(array.borrow(bits, 2))) } else { 0.0 }, high: if count == 4 { real_of(str.view(array.borrow(bits, 3))) } else { 0.0 },
+        choices: if choice { string.copy(str.view(array.borrow(bits, 2))) } else { string.copy("") }})
+      j += 1
+    }
+    array.push(out, Kind {name: string.copy(str.view(array.borrow(parts, 0))), op: cast.wrap(whole_of(str.view(array.borrow(parts, 1)))),
+      variant: cast.wrap(whole_of(str.view(array.borrow(parts, 2)))), makes: whole_of(str.view(array.borrow(parts, 3))), sort: string.copy(str.view(array.borrow(parts, 4))), fields: fields})
+    i += 1
+  }
+  out
+}
+pub fn kind_at(list: ref<array<Kind>>, name: str) -> option<u64> effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { break }
+    if str.eq(str.view(struct.borrow(array.borrow(list, i), field=name)), name) { return option.some(i) }
+    i += 1
+  }
+  option.none()
+}
+
+// What an editor has to know about one sort of graph (edit.ai, window/graphs.ai): materials have theirs in compile.set, whoever has other boxes
+// makes one of their own.
+// kinds: the boxes there are. A slot of a field that takes a line is `at` (sort p), `a` (sort r, must be there), `a?` (goes when it is
+// unplugged), `b0` `c0` and so on (sort r, or a number), or `@t` (sort t, must be there) and `@t?` (may be left out), for any letter.
+// marks: every other slot the list uses, for fields where no line can end, as `k0 k1 col in`; a slot that is neither is a mistake in the list,
+// and `fault_of` names it.
+// letters: how long the line of one box may be, 400 for materials.
+// sorts: how the sorts are called beside a box, as `p=place r=value`. ends: the sort of boxes that give nothing and have no name; they lie
+// over each other in their order. Empty when every box gives something.
+// maker: the kind that is put in along with a box that needs a place while there is none. inner: the kind that also gives a place inside its
+// pieces (NAME.in). waits: the kind that must stay behind the ends that were before it. Empty for none of them.
+// needs: what to say when a box has nothing to take from. says: what a kind is for, in a few words. first: something sensible for a field
+// that has no usual value (kind, field, slot, its lowest value). problem: refuses a graph that makes no sense.
+pub type Set = struct { kinds: array<Kind>, marks: string, letters: u64, sorts: string, ends: string, maker: string, inner: string, waits: string, needs: string,
+  says: fn(str) -> string effects {alloc}, first: fn(str, str, str, f64) -> string effects {alloc}, problem: fn(ref<Graph>) -> result<unit, codec.Error> effects {alloc} }
+/// The sort of what a slot takes, or nothing when no line can end there.
+pub fn takes(slot: str) -> str from slot effects {} {
+  let long: u64 = str.len(slot)
+  if long >= 2 and str.slice(slot, 0, 1) == "@" { return str.slice(slot, 1, 2) }
+  if slot == "at" { return "p" }
+  if long == 0 or long > 2 { return "" }
+  let head: str = str.slice(slot, 0, 1)
+  if head == "a" or head == "b" or head == "c" { "r" } else { "" }
+}
+/// Whether a line must end there for the box to make sense.
+pub fn must_have(slot: str) -> bool effects {} { slot == "at" or slot == "a" or (str.len(slot) == 2 and str.slice(slot, 0, 1) == "@") }
+/// What is wrong with the list of kinds itself, or empty: every field whose slot is neither a line's nor one of `marks`. Without this a box would
+/// stand there without its plugs and nobody would know why.
+pub fn fault_of(set: ref<Set>) -> string effects {alloc} {
+  var known: array<string> = text.split(str.view(struct.borrow(set, field=marks)), " ")
+  var out: string = string.new()
+  var many: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(set, field=kinds)) { break }
+    let k: ref<Kind> = array.borrow(struct.borrow(set, field=kinds), i)
+    i += 1
+    var j: u64 = 0
+    loop {
+      if j == array.len(struct.borrow(k, field=fields)) { break }
+      let f: ref<Field> = array.borrow(struct.borrow(k, field=fields), j)
+      j += 1
+      let slot: string = string.copy(str.view(struct.borrow(f, field=slot)))
+      var good: bool = str.len(takes(str.view(slot))) != 0
+      var m: u64 = 0
+      loop {
+        if m == array.len(known) or good { break }
+        good = str.len(str.view(slot)) != 0 and str.eq(str.view(array.borrow(known, m)), str.view(slot))
+        m += 1
+      }
+      if good { continue }
+      many += 1
+      // The first few say enough.
+      if many > 6 { continue }
+      string.append(out, if many == 1 { " " } else { ", " })
+      string.append(out, str.view(struct.borrow(k, field=name)))
+      string.append(out, " ")
+      string.append(out, str.view(struct.borrow(f, field=name)))
+      string.append(out, "=")
+      string.append(out, str.view(slot))
+    }
+  }
+  if many == 0 { return string.new() }
+  var says: string = string.copy("The list of boxes has marks that are not known (a line is written @ and the letter of its sort):")
+  string.append(says, str.view(out))
+  if many > 6 {
+    string.append(says, " and ")
+    string.append(says, str.view(string.from_int(many - 6)))
+    string.append(says, " more")
+  }
+  says
+}
+/// What a sort is called beside a box.
+pub fn sort_called(set: ref<Set>, sort: str) -> string effects {alloc} {
+  var all: array<string> = text.split(str.view(struct.borrow(set, field=sorts)), " ")
+  var i: u64 = 0
+  loop {
+    if i == array.len(all) { break }
+    let one: str = str.view(array.borrow(all, i))
+    if str.len(one) > 2 and str.slice(one, 0, 1) == sort and str.slice(one, 1, 2) == "=" { return string.copy(str.slice(one, 2, str.len(one))) }
+    i += 1
+  }
+  string.copy(sort)
+}
+
+// ---- Sums and colours over the controls ----------------------------------------------------------------------------------------
+
+// A number (x) or a colour in linear light.
+pub type Answer = struct { colour: bool, x: f64, y: f64, z: f64 }
+type Reader = struct { words: string, at: u64, deep: u64, problem: string }
+fn byte_at(r: ref<Reader>) -> u8 effects {} {
+  let data: view<byte> = str.bytes(str.view(struct.borrow(r, field=words)))
+  if r.at >= view.len(data) { 0 } else { cast.bits(view.get(data, r.at)) }
+}
+fn spoil(r: ref<Reader>, words: str) -> Answer effects {alloc} {
+  if str.len(str.view(struct.borrow(r, field=problem))) == 0 { r.problem = string.copy(words) }
+  Answer {colour: false, x: 0.0, y: 0.0, z: 0.0}
+}
+fn plain_number(v: f64) -> Answer effects {} { Answer {colour: false, x: v, y: v, z: v} }
+fn letter(c: u8) -> bool effects {} { (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or c == 95 }
+fn digit(c: u8) -> bool effects {} { c >= 48 and c <= 57 }
+fn sums(r: ref<Reader>, controls: ref<array<Control>>) -> Answer effects {alloc} {
+  var left: Answer = products(r, controls)
+  loop {
+    let c: u8 = byte_at(r)
+    if c != 43 and c != 45 { break }
+    r.at += 1
+    let right: Answer = products(r, controls)
+    if left.colour or right.colour { return spoil(r, "colours are mixed with mix(a,b,share), not added") }
+    left = plain_number(if c == 43 { left.x + right.x } else { left.x - right.x })
+  }
+  left
+}
+fn products(r: ref<Reader>, controls: ref<array<Control>>) -> Answer effects {alloc} {
+  var left: Answer = one(r, controls)
+  loop {
+    let c: u8 = byte_at(r)
+    if c != 42 and c != 47 { break }
+    r.at += 1
+    let right: Answer = one(r, controls)
+    if c == 47 {
+      if left.colour or right.colour { return spoil(r, "a colour cannot be divided") }
+      if right.x == 0.0 { return spoil(r, "a division by nothing") }
+      left = plain_number(left.x / right.x)
+    } else {
+      left = Answer {colour: left.colour or right.colour, x: left.x * right.x, y: left.y * right.y, z: left.z * right.z}
+    }
+  }
+  left
+}
+fn one(r: ref<Reader>, controls: ref<array<Control>>) -> Answer effects {alloc} {
+  let c: u8 = byte_at(r)
+  if r.deep > 16 { return spoil(r, "too many brackets in one another") }
+  let from: u64 = r.at
+  if c == 45 or c == 40 {
+    r.at += 1
+    r.deep += 1
+    let a: Answer = if c == 45 { one(r, controls) } else { sums(r, controls) }
+    r.deep -= 1
+    if c == 45 { return if a.colour { spoil(r, "a colour cannot be negative") } else { plain_number(-a.x) } }
+    if byte_at(r) != 41 { return spoil(r, "a bracket is not closed") }
+    r.at += 1
+    return a
+  }
+  if c == 35 {
+    r.at += 1
+    loop {
+      let d: u8 = byte_at(r)
+      if not (digit(d) or letter(d)) { break }
+      r.at += 1
+    }
+    match look.tone(str.slice(str.view(struct.borrow(r, field=words)), from, r.at)) {
+      some(t) => { return Answer {colour: true, x: t.r, y: t.g, z: t.b} },
+      none => { return spoil(r, "a colour is # and six digits") },
+    }
+  }
+  if digit(c) or c == 46 {
+    loop {
+      let d: u8 = byte_at(r)
+      if not (digit(d) or d == 46) { break }
+      r.at += 1
+    }
+    match text.parse_f64(str.slice(str.view(struct.borrow(r, field=words)), from, r.at)) {
+      some(v) => { return plain_number(v) }, none => { return spoil(r, "not a number") },
+    }
+  }
+  if letter(c) {
+    loop {
+      let d: u8 = byte_at(r)
+      if not (digit(d) or letter(d)) { break }
+      r.at += 1
+    }
+    let name: string = string.copy(str.slice(str.view(struct.borrow(r, field=words)), from, r.at))
+    if byte_at(r) == 40 { return called(r, controls, str.view(name)) }
+    let slot: u64 = match control_at(controls, str.view(name)) { some(at) => at, none => { return spoil(r, "there is no such control") }, }
+    let value: string = string.copy(str.view(struct.borrow(array.borrow(controls, slot), field=value)))
+    match look.tone(str.view(value)) { some(t) => { return Answer {colour: true, x: t.r, y: t.g, z: t.b} }, none => {}, }
+    match text.parse_f64(str.view(value)) { some(v) => { return plain_number(v) }, none => { return spoil(r, "the control holds neither a number nor a colour") }, }
+  }
+  spoil(r, if c == 0 { "something is missing at the end" } else { "something that is no number, colour or control" })
+}
+fn called(r: ref<Reader>, controls: ref<array<Control>>, name: str) -> Answer effects {alloc} {
+  let is_mix: bool = str.eq(name, "mix")
+  if not (is_mix or str.eq(name, "min") or str.eq(name, "max")) { return spoil(r, "only mix, min and max take brackets") }
+  r.at += 1
+  r.deep += 1
+  let a: Answer = sums(r, controls)
+  if byte_at(r) != 44 { return spoil(r, "a comma is missing") }
+  r.at += 1
+  let b: Answer = sums(r, controls)
+  var t: Answer = plain_number(0.0)
+  if is_mix {
+    if byte_at(r) != 44 { return spoil(r, "mix takes two things and a share") }
+    r.at += 1
+    t = sums(r, controls)
+  }
+  r.deep -= 1
+  if byte_at(r) != 41 { return spoil(r, "a bracket is not closed") }
+  r.at += 1
+  if is_mix {
+    if a.colour != b.colour or t.colour { return spoil(r, "mix takes two colours or two numbers, and a number") }
+    return Answer {colour: a.colour, x: a.x + (b.x - a.x) * t.x, y: a.y + (b.y - a.y) * t.x, z: a.z + (b.z - a.z) * t.x}
+  }
+  if a.colour or b.colour { return spoil(r, "min and max take numbers") }
+  let first: bool = if str.eq(name, "min") { a.x < b.x } else { a.x > b.x }
+  plain_number(if first { a.x } else { b.x })
+}
+pub fn worked_out(path: str, words: str, controls: ref<array<Control>>) -> result<Answer, codec.Error> effects {alloc} {
+  var r: Reader = Reader {words: string.copy(words), at: 0, deep: 0, problem: string.copy("")}
+  let a: Answer = sums(r, controls)
+  if r.at != str.len(words) { let _ = spoil(r, "something is left over at the end") }
+  if str.len(str.view(struct.borrow(r, field=problem))) != 0 {
+    let why: string = string.copy(str.view(struct.borrow(r, field=problem)))
+    return result.err(codec.error(codec.Code.Invalid, path, text.concat("a sum that can be read: ", str.view(why)), words))
+  }
+  if not (float.is_finite(a.x) and float.is_finite(a.y) and float.is_finite(a.z)) { return result.err(wrong(path, "a finite number", words)) }
+  result.ok(a)
+}
+pub fn number_in(path: str, words: str, controls: ref<array<Control>>, low: f64, high: f64) -> result<f64, codec.Error> effects {alloc} {
+  let a: Answer = try worked_out(path, words, controls)
+  if a.colour { return result.err(wrong(path, "a number", words)) }
+  if a.x >= low and a.x <= high { return result.ok(a.x) }
+  var got: string = number_words.repr(a.x)
+  string.append(got, " (")
+  string.append(got, words)
+  string.append(got, ")")
+  result.err(wrong(path, str.view(range_words(low, high)), str.view(got)))
+}
+fn range_words(low: f64, high: f64) -> string effects {alloc} {
+  var expected: string = string.copy("a number from ")
+  string.append(expected, str.view(number_words.repr(low)))
+  string.append(expected, " to ")
+  string.append(expected, str.view(number_words.repr(high)))
+  expected
+}
+
+/// How long the line of a box may be when nobody says otherwise.
+pub const USUAL_LETTERS: u64 = 400
+// ---- Steps ----------------------------------------------------------------------------------------------------------------------
+
+pub type Given = struct { field: string, value: string }
+pub type Step = struct { name: string, kind: string, given: array<Given> }
+pub fn good_name(words: str) -> bool effects {} {
+  let data: view<byte> = str.bytes(words)
+  if view.len(data) == 0 or view.len(data) > 40 { return false }
+  var k: u64 = 0
+  loop {
+    if k == view.len(data) { break }
+    let c: u8 = cast.bits(view.get(data, k))
+    if not (letter(c) or (k > 0 and digit(c))) { return false }
+    k += 1
+  }
+  true
+}
+/// One line taken apart, without looking at what it means.
+pub fn step_of(path: str, line: str) -> result<Step, codec.Error> effects {alloc} { step_within(path, line, USUAL_LETTERS) }
+/// The same where a line may be longer, or must be shorter (Set.letters).
+pub fn step_within(path: str, line: str, letters: u64) -> result<Step, codec.Error> effects {alloc} {
+  if str.len(line) > letters {
+    var most: string = string.copy("a step of at most ")
+    string.append(most, str.view(string.from_int(letters)))
+    string.append(most, " letters")
+    return result.err(wrong(path, str.view(most), str.view(text.concat(str.view(string.from_int(str.len(line))), " letters"))))
+  }
+  var words: array<string> = array.new()
+  var pieces: array<string> = text.split(line, " ")
+  var i: u64 = 0
+  loop {
+    if i == array.len(pieces) { break }
+    if str.len(str.view(array.borrow(pieces, i))) != 0 { array.push(words, string.copy(str.view(array.borrow(pieces, i)))) }
+    i += 1
+  }
+  if array.len(words) == 0 { return result.err(wrong(path, "a step", "an empty line")) }
+  let named: bool = array.len(words) > 1 and str.eq(str.view(array.borrow(words, 1)), "=")
+  if named and array.len(words) < 3 { return result.err(wrong(path, "NAME = KIND field=value ...", line)) }
+  if named and not good_name(str.view(array.borrow(words, 0))) { return result.err(wrong(path, "a name of letters, digits and _", str.view(array.borrow(words, 0)))) }
+  var given: array<Given> = array.new()
+  i = if named { 3 } else { 1 }
+  loop {
+    if i == array.len(words) { break }
+    let word: string = string.copy(str.view(array.borrow(words, i)))
+    let at: u64 = match str.find(str.view(word), "=") { some(v) => v, none => 0, }
+    if at == 0 or at + 1 == str.len(str.view(word)) { return result.err(wrong(path, "field=value", str.view(word))) }
+    array.push(given, Given {field: string.copy(str.slice(str.view(word), 0, at)), value: string.copy(str.slice(str.view(word), at + 1, str.len(str.view(word))))})
+    i += 1
+  }
+  result.ok(Step {name: if named { string.copy(str.view(array.borrow(words, 0))) } else { string.copy("") }, kind: string.copy(str.view(array.borrow(words, if named { 2 } else { 0 }))), given: given})
+}
+pub fn line_of(s: ref<Step>) -> string effects {alloc} {
+  var out: string = string.copy(str.view(struct.borrow(s, field=name)))
+  if str.len(str.view(out)) != 0 { string.append(out, " = ") }
+  string.append(out, str.view(struct.borrow(s, field=kind)))
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(s, field=given)) { break }
+    let g: ref<Given> = array.borrow(struct.borrow(s, field=given), i)
+    string.append(out, " ")
+    string.append(out, str.view(struct.borrow(g, field=field)))
+    string.append(out, "=")
+    string.append(out, str.view(struct.borrow(g, field=value)))
+    i += 1
+  }
+  out
+}
+
+pub fn step_named(steps: ref<array<Step>>, count: u64, name: str) -> option<u64> effects {} {
+  var i: u64 = 0
+  loop {
+    if i == count { break }
+    if str.len(name) != 0 and str.eq(str.view(struct.borrow(array.borrow(steps, i), field=name)), name) { return option.some(i) }
+    i += 1
+  }
+  option.none()
+}
+// The step's name in `tile`, `tile.edge` or `!tile.random`.
+pub fn head_of(words: str) -> str from words effects {} {
+  let from: u64 = if str.len(words) > 0 and str.slice(words, 0, 1) == "!" { 1 } else { 0 }
+  match str.find(words, ".") { some(at) => if at > from { str.slice(words, from, at) } else { str.slice(words, from, from) }, none => str.slice(words, from, str.len(words)), }
+}
+
+// ---- Controls ----
+
+pub fn control_at(controls: ref<array<Control>>, name: str) -> option<u64> effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(controls) { break }
+    if str.eq(str.view(struct.borrow(array.borrow(controls, i), field=name)), name) { return option.some(i) }
+    i += 1
+  }
+  option.none()
+}
+pub fn has_control(controls: ref<array<Control>>, name: str) -> bool effects {} { match control_at(controls, name) { some(_) => true, none => false, } }
+/// Whether a control holds a colour rather than a number.
+pub fn is_colour(c: ref<Control>) -> bool effects {alloc} { str.len(str.view(struct.borrow(c, field=value))) > 0 and str.slice(str.view(struct.borrow(c, field=value)), 0, 1) == "#" }
+pub fn copy_control(c: ref<Control>) -> Control effects {alloc} {
+  Control {name: string.copy(str.view(struct.borrow(c, field=name))), value: string.copy(str.view(struct.borrow(c, field=value))), low: c.low, high: c.high, says: string.copy(str.view(struct.borrow(c, field=says)))}
+}
+/// Changes controls by words like `wear=0.3 colour=#884422`. Numbers must keep within the control's range.
+pub fn set_controls(controls: ref<array<Control>>, words: str) -> result<unit, codec.Error> effects {alloc} {
+  var parts: array<string> = text.split(words, " ")
+  var i: u64 = 0
+  loop {
+    if i == array.len(parts) { break }
+    let word: string = string.copy(str.view(array.borrow(parts, i)))
+    i += 1
+    if str.len(str.view(word)) == 0 { continue }
+    let at: u64 = match str.find(str.view(word), "=") { some(v) => v, none => { return result.err(wrong("controls", "name=value", str.view(word))) }, }
+    let name: str = str.slice(str.view(word), 0, at)
+    let value: str = str.slice(str.view(word), at + 1, str.len(str.view(word)))
+    let slot: u64 = match control_at(controls, name) { some(v) => v, none => {
+        var all: string = string.copy("one of")
+        var k: u64 = 0
+        loop {
+          if k == array.len(controls) { break }
+          string.append(all, if k == 0 { " " } else { ", " })
+          string.append(all, str.view(struct.borrow(array.borrow(controls, k), field=name)))
+          k += 1
+        }
+        return result.err(wrong("controls", str.view(all), name)) }, }
+    let c: ref<Control> = array.borrow(controls, slot)
+    try fits(c, value)
+    c.value = string.copy(value)
+  }
+  result.ok(())
+}
+pub fn fits(c: ref<Control>, value: str) -> result<unit, codec.Error> effects {alloc} {
+  let path: string = text.concat("control ", str.view(struct.borrow(c, field=name)))
+  if is_colour(c) {
+    return match look.tone(value) { some(_) => result.ok(()), none => result.err(wrong(str.view(path), "a colour like #c08040", value)), }
+  }
+  let v: f64 = match text.parse_f64(value) { some(x) => x, none => { return result.err(wrong(str.view(path), "a number", value)) }, }
+  if v >= c.low and v <= c.high { result.ok(()) } else { result.err(wrong(str.view(path), str.view(range_words(c.low, c.high)), value)) }
+}

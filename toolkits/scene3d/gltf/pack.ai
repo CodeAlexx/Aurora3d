@@ -1,0 +1,298 @@
+// Brings a .glb or .gltf file from disk into one .glb with everything inside: the buffers and pictures a .gltf
+// keeps beside it are read once and put in, all other members stay word for word. After this nothing refers to
+// another file any more.
+//
+// Names of files come from the file itself, so they are held to its own folder: no "..", no drive, no absolute
+// path, no network address, no device name, and no link that leads out of it.
+module toolkit.scene3d.gltf.pack
+import "model.ai" as model
+import "read.ai" as read
+import "write.ai" as write
+import std.codec as codec
+import std.files as files
+import std.json as json
+import std.path as path
+import std.text as text
+
+// data: the .glb. name: of the file, without folder and ending. bytes_read: of all files together.
+pub type Packed = struct { data: bytes, name: string, notes: array<string>, bytes_read: u64 }
+
+fn byte_at(words: str, i: u64) -> u64 effects {} {
+  let b: u8 = cast.bits(view.get(str.bytes(words), i))
+  cast.wrap(b)
+}
+fn hex(c: u64) -> u64 effects {} {
+  if c >= 48 and c <= 57 { return c - 48 }
+  if c >= 97 and c <= 102 { return c - 87 }
+  if c >= 65 and c <= 70 { return c - 55 }
+  16
+}
+fn decoded(uri: str) -> option<string> effects {alloc} {
+  var out: array<byte> = array.new()
+  var i: u64 = 0
+  loop {
+    if i >= str.len(uri) { break }
+    var c: u64 = byte_at(uri, i)
+    if c == 37 {
+      if i + 2 >= str.len(uri) { return option.none() }
+      let high: u64 = hex(byte_at(uri, i + 1))
+      let low: u64 = hex(byte_at(uri, i + 2))
+      if high > 15 or low > 15 { return option.none() }
+      c = high * 16 + low
+      i = i + 2
+    }
+    let b: u8 = cast.wrap(c)
+    array.push(out, cast.bits(b))
+    i = i + 1
+  }
+  match str.from_bytes(array.view(out)) { some(words) => option.some(string.copy(words)), none => option.none(), }
+}
+// Names a system gives to devices, whatever ending they have.
+fn is_device(piece: str) -> bool effects {alloc} {
+  let to: u64 = match str.find(piece, ".") { some(at) => at, none => str.len(piece), }
+  let stem: string = text.upper_ascii(text.trim(str.slice(piece, 0, to)))
+  let s: str = str.view(stem)
+  if str.eq(s, "CON") or str.eq(s, "PRN") or str.eq(s, "AUX") or str.eq(s, "NUL") or str.eq(s, "CONIN$") or str.eq(s, "CONOUT$") { return true }
+  if str.len(s) < 4 or not (str.starts_with(s, "COM") or str.starts_with(s, "LPT")) { return false }
+  // COM1 to COM9, and the same with raised digits, which take two bytes.
+  (str.len(s) == 4 and byte_at(s, 3) >= 48 and byte_at(s, 3) <= 57) or (str.len(s) == 5 and byte_at(s, 3) == 194)
+}
+// The name of a file inside a folder that a uri stands for, with "/" between its pieces; none when it is anything else.
+pub fn inside_name(uri: str) -> option<string> effects {alloc} {
+  if str.len(uri) == 0 or str.len(uri) > 1024 { return option.none() }
+  let words: string = match decoded(uri) { some(value) => value, none => { return option.none() }, }
+  var i: u64 = 0
+  loop {
+    if i == str.len(words) { break }
+    let c: u64 = byte_at(words, i)
+    // Control characters, and " * : < > ? \ |
+    if c < 32 or c == 127 or c == 34 or c == 42 or c == 58 or c == 60 or c == 62 or c == 63 or c == 92 or c == 124 { return option.none() }
+    i = i + 1
+  }
+  var out: string = string.new()
+  var pieces: array<string> = text.split(words, "/")
+  i = 0
+  loop {
+    if i == array.len(pieces) { break }
+    let piece: str = str.view(array.borrow(pieces, i))
+    i = i + 1
+    if str.eq(piece, ".") { continue }
+    if str.len(piece) == 0 or str.eq(piece, "..") or text.ends_with(piece, ".") or text.ends_with(piece, " ") or str.starts_with(piece, " ") or is_device(piece) { return option.none() }
+    if str.len(str.view(out)) > 0 { string.append(out, "/") }
+    string.append(out, piece)
+  }
+  if str.len(str.view(out)) == 0 { return option.none() }
+  option.some(out)
+}
+fn short(uri: str) -> string effects {alloc} { text.truncate(uri, 120) }
+
+type Fetched = struct { data: bytes, missing: bool }
+// A file that a uri names, from the folder. missing: it is not there. Anything that leads out of the folder is an error.
+fn fetch(folder: str, uri: str, room: u64) -> result<Fetched, string> effects {alloc, fs.meta, fs.read} {
+  let name: string = match inside_name(uri) { some(value) => value,
+    none => { return result.err(text.concat("The file asks for something outside its own folder, which is not allowed: ", str.view(short(uri)))) }, }
+  let whole: string = path.join(folder, name)
+  let there: bool = match files.is_file(whole) { ok(value) => value, err(_) => false, }
+  if not there { return result.ok(Fetched {data: bytes.copy(b""), missing: true}) }
+  // Follow links and look where they end.
+  let home: string = match files.realpath(folder) { ok(value) => text.replace(value, "\\", "/"), err(failure) => { return result.err(files.error_text(failure)) }, }
+  let real: string = match files.realpath(whole) { ok(value) => text.replace(value, "\\", "/"), err(failure) => { return result.err(files.error_text(failure)) }, }
+  var fence: string = string.copy(str.view(home))
+  if not text.ends_with(home, "/") { string.append(fence, "/") }
+  if not str.starts_with(str.view(real), str.view(fence)) {
+    return result.err(text.concat("The file asks for something outside its own folder, which is not allowed: ", str.view(short(uri))))
+  }
+  match files.read_limited(whole, room) {
+    ok(data) => result.ok(Fetched {data: data, missing: false}),
+    err(failure) => match failure {
+      TooLarge => result.err(string.copy("The model is too large for this program: its files together are larger than 512 MB.")),
+      Io(_) => result.ok(Fetched {data: bytes.copy(b""), missing: true}),
+    },
+  }
+}
+
+// The same for other formats: none when it is not there. The name is as it is written in the file, no address.
+pub fn fetched(folder: str, name: str, room: u64) -> result<option<bytes>, string> effects {alloc, fs.meta, fs.read} {
+  let safe: string = text.replace(text.replace(name, "%", "%25"), "#", "%23")
+  var got: Fetched = try fetch(folder, str.view(safe), room)
+  if got.missing { return result.ok(option.none()) }
+  result.ok(option.some(struct.replace(got, bytes.copy(b""), field=data)))
+}
+pub fn load(file: str) -> result<Packed, string> effects {alloc, fs.meta, fs.read} {
+  let data: bytes = match files.read_limited(file, model.MOST_BYTES) {
+    ok(value) => value,
+    err(failure) => match failure {
+      TooLarge => { return result.err(string.copy("The file is larger than 512 MB.")) },
+      Io(problem) => { return result.err(text.concat("The file cannot be read: ", str.view(files.error_text(problem)))) },
+    },
+  }
+  let tidy: string = text.replace(file, "\\", "/")
+  from_bytes(data, path.dirname(tidy), path.stem(tidy))
+}
+// folder: where the files it names are looked for; empty for nowhere.
+pub fn from_bytes(data: bytes own, folder: str, name: str) -> result<Packed, string> effects {alloc, fs.meta, fs.read} {
+  let size: u64 = view.len(bytes.view(data))
+  var out: Packed = Packed {data: bytes.copy(b""), name: string.copy(name), notes: array.new(), bytes_read: size}
+  var shell: read.Shell = try read.open(bytes.view(data))
+  var d: json.Document = try read.parse(struct.replace(shell, string.new(), field=json))
+  if read.is_binary(bytes.view(data)) and not names_files(d) {
+    out.data = data
+    return result.ok(out)
+  }
+  var binary: bytes = bytes.copy(b"")
+  // Where each buffer's bytes begin in the one that is made.
+  var starts: array<u64> = array.new()
+  var buffers: array<u64> = try read.objects_in(d, "buffers")
+  var i: u64 = 0
+  loop {
+    if i == array.len(buffers) { break }
+    let at: u64 = array.get(buffers, i)
+    let long: u64 = try read.whole(d, at, "byteLength", 0, "a buffer")
+    array.push(starts, view.len(bytes.view(binary)))
+    match uri_of(d, at) {
+      some(uri) => {
+        if read.is_data_uri(uri) {
+          let held: bytes = match read.data_uri(uri) { some(value) => value, none => { return result.err(string.copy("The file is damaged: a buffer is not proper base64 text.")) }, }
+          let _ = try add_bytes(binary, bytes.view(held), long)
+        } else {
+          var found: Fetched = try fetch(folder, uri, model.MOST_BYTES - out.bytes_read)
+          if found.missing { return result.err(text.concat("A file that belongs to this one is missing: ", str.view(short(uri)))) }
+          let held: view<byte> = bytes.view(struct.borrow(found, field=data))
+          out.bytes_read = out.bytes_read + view.len(held)
+          let _ = try add_bytes(binary, held, long)
+        } },
+      none => { if i == 0 { let _ = try add_bytes(binary, bytes.view(struct.borrow(shell, field=binary)), long) } },
+    }
+    i = i + 1
+  }
+  let joined: u64 = view.len(bytes.view(binary))
+  // The description again: everything as it was but where the bytes are.
+  var w: codec.Writer = codec.writer()
+  codec.begin_object(w)
+  let views: u64 = array.len(try read.objects_in(d, "bufferViews"))
+  var extra: array<string> = array.new()
+  var cursor: u64 = json.first_member(d, 0)
+  loop {
+    let member: json.Member = match json.member(d, 0, cursor) { some(value) => value, none => { break }, }
+    cursor = member.next
+    let key: string = match json.as_string(d, member.name) { some(value) => value, none => string.new(), }
+    if str.eq(str.view(key), "buffers") or str.eq(str.view(key), "bufferViews") or str.eq(str.view(key), "images") { continue }
+    copy_member(w, d, str.view(key), member.value)
+  }
+  var images: array<u64> = try read.objects_in(d, "images")
+  if array.len(images) > 0 {
+    codec.key(w, "images")
+    codec.begin_array(w)
+    i = 0
+    loop {
+      if i == array.len(images) { break }
+      let at: u64 = array.get(images, i)
+      let uri: string = match uri_of(d, at) { some(value) => value, none => string.new(), }
+      let beside: bool = str.len(str.view(uri)) > 0 and not read.is_data_uri(uri)
+      codec.begin_object(w)
+      copy_members(w, d, at, if beside { "uri" } else { "" }, if beside { "mimeType" } else { "" })
+      if beside {
+        var found: Fetched = try fetch(folder, uri, model.MOST_BYTES - out.bytes_read)
+        let held: view<byte> = bytes.view(struct.borrow(found, field=data))
+        if found.missing { array.push(struct.borrow(out, field=notes), text.concat("Missing: the picture file ", str.view(short(uri)))) } else {
+          out.bytes_read = out.bytes_read + view.len(held)
+          var line: string = string.copy("{\"buffer\":0,\"byteOffset\":")
+          string.append(line, string.from_int(view.len(bytes.view(binary))))
+          string.append(line, ",\"byteLength\":")
+          string.append(line, string.from_int(view.len(held)))
+          string.append(line, "}")
+          try add_bytes(binary, held, view.len(held))
+          codec.field_text(w, "mimeType", read.picture_kind(held))
+          codec.field_u64(w, "bufferView", views + array.len(extra))
+          array.push(extra, line)
+        }
+      }
+      codec.end_object(w)
+      i = i + 1
+    }
+    codec.end_array(w)
+  }
+  if views + array.len(extra) > 0 {
+    codec.key(w, "bufferViews")
+    codec.begin_array(w)
+    var places: array<u64> = try read.objects_in(d, "bufferViews")
+    i = 0
+    loop {
+      if i == views { break }
+      let at: u64 = array.get(places, i)
+      let which: u64 = try read.whole(d, at, "buffer", model.NONE, "a buffer view")
+      if which >= array.len(starts) { return result.err(string.copy("The file is damaged: a buffer view points at a buffer that is not there.")) }
+      codec.begin_object(w)
+      copy_members(w, d, at, "buffer", "byteOffset")
+      codec.field_u64(w, "buffer", 0)
+      let from: u64 = try read.whole(d, at, "byteOffset", 0, "a buffer view")
+      // Its own buffer is where it must stay; the reader sees only the joined one.
+      let long: u64 = try read.whole(d, at, "byteLength", 0, "a buffer view")
+      let most: u64 = if which + 1 < array.len(starts) { array.get(starts, which + 1) } else { joined }
+      if array.get(starts, which) + from + long > most { return result.err(string.copy("The file is damaged: a buffer view reaches past the end of its buffer.")) }
+      codec.field_u64(w, "byteOffset", array.get(starts, which) + from)
+      codec.end_object(w)
+      i = i + 1
+    }
+    i = 0
+    loop {
+      if i == array.len(extra) { break }
+      codec.json_value(w, str.view(array.borrow(extra, i)))
+      i = i + 1
+    }
+    codec.end_array(w)
+  }
+  if view.len(bytes.view(binary)) > 0 {
+    codec.key(w, "buffers")
+    codec.begin_array(w)
+    codec.begin_object(w)
+    codec.field_u64(w, "byteLength", view.len(bytes.view(binary)))
+    codec.end_object(w)
+    codec.end_array(w)
+  }
+  codec.end_object(w)
+  let words: string = match codec.finish(w) { ok(value) => value, err(_) => { return result.err(string.copy("The file is damaged: its description repeats or breaks off.")) }, }
+  out.data = try write.container(words, bytes.view(binary))
+  result.ok(out)
+}
+// The first `long` bytes, and then up to a multiple of four.
+fn add_bytes(out: ref<bytes>, data: view<byte>, long: u64) -> result<unit, string> effects {alloc} {
+  if view.len(data) < long { return result.err(string.copy("The file is damaged: a buffer is shorter than it says.")) }
+  bytes.append(out, view.slice(data, 0, long))
+  if long % 4 != 0 { bytes.append(out, view.slice(b"\x{00}\x{00}\x{00}\x{00}", 0, 4 - long % 4)) }
+  result.ok(())
+}
+fn uri_of(d: ref<json.Document>, at: u64) -> option<string> effects {alloc} {
+  match json.get(d, at, "uri") { some(uri) => json.as_string(d, uri), none => option.none(), }
+}
+// Does it have a buffer or picture in a file of its own?
+fn names_files(d: ref<json.Document>) -> bool effects {alloc} {
+  var kind: u64 = 0
+  loop {
+    if kind == 2 { break }
+    let list: array<u64> = match read.objects_in(d, if kind == 0 { "buffers" } else { "images" }) { ok(value) => value, err(_) => array.new(), }
+    var i: u64 = 0
+    loop {
+      if i == array.len(list) { break }
+      match uri_of(d, array.get(list, i)) { some(uri) => { if not read.is_data_uri(uri) { return true } }, none => {}, }
+      i = i + 1
+    }
+    kind = kind + 1
+  }
+  false
+}
+fn copy_member(w: ref<codec.Writer>, d: ref<json.Document>, key: str, value: u64) -> unit effects {alloc} {
+  let words: string = match json.raw(d, value) { some(found) => found, none => string.copy("null"), }
+  codec.field_json(w, key, words)
+}
+fn copy_members(w: ref<codec.Writer>, d: ref<json.Document>, node: u64, less: str, and_less: str) -> unit effects {alloc} {
+  var cursor: u64 = json.first_member(d, node)
+  loop {
+    let member: json.Member = match json.member(d, node, cursor) { some(value) => value, none => { break }, }
+    cursor = member.next
+    let key: string = match json.as_string(d, member.name) { some(value) => value, none => string.new(), }
+    if str.eq(str.view(key), less) or str.eq(str.view(key), and_less) { continue }
+    copy_member(w, d, str.view(key), member.value)
+  }
+  ()
+}

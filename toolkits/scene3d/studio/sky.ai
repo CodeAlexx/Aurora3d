@@ -1,0 +1,631 @@
+// The light from all around: a sky computed from sunlight scattered by air and haze, a plain one, or a panorama read
+// from a Radiance .hdr file. The answer is a map of all directions plus the tables to pick bright parts more often.
+//
+// Rows go from straight up to straight down; columns go round from +Z by -X, -Z (the middle) and +X. Values are
+// candela per square metre in the screen's linear primaries.
+//
+// The computed sky: single scattering through shells of air (Nishita and others, "Display of the earth taking into
+// account atmospheric scattering", SIGGRAPH 1993) with the coefficients of Bruneton and Neyret (2008) and ozone, and
+// one more table for light scattered many times, taken as equal from all sides (Hillaire, "A scalable and production
+// ready sky and atmosphere rendering technique", EGSR 2020).
+module toolkit.scene3d.studio.sky
+import std.files as files
+import std.float as fl
+import std.tasks as tasks
+import std.text as text
+import "look.ai" as look
+
+const PI: f64 = 3.141592653589793
+const GROUND: f64 = 6360000.0
+const TOP: f64 = 6460000.0
+// Sunlight above the air, lux.
+const SUNLIGHT: f64 = 128000.0
+
+pub type Map = struct { width: u64, height: u64, texels: array<f32>, cdf: array<f32> }
+pub type Panorama = struct { width: u64, height: u64, rgb: array<f32> }
+
+fn most(a: f64, b: f64) -> f64 effects {} { if a > b { a } else { b } }
+fn least(a: f64, b: f64) -> f64 effects {} { if a < b { a } else { b } }
+fn number(i: u64) -> f64 effects {} { cast.float(i) }
+fn whole(x: f64) -> u64 effects {} { cast.sat(x) }
+fn tone(r: f64, g: f64, b: f64) -> look.Tone effects {} { look.Tone { r: r, g: g, b: b } }
+fn times(a: look.Tone, b: look.Tone) -> look.Tone effects {} { tone(a.r * b.r, a.g * b.g, a.b * b.b) }
+fn scaled(a: look.Tone, s: f64) -> look.Tone effects {} { tone(a.r * s, a.g * s, a.b * s) }
+fn plus(a: look.Tone, b: look.Tone) -> look.Tone effects {} { tone(a.r + b.r, a.g + b.g, a.b + b.b) }
+fn fading(depth: look.Tone) -> look.Tone effects {} { tone(fl.exp(-depth.r), fl.exp(-depth.g), fl.exp(-depth.b)) }
+
+// ---- Air ------------------------------------------------------------------------------------------------------------------
+
+// Per metre at a height: how much air scatters, how much haze scatters, how much all of it takes away.
+type Air = struct { clear: look.Tone, haze: f64, taken: look.Tone }
+fn air(height: f64, haze: f64) -> Air effects {} {
+  let h: f64 = most(height, 0.0)
+  let thin: f64 = fl.exp(-h / 8000.0)
+  let low: f64 = fl.exp(-h / 1200.0) * haze
+  let layer: f64 = most(0.0, 1.0 - fl.abs(h - 25000.0) / 15000.0)
+  let clear: look.Tone = tone(0.000005802 * thin, 0.000013558 * thin, 0.0000331 * thin)
+  let fog: f64 = 0.0000044 * low
+  Air { clear: clear, haze: 0.000003996 * low,
+    taken: tone(clear.r + fog + 0.00000065 * layer, clear.g + fog + 0.000001881 * layer, clear.b + fog + 0.000000085 * layer) }
+}
+// How far from radius r along a direction with cosine mu until the ground, or the top of the air.
+fn reach(r: f64, mu: f64) -> f64 effects {} {
+  let down: f64 = r * r * (mu * mu - 1.0) + GROUND * GROUND
+  if mu < 0.0 and down >= 0.0 { return most(0.0, -r * mu - fl.sqrt(down)) }
+  most(0.0, -r * mu + fl.sqrt(most(0.0, r * r * (mu * mu - 1.0) + TOP * TOP)))
+}
+fn meets_ground(r: f64, mu: f64) -> bool effects {} { mu < 0.0 and r * r * (mu * mu - 1.0) + GROUND * GROUND >= 0.0 }
+
+const T_MU: u64 = 128
+const T_H: u64 = 32
+// Tables over height and the sun's cosine: what is left of light that comes in along a direction.
+type Tables = struct { through: array<f64>, many: array<f64>, haze: f64 }
+
+fn direct(r: f64, mu: f64, haze: f64) -> look.Tone effects {} {
+  if meets_ground(r, mu) { return tone(0.0, 0.0, 0.0) }
+  let far: f64 = reach(r, mu)
+  let step: f64 = far / 40.0
+  var depth: look.Tone = tone(0.0, 0.0, 0.0)
+  var i: u64 = 0
+  loop {
+    if i == 40 { break }
+    let t: f64 = (number(i) + 0.5) * step
+    let at: f64 = fl.sqrt(r * r + t * t + 2.0 * r * t * mu) - GROUND
+    depth = plus(depth, scaled(air(at, haze).taken, step))
+    i = i + 1
+  }
+  fading(depth)
+}
+fn put(list: ref<array<f64>>, c: look.Tone) -> unit effects {alloc} {
+  array.push(list, c.r)
+  array.push(list, c.g)
+  array.push(list, c.b)
+  ()
+}
+// mu from -0.3 to 1, denser near the horizon; heights denser near the ground.
+fn table_at(list: ref<array<f64>>, r: f64, mu: f64) -> look.Tone effects {} {
+  let y: f64 = fl.sqrt(least(1.0, most(0.0, (r - GROUND) / (TOP - GROUND)))) * number(T_H - 1)
+  let m: f64 = least(1.0, most(-0.3, mu))
+  let x: f64 = (if m >= 0.0 { 0.3 + 0.7 * fl.sqrt(m) } else { 0.3 - 0.3 * fl.sqrt(-m / 0.3) }) * number(T_MU - 1)
+  let i: u64 = if whole(x) > T_MU - 2 { T_MU - 2 } else { whole(x) }
+  let j: u64 = if whole(y) > T_H - 2 { T_H - 2 } else { whole(y) }
+  let fx: f64 = x - number(i)
+  let fy: f64 = y - number(j)
+  var out: look.Tone = tone(0.0, 0.0, 0.0)
+  var k: u64 = 0
+  loop {
+    if k == 4 { break }
+    let w: f64 = (if k % 2 == 1 { fx } else { 1.0 - fx }) * (if k / 2 == 1 { fy } else { 1.0 - fy })
+    let at: u64 = ((j + k / 2) * T_MU + i + k % 2) * 3
+    out = plus(out, scaled(tone(array.get(list, at), array.get(list, at + 1), array.get(list, at + 2)), w))
+    k = k + 1
+  }
+  out
+}
+fn mu_of(i: u64) -> f64 effects {} {
+  let x: f64 = number(i) / number(T_MU - 1)
+  if x >= 0.3 { (x - 0.3) / 0.7 * (x - 0.3) / 0.7 } else { -0.3 * (0.3 - x) / 0.3 * (0.3 - x) / 0.3 }
+}
+fn radius_of(j: u64) -> f64 effects {} {
+  let y: f64 = number(j) / number(T_H - 1)
+  GROUND + 1.0 + (TOP - GROUND - 2.0) * y * y
+}
+// Rows of a table or of the map are worked out by themselves on the task pool, some to each task, and put together in their order;
+// what is added up over all of them is added on one thread. So the numbers are the same whatever the number of threads.
+type Strip = struct { first: u64, rows: array<f64> }
+fn in_order(strips: ref<array<Strip>>) -> array<f64> effects {alloc} {
+  var out: array<f64> = array.new()
+  var next: u64 = 0
+  loop {
+    var found: bool = false
+    var i: u64 = 0
+    loop {
+      if i == array.len(strips) { break }
+      let one: ref<Strip> = array.borrow(strips, i)
+      if one.first == next {
+        var k: u64 = 0
+        loop {
+          if k == array.len(struct.borrow(one, field=rows)) { break }
+          array.push(out, array.get(struct.borrow(one, field=rows), k))
+          k = k + 1
+        }
+        found = true
+      }
+      i = i + 1
+    }
+    if not found { break }
+    next = next + STRIP
+  }
+  out
+}
+const STRIP: u64 = 2
+fn through_rows(first: u64, haze: f64) -> Strip effects {alloc} {
+  var out: array<f64> = array.new()
+  var j: u64 = first
+  loop {
+    if j == first + STRIP { break }
+    var i: u64 = 0
+    loop {
+      if i == T_MU { break }
+      put(out, direct(radius_of(j), mu_of(i), haze))
+      i = i + 1
+    }
+    j = j + 1
+  }
+  Strip { first: first, rows: out }
+}
+// Light met for the second time, from 32 directions, and the share that is met again; the rest is a geometric series.
+fn many_rows(first: u64, haze: f64, table: array<f64> own) -> Strip effects {alloc} {
+  var through: array<f64> = table
+  var many: array<f64> = array.new()
+  var j: u64 = first
+  loop {
+    if j == first + STRIP { break }
+    var i: u64 = 0
+    loop {
+      if i == T_MU { break }
+      let r: f64 = radius_of(j)
+      let sun: f64 = mu_of(i)
+      var second: look.Tone = tone(0.0, 0.0, 0.0)
+      var again: look.Tone = tone(0.0, 0.0, 0.0)
+      var d: u64 = 0
+      loop {
+        if d == 32 { break }
+        let up: f64 = 1.0 - (number(d) + 0.5) / 16.0
+        let turn: f64 = number(d) * 2.399963229728653
+        let flat: f64 = fl.sqrt(1.0 - up * up)
+        let far: f64 = reach(r, up)
+        let step: f64 = far / 12.0
+        var left: look.Tone = tone(1.0, 1.0, 1.0)
+        var k: u64 = 0
+        loop {
+          if k == 12 { break }
+          let s: f64 = (number(k) + 0.5) * step
+          let at: f64 = fl.sqrt(r * r + s * s + 2.0 * r * s * up)
+          // The sun's cosine there: the sun lies in the plane of turn 0.
+          let there: f64 = (r * sun + s * (up * sun + flat * fl.cos(turn) * fl.sqrt(1.0 - sun * sun))) / at
+          let a: Air = air(at - GROUND, haze)
+          let scatters: look.Tone = tone(a.clear.r + a.haze, a.clear.g + a.haze, a.clear.b + a.haze)
+          let passes: look.Tone = fading(scaled(a.taken, step))
+          let part: look.Tone = times(left, scaled(scatters, step))
+          second = plus(second, scaled(times(part, table_at(through, at, there)), 1.0 / (4.0 * PI * 32.0)))
+          again = plus(again, scaled(part, 1.0 / 32.0))
+          left = times(left, passes)
+          k = k + 1
+        }
+        d = d + 1
+      }
+      put(many, tone(second.r / (1.0 - least(again.r, 0.9)), second.g / (1.0 - least(again.g, 0.9)), second.b / (1.0 - least(again.b, 0.9))))
+      i = i + 1
+    }
+    j = j + 1
+  }
+  Strip { first: first, rows: many }
+}
+fn tables(haze: f64) -> Tables effects {alloc, thread} {
+  var strips: array<Strip> = array.new()
+  task.scope {
+    var handles: array<task<Strip>> = array.new()
+    var j: u64 = 0
+    loop {
+      if j == T_H { break }
+      array.push(handles, task.spawn(j, haze, fn=through_rows))
+      j = j + STRIP
+    }
+    loop {
+      if array.len(handles) == 0 { break }
+      array.push(strips, tasks.join_index<Strip>(handles, 0))
+    }
+  }
+  var through: array<f64> = in_order(strips)
+  var second: array<Strip> = array.new()
+  task.scope {
+    var handles: array<task<Strip>> = array.new()
+    var j: u64 = 0
+    loop {
+      if j == T_H { break }
+      let mine: array<f64> = array.copy(array.view(through))
+      array.push(handles, task.spawn(j, haze, mine, fn=many_rows))
+      j = j + STRIP
+    }
+    loop {
+      if array.len(handles) == 0 { break }
+      array.push(second, tasks.join_index<Strip>(handles, 0))
+    }
+  }
+  Tables { through: through, many: in_order(second), haze: haze }
+}
+
+// Light from direction (cosine up to the zenith, cosine to the sun) for a sun of 1 above the air.
+fn glow(t: ref<Tables>, up: f64, sun_up: f64, near: f64) -> look.Tone effects {} {
+  let r: f64 = GROUND + 2.0
+  let far: f64 = reach(r, up)
+  let steps: u64 = 32
+  var left: look.Tone = tone(1.0, 1.0, 1.0)
+  var out: look.Tone = tone(0.0, 0.0, 0.0)
+  // Phase functions: Rayleigh, and Cornette-Shanks for haze with g = 0.8.
+  let clear: f64 = 3.0 / (16.0 * PI) * (1.0 + near * near)
+  let g: f64 = 0.8
+  let fog: f64 = 3.0 / (8.0 * PI) * (1.0 - g * g) * (1.0 + near * near) / ((2.0 + g * g) * fl.pow(1.0 + g * g - 2.0 * g * near, 1.5))
+  var before: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == steps { break }
+    let share: f64 = number(i + 1) / number(steps)
+    let end: f64 = far * share * share
+    let step: f64 = end - before
+    let s: f64 = before + step * 0.5
+    before = end
+    let at: f64 = fl.sqrt(r * r + s * s + 2.0 * r * s * up)
+    let there: f64 = (r * sun_up + s * near) / at
+    let a: Air = air(at - GROUND, t.haze)
+    let from_sun: look.Tone = table_at(struct.borrow(t, field=through), at, there)
+    let many: look.Tone = table_at(struct.borrow(t, field=many), at, there)
+    let gives: look.Tone = plus(times(from_sun, tone(a.clear.r * clear + a.haze * fog, a.clear.g * clear + a.haze * fog, a.clear.b * clear + a.haze * fog)),
+      times(many, tone(a.clear.r + a.haze, a.clear.g + a.haze, a.clear.b + a.haze)))
+    let half: look.Tone = fading(scaled(a.taken, step * 0.5))
+    out = plus(out, scaled(times(times(left, half), gives), step))
+    left = times(times(left, half), half)
+    i = i + 1
+  }
+  out
+}
+
+pub type Sunlit = struct { map: Map, sun: look.Tone }
+
+const WIDE: u64 = 256
+const HIGH: u64 = 128
+fn sky_rows(first: u64, x: f64, y: f64, z: f64, brightness: f64, given: Tables own) -> Strip effects {alloc} {
+  var t: Tables = given
+  var out: array<f64> = array.new()
+  var row: u64 = first
+  loop {
+    if row == first + STRIP { break }
+    let down: f64 = (number(row) + 0.5) / number(HIGH) * PI
+    let up: f64 = fl.cos(down)
+    let flat: f64 = fl.sin(down)
+    var column: u64 = 0
+    loop {
+      if column == WIDE { break }
+      let turn: f64 = ((number(column) + 0.5) / number(WIDE) - 0.5) * 2.0 * PI
+      let near: f64 = flat * fl.sin(turn) * x + up * y - flat * fl.cos(turn) * z
+      put(out, scaled(glow(t, up, y, least(1.0, most(-1.0, near))), SUNLIGHT * brightness))
+      column = column + 1
+    }
+    row = row + 1
+  }
+  Strip { first: first, rows: out }
+}
+
+// The sky for a sun in direction (x, y, z), and the sunlight in lux that reaches the ground across its own direction.
+pub fn physical(x: f64, y: f64, z: f64, haze: f64, brightness: f64, ground: look.Tone) -> Sunlit effects {alloc, thread} { physical_over(x, y, z, haze, brightness, ground, 0.0) }
+// The same over land that goes over into the air at the horizon: land_haze as in look.Sky, 0 for a sharp edge.
+pub fn physical_over(x: f64, y: f64, z: f64, haze: f64, brightness: f64, ground: look.Tone, land_haze: f64) -> Sunlit effects {alloc, thread} {
+  let width: u64 = WIDE
+  let height: u64 = HIGH
+  var t: Tables = tables(haze)
+  let at_ground: look.Tone = table_at(struct.borrow(t, field=through), GROUND + 2.0, y)
+  let sun: look.Tone = scaled(at_ground, SUNLIGHT)
+  var strips: array<Strip> = array.new()
+  task.scope {
+    var handles: array<task<Strip>> = array.new()
+    var first: u64 = 0
+    loop {
+      if first == height / 2 { break }
+      let mine: Tables = Tables { through: array.copy(array.view(struct.borrow(t, field=through))), many: array.copy(array.view(struct.borrow(t, field=many))), haze: haze }
+      array.push(handles, task.spawn(first, x, y, z, brightness, mine, fn=sky_rows))
+      first = first + STRIP
+    }
+    loop {
+      if array.len(handles) == 0 { break }
+      array.push(strips, tasks.join_index<Strip>(handles, 0))
+    }
+  }
+  var rows: array<f64> = in_order(strips)
+  var from_sky: look.Tone = tone(0.0, 0.0, 0.0)
+  var row: u64 = 0
+  loop {
+    if row == height / 2 { break }
+    let down: f64 = (number(row) + 0.5) / number(height) * PI
+    let up: f64 = fl.cos(down)
+    let flat: f64 = fl.sin(down)
+    var column: u64 = 0
+    loop {
+      if column == width { break }
+      let at: u64 = (row * width + column) * 3
+      let c: look.Tone = tone(array.get(rows, at), array.get(rows, at + 1), array.get(rows, at + 2))
+      from_sky = plus(from_sky, scaled(c, up * flat * (PI / number(height)) * (2.0 * PI / number(width))))
+      column = column + 1
+    }
+    row = row + 1
+  }
+  // The land: a flat matte plain under that sky and sun.
+  let onto: look.Tone = plus(from_sky, scaled(sun, most(0.0, y) * brightness))
+  let land: look.Tone = scaled(times(onto, ground), 1.0 / PI)
+  var rgb: array<f32> = array.new()
+  row = 0
+  loop {
+    if row == height { break }
+    var column: u64 = 0
+    loop {
+      if column == width { break }
+      let at: u64 = (row * width + column) * 3
+      var c: look.Tone = land
+      if row < height / 2 { c = tone(array.get(rows, at), array.get(rows, at + 1), array.get(rows, at + 2)) } else {
+        // Where the look asks for it, far land goes over into the air above it. Without this a flat band of its colour stands between the end of a scene's ground
+        // and the sky.
+        let edge: u64 = ((height / 2 - 1) * width + column) * 3
+        let below: f64 = (number(row - height / 2) + 0.5) / number(height) * PI
+        let hazy: f64 = if land_haze > 0.0 { fl.exp(-below / (land_haze * PI / 180.0)) } else { 0.0 }
+        if hazy > 0.0 { c = plus(scaled(land, 1.0 - hazy), scaled(tone(array.get(rows, edge), array.get(rows, edge + 1), array.get(rows, edge + 2)), hazy)) }
+      }
+      array.push(rgb, cast.float(c.r))
+      array.push(rgb, cast.float(c.g))
+      array.push(rgb, cast.float(c.b))
+      column = column + 1
+    }
+    row = row + 1
+  }
+  Sunlit { map: prepared(width, height, array.view(rgb), 1.0), sun: sun }
+}
+pub fn plain(colour: look.Tone, brightness: f64) -> Map effects {alloc} {
+  var rgb: array<f32> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == 32 { break }
+    array.push(rgb, cast.float(colour.r))
+    array.push(rgb, cast.float(colour.g))
+    array.push(rgb, cast.float(colour.b))
+    i = i + 1
+  }
+  prepared(8, 4, array.view(rgb), brightness)
+}
+
+// ---- Picking ---------------------------------------------------------------------------------------------------------------
+
+// Texels with their chances, and the running sums over rows and along each row. A cell's weight is taken from its
+// neighbours as well, because the light between two cells is a blend of both.
+pub fn prepared(width: u64, height: u64, rgb: view<f32>, scale: f64) -> Map effects {alloc} {
+  var light: array<f64> = array.new()
+  array.reserve(light, width * height)
+  var i: u64 = 0
+  loop {
+    if i == width * height { break }
+    let r: f64 = cast.float(view.get(rgb, i * 3))
+    let g: f64 = cast.float(view.get(rgb, i * 3 + 1))
+    let b: f64 = cast.float(view.get(rgb, i * 3 + 2))
+    array.push(light, (0.2126 * r + 0.7152 * g + 0.0722 * b) * scale)
+    i = i + 1
+  }
+  var weights: array<f64> = array.new()
+  array.reserve(weights, width * height)
+  var sums: array<f64> = array.new()
+  var all: f64 = 0.0
+  var y: u64 = 0
+  loop {
+    if y == height { break }
+    let bend: f64 = fl.sin((number(y) + 0.5) / number(height) * PI)
+    var sum: f64 = 0.0
+    var x: u64 = 0
+    loop {
+      if x == width { break }
+      var near: f64 = 0.0
+      var k: u64 = 0
+      loop {
+        if k == 9 { break }
+        let yy: u64 = if y + k / 3 < 1 { 0 } else if y + k / 3 - 1 >= height { height - 1 } else { y + k / 3 - 1 }
+        near = near + array.get(light, yy * width + (x + width + k % 3 - 1) % width)
+        k = k + 1
+      }
+      let w: f64 = near / 9.0 * bend
+      array.push(weights, w)
+      sum = sum + w
+      x = x + 1
+    }
+    array.push(sums, sum)
+    all = all + sum
+    y = y + 1
+  }
+  var out: Map = Map { width: width, height: height, texels: array.new(), cdf: array.new() }
+  array.reserve(struct.borrow(out, field=texels), width * height * 4)
+  let cells: f64 = number(width * height)
+  i = 0
+  loop {
+    if i == width * height { break }
+    let chance: f64 = if all > 0.0 { array.get(weights, i) / all } else { 0.0 }
+    var c: u64 = 0
+    loop {
+      if c == 3 { break }
+      let value: f64 = cast.float(view.get(rgb, i * 3 + c))
+      array.push(struct.borrow(out, field=texels), cast.float(value * scale))
+      c = c + 1
+    }
+    array.push(struct.borrow(out, field=texels), cast.float(chance * cells / (2.0 * PI * PI)))
+    i = i + 1
+  }
+  running(struct.borrow(out, field=cdf), sums, 0, height)
+  y = 0
+  loop {
+    if y == height { break }
+    running(struct.borrow(out, field=cdf), weights, y * width, width)
+    y = y + 1
+  }
+  out
+}
+// count + 1 numbers from 0 to 1.
+pub fn running(out: ref<array<f32>>, weights: ref<array<f64>>, first: u64, count: u64) -> unit effects {alloc} {
+  var all: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == count { break }
+    all = all + array.get(weights, first + i)
+    i = i + 1
+  }
+  var sum: f64 = 0.0
+  array.push(out, 0.0)
+  i = 0
+  loop {
+    if i == count { break }
+    sum = sum + array.get(weights, first + i)
+    let share: f64 = if all > 0.0 { sum / all } else { number(i + 1) / number(count) }
+    array.push(out, if i + 1 == count { 1.0 } else { cast.float(share) })
+    i = i + 1
+  }
+  ()
+}
+
+// ---- Radiance .hdr files -----------------------------------------------------------------------------------------------------
+// A text head, a line with the size, then four bytes per pixel (three mantissas and one exponent), each scanline
+// either as it is or packed channel by channel in runs.
+
+const MOST_PIXELS: u64 = 134217728
+
+fn line_end(data: view<byte>, from: u64) -> u64 effects {} {
+  var i: u64 = from
+  loop {
+    if i >= view.len(data) or byte_at(data, i) == 10 { break }
+    i = i + 1
+  }
+  i
+}
+fn byte_at(data: view<byte>, i: u64) -> u64 effects {} {
+  let v: u8 = cast.bits(view.get(data, i))
+  cast.wrap(v)
+}
+fn digits(data: view<byte>, at: ref<Place>) -> u64 effects {} {
+  var value: u64 = 0
+  loop {
+    if at.i >= view.len(data) { break }
+    let c: u64 = byte_at(data, at.i)
+    if c < 48 or c > 57 or value > 1000000 { break }
+    value = value * 10 + (c - 48)
+    at.i = at.i + 1
+  }
+  value
+}
+type Place = struct { i: u64 }
+
+fn bad(what: str) -> string effects {alloc} {
+  var out: string = string.copy("Not a panorama this program can read: ")
+  string.append(out, what)
+  out
+}
+
+pub fn decode_hdr(data: view<byte>) -> result<Panorama, string> effects {alloc} {
+  if view.len(data) < 11 or byte_at(data, 0) != 35 or byte_at(data, 1) != 63 { return result.err(bad("it does not begin like a Radiance file")) }
+  var at: Place = Place { i: line_end(data, 0) + 1 }
+  loop {
+    if at.i >= view.len(data) { return result.err(bad("its head has no end")) }
+    let end: u64 = line_end(data, at.i)
+    if end == at.i { break }
+    match str.from_bytes(view.slice(data, at.i, end)) {
+      some(words) => if str.starts_with(words, "FORMAT=") and words != "FORMAT=32-bit_rle_rgbe" {
+        return result.err(bad("only 32-bit_rle_rgbe pictures are known"))
+      },
+      none => {},
+    }
+    at.i = end + 1
+  }
+  at.i = at.i + 1
+  // "-Y height +X width": rows from the top, from left to right; the only order anyone writes.
+  if at.i + 3 >= view.len(data) or byte_at(data, at.i) != 45 or byte_at(data, at.i + 1) != 89 { return result.err(bad("its rows are not from the top down")) }
+  at.i = at.i + 3
+  let height: u64 = digits(data, at)
+  if at.i + 4 >= view.len(data) or byte_at(data, at.i + 1) != 43 or byte_at(data, at.i + 2) != 88 { return result.err(bad("its columns are not from left to right")) }
+  at.i = at.i + 4
+  let width: u64 = digits(data, at)
+  if width == 0 or height == 0 or width * height > MOST_PIXELS { return result.err(bad("its size is 0 or too large")) }
+  at.i = line_end(data, at.i) + 1
+  var out: Panorama = Panorama { width: width, height: height, rgb: array.new() }
+  array.reserve(struct.borrow(out, field=rgb), width * height * 3)
+  var line: array<u64> = array.repeat(0, width * 4)
+  var i: u64 = at.i
+  var y: u64 = 0
+  loop {
+    if y == height { break }
+    if i + 4 > view.len(data) { return result.err(bad("it ends too early")) }
+    let packed: bool = width >= 8 and width < 32768 and byte_at(data, i) == 2 and byte_at(data, i + 1) == 2 and
+      byte_at(data, i + 2) * 256 + byte_at(data, i + 3) == width
+    if packed {
+      i = i + 4
+      var c: u64 = 0
+      loop {
+        if c == 4 { break }
+        var x: u64 = 0
+        loop {
+          if x >= width { break }
+          if i + 1 >= view.len(data) { return result.err(bad("it ends too early")) }
+          let n: u64 = byte_at(data, i)
+          let run: bool = n > 128
+          let count: u64 = if run { n - 128 } else { n }
+          if count == 0 or x + count > width or (not run and i + count >= view.len(data)) { return result.err(bad("a packed row is damaged")) }
+          var k: u64 = 0
+          loop {
+            if k == count { break }
+            array.set(line, (x + k) * 4 + c, byte_at(data, if run { i + 1 } else { i + 1 + k }))
+            k = k + 1
+          }
+          i = i + (if run { 2 } else { count + 1 })
+          x = x + count
+        }
+        c = c + 1
+      }
+    } else {
+      if i + width * 4 > view.len(data) { return result.err(bad("it ends too early")) }
+      var x: u64 = 0
+      loop {
+        if x == width * 4 { break }
+        array.set(line, x, byte_at(data, i + x))
+        x = x + 1
+      }
+      i = i + width * 4
+    }
+    var x: u64 = 0
+    loop {
+      if x == width { break }
+      let e: u64 = array.get(line, x * 4 + 3)
+      let power: f64 = number(e) - 136.0
+      let scale: f64 = if e == 0 { 0.0 } else { fl.pow(2.0, power) }
+      var c: u64 = 0
+      loop {
+        if c == 3 { break }
+        let m: f64 = number(array.get(line, x * 4 + c))
+        array.push(struct.borrow(out, field=rgb), cast.float((if e == 0 { 0.0 } else { m + 0.5 }) * scale))
+        c = c + 1
+      }
+      x = x + 1
+    }
+    y = y + 1
+  }
+  result.ok(out)
+}
+pub fn load_hdr(path: str) -> result<Panorama, string> effects {alloc, fs.read} {
+  match files.read_limited(path, 1073741824) {
+    ok(data) => decode_hdr(bytes.view(data)),
+    err(problem) => match problem {
+      Io(why) => result.err(files.error_text(why)),
+      TooLarge => result.err(bad("it is larger than 1 GB")),
+    },
+  }
+}
+// The panorama turned by some degrees to the left, as a sky.
+pub fn from_panorama(p: ref<Panorama>, turn: f64, brightness: f64) -> Map effects {alloc} {
+  let width: u64 = p.width
+  let height: u64 = p.height
+  let part: f64 = turn / 360.0 - fl.floor(turn / 360.0)
+  let by: u64 = whole(part * number(width) + 0.5) % width
+  var rgb: array<f32> = array.new()
+  array.reserve(rgb, width * height * 3)
+  let from: view<f32> = array.view(struct.borrow(p, field=rgb))
+  var i: u64 = 0
+  loop {
+    if i == width * height { break }
+    let x: u64 = (i % width + by) % width
+    let at: u64 = (i / width * width + x) * 3
+    array.push(rgb, view.get(from, at))
+    array.push(rgb, view.get(from, at + 1))
+    array.push(rgb, view.get(from, at + 2))
+    i = i + 1
+  }
+  prepared(width, height, array.view(rgb), brightness)
+}

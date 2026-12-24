@@ -1,0 +1,776 @@
+// An FBX file as a model: the tree of things with their placements, surfaces with normals, places on pictures, colours and materials,
+// pictures beside the file or inside it, and movement of whole things. Reading only.
+//
+// Known from public documentation of the format's owner: the order of the parts of a placement, the numbers of the orders of turning,
+// that pivots and turns before and after count only when RotationActive is set, the unit (UnitScaleFactor, centimetres), the axes
+// (UpAxis ...), 46186158000 ticks in a second, how a list is spread over a surface (MappingInformationType ...),
+// the ways a curve goes from key to key (FbxAnimCurveDef).
+// Guessed, since nothing public says it, and marked so where it is done: that colours are as a screen shows them; that colours of
+// corners are too; roughness from Shininess; how the weights of a
+// round curve are packed (told when they are not the usual ones); that InheritType
+// may be passed over; that a picture's own moving and sizing may be left out (a note says so).
+module toolkit.scene3d.formats.fbx_read
+import "../space.ai" as space
+import "../gltf/geometry.ai" as geometry
+import "../gltf/model.ai" as model
+import "fbx_parse.ai" as fbx
+import "moving.ai" as moving
+import "obj.ai" as obj
+import "soup.ai" as soup
+import std.float as fl
+import std.map as map
+import std.text as text
+
+const TICKS: f64 = 46186158000.0
+const MOST_KEYS: u64 = 1000000
+// A connection: what is joined to what, by their records; NONE as `to` is the scene itself. what: the name of the property, or "".
+type Take = struct { name: string, layer: u64, begins: f64, moving: array<moving.Moving> }
+type Joint = struct { from: u64, to: u64, what: string }
+// ids: the record of each object. below: for each record the joints that end at it, by their place in `joints`.
+type Work = struct { m: model.Model, ids: map.Map, joints: array<Joint>, first: array<u64>, next: array<u64>, known: array<string>, looks: array<u64>, meshes: map.Map, vertices: u64, triangles: u64, bad: bool, keys: u64 }
+
+fn numbers(t: ref<fbx.Tree>, at: u64) -> ref<array<f64>> from t effects {} { struct.borrow(fbx.at_record(t, at), field=numbers) }
+fn word(t: ref<fbx.Tree>, at: u64, i: u64) -> string effects {alloc} {
+  if (at == model.NONE) { return string.new() }
+  let list: ref<array<string>> = struct.borrow(fbx.at_record(t, at), field=words)
+  if i < array.len(list) { string.copy(str.view(array.borrow(list, i))) } else { string.new() }
+}
+fn is_named(t: ref<fbx.Tree>, at: u64, name: str) -> bool effects {} { str.eq(str.view(struct.borrow(fbx.at_record(t, at), field=name)), name) }
+// "Chair\0\1Model" in the binary form, "Model::Chair" in the text form.
+fn called(t: ref<fbx.Tree>, at: u64) -> string effects {alloc} {
+  let whole: string = word(t, at, 0)
+  let view_: str = str.view(whole)
+  var i: u64 = 0
+  loop {
+    if i == str.len(view_) { break }
+    let c: u8 = cast.bits(view.get(str.bytes(view_), i))
+    if c == 0 { return string.copy(str.slice(view_, 0, i)) }
+    if c == 58 and i + 1 < str.len(view_) { if str.eq(str.slice(view_, i, i + 2), "::") { return string.copy(str.slice(view_, i + 2, str.len(view_))) } }
+    i = i + 1
+  }
+  whole
+}
+fn property_in(t: ref<fbx.Tree>, holder: u64, name: str) -> u64 effects {alloc} {
+  let all: u64 = fbx.child(t, holder, "Properties70")
+  if (all == model.NONE) { return model.NONE }
+  var at: u64 = fbx.child(t, all, "P")
+  loop {
+    if (at == model.NONE) { return model.NONE }
+    let list: ref<array<string>> = struct.borrow(fbx.at_record(t, at), field=words)
+    if array.len(list) > 0 { if str.eq(str.view(array.borrow(list, 0)), name) { return at } }
+    at = fbx.next_child(t, all, fbx.at_record(t, at).end, "P")
+  }
+  model.NONE
+}
+// The values of a kind of object that hold where it says nothing.
+fn template_of(t: ref<fbx.Tree>, kind: str) -> u64 effects {alloc} {
+  let all: u64 = fbx.child(t, model.NONE, "Definitions")
+  if (all == model.NONE) { return model.NONE }
+  var at: u64 = fbx.child(t, all, "ObjectType")
+  loop {
+    if (at == model.NONE) { return model.NONE }
+    if str.eq(str.view(word(t, at, 0)), kind) { return fbx.child(t, at, "PropertyTemplate") }
+    at = fbx.next_child(t, all, fbx.at_record(t, at).end, "ObjectType")
+  }
+  model.NONE
+}
+fn value(t: ref<fbx.Tree>, holder: u64, template: u64, name: str, which: u64, otherwise: f64) -> f64 effects {alloc} {
+  var at: u64 = property_in(t, holder, name)
+  if (at == model.NONE and template != model.NONE) { at = property_in(t, template, name) }
+  if (at == model.NONE) { return otherwise }
+  let list: ref<array<f64>> = numbers(t, at)
+  if which < array.len(list) { if soup.good(array.get(list, which)) { array.get(list, which) } else { otherwise } } else { otherwise }
+}
+fn vector(t: ref<fbx.Tree>, holder: u64, template: u64, name: str, otherwise: f64) -> space.Vec effects {alloc} {
+  space.vec(value(t, holder, template, name, 0, otherwise), value(t, holder, template, name, 1, otherwise), value(t, holder, template, name, 2, otherwise))
+}
+fn record_of(w: ref<Work>, id: i64) -> u64 effects {alloc} {
+  match map.get(struct.borrow(w, field=ids), str.view(string.from_int(id))) { some(words) => match text.parse_u64(str.view(words)) { some(v) => v, none => model.NONE, }, none => model.NONE, }
+}
+fn whole(t: ref<fbx.Tree>, at: u64, i: u64) -> option<i64> effects {} {
+  let list: ref<array<i64>> = struct.borrow(fbx.at_record(t, at), field=whole)
+  if i < array.len(list) { option.some(array.get(list, i)) } else { option.none() }
+}
+// The first object of a kind joined to another, after the place `from` in its chain; with a property name only one joined to that.
+type Below = struct { record: u64, chain: u64 }
+fn below(w: ref<Work>, t: ref<fbx.Tree>, of: u64, chain: u64, kind: str, what: str) -> Below effects {} {
+  var at: u64 = chain
+  loop {
+    if (at == model.NONE) { return Below {record: model.NONE, chain: model.NONE} }
+    let j: ref<Joint> = array.borrow(struct.borrow(w, field=joints), at)
+    let after: u64 = array.get(struct.borrow(w, field=next), at)
+    if j.to == of and is_named(t, j.from, kind) and (str.len(what) == 0 or str.eq(str.view(struct.borrow(j, field=what)), what)) { return Below {record: j.from, chain: after} }
+    at = after
+  }
+  Below {record: model.NONE, chain: model.NONE}
+}
+fn first_below(w: ref<Work>, t: ref<fbx.Tree>, of: u64, kind: str, what: str) -> u64 effects {} { below(w, t, of, array.get(struct.borrow(w, field=first), of), kind, what).record }
+
+// ---------------------------------------------------------------- pictures
+// The names of the pictures a file wants, as it writes them.
+pub fn pictures_of(t: ref<fbx.Tree>) -> array<string> effects {alloc} {
+  var out: array<string> = array.new()
+  let all: u64 = fbx.child(t, model.NONE, "Objects")
+  if (all == model.NONE) { return out }
+  var at: u64 = fbx.child(t, all, "Texture")
+  loop {
+    if (at == model.NONE) or array.len(out) >= 1000 { return out }
+    let name: string = file_of(t, at)
+    var known: bool = str.len(str.view(name)) == 0
+    var i: u64 = 0
+    loop {
+      if i == array.len(out) { break }
+      if str.eq(str.view(array.borrow(out, i)), str.view(name)) { known = true }
+      i = i + 1
+    }
+    if not known { array.push(out, name) }
+    at = fbx.next_child(t, all, fbx.at_record(t, at).end, "Texture")
+  }
+  out
+}
+fn file_of(t: ref<fbx.Tree>, texture: u64) -> string effects {alloc} {
+  let near: string = word(t, fbx.child(t, texture, "RelativeFilename"), 0)
+  if str.len(str.view(near)) > 0 { near } else { word(t, fbx.child(t, texture, "FileName"), 0) }
+}
+// Pictures that lie in the file itself, under the names the textures ask for.
+pub fn inside(t: ref<fbx.Tree>, data: view<byte>) -> array<obj.Side> effects {alloc} {
+  var out: array<obj.Side> = array.new()
+  let all: u64 = fbx.child(t, model.NONE, "Objects")
+  if (all == model.NONE) { return out }
+  var at: u64 = fbx.child(t, all, "Video")
+  loop {
+    if (at == model.NONE) { return out }
+    let content: u64 = fbx.child(t, at, "Content")
+    if (content != model.NONE) {
+      let r: ref<fbx.Record> = fbx.at_record(t, content)
+      let from: u64 = r.raw_from
+      let to: u64 = r.raw_to
+      let near: string = word(t, fbx.child(t, at, "RelativeFilename"), 0)
+      let name: string = if str.len(str.view(near)) > 0 { near } else { word(t, fbx.child(t, at, "Filename"), 0) }
+      if to > from and to <= view.len(data) { array.push(out, obj.Side {name: name, data: bytes.copy(view.slice(data, from, to))}) }
+    }
+    at = fbx.next_child(t, all, fbx.at_record(t, at).end, "Video")
+  }
+  out
+}
+fn picture(w: ref<Work>, t: ref<fbx.Tree>, material: u64, what: str, sides: ref<array<obj.Side>>) -> model.Picture effects {alloc} {
+  var out: model.Picture = model.no_picture()
+  let at: u64 = first_below(w, t, material, "Texture", what)
+  if (at == model.NONE) { return out }
+  out.texture = obj.texture(struct.borrow(w, field=m), struct.borrow(w, field=known), sides, str.view(file_of(t, at)))
+  // How a picture is moved and sized is told in two places that may differ, and nothing public says which counts.
+  let size: u64 = fbx.child(t, at, "ModelUVScaling")
+  let by: u64 = fbx.child(t, at, "ModelUVTranslation")
+  var plain: bool = value(t, at, model.NONE, "Scaling", 0, 1.0) == 1.0 and value(t, at, model.NONE, "Scaling", 1, 1.0) == 1.0 and value(t, at, model.NONE, "Translation", 0, 0.0) == 0.0 and value(t, at, model.NONE, "Translation", 1, 0.0) == 0.0 and value(t, at, model.NONE, "Rotation", 2, 0.0) == 0.0
+  if (size != model.NONE) { if array.len(numbers(t, size)) >= 2 { if array.get(numbers(t, size), 0) != 1.0 or array.get(numbers(t, size), 1) != 1.0 { plain = false } } }
+  if (by != model.NONE) { if array.len(numbers(t, by)) >= 2 { if array.get(numbers(t, by), 0) != 0.0 or array.get(numbers(t, by), 1) != 0.0 { plain = false } } }
+  if not plain { model.note(struct.borrow(w, field=m), string.copy("A picture is moved or sized on its surface; that was left out.")) }
+  out
+}
+fn larger(a: f64, b: f64) -> f64 effects {} { if a > b { a } else { b } }
+fn look_of(w: ref<Work>, t: ref<fbx.Tree>, at: u64, template: u64, sides: ref<array<obj.Side>>) -> u64 effects {alloc} {
+  let made: u64 = array.get(struct.borrow(w, field=looks), at)
+  if (made != model.NONE) { return made }
+  let much: f64 = value(t, at, template, "DiffuseFactor", 0, 1.0)
+  let c: space.Vec = vector(t, at, template, "DiffuseColor", 0.8)
+  // Guessed: the numbers are colours as a screen shows them.
+  var k: model.Material = soup.material(str.view(called(t, at)), c.x * much, c.y * much, c.z * much)
+  let glow: f64 = value(t, at, template, "EmissiveFactor", 0, 1.0)
+  let e: space.Vec = vector(t, at, template, "EmissiveColor", 0.0)
+  var shining: model.Material = soup.material("", e.x * glow, e.y * glow, e.z * glow)
+  k.glow_r = shining.r
+  k.glow_g = shining.g
+  k.glow_b = shining.b
+  // Guessed: a shine of n as the exponent of the old shading, turned into a roughness as for OBJ.
+  let shine: f64 = value(t, at, model.NONE, "Shininess", 0, value(t, at, model.NONE, "ShininessExponent", 0, -1.0))
+  if shine >= 0.0 { k.rough = space.clamp(fl.sqrt(2.0 / (space.clamp(shine, 0.0, 100000.0) + 2.0)), 0.03, 1.0) }
+  let through: space.Vec = vector(t, at, template, "TransparentColor", 0.0)
+  let clear: f64 = space.clamp((through.x + through.y + through.z) / 3.0 * value(t, at, template, "TransparencyFactor", 0, 0.0), 0.0, 1.0)
+  if clear > 0.0 {
+    k.a = 1.0 - clear
+    let _ = struct.replace(k, string.copy("BLEND"), field=see_through)
+  }
+  k.colour_map = picture(w, t, at, "DiffuseColor", sides)
+  if (k.colour_map.texture != model.NONE) {
+    // Guessed: a picture stands in the place of the colour, as most programs show it.
+    k.r = 1.0
+    k.g = 1.0
+    k.b = 1.0
+  }
+  k.glow_map = picture(w, t, at, "EmissiveColor", sides)
+  if (k.glow_map.texture != model.NONE) {
+    k.glow_r = 1.0
+    k.glow_g = 1.0
+    k.glow_b = 1.0
+  }
+  k.normal_map = picture(w, t, at, "NormalMap", sides)
+  let list: ref<array<model.Material>> = struct.borrow(struct.borrow(w, field=m), field=materials)
+  array.push(list, k)
+  let number: u64 = array.len(list) - 1
+  array.set(struct.borrow(w, field=looks), at, number)
+  number
+}
+
+// ---------------------------------------------------------------- surfaces
+// A list spread over a surface. how: 0 by the corners of the faces, 1 by the points, 2 by the faces, 3 one for all; many: its entries.
+type Layer = struct { values: u64, picks: u64, how: u64, many: u64, width: u64 }
+fn layer(t: ref<fbx.Tree>, mesh: u64, kind: str, list: str, picks: str, width: u64) -> Layer effects {alloc} {
+  var out: Layer = Layer {values: model.NONE, picks: model.NONE, how: 0, many: 0, width: width}
+  let at: u64 = fbx.child(t, mesh, kind)
+  if (at == model.NONE) { return out }
+  let spread: string = word(t, fbx.child(t, at, "MappingInformationType"), 0)
+  let how: str = str.view(spread)
+  out.how = if str.starts_with(how, "ByVert") { 1 } else if str.eq(how, "ByPolygon") { 2 } else if str.eq(how, "AllSame") { 3 } else { 0 }
+  if str.eq(how, "ByEdge") or str.eq(how, "NoMappingInformation") { return out }
+  out.values = fbx.list(t, at, list)
+  if (out.values == model.NONE) { return out }
+  out.many = array.len(numbers(t, out.values)) / width
+  if not str.eq(str.view(word(t, fbx.child(t, at, "ReferenceInformationType"), 0)), "Direct") { out.picks = fbx.list(t, at, picks) }
+  out
+}
+fn index_of(v: f64) -> u64 effects {} { if v >= 0.0 and v < 4000000000.0 { cast.sat(v) } else { model.NONE } }
+fn entry(t: ref<fbx.Tree>, l: Layer, corner: u64, point: u64, face: u64) -> u64 effects {} {
+  if (l.values == model.NONE) { return model.NONE }
+  let first: u64 = if l.how == 0 { corner } else if l.how == 1 { point } else if l.how == 2 { face } else { 0 }
+  var at: u64 = first
+  if (l.picks != model.NONE) {
+    let list: ref<array<f64>> = numbers(t, l.picks)
+    at = if first < array.len(list) { index_of(array.get(list, first)) } else { model.NONE }
+  }
+  if at < l.many { at } else { model.NONE }
+}
+fn number_in(t: ref<fbx.Tree>, l: Layer, at: u64, k: u64) -> f64 effects {} {
+  let v: f64 = array.get(numbers(t, l.values), at * l.width + k)
+  if soup.good(v) { v } else { 0.0 }
+}
+fn mesh(w: ref<Work>, t: ref<fbx.Tree>, at: u64, looks: ref<array<u64>>) -> result<option<u64>, string> effects {alloc} {
+  let points_at: u64 = fbx.list(t, at, "Vertices")
+  let corners_at: u64 = fbx.list(t, at, "PolygonVertexIndex")
+  if (points_at == model.NONE or corners_at == model.NONE) { return result.ok(option.none()) }
+  var points: array<f64> = array.copy(array.view(numbers(t, points_at)))
+  var corners: array<f64> = array.copy(array.view(numbers(t, corners_at)))
+  let many: u64 = array.len(points) / 3
+  let normals: Layer = layer(t, at, "LayerElementNormal", "Normals", "NormalsIndex", 3)
+  let coords: Layer = layer(t, at, "LayerElementUV", "UV", "UVIndex", 2)
+  let tones: Layer = layer(t, at, "LayerElementColor", "Colors", "ColorIndex", 4)
+  // The list of materials is itself the numbers; it is told as "IndexToDirect" but has no second list.
+  var stuff: Layer = layer(t, at, "LayerElementMaterial", "Materials", "MaterialsIndex", 1)
+  stuff.picks = model.NONE
+  var parts: array<soup.Weld> = array.new()
+  var plain: u64 = model.NONE
+  var ring: array<u64> = array.new()
+  var from: u64 = 0
+  var face: u64 = 0
+  var fine: bool = true
+  var i: u64 = 0
+  loop {
+    if i == array.len(corners) { break }
+    let raw: f64 = array.get(corners, i)
+    let last: bool = raw < 0.0
+    // The last corner of a face is written as minus its number, less one.
+    let point: u64 = index_of(if last { -raw - 1.0 } else { raw })
+    if point >= many { fine = false }
+    array.push(ring, point)
+    i = i + 1
+    if not last { continue }
+    let long: u64 = array.len(ring)
+    if fine and long >= 3 {
+      var places: array<space.Vec> = array.new()
+      var k: u64 = 0
+      loop {
+        if k == long { break }
+        let p: u64 = array.get(ring, k) * 3
+        let v: space.Vec = space.vec(array.get(points, p), array.get(points, p + 1), array.get(points, p + 2))
+        array.push(places, if soup.good(v.x) and soup.good(v.y) and soup.good(v.z) { v } else { space.zero() })
+        k = k + 1
+      }
+      // Its material: the number counts the materials joined to the thing.
+      let said: u64 = entry(t, stuff, from, 0, face)
+      let number: u64 = if (said == model.NONE) { 0 } else { index_of(number_in(t, stuff, said, 0)) }
+      var look: u64 = if number < array.len(looks) { array.get(looks, number) } else { model.NONE }
+      if (look == model.NONE) {
+        if (plain == model.NONE) {
+          let list: ref<array<model.Material>> = struct.borrow(struct.borrow(w, field=m), field=materials)
+          array.push(list, soup.material("", 0.72, 0.72, 0.72))
+          plain = array.len(list) - 1
+        }
+        look = plain
+      }
+      var which: u64 = 0
+      loop {
+        if which == array.len(parts) { break }
+        if struct.borrow(array.borrow(parts, which), field=part).material == look { break }
+        which = which + 1
+      }
+      if which == array.len(parts) { array.push(parts, soup.weld(look)) }
+      var cut: array<u64> = soup.triangles(places)
+      w.triangles = w.triangles + array.len(cut) / 3
+      if (w.triangles > model.MOST_TRIANGLES) { return result.err(string.copy("The model has more than 10 million triangles.")) }
+      let weld: ref<soup.Weld> = array.borrow(parts, which)
+      k = 0
+      loop {
+        if k == array.len(cut) { break }
+        let c: u64 = array.get(cut, k)
+        let p: u64 = array.get(ring, c)
+        let n: u64 = entry(t, normals, from + c, p, face)
+        let u: u64 = entry(t, coords, from + c, p, face)
+        let tone: u64 = entry(t, tones, from + c, p, face)
+        let both: u64 = (if (u == model.NONE) { 0 } else { u + 1 }) * (tones.many + 2) + (if (tone == model.NONE) { 0 } else { tone + 1 })
+        let f: soup.Found = soup.corner(weld, p, both, if (n == model.NONE) { face * 2 + 1 } else { n * 2 })
+        let out: ref<model.Part> = struct.borrow(weld, field=part)
+        if f.fresh {
+          w.vertices = w.vertices + 1
+          geometry.push_vec(struct.borrow(out, field=positions), array.get(places, c))
+          geometry.push_vec(struct.borrow(out, field=normals), if (n == model.NONE) { space.zero() } else { space.unit_or(space.vec(number_in(t, normals, n, 0), number_in(t, normals, n, 1), number_in(t, normals, n, 2)), space.zero()) })
+          if (coords.values != model.NONE) {
+            if array.len(struct.borrow(out, field=coords)) == 0 { array.push(struct.borrow(out, field=coords), model.Coords {values: array.new()}) }
+            let list: ref<array<f32>> = struct.borrow(array.borrow(struct.borrow(out, field=coords), 0), field=values)
+            array.push(list, cast.float(if (u == model.NONE) { 0.0 } else { number_in(t, coords, u, 0) }))
+            array.push(list, cast.float(if (u == model.NONE) { 0.0 } else { 1.0 - number_in(t, coords, u, 1) }))
+          }
+          if (tones.values != model.NONE) {
+            var seen: model.Material = soup.material("", if (tone == model.NONE) { 1.0 } else { number_in(t, tones, tone, 0) }, if (tone == model.NONE) { 1.0 } else { number_in(t, tones, tone, 1) }, if (tone == model.NONE) { 1.0 } else { number_in(t, tones, tone, 2) })
+            let list: ref<array<f32>> = struct.borrow(out, field=colours)
+            array.push(list, cast.float(seen.r))
+            array.push(list, cast.float(seen.g))
+            array.push(list, cast.float(seen.b))
+            array.push(list, 1.0)
+          }
+        }
+        array.push(struct.borrow(out, field=indices), cast.wrap(f.at))
+        k = k + 1
+      }
+      if (w.vertices > model.MOST_VERTICES) { return result.err(string.copy("The model has more than 10 million vertices.")) }
+    } else { w.bad = true }
+    fine = true
+    from = i
+    face = face + 1
+    loop { match array.pop(ring) { some(_) => {}, none => { break }, } }
+  }
+  if array.len(ring) > 0 { w.bad = true }
+  var made: model.Mesh = model.mesh(str.view(called(t, at)))
+  i = 0
+  loop {
+    if i == array.len(parts) { break }
+    let weld: ref<soup.Weld> = array.borrow(parts, i)
+    i = i + 1
+    if model.triangles(struct.borrow(weld, field=part)) == 0 { continue }
+    obj.smooth(weld)
+    array.push(struct.borrow(made, field=parts), struct.replace(weld, model.part(0), field=part))
+  }
+  if array.len(struct.borrow(made, field=parts)) == 0 { return result.ok(option.none()) }
+  let list: ref<array<model.Mesh>> = struct.borrow(struct.borrow(w, field=m), field=meshes)
+  array.push(list, made)
+  result.ok(option.some(array.len(list) - 1))
+}
+
+// ---------------------------------------------------------------- placements
+fn turn_of(degrees: space.Vec, order: u64) -> space.Place effects {} {
+  // Which axis is turned about first, second, third: XYZ, XZY, YZX, YXZ, ZXY, ZYX.
+  let first: u64 = if order == 2 or order == 3 { 1 } else if order == 4 or order == 5 { 2 } else { 0 }
+  let last: u64 = if order == 1 or order == 4 { 1 } else if order == 2 or order == 5 { 0 } else { 2 }
+  let second: u64 = 3 - first - last
+  space.inside(one_turn(degrees, last), space.inside(one_turn(degrees, second), one_turn(degrees, first)))
+}
+fn one_turn(degrees: space.Vec, axis: u64) -> space.Place effects {} {
+  let way: space.Vec = if axis == 0 { space.vec(1.0, 0.0, 0.0) } else if axis == 1 { space.vec(0.0, 1.0, 0.0) } else { space.vec(0.0, 0.0, 1.0) }
+  let angle: f64 = if axis == 0 { degrees.x } else if axis == 1 { degrees.y } else { degrees.z }
+  space.place(space.about(way, space.radians(angle)), space.zero())
+}
+fn moved(by: space.Vec) -> space.Place effects {} { space.place(space.still(), by) }
+fn undone(p: space.Place) -> space.Place effects {} { match space.inverse(p) { some(v) => v, none => space.here(), } }
+// What of a placement no key changes.
+type Stand = struct { at: space.Vec, turn: space.Vec, size: space.Vec, order: u64, turn_off: space.Vec, turn_pivot: space.Vec, before: space.Place, after: space.Place, size_off: space.Vec, size_pivot: space.Vec }
+fn stand_of(t: ref<fbx.Tree>, at: u64, template: u64) -> Stand effects {alloc} {
+  let active: bool = value(t, at, template, "RotationActive", 0, 0.0) != 0.0
+  var order: u64 = if active { index_of(value(t, at, template, "RotationOrder", 0, 0.0)) } else { 0 }
+  if order > 5 { order = 0 }
+  Stand {at: vector(t, at, template, "Lcl Translation", 0.0), turn: vector(t, at, template, "Lcl Rotation", 0.0), size: vector(t, at, template, "Lcl Scaling", 1.0), order: order,
+    turn_off: vector(t, at, template, "RotationOffset", 0.0), turn_pivot: vector(t, at, template, "RotationPivot", 0.0),
+    before: if active { turn_of(vector(t, at, template, "PreRotation", 0.0), 0) } else { space.here() }, after: if active { undone(turn_of(vector(t, at, template, "PostRotation", 0.0), 0)) } else { space.here() },
+    size_off: vector(t, at, template, "ScalingOffset", 0.0), size_pivot: vector(t, at, template, "ScalingPivot", 0.0)}
+}
+// The documented product: T Roff Rp Rpre R Rpost' Rp' Soff Sp S Sp'.
+fn local(s: Stand, at: space.Vec, turn: space.Vec, size: space.Vec) -> space.Place effects {} {
+  var out: space.Place = moved(space.plus(space.plus(at, s.turn_off), s.turn_pivot))
+  out = space.inside(out, space.inside(s.before, space.inside(turn_of(turn, s.order), s.after)))
+  out = space.inside(out, moved(space.plus(space.minus(s.size_off, s.turn_pivot), s.size_pivot)))
+  space.inside(space.inside(out, space.scaled(space.here(), size)), moved(space.times(s.size_pivot, -1.0)))
+}
+// The keys of one of the nine numbers of a placement: the record of the curve, or NONE.
+type Curves = struct { list: array<u64>, rest: array<f64>, any: bool }
+fn curves_of(w: ref<Work>, t: ref<fbx.Tree>, model_at: u64, layer_at: u64, s: Stand) -> Curves effects {alloc} {
+  var out: Curves = Curves {list: array.repeat(model.NONE, 9), rest: [s.at.x, s.at.y, s.at.z, s.turn.x, s.turn.y, s.turn.z, s.size.x, s.size.y, s.size.z], any: false}
+  if (layer_at == model.NONE) { return out }
+  var kind: u64 = 0
+  loop {
+    if kind == 3 { return out }
+    let name: str = if kind == 0 { "Lcl Translation" } else if kind == 1 { "Lcl Rotation" } else { "Lcl Scaling" }
+    var b: Below = below(w, t, model_at, array.get(struct.borrow(w, field=first), model_at), "AnimationCurveNode", name)
+    loop {
+      if (b.record == model.NONE) { break }
+      if belongs(w, b.record, layer_at) {
+        var axis: u64 = 0
+        loop {
+          if axis == 3 { break }
+          let what: str = if axis == 0 { "d|X" } else if axis == 1 { "d|Y" } else { "d|Z" }
+          let slot: u64 = kind * 3 + axis
+          array.set(out.rest, slot, value(t, b.record, model.NONE, what, 0, array.get(out.rest, slot)))
+          let curve: u64 = first_below(w, t, b.record, "AnimationCurve", what)
+          if (curve != model.NONE) {
+            let times: u64 = fbx.list(t, curve, "KeyTime")
+            let values: u64 = fbx.list(t, curve, "KeyValueFloat")
+            if (times != model.NONE and values != model.NONE) {
+              if array.len(numbers(t, times)) > 0 and array.len(numbers(t, times)) == array.len(numbers(t, values)) {
+                array.set(out.list, slot, curve)
+                out.any = true
+              }
+            }
+          }
+          axis = axis + 1
+        }
+        break
+      }
+      b = below(w, t, model_at, b.chain, "AnimationCurveNode", name)
+    }
+    kind = kind + 1
+  }
+  out
+}
+// Whether a set of curves is joined to this layer of movement.
+fn belongs(w: ref<Work>, node: u64, layer_at: u64) -> bool effects {} {
+  var at: u64 = array.get(struct.borrow(w, field=first), layer_at)
+  loop {
+    if (at == model.NONE) { return false }
+    if array.borrow(struct.borrow(w, field=joints), at).from == node { return true }
+    at = array.get(struct.borrow(w, field=next), at)
+  }
+  false
+}
+fn key(t: ref<fbx.Tree>, list: u64, i: u64) -> f64 effects {} { array.get(numbers(t, list), i) }
+// How a curve goes on from a key: 2 it holds, 4 straight, 8 round, with the slopes a second at both ends. All after the public
+// description of the keys (FbxAnimCurveDef). The settings of several keys may be written once, with how many they are for.
+type Way = struct { kind: u64, from: f64, to: f64, heavy: bool }
+fn way_of(t: ref<fbx.Tree>, curve: u64, i: u64) -> Way effects {} {
+  let plain: Way = Way {kind: 4, from: 0.0, to: 0.0, heavy: false}
+  let flags: u64 = fbx.list(t, curve, "KeyAttrFlags")
+  if (flags == model.NONE) { return plain }
+  let counts: u64 = fbx.list(t, curve, "KeyAttrRefCount")
+  let data: u64 = fbx.list(t, curve, "KeyAttrDataFloat")
+  var at: u64 = i
+  if (counts != model.NONE) {
+    var sum: f64 = 0.0
+    at = 0
+    let wanted: f64 = cast.float(i)
+    loop {
+      if at + 1 >= array.len(numbers(t, counts)) { break }
+      sum = sum + key(t, counts, at)
+      if sum > wanted { break }
+      at = at + 1
+    }
+  }
+  if at >= array.len(numbers(t, flags)) { return plain }
+  let raw: f64 = key(t, flags, at)
+  let bits: u64 = if raw > 0.0 and raw < 4294967296.0 { cast.sat(raw) } else { 0 }
+  let kind: u64 = if bits & 2 != 0 { 2 } else if bits & 8 != 0 { 8 } else { 4 }
+  if (kind != 8 or data == model.NONE) { return Way {kind: if kind == 8 { 4 } else { kind }, from: 0.0, to: 0.0, heavy: false} }
+  if at * 4 + 2 >= array.len(numbers(t, data)) { return plain }
+  // Two weights of 16 bits in the third number; a third is the usual one, and then the curve is the plain cubic.
+  let packed: f32 = cast.float(key(t, data, at * 4 + 2))
+  let weights: u32 = cast.bits(packed)
+  Way {kind: 8, from: key(t, data, at * 4), to: key(t, data, at * 4 + 1), heavy: bits & 0x3000000 != 0 and weights != 0x0D050D05}
+}
+// The last key at or before a moment.
+fn key_before(t: ref<fbx.Tree>, times: u64, ticks: f64) -> u64 effects {} {
+  var low: u64 = 0
+  var high: u64 = array.len(numbers(t, times)) - 1
+  loop {
+    if low >= high { break }
+    let middle: u64 = (low + high + 1) / 2
+    if key(t, times, middle) <= ticks { low = middle } else { high = middle - 1 }
+  }
+  low
+}
+fn curve_at(t: ref<fbx.Tree>, curve: u64, ticks: f64) -> f64 effects {} {
+  let times: u64 = fbx.list(t, curve, "KeyTime")
+  let values: u64 = fbx.list(t, curve, "KeyValueFloat")
+  let many: u64 = array.len(numbers(t, times))
+  let low: u64 = key_before(t, times, ticks)
+  let a: f64 = key(t, values, low)
+  if low + 1 == many or key(t, times, low) >= ticks { return a }
+  let span: f64 = key(t, times, low + 1) - key(t, times, low)
+  if not (span > 0.0) { return a }
+  let u: f64 = (ticks - key(t, times, low)) / span
+  let b: f64 = key(t, values, low + 1)
+  let w: Way = way_of(t, curve, low)
+  if w.kind == 2 { return a }
+  if w.kind == 4 { return a + (b - a) * u }
+  let long: f64 = span / TICKS
+  let v: f64 = 1.0 - u
+  a * v * v * (1.0 + 2.0 * u) + w.from * long * u * v * v + b * u * u * (1.0 + 2.0 * v) - w.to * long * u * u * v
+}
+fn moments(w_: ref<Work>, t: ref<fbx.Tree>, c: ref<Curves>) -> array<f64> effects {alloc} {
+  var ref_heavy: bool = false
+  var all: array<f64> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == 9 { break }
+    let curve: u64 = array.get(c.list, i)
+    if (curve != model.NONE) {
+      let times: u64 = fbx.list(t, curve, "KeyTime")
+      let values: u64 = fbx.list(t, curve, "KeyValueFloat")
+      let many: u64 = array.len(numbers(t, times))
+      var k: u64 = 0
+      loop {
+        if k == many { break }
+        let now: f64 = key(t, times, k)
+        if i / 3 == 1 and k > 0 { moving.between(all, key(t, times, k - 1), now, key(t, values, k) - key(t, values, k - 1)) }
+        moving.add_time(all, now)
+        // A round way is looked at thirty times a second, one that holds just before it ends.
+        if k + 1 < many and k < 100000 {
+          let w: Way = way_of(t, curve, k)
+          let next: f64 = key(t, times, k + 1)
+          if w.kind == 2 { moving.add_time(all, next - TICKS * 0.0002) }
+          if w.kind == 8 {
+            if w.heavy { ref_heavy = true }
+            let steps: f64 = fl.ceil((next - now) / TICKS * 30.0 - 0.001)
+            let cuts: u64 = if steps > 1.0 and steps < 100000.0 { cast.sat(steps) } else { 1 }
+            var j: u64 = 1
+            loop {
+              if j >= cuts { break }
+              moving.add_time(all, now + (next - now) * cast.float(j) / cast.float(cuts))
+              j = j + 1
+            }
+          }
+        }
+        k = k + 1
+      }
+    }
+    i = i + 1
+  }
+  if ref_heavy { model.note(struct.borrow(w_, field=m), string.copy("Curves with weights of their own go as plain round ones.")) }
+  moving.in_order(all)
+}
+
+// In seconds; ticks are larger numbers than any measure in metres.
+fn start_of(t: ref<fbx.Tree>, stack: u64) -> f64 effects {alloc} {
+  let at: u64 = property_in(t, stack, "LocalStart")
+  if (at == model.NONE) { return 0.0 }
+  if array.len(numbers(t, at)) == 0 { return 0.0 }
+  array.get(numbers(t, at), 0) / TICKS
+}
+// Where a thing stands at each moment of one movement.
+fn course(w: ref<Work>, t: ref<fbx.Tree>, c: ref<Curves>, s: Stand) -> result<moving.Moving, string> effects {alloc} {
+  var times: array<f64> = moments(w, t, c)
+  w.keys = w.keys + array.len(times)
+  if (w.keys > MOST_KEYS) { return result.err(string.copy("The file has more keys than this program takes.")) }
+  var out: moving.Moving = moving.Moving {node: model.NONE, times: array.new(), taken: array.new()}
+  var slanted: bool = false
+  var i: u64 = 0
+  loop {
+    if i == array.len(times) { break }
+    var v: array<f64> = array.new()
+    var k: u64 = 0
+    loop {
+      if k == 9 { break }
+      let curve: u64 = array.get(c.list, k)
+      let now: f64 = if (curve == model.NONE) { array.get(c.rest, k) } else { curve_at(t, curve, array.get(times, i)) }
+      array.push(v, if soup.good(now) { now } else { 0.0 })
+      k = k + 1
+    }
+    let taken: soup.Taken = soup.taken(local(s, space.vec(array.get(v, 0), array.get(v, 1), array.get(v, 2)), space.vec(array.get(v, 3), array.get(v, 4), array.get(v, 5)), space.vec(array.get(v, 6), array.get(v, 7), array.get(v, 8))))
+    if not taken.whole { slanted = true }
+    array.push(struct.borrow(out, field=times), array.get(times, i) / TICKS)
+    array.push(struct.borrow(out, field=taken), taken)
+    i = i + 1
+  }
+  if slanted { model.note(struct.borrow(w, field=m), string.copy("A movement that slants a thing was taken without the slant.")) }
+  result.ok(out)
+}
+
+// ---------------------------------------------------------------- the whole
+fn setting(t: ref<fbx.Tree>, name: str, otherwise: f64) -> f64 effects {alloc} {
+  let at: u64 = fbx.child(t, model.NONE, "GlobalSettings")
+  if (at == model.NONE) { return otherwise }
+  value(t, at, model.NONE, name, 0, otherwise)
+}
+fn axis(which: f64, sign: f64) -> space.Vec effects {} {
+  let s: f64 = if sign < 0.0 { -1.0 } else { 1.0 }
+  if which == 0.0 { space.vec(s, 0.0, 0.0) } else if which == 1.0 { space.vec(0.0, s, 0.0) } else { space.vec(0.0, 0.0, s) }
+}
+// up: "" for what the file says, "y" or "z".
+pub fn read(t: ref<fbx.Tree>, name: str, sides: ref<array<obj.Side>>, up: str) -> result<model.Model, string> effects {alloc} {
+  let count: u64 = array.len(struct.borrow(t, field=records))
+  var w: Work = Work {m: model.create(name), ids: map.new(), joints: array.new(), first: array.repeat(model.NONE, count), next: array.new(), known: array.new(), looks: array.repeat(model.NONE, count), meshes: map.new(), vertices: 0, triangles: 0, bad: false, keys: 0}
+  let all: u64 = fbx.child(t, model.NONE, "Objects")
+  if (all == model.NONE) { return result.err(string.copy("The file holds nothing.")) }
+  var at: u64 = fbx.next_child(t, all, all + 1, "")
+  loop {
+    if (at == model.NONE) { break }
+    match whole(t, at, 0) { some(id) => { let _ = map.put(struct.borrow(w, field=ids), str.view(string.from_int(id)), string.from_int(at)) }, none => {}, }
+    at = fbx.next_child(t, all, fbx.at_record(t, at).end, "")
+  }
+  // The joints, in chains that keep the order of the file: the order of the materials is their numbering.
+  let links: u64 = fbx.child(t, model.NONE, "Connections")
+  var top: array<u64> = array.new()
+  var tail: array<u64> = array.repeat(model.NONE, count)
+  at = if (links == model.NONE) { model.NONE } else { fbx.child(t, links, "C") }
+  loop {
+    if (at == model.NONE) { break }
+    let from: u64 = match whole(t, at, 0) { some(id) => record_of(w, id), none => model.NONE, }
+    let to_id: i64 = match whole(t, at, 1) { some(id) => id, none => -1, }
+    let to: u64 = if to_id == 0 { model.NONE } else { record_of(w, to_id) }
+    if (from != model.NONE and (to != model.NONE or to_id == 0)) {
+      if (to == model.NONE) { array.push(top, from) } else {
+        array.push(struct.borrow(w, field=joints), Joint {from: from, to: to, what: word(t, at, 1)})
+        array.push(struct.borrow(w, field=next), model.NONE)
+        let mine: u64 = array.len(struct.borrow(w, field=joints)) - 1
+        if (array.get(tail, to) == model.NONE) { array.set(struct.borrow(w, field=first), to, mine) } else { array.set(struct.borrow(w, field=next), array.get(tail, to), mine) }
+        array.set(tail, to, mine)
+      }
+    }
+    at = fbx.next_child(t, links, fbx.at_record(t, at).end, "C")
+  }
+  // Upright, and in metres.
+  let metres: f64 = space.clamp(setting(t, "UnitScaleFactor", 1.0), 1.0e-6, 1.0e6) * 0.01
+  var turned: space.Place = space.here()
+  if str.len(up) == 0 {
+    let high: space.Vec = axis(setting(t, "UpAxis", 1.0), setting(t, "UpAxisSign", 1.0))
+    let front: space.Vec = axis(setting(t, "FrontAxis", 2.0), setting(t, "FrontAxisSign", 1.0))
+    let side: space.Vec = space.cross(high, front)
+    // The three as rows take the file's directions to ours.
+    if space.length(side) > 0.5 { turned = space.Place {x: space.vec(side.x, high.x, front.x), y: space.vec(side.y, high.y, front.y), z: space.vec(side.z, high.z, front.z), at: space.zero()} }
+  } else if str.eq(up, "z") { turned = one_turn(space.vec(-90.0, 0.0, 0.0), 0) }
+  var root: model.Node = model.node(name)
+  root.turn = space.rotation(turned)
+  root.scale = space.vec(metres, metres, metres)
+  let root_at: u64 = model.add(struct.borrow(w, field=m), model.NONE, root)
+  let model_template: u64 = template_of(t, "Model")
+  let look_template: u64 = template_of(t, "Material")
+  // The movements: of each stack its first layer.
+  var takes: array<Take> = array.new()
+  at = fbx.child(t, all, "AnimationStack")
+  loop {
+    if (at == model.NONE) or array.len(takes) == 1000 { break }
+    let b: Below = below(w, t, at, array.get(struct.borrow(w, field=first), at), "AnimationLayer", "")
+    if (b.record != model.NONE) {
+      array.push(takes, Take {name: called(t, at), layer: b.record, begins: start_of(t, at), moving: array.new()})
+      if (below(w, t, at, b.chain, "AnimationLayer", "").record != model.NONE) { model.note(struct.borrow(w, field=m), string.copy("A movement has several layers; only the first is taken.")) }
+    }
+    at = fbx.next_child(t, all, fbx.at_record(t, at).end, "AnimationStack")
+  }
+  // The things from the top down; what waits is on a stack.
+  var seen: array<bool> = array.repeat(false, count)
+  var todo: array<u64> = array.new()
+  var above: array<u64> = array.new()
+  var i: u64 = array.len(top)
+  loop {
+    if i == 0 { break }
+    i = i - 1
+    if is_named(t, array.get(top, i), "Model") {
+      array.push(todo, array.get(top, i))
+      array.push(above, root_at)
+    }
+  }
+  loop {
+    let here: u64 = match array.pop(todo) { some(v) => v, none => { break }, }
+    let parent: u64 = option.unwrap(array.pop(above))
+    if array.get(seen, here) { continue }
+    array.set(seen, here, true)
+    if (array.len(struct.borrow(struct.borrow(w, field=m), field=nodes)) >= model.MOST_ENTRIES - 2) { return result.err(string.copy("The file has more things than this program takes.")) }
+    let s: Stand = stand_of(t, here, model_template)
+    var n: model.Node = model.node(str.view(called(t, here)))
+    let kind: string = word(t, here, 1)
+    if str.eq(str.view(kind), "Camera") or str.eq(str.view(kind), "Light") { model.note(struct.borrow(w, field=m), string.copy("Cameras and lights of an FBX file are not read.")) }
+    let rest: space.Place = local(s, s.at, s.turn, s.size)
+    let placed: soup.Taken = soup.taken(rest)
+    var courses: array<moving.Moving> = array.new()
+    var whose: array<u64> = array.new()
+    var take: u64 = 0
+    loop {
+      if take == array.len(takes) { break }
+      var c: Curves = curves_of(w, t, here, array.borrow(takes, take).layer, s)
+      if c.any {
+        var one: moving.Moving = try course(w, t, c, s)
+        array.push(courses, one)
+        array.push(whose, take)
+      }
+      take = take + 1
+    }
+    if placed.whole or array.len(courses) > 0 {
+      n.at = placed.at
+      n.turn = placed.turn
+      n.scale = placed.scale
+    } else {
+      n.fixed = true
+      n.matrix = rest
+    }
+    let node: u64 = model.add(struct.borrow(w, field=m), parent, n)
+    loop {
+      var one: moving.Moving = match array.pop(courses) { some(found) => found, none => { break }, }
+      let which: u64 = option.unwrap(array.pop(whose))
+      one.node = node
+      array.push(struct.borrow(array.borrow(takes, which), field=moving), one)
+    }
+    // Its surface, with the materials joined to it in their order.
+    let shape: u64 = first_below(w, t, here, "Geometry", "")
+    if (shape != model.NONE) {
+      if (fbx.child(t, shape, "PolygonVertexIndex") == model.NONE) { model.note(struct.borrow(w, field=m), string.copy("Curves and free surfaces were left out.")) }
+      if (first_below(w, t, shape, "Deformer", "") != model.NONE) { model.note(struct.borrow(w, field=m), string.copy("Bodies that bend, and shapes they change into, stand as they were made: bones and shapes of an FBX file are not read yet.")) }
+      var looks: array<u64> = array.new()
+      var key: string = string.from_int(shape)
+      var b: Below = below(w, t, here, array.get(struct.borrow(w, field=first), here), "Material", "")
+      loop {
+        if (b.record == model.NONE) { break }
+        array.push(looks, look_of(w, t, b.record, look_template, sides))
+        string.append(key, " ")
+        string.append(key, string.from_int(b.record))
+        b = below(w, t, here, b.chain, "Material", "")
+      }
+      let before: u64 = match map.get(struct.borrow(w, field=meshes), str.view(key)) { some(words) => match text.parse_u64(str.view(words)) { some(v) => v, none => model.NONE, }, none => model.NONE, }
+      let made: option<u64> = if (before == model.NONE) { try mesh(w, t, shape, looks) } else { option.some(before) }
+      match made { some(number) => {
+        let _ = map.put(struct.borrow(w, field=meshes), str.view(key), string.from_int(number))
+        // A placement of the surface alone, which what hangs on the thing does not share.
+        let alone: space.Place = space.scaled(space.inside(moved(vector(t, here, model_template, "GeometricTranslation", 0.0)), turn_of(vector(t, here, model_template, "GeometricRotation", 0.0), 0)), vector(t, here, model_template, "GeometricScaling", 1.0))
+        let o: soup.Taken = soup.taken(alone)
+        var holder: u64 = node
+        if o.at.x != 0.0 or o.at.y != 0.0 or o.at.z != 0.0 or space.apart(o.turn, space.still()) > 0.0000001 or o.scale.x != 1.0 or o.scale.y != 1.0 or o.scale.z != 1.0 {
+          var inner: model.Node = model.node("surface")
+          inner.at = o.at
+          inner.turn = o.turn
+          inner.scale = o.scale
+          holder = model.add(struct.borrow(w, field=m), node, inner)
+        }
+        let h: ref<model.Node> = array.borrow(struct.borrow(struct.borrow(w, field=m), field=nodes), holder)
+        h.mesh = number }, none => {}, }
+    }
+    var below_it: array<u64> = array.new()
+    var b: Below = below(w, t, here, array.get(struct.borrow(w, field=first), here), "Model", "")
+    loop {
+      if (b.record == model.NONE) { break }
+      array.push(below_it, b.record)
+      b = below(w, t, here, b.chain, "Model", "")
+    }
+    i = array.len(below_it)
+    loop {
+      if i == 0 { break }
+      i = i - 1
+      array.push(todo, array.get(below_it, i))
+      array.push(above, node)
+    }
+  }
+  if w.bad { model.note(struct.borrow(w, field=m), string.copy("Faces with corners that are not there were left out.")) }
+  i = 0
+  loop {
+    if i == array.len(takes) { break }
+    let one: ref<Take> = array.borrow(takes, i)
+    let begins: f64 = one.begins
+    let name_of: string = if str.len(str.view(struct.borrow(one, field=name))) > 0 { string.copy(str.view(struct.borrow(one, field=name))) } else { string.copy("Movement") }
+    match moving.clip_of(str.view(name_of), struct.borrow(one, field=moving), option.some(begins), 1.0, true) { some(clip) => { array.push(struct.borrow(struct.borrow(w, field=m), field=clips), clip) }, none => {}, }
+    i = i + 1
+  }
+  // Bones that move and nothing else are a movement for somebody (animate/recorded.ai).
+  if array.len(struct.borrow(struct.borrow(w, field=m), field=meshes)) == 0 and array.len(struct.borrow(struct.borrow(w, field=m), field=clips)) == 0 { return result.err(string.copy("The file holds nothing with a surface.")) }
+  result.ok(struct.replace(w, model.create(""), field=m))
+}

@@ -1,0 +1,128 @@
+// A PNG file made a few rows at a time, so that a window stays alive while a very large picture is written. The file has
+// its name only when it is complete; one that is there already is never replaced.
+//
+//   var p: slices.Png = try slices.begin(picture, "out.png")
+//   loop { if try slices.step(p, 8000000) { break } ... the window's own work ... }
+module toolkit.scene3d.editor.slices
+import std.draw as draw
+import std.files as files
+import std.gzip as gzip
+import std.image as image
+import std.text as text
+
+// 24 bits a pixel. row: the next one to pack. out: the file so far.
+pub type Png = struct { picture: draw.Surface, path: string, row: u64, out: array<byte>, packer: option<gzip.Deflater> }
+
+fn put(out: ref<array<byte>>, value: u64) -> unit effects {alloc} {
+  let one: u8 = cast.wrap(value & 255)
+  array.push(out, cast.bits(one))
+}
+fn put_four(out: ref<array<byte>>, value: u64) -> unit effects {alloc} {
+  put(out, value >> 24)
+  put(out, value >> 16)
+  put(out, value >> 8)
+  put(out, value)
+}
+fn put_all(out: ref<array<byte>>, data: view<byte>) -> unit effects {alloc} {
+  var i: u64 = 0
+  loop {
+    if i == view.len(data) { break }
+    array.push(out, view.get(data, i))
+    i = i + 1
+  }
+}
+// Length, name, data and the sum over name and data.
+fn put_part(out: ref<array<byte>>, name: str, data: view<byte>) -> unit effects {alloc} {
+  put_four(out, view.len(data))
+  let start: u64 = array.len(out)
+  put_all(out, str.bytes(name))
+  put_all(out, data)
+  let sum: u32 = image.crc32(view.slice(array.view(out), start, array.len(out)))
+  put_four(out, cast.wrap(sum))
+}
+pub fn begin(picture: draw.Surface own, path: str) -> result<Png, string> effects {alloc} {
+  let packer: gzip.Deflater = match gzip.deflater(gzip.Framing.Zlib, 4, gzip.default_limits()) { ok(value) => value, err(problem) => { return result.err(text.concat("The picture cannot be packed: ", gzip.message(problem))) }, }
+  var out: array<byte> = array.new()
+  put(out, 137)
+  put_all(out, str.bytes("PNG\r\n"))
+  put(out, 26)
+  put(out, 10)
+  var head: array<byte> = array.new()
+  put_four(head, cast.wrap(picture.width))
+  put_four(head, cast.wrap(picture.height))
+  put(head, 8)
+  put(head, 2)
+  put(head, 0)
+  put(head, 0)
+  put(head, 0)
+  put_part(out, "IHDR", array.view(head))
+  result.ok(Png {picture: picture, path: string.copy(path), row: 0, out: out, packer: option.some(packer)})
+}
+// True when the file is there. After an error there is nothing to clean up.
+pub fn step(p: ref<Png>, budget_ns: u64) -> result<bool, string> effects {alloc, fs.write, time} {
+  let began: u64 = time.monotonic_ns()
+  let wide: u64 = cast.wrap(p.picture.width)
+  let high: u64 = cast.wrap(p.picture.height)
+  loop {
+    if p.row >= high { return last(p) }
+    let end: u64 = if p.row + 16 < high { p.row + 16 } else { high }
+    var raw: array<byte> = array.new()
+    array.reserve(raw, (end - p.row) * (wide * 3 + 1))
+    let from: view<byte> = array.view(struct.borrow(struct.borrow(p, field=picture), field=pixels))
+    var y: u64 = p.row
+    loop {
+      if y == end { break }
+      // Every pixel as the difference to its left neighbour: photographs pack better so.
+      put(raw, 1)
+      var before: u32 = 0
+      var x: u64 = 0
+      loop {
+        if x == wide { break }
+        let now: u32 = view.read_u32_le(from, (y * wide + x) * 4)
+        let r: u8 = cast.wrap((now & 255) + 256 - (before & 255))
+        let g: u8 = cast.wrap(((now >> 8) & 255) + 256 - ((before >> 8) & 255))
+        let b: u8 = cast.wrap(((now >> 16) & 255) + 256 - ((before >> 16) & 255))
+        array.push(raw, cast.bits(r))
+        array.push(raw, cast.bits(g))
+        array.push(raw, cast.bits(b))
+        before = now
+        x = x + 1
+      }
+      y = y + 1
+    }
+    var packed: bytes = bytes.copy(b"")
+    match struct.borrow(p, field=packer) {
+      some(packer) => match gzip.deflate_push(packer, array.view(raw), packed) { ok(_) => {}, err(problem) => { return result.err(text.concat("The picture cannot be packed: ", gzip.message(problem))) }, },
+      none => { return result.err("The picture is written already.") },
+    }
+    if view.len(bytes.view(packed)) > 0 { put_part(struct.borrow(p, field=out), "IDAT", bytes.view(packed)) }
+    p.row = end
+    if time.monotonic_ns() - began >= budget_ns { return result.ok(false) }
+  }
+  result.ok(false)
+}
+fn last(p: ref<Png>) -> result<bool, string> effects {alloc, fs.write, time} {
+  var packed: bytes = bytes.copy(b"")
+  match struct.replace(p, option.none(), field=packer) {
+    some(value) => {
+      var packer: gzip.Deflater = value
+      let ended: result<unit, gzip.Error> = gzip.deflate_end(packer, packed)
+      let _ = gzip.close_deflater(packer)
+      match ended { ok(_) => {}, err(problem) => { return result.err(text.concat("The picture cannot be packed: ", gzip.message(problem))) }, } },
+    none => { return result.err("The picture is written already.") },
+  }
+  let out: ref<array<byte>> = struct.borrow(p, field=out)
+  if view.len(bytes.view(packed)) > 0 { put_part(out, "IDAT", bytes.view(packed)) }
+  let nothing: array<byte> = array.new()
+  put_part(out, "IEND", array.view(nothing))
+  let private: string = text.concat(text.concat(str.view(struct.borrow(p, field=path)), text.concat(".", string.from_int(time.monotonic_ns()))), ".part")
+  match files.write_new_bytes(private, array.view(struct.borrow(p, field=out))) { ok(_) => {}, err(problem) => {
+      let _ = files.remove(private)
+      return result.err(text.concat("Cannot write the picture: ", files.error_text(problem))) }, }
+  match files.rename_new(private, str.view(struct.borrow(p, field=path))) {
+    ok(_) => result.ok(true),
+    err(problem) => {
+      let _ = files.remove(private)
+      result.err(text.concat("Cannot name the picture: ", files.error_text(problem))) },
+  }
+}

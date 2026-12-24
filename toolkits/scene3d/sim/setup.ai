@@ -1,0 +1,798 @@
+// What a scene says about its simulation: which things fall, what cloth and hair are made of, where the wind blows.
+//
+// It is kept with the scene, in notes: "sim" on the scene itself, and "sim.body", "sim.cloth", "sim.wear", "sim.joint", "sim.rope",
+// "sim.hair" on the thing it is about. So it is saved with the scene, goes when its thing goes, and undo brings it back;
+// a program that knows nothing of it keeps it untouched.
+//
+// Every `set_...` and `clear` is one whole step on the scene: it either succeeds or changes nothing and says why. For undo
+// call scene.remember before it, as for any other change.
+module toolkit.scene3d.sim.setup
+import "../space.ai" as space
+import "../scene.ai" as scene
+import "../motion.ai" as motion
+import "../file.ai" as file
+import "cloth.ai" as cloth
+import "strand.ai" as strand
+import "tailor.ai" as tailor
+import std.codec as codec
+import "../rig/crowd.ai" as crowd
+import "../rig/who.ai" as who
+import std.float as fl
+import std.text as text
+
+pub const VERSION: u64 = 1
+// Counts up when the same settings no longer give the same motion, so that older bakes are out of date.
+pub const ENGINE: u64 = 5
+
+// start: seconds on the scene's time line when things begin to move; length in seconds after it. rate: kept frames per
+// second. steps: whole steps for each kept frame; small: small steps in each for solids; fine: the same for cloth and hair.
+// gravity in metres per second squared, downward. wind in metres per second, gust 0 to 1; air: its density, 1.2, or 0 for none.
+// solid: things nobody says anything about are in the way of what moves.
+pub type World = struct { version: u64 = 1, start: f64 = 0.0, length: f64 = 5.0, rate: u64 = 24, steps: u64 = 4, small: u64 = 4, fine: u64 = 10,
+  gravity: f64 = 9.81, wind_x: f64 = 0.0, wind_y: f64 = 0.0, wind_z: f64 = 0.0, gust: f64 = 0.0, air: f64 = 1.2, seed: u64 = 1, solid: bool = true } derive codec(strict)
+
+// role: free (falls), fixed (in the way, does not move), led (in the way, follows its keyframes) or none (not in the way).
+// On a group it holds for everything in it that has no role of its own; a free group moves as one body.
+// density in kg per cubic metre, or mass in kg when above 0. friction 0 to 2; two things that touch take the root of the product.
+// bounce 0 to 1. roll: how much it minds rolling, 0 to 0.2. vx...: speed at the start in metres a second, sx... spin in degrees a
+// second. release: a second on the time line until which it follows its keyframes, and is then let go with the speed it has.
+pub type Body = struct { role: string = "free", density: f64 = 600.0, mass: f64 = 0.0, friction: f64 = 0.5, bounce: f64 = 0.1, roll: f64 = 0.02,
+  vx: f64 = 0.0, vy: f64 = 0.0, vz: f64 = 0.0, sx: f64 = 0.0, sy: f64 = 0.0, sz: f64 = 0.0, gravity: f64 = 1.0, drag: f64 = 0.0, release: f64 = 0.0 } derive codec(strict)
+
+// at: "corner-1" to "corner-4", "corners", "left" (-X), "right", "back" (-Z), "front", "rim", or "u,v" with u and v from 0 to 1 along
+// X and Z. to: the thing or person it is held by, 0 for the cloth's own place. strength: newtons, 0 for good.
+pub type Pin = struct { at: string, to: u64 = 0, strength: f64 = 0.0 } derive codec(strict)
+// On a plane. fabric: a name from `fabrics`; numbers of 0 or more take the place of the fabric's own. spacing: metres between
+// its points, 0 for one fortieth of its longer side. apart: it does not pass through itself. tear: the stretch it stands, 0 never tears.
+// high above 0 makes a cushion of it, that many metres high in the middle to begin with, with `filling` kg in it that pushes out with
+// about `firm` pascals. sides above 0 makes it a seat cushion instead: a top and a bottom with walls that high, full of foam.
+// piping: the radius of the cord along the seams of either, 0 for none.
+// Anything else that is drawn can be cloth too, in its own shape; with full, a closed one is blown up by its filling.
+pub type Cloth = struct { fabric: string = "cotton", weight: f64 = -1.0, stretch: f64 = -1.0, shear: f64 = -1.0, bend: f64 = -1.0, thickness: f64 = -1.0, friction: f64 = -1.0,
+  damping: f64 = -1.0, spacing: f64 = 0.0, pins: array<Pin>, apart: bool = true, tear: f64 = 0.0,
+  high: f64 = 0.0, filling: f64 = 0.4, firm: f64 = 3000.0, sides: f64 = 0.0, piping: f64 = 0.0, full: bool = false } derive codec(strict)
+
+// On a group, whose colour it takes: clothes for the person `on`, who must have a surface of her own (style Person). cut: skirt, jacket or
+// coat. length in metres from the waist or the shoulder; ease: how far it stands off; flare: degrees it widens downwards; open: how far
+// apart the front edges of a jacket or coat hang; sleeve: share of the arm, 0 for none. A number below 0 leaves it to the cut.
+// settle: seconds it has to be put on in before the start.
+pub type Wear = struct { on: u64, cut: string, fabric: string = "cotton", spacing: f64 = 0.03, length: f64 = -1.0, ease: f64 = -1.0, flare: f64 = -1.0, open: f64 = -1.0, sleeve: f64 = -1.0,
+  settle: f64 = 1.5 } derive codec(strict)
+
+// On a person: at the moment `at` her body takes over from her movement and falls. x, y, z: a push that changes the speed of the whole body by so many metres
+// a second, given to the chest within an eighth of a second. strength: how much the muscles still do, 0 limp to 1. mass in kilograms, 0 for what
+// goes with the height. awake: 0 for a body that only falls, 1 for somebody who tries to stay up, protects herself and goes on breathing (alive.ai).
+// rise: she gets up again, `rest` seconds after coming to lie, and goes on with what the scene has planned; so does who stayed on her feet.
+// push: a shove like x, y, z, but told as somebody sees it who stands there: metres a second, and which way, in degrees from straight ahead of her to her left.
+pub type Fall = struct { at: f64, x: f64 = 0.0, y: f64 = 0.0, z: f64 = 0.0, strength: f64 = 0.2, mass: f64 = 0.0, awake: f64 = 0.0, rest: f64 = 1.5, rise: bool = false, push: f64 = 0.0, way: f64 = 0.0 } derive codec(strict)
+
+// On a group: it ties a and b (0: the world) together at x, y, z. kind: ball, hinge, glue or rope. An axis for the hinge. low, high:
+// the hinge's angles in degrees, with low above high for no limit; a rope's least and greatest length in metres.
+// drive: degrees a second a hinge turns by itself with up to `torque` newton metres; 0 torque leaves it loose, drive 0 with torque is a
+// stiff hinge. breaks, twist: newtons and newton metres it stands, 0 for all. touch: the two may touch each other.
+pub type Joint = struct { kind: string = "ball", a: u64, b: u64 = 0, x: f64, y: f64, z: f64, axis_x: f64 = 0.0, axis_y: f64 = 1.0, axis_z: f64 = 0.0,
+  low: f64 = 1.0, high: f64 = -1.0, drive: f64 = 0.0, torque: f64 = 0.0, breaks: f64 = 0.0, twist: f64 = 0.0, touch: bool = false } derive codec(strict)
+
+// On a group, whose colour it takes: a rope from one thing to another. a, b: what holds the ends (0: the world; loose: nothing), at
+// places in the world as things stand at the start. length 0: just as long as the way. width in metres, weight in kg per metre,
+// bend in newton square metres.
+pub type Rope = struct { a: u64 = 0, ax: f64, ay: f64, az: f64, b: u64 = 0, bx: f64, by: f64, bz: f64, loose: bool = false, length: f64 = 0.0,
+  width: f64 = 0.02, weight: f64 = 0.1, bend: f64 = 0.0005, friction: f64 = 0.6, points: u64 = 32 } derive codec(strict)
+
+// On a person, a round or square thing, or a plane, which becomes a rug: there cap is how far the pile leans. style: a name from `hair_styles`; numbers of 0 or more take the place of the style's.
+// guides: how many are worked out; hairs: how many are drawn. points of each. length and width in metres. cap: how far from the top
+// it grows, in degrees; tilt leans the middle of that to the back;
+// comb, 0 to 1, lays it to the back and the sides. curl: the radius of a coil in metres, coil its turn's length.
+// settle: seconds it hangs before the start. r, g, b: its colour.
+pub type Hair = struct { style: string = "straight", guides: u64 = 100, hairs: u64 = 2500, points: u64 = 18, length: f64 = -1.0, width: f64 = 0.003, cap: f64 = 80.0, tilt: f64 = 45.0, comb: f64 = 0.8,
+  bend: f64 = -1.0, curl: f64 = -1.0, coil: f64 = -1.0, clump: f64 = -1.0, stray: f64 = -1.0, drag: f64 = -1.0, settle: f64 = 1.0, seed: u64 = 1,
+  r: u64 = 58, g: u64 = 38, b: u64 = 26 } derive codec(strict)
+
+// Fabrics and hair styles are data: a program may offer more by giving the numbers themselves.
+type FabricRow = struct { name: string, weight: f64, stretch: f64, shear: f64, bend: f64, thickness: f64, friction: f64, damping: f64 } derive codec(strict)
+type Fabrics = struct { list: array<FabricRow> } derive codec(strict)
+const FABRICS: str = """{"list": [
+{"name": "cotton", "weight": 0.15, "stretch": 3000, "shear": 80, "bend": 0.00001, "thickness": 0.005, "friction": 0.6, "damping": 4},
+{"name": "silk", "weight": 0.06, "stretch": 2000, "shear": 20, "bend": 0.000002, "thickness": 0.004, "friction": 0.3, "damping": 2},
+{"name": "wool", "weight": 0.3, "stretch": 1500, "shear": 60, "bend": 0.00004, "thickness": 0.008, "friction": 0.7, "damping": 8},
+{"name": "denim", "weight": 0.4, "stretch": 8000, "shear": 600, "bend": 0.00015, "thickness": 0.007, "friction": 0.7, "damping": 10},
+{"name": "leather", "weight": 0.9, "stretch": 15000, "shear": 3000, "bend": 0.001, "thickness": 0.008, "friction": 0.8, "damping": 25}]}"""
+type StyleRow = struct { name: string, length: f64, bend: f64, curl: f64, coil: f64, clump: f64, stray: f64, drag: f64 } derive codec(strict)
+type Styles = struct { list: array<StyleRow> } derive codec(strict)
+const STYLES: str = """{"list": [
+{"name": "straight", "length": 0.4, "bend": 0.0000003, "curl": 0, "coil": 0.1, "clump": 0.35, "stray": 0.004, "drag": 3},
+{"name": "wavy", "length": 0.35, "bend": 0.000002, "curl": 0.008, "coil": 0.11, "clump": 0.45, "stray": 0.004, "drag": 3},
+{"name": "curly", "length": 0.3, "bend": 0.000004, "curl": 0.012, "coil": 0.05, "clump": 0.6, "stray": 0.005, "drag": 4},
+{"name": "short", "length": 0.06, "bend": 0.00001, "curl": 0, "coil": 0.1, "clump": 0.2, "stray": 0.003, "drag": 3},
+{"name": "shag", "length": 0.05, "bend": 0.000002, "curl": 0.006, "coil": 0.08, "clump": 0.4, "stray": 0.012, "drag": 5}]}"""
+
+fn bad(path: str, expected: str, actual: str) -> codec.Error effects {alloc} { codec.error(codec.Code.Invalid, path, expected, actual) }
+fn within(value: f64, low: f64, high: f64) -> bool effects {} { fl.is_finite(value) and value >= low and value <= high }
+fn want(good: bool, field: str, expected: str, got: f64) -> result<unit, codec.Error> effects {alloc} {
+  if good { return result.ok(()) }
+  result.err(bad(field, expected, string.from_float(got)))
+}
+fn rows_of_fabric() -> array<FabricRow> effects {alloc} {
+  match Fabrics_decode(FABRICS) { ok(found) => { var held: Fabrics = found
+      struct.replace(held, array.new(), field=list) }, err(_) => { panic "the built-in fabrics do not read" }, }
+}
+fn rows_of_style() -> array<StyleRow> effects {alloc} {
+  match Styles_decode(STYLES) { ok(found) => { var held: Styles = found
+      struct.replace(held, array.new(), field=list) }, err(_) => { panic "the built-in hair styles do not read" }, }
+}
+pub fn fabrics() -> array<string> effects {alloc} {
+  var out: array<string> = array.new()
+  var list: array<FabricRow> = rows_of_fabric()
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { break }
+    array.push(out, string.copy(str.view(struct.borrow(array.borrow(list, i), field=name))))
+    i = i + 1
+  }
+  out
+}
+pub fn hair_styles() -> array<string> effects {alloc} {
+  var out: array<string> = array.new()
+  var list: array<StyleRow> = rows_of_style()
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { break }
+    array.push(out, string.copy(str.view(struct.borrow(array.borrow(list, i), field=name))))
+    i = i + 1
+  }
+  out
+}
+fn listed(names: ref<array<string>>) -> string effects {alloc} {
+  var out: string = string.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(names) { break }
+    if i > 0 { string.append(out, "|") }
+    string.append(out, str.view(array.borrow(names, i)))
+    i = i + 1
+  }
+  out
+}
+fn or_own(given: f64, preset: f64) -> f64 effects {} { if given >= 0.0 { given } else { preset } }
+// The numbers of a cloth, its fabric's where it gives none.
+pub fn fabric_of(c: ref<Cloth>) -> result<cloth.Fabric, codec.Error> effects {alloc} {
+  var list: array<FabricRow> = rows_of_fabric()
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { break }
+    let row: ref<FabricRow> = array.borrow(list, i)
+    if str.eq(str.view(struct.borrow(row, field=name)), str.view(struct.borrow(c, field=fabric))) {
+      let made: cloth.Fabric = cloth.Fabric {weight: or_own(c.weight, row.weight), stretch: or_own(c.stretch, row.stretch), shear: or_own(c.shear, row.shear), bend: or_own(c.bend, row.bend),
+        thickness: or_own(c.thickness, row.thickness), friction: or_own(c.friction, row.friction), damping: or_own(c.damping, row.damping)}
+      let wrong: str = cloth.fabric_problem(made)
+      if str.len(wrong) > 0 { return result.err(bad("cloth", wrong, "something else")) }
+      return result.ok(made)
+    }
+    i = i + 1
+  }
+  var names: array<string> = fabrics()
+  result.err(bad("fabric", str.view(listed(names)), str.view(struct.borrow(c, field=fabric))))
+}
+// A hair setting with every number filled in from its style.
+pub fn styled(h: ref<Hair>) -> result<Hair, codec.Error> effects {alloc} {
+  var list: array<StyleRow> = rows_of_style()
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { break }
+    let row: ref<StyleRow> = array.borrow(list, i)
+    if str.eq(str.view(struct.borrow(row, field=name)), str.view(struct.borrow(h, field=style))) {
+      return result.ok(Hair {style: string.copy(str.view(struct.borrow(h, field=style))), guides: h.guides, hairs: h.hairs, points: h.points, length: or_own(h.length, row.length), width: h.width,
+        cap: h.cap, tilt: h.tilt, comb: h.comb, bend: or_own(h.bend, row.bend), curl: or_own(h.curl, row.curl), coil: or_own(h.coil, row.coil), clump: or_own(h.clump, row.clump),
+        stray: or_own(h.stray, row.stray), drag: or_own(h.drag, row.drag), settle: h.settle, seed: h.seed, r: h.r, g: h.g, b: h.b})
+    }
+    i = i + 1
+  }
+  var names: array<string> = hair_styles()
+  result.err(bad("style", str.view(listed(names)), str.view(struct.borrow(h, field=style))))
+}
+
+// ---------------------------------------------------------------- does it make sense
+fn world_problem(w: ref<World>) -> result<unit, codec.Error> effects {alloc} {
+  if w.version > VERSION { return result.err(bad("version", "a simulation this version can read", string.from_int(w.version))) }
+  try want(within(w.start, 0.0, 86400.0), "start", "seconds from 0 to 86400", w.start)
+  try want(within(w.length, 0.01, 3600.0), "length", "seconds from 0.01 to 3600", w.length)
+  if w.rate < 1 or w.rate > 240 { return result.err(bad("rate", "frames a second from 1 to 240", string.from_int(w.rate))) }
+  if w.steps < 1 or w.steps > 64 { return result.err(bad("steps", "1 to 64 steps for each frame", string.from_int(w.steps))) }
+  if w.small < 1 or w.small > 64 { return result.err(bad("small", "1 to 64 small steps", string.from_int(w.small))) }
+  if w.fine < 1 or w.fine > 256 { return result.err(bad("fine", "1 to 256 small steps", string.from_int(w.fine))) }
+  try want(within(w.gravity, -100.0, 100.0), "gravity", "-100 to 100 metres per second squared", w.gravity)
+  try want(within(w.wind_x, -100.0, 100.0), "wind_x", "-100 to 100 metres a second", w.wind_x)
+  try want(within(w.wind_y, -100.0, 100.0), "wind_y", "-100 to 100 metres a second", w.wind_y)
+  try want(within(w.wind_z, -100.0, 100.0), "wind_z", "-100 to 100 metres a second", w.wind_z)
+  try want(within(w.gust, 0.0, 1.0), "gust", "a number from 0 to 1", w.gust)
+  want(within(w.air, 0.0, 10.0), "air", "0 to 10 kg per cubic metre", w.air)
+}
+fn body_problem(world: ref<scene.Scene>, id: u64, b: ref<Body>) -> result<unit, codec.Error> effects {alloc} {
+  let role: str = str.view(struct.borrow(b, field=role))
+  if not (str.eq(role, "free") or str.eq(role, "fixed") or str.eq(role, "led") or str.eq(role, "none")) { return result.err(bad("role", "free|fixed|led|none", role)) }
+  let is_person: bool = option.is_some(scene.slot_of(world, scene.ACTORS, id))
+  if is_person and str.eq(role, "free") { return result.err(bad("role", "led or none for a person", role)) }
+  if not is_person and not option.is_some(scene.slot_of(world, scene.OBJECTS, id)) { return result.err(bad("", "a thing or a person", string.from_int(id))) }
+  try want(within(b.density, 0.1, 50000.0), "density", "0.1 to 50000 kg per cubic metre", b.density)
+  try want(within(b.mass, 0.0, 1.0e7), "mass", "0 to 10000000 kg", b.mass)
+  try want(within(b.friction, 0.0, 2.0), "friction", "0 to 2", b.friction)
+  try want(within(b.bounce, 0.0, 1.0), "bounce", "0 to 1", b.bounce)
+  try want(within(b.roll, 0.0, 0.2), "roll", "0 to 0.2", b.roll)
+  try want(within(b.vx, -1000.0, 1000.0) and within(b.vy, -1000.0, 1000.0) and within(b.vz, -1000.0, 1000.0), "speed", "up to 1000 metres a second each way", b.vx)
+  try want(within(b.sx, -36000.0, 36000.0) and within(b.sy, -36000.0, 36000.0) and within(b.sz, -36000.0, 36000.0), "spin", "up to 36000 degrees a second about each axis", b.sx)
+  try want(within(b.gravity, -10.0, 10.0), "gravity", "-10 to 10 times the world's", b.gravity)
+  try want(within(b.drag, 0.0, 100.0), "drag", "0 to 100 per second", b.drag)
+  want(within(b.release, 0.0, 86400.0), "release", "seconds from 0 to 86400", b.release)
+}
+fn thing_or_none(world: ref<scene.Scene>, id: u64, field: str) -> result<unit, codec.Error> effects {alloc} {
+  if id == 0 or option.is_some(scene.slot_of(world, scene.OBJECTS, id)) or option.is_some(scene.slot_of(world, scene.ACTORS, id)) { return result.ok(()) }
+  result.err(bad(field, "0 or the id of a thing or person", string.from_int(id)))
+}
+fn is_plane(world: ref<scene.Scene>, id: u64) -> bool effects {} {
+  match scene.slot_of(world, scene.OBJECTS, id) { some(slot) => str.eq(str.view(struct.borrow(array.borrow(struct.borrow(world, field=objects), slot), field=kind)), "plane"), none => false, }
+}
+fn is_group(world: ref<scene.Scene>, id: u64) -> bool effects {} {
+  match scene.slot_of(world, scene.OBJECTS, id) { some(slot) => str.eq(str.view(struct.borrow(array.borrow(struct.borrow(world, field=objects), slot), field=kind)), "group"), none => false, }
+}
+// Where on the cloth a pin's word lies: u and v for one point, or a side; none for a word that says nothing.
+pub fn pin_covers(words: str, u: f64, v: f64, half_u: f64, half_v: f64) -> option<bool> effects {alloc} {
+  let left: bool = u < half_u
+  let right: bool = u > 1.0 - half_u
+  let back: bool = v < half_v
+  let front: bool = v > 1.0 - half_v
+  if str.eq(words, "left") { return option.some(left) }
+  if str.eq(words, "right") { return option.some(right) }
+  if str.eq(words, "back") { return option.some(back) }
+  if str.eq(words, "front") { return option.some(front) }
+  if str.eq(words, "rim") { return option.some(left or right or back or front) }
+  if str.eq(words, "corners") { return option.some((left or right) and (back or front)) }
+  if str.eq(words, "corner-1") { return option.some(left and back) }
+  if str.eq(words, "corner-2") { return option.some(right and back) }
+  if str.eq(words, "corner-3") { return option.some(right and front) }
+  if str.eq(words, "corner-4") { return option.some(left and front) }
+  match pair_of(words) { some(p) => option.some(fl.abs(p.x - u) <= half_u and fl.abs(p.z - v) <= half_v), none => option.none(), }
+}
+fn pair_of(words: str) -> option<space.Vec> effects {alloc} {
+  var parts: array<string> = text.split(words, ",")
+  if array.len(parts) != 2 { return option.none() }
+  let u: f64 = match text.parse_f64(text.trim(str.view(array.borrow(parts, 0)))) { some(value) => value, none => { return option.none() }, }
+  let v: f64 = match text.parse_f64(text.trim(str.view(array.borrow(parts, 1)))) { some(value) => value, none => { return option.none() }, }
+  if not (within(u, 0.0, 1.0) and within(v, 0.0, 1.0)) { return option.none() }
+  option.some(space.vec(u, 0.0, v))
+}
+fn cloth_problem(world: ref<scene.Scene>, id: u64, c: ref<Cloth>) -> result<unit, codec.Error> effects {alloc} {
+  let plane: bool = is_plane(world, id)
+  let drawn: bool = match scene.slot_of(world, scene.OBJECTS, id) { some(slot) => scene.is_shape(str.view(struct.borrow(array.borrow(struct.borrow(world, field=objects), slot), field=kind))), none => false, }
+  if not drawn { return result.err(bad("", "a plane, or another thing with a shape", string.from_int(id))) }
+  let _ = try fabric_of(c)
+  try want(c.spacing == 0.0 or within(c.spacing, 0.002, 10.0), "spacing", "0, or 0.002 to 10 metres", c.spacing)
+  try want(within(c.tear, 0.0, 10.0), "tear", "0 to 10", c.tear)
+  try want(within(c.high, 0.0, 2.0), "high", "0 to 2 metres", c.high)
+  try want(within(c.filling, 0.0, 1000.0), "filling", "0 to 1000 kg", c.filling)
+  try want(within(c.firm, 0.001, 1000000.0), "firm", "0.001 to 1000000 pascals", c.firm)
+  try want(within(c.sides, 0.0, 2.0), "sides", "0 to 2 metres", c.sides)
+  try want(within(c.piping, 0.0, 0.1), "piping", "0 to 0.1 metres", c.piping)
+  if c.high > 0.0 and c.sides > 0.0 { return result.err(bad("sides", "high for a cushion sewn at its rim, or sides for one with walls", "both")) }
+  if not plane and (c.high > 0.0 or c.sides > 0.0) { return result.err(bad("high", "a plane to make a cushion from; for another closed shape say full", "another shape")) }
+  if plane and c.full { return result.err(bad("full", "a closed shape; for a plane say high or sides", "a plane")) }
+  if array.len(struct.borrow(c, field=pins)) > 1000 { return result.err(bad("pins", "at most 1000 pins", "more")) }
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(c, field=pins)) { break }
+    let p: ref<Pin> = array.borrow(struct.borrow(c, field=pins), i)
+    let to: u64 = p.to
+    try want(within(p.strength, 0.0, 1.0e9), "strength", "0 newtons or more", p.strength)
+    let words: str = str.view(struct.borrow(p, field=at))
+    if not option.is_some(pin_covers(words, 0.5, 0.5, 0.1, 0.1)) and not (not plane and (str.eq(words, "top") or str.eq(words, "bottom"))) {
+      return result.err(bad("pins", "corner-1 to corner-4|corners|left|right|back|front|rim|u,v from 0 to 1; top|bottom of other shapes", str.view(struct.borrow(p, field=at))))
+    }
+    try thing_or_none(world, to, "pins")
+    i = i + 1
+  }
+  result.ok(())
+}
+fn joint_problem(world: ref<scene.Scene>, id: u64, j: ref<Joint>) -> result<unit, codec.Error> effects {alloc} {
+  if not is_group(world, id) { return result.err(bad("", "a group to keep the joint", string.from_int(id))) }
+  let kind: str = str.view(struct.borrow(j, field=kind))
+  if not (str.eq(kind, "ball") or str.eq(kind, "hinge") or str.eq(kind, "glue") or str.eq(kind, "rope")) { return result.err(bad("kind", "ball|hinge|glue|rope", kind)) }
+  let is_rope: bool = str.eq(kind, "rope")
+  try thing_or_none(world, j.a, "a")
+  try thing_or_none(world, j.b, "b")
+  if j.a == j.b { return result.err(bad("b", "something other than a", string.from_int(j.b))) }
+  try want(within(j.x, -10000.0, 10000.0) and within(j.y, -10000.0, 10000.0) and within(j.z, -10000.0, 10000.0), "x", "a place within 10000 metres", j.x)
+  let axis: f64 = space.length(space.vec(j.axis_x, j.axis_y, j.axis_z))
+  try want(within(axis, 0.001, 1000.0), "axis", "a direction", axis)
+  if is_rope { let _ = try want(within(j.low, 0.0, 10000.0) and within(j.high, 0.0, 10000.0) and j.low <= j.high, "low", "lengths from 0, low up to high", j.low) }
+  else { let _ = try want(within(j.low, -180.0, 180.0) and within(j.high, -180.0, 180.0), "low", "degrees from -180 to 180", j.low) }
+  try want(within(j.drive, -36000.0, 36000.0), "drive", "degrees a second up to 36000", j.drive)
+  try want(within(j.torque, 0.0, 1.0e9), "torque", "0 newton metres or more", j.torque)
+  try want(within(j.breaks, 0.0, 1.0e12), "breaks", "0 newtons or more", j.breaks)
+  want(within(j.twist, 0.0, 1.0e12), "twist", "0 newton metres or more", j.twist)
+}
+fn rope_problem(world: ref<scene.Scene>, id: u64, r: ref<Rope>) -> result<unit, codec.Error> effects {alloc} {
+  if not is_group(world, id) { return result.err(bad("", "a group to keep the rope", string.from_int(id))) }
+  try thing_or_none(world, r.a, "a")
+  try thing_or_none(world, r.b, "b")
+  try want(within(r.ax, -10000.0, 10000.0) and within(r.ay, -10000.0, 10000.0) and within(r.az, -10000.0, 10000.0), "ax", "a place within 10000 metres", r.ax)
+  try want(within(r.bx, -10000.0, 10000.0) and within(r.by, -10000.0, 10000.0) and within(r.bz, -10000.0, 10000.0), "bx", "a place within 10000 metres", r.bx)
+  let way: f64 = space.distance(space.vec(r.ax, r.ay, r.az), space.vec(r.bx, r.by, r.bz))
+  try want(way >= 0.01, "bx", "a second end at least a centimetre from the first", way)
+  try want(r.length == 0.0 or within(r.length, way * 0.999999, 10000.0), "length", "0, or at least the way between the ends", r.length)
+  try want(within(r.width, 0.001, 1.0), "width", "0.001 to 1 metre", r.width)
+  if r.points < 3 or r.points > 1000 { return result.err(bad("points", "3 to 1000 points", string.from_int(r.points))) }
+  let wrong: str = strand.fibre_problem(strand.Fibre {weight: r.weight, bend: r.bend, radius: 0.5 * r.width, friction: r.friction, drag: 0.5, damping: 2.0})
+  if str.len(wrong) > 0 { return result.err(bad("rope", wrong, "something else")) }
+  result.ok(())
+}
+fn hair_problem(world: ref<scene.Scene>, id: u64, given: ref<Hair>) -> result<unit, codec.Error> effects {alloc} {
+  if not option.is_some(scene.slot_of(world, scene.ACTORS, id)) {
+    match scene.slot_of(world, scene.OBJECTS, id) {
+      some(slot) => {
+        let solid: bool = scene.is_shape(str.view(struct.borrow(array.borrow(struct.borrow(world, field=objects), slot), field=kind)))
+        if not solid { return result.err(bad("", "a person or a solid thing to grow on", string.from_int(id))) }
+      },
+      none => { return result.err(bad("", "a person or a solid thing to grow on", string.from_int(id))) },
+    }
+  }
+  var h: Hair = try styled(given)
+  if h.guides < 1 or h.guides > 20000 { return result.err(bad("guides", "1 to 20000", string.from_int(h.guides))) }
+  if h.hairs < 1 or h.hairs > 200000 { return result.err(bad("hairs", "1 to 200000", string.from_int(h.hairs))) }
+  if h.points < 3 or h.points > 200 { return result.err(bad("points", "3 to 200", string.from_int(h.points))) }
+  if (h.guides * h.points > strand.MOST_POINTS) { return result.err(bad("guides", "at most 400000 points in all guides", string.from_int(h.guides * h.points))) }
+  try want(within(h.length, 0.005, 20.0), "length", "0.005 to 20 metres", h.length)
+  try want(within(h.width, 0.0001, 0.1), "width", "0.0001 to 0.1 metres", h.width)
+  try want(within(h.cap, 1.0, 180.0), "cap", "1 to 180 degrees", h.cap)
+  try want(within(h.tilt, -180.0, 180.0), "tilt", "-180 to 180 degrees", h.tilt)
+  try want(within(h.comb, 0.0, 1.0), "comb", "0 to 1", h.comb)
+  try want(within(h.bend, 0.0, 1.0), "bend", "0 to 1 newton square metre", h.bend)
+  try want(within(h.curl, 0.0, 1.0), "curl", "0 to 1 metre", h.curl)
+  try want(within(h.coil, 0.005, 10.0), "coil", "0.005 to 10 metres", h.coil)
+  try want(within(h.clump, 0.0, 1.0), "clump", "0 to 1", h.clump)
+  try want(within(h.stray, 0.0, 1.0), "stray", "0 to 1 metre", h.stray)
+  try want(within(h.drag, 0.0, 100.0), "drag", "0 to 100 per second", h.drag)
+  try want(within(h.settle, 0.0, 20.0), "settle", "0 to 20 seconds", h.settle)
+  if h.r > 255 or h.g > 255 or h.b > 255 { return result.err(bad("color", "numbers from 0 to 255", "a larger number")) }
+  result.ok(())
+}
+
+// ---------------------------------------------------------------- reading and setting
+pub const NAMES: u64 = 8
+pub fn note_name(kind: u64) -> str effects {} {
+  if kind == 0 { return "sim" }
+  if kind == 1 { return "sim.body" }
+  if kind == 2 { return "sim.cloth" }
+  if kind == 3 { return "sim.joint" }
+  if kind == 4 { return "sim.rope" }
+  if kind == 6 { return "sim.wear" }
+  if kind == 7 { return "sim.fall" }
+  "sim.hair"
+}
+// Has this scene anything to simulate?
+pub fn is_used(world: ref<scene.Scene>) -> bool effects {alloc} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(world, field=notes)) { break }
+    if str.starts_with(str.view(struct.borrow(array.borrow(struct.borrow(world, field=notes), i), field=name)), "sim.") { return true }
+    i = i + 1
+  }
+  false
+}
+fn about(world: ref<scene.Scene>, id: u64, name: str, problem: codec.Error own) -> codec.Error effects {alloc} {
+  var out: codec.Error = problem
+  var path: string = string.copy("/notes/")
+  string.append(path, name)
+  let field: string = string.copy(str.view(struct.borrow(out, field=path)))
+  if str.len(field) > 0 {
+    if not str.starts_with(str.view(field), "/") { string.append(path, "/") }
+    string.append(path, str.view(field))
+  }
+  if id != 0 {
+    match scene.find(world, id) {
+      some(where_it_is) => {
+        string.append(path, " (")
+        string.append(path, scene.name_at(world, where_it_is.list, where_it_is.slot))
+        string.append(path, ", id ")
+        string.append(path, string.from_int(id))
+        string.append(path, ")") },
+      none => {},
+    }
+  }
+  let _ = ref.swap(struct.borrow(out, field=path), path)
+  out
+}
+pub fn world_of(world: ref<scene.Scene>) -> result<World, codec.Error> effects {alloc} {
+  let words: string = scene.note(world, 0, "sim")
+  if str.len(str.view(words)) == 0 { return World_decode("{}") }
+  match World_decode(words) {
+    ok(found) => { var held: World = found
+      match world_problem(held) { ok(_) => result.ok(held), err(why) => result.err(about(world, 0, "sim", why)), } },
+    err(why) => result.err(about(world, 0, "sim", why)),
+  }
+}
+pub fn set_world(world: ref<scene.Scene>, w: ref<World>) -> result<unit, codec.Error> effects {alloc} {
+  match world_problem(w) { ok(_) => {}, err(why) => { return result.err(about(world, 0, "sim", why)) }, }
+  scene.set_note(world, 0, "sim", str.view(try World_encode(w)))
+}
+pub fn new_body(role: str) -> Body effects {alloc} { Body {role: string.copy(role)} }
+pub fn body_of(world: ref<scene.Scene>, id: u64) -> result<option<Body>, codec.Error> effects {alloc} {
+  let words: string = scene.note(world, id, "sim.body")
+  if str.len(str.view(words)) == 0 { return result.ok(option.none()) }
+  match Body_decode(words) {
+    ok(found) => { var held: Body = found
+      match body_problem(world, id, held) { ok(_) => result.ok(option.some(held)), err(why) => result.err(about(world, id, "sim.body", why)), } },
+    err(why) => result.err(about(world, id, "sim.body", why)),
+  }
+}
+pub fn set_body(world: ref<scene.Scene>, id: u64, b: ref<Body>) -> result<unit, codec.Error> effects {alloc} {
+  match body_problem(world, id, b) { ok(_) => {}, err(why) => { return result.err(about(world, id, "sim.body", why)) }, }
+  scene.set_note(world, id, "sim.body", str.view(try Body_encode(b)))
+}
+pub fn new_cloth(fabric: str) -> Cloth effects {alloc} { Cloth {fabric: string.copy(fabric), pins: array.new()} }
+pub fn cloth_of(world: ref<scene.Scene>, id: u64) -> result<option<Cloth>, codec.Error> effects {alloc} {
+  let words: string = scene.note(world, id, "sim.cloth")
+  if str.len(str.view(words)) == 0 { return result.ok(option.none()) }
+  match Cloth_decode(words) {
+    ok(found) => { var held: Cloth = found
+      match cloth_problem(world, id, held) { ok(_) => result.ok(option.some(held)), err(why) => result.err(about(world, id, "sim.cloth", why)), } },
+    err(why) => result.err(about(world, id, "sim.cloth", why)),
+  }
+}
+pub fn set_cloth(world: ref<scene.Scene>, id: u64, c: ref<Cloth>) -> result<unit, codec.Error> effects {alloc} {
+  match cloth_problem(world, id, c) { ok(_) => {}, err(why) => { return result.err(about(world, id, "sim.cloth", why)) }, }
+  scene.set_note(world, id, "sim.cloth", str.view(try Cloth_encode(c)))
+}
+pub fn wear_of(world: ref<scene.Scene>, id: u64) -> result<option<Wear>, codec.Error> effects {alloc} {
+  let words: string = scene.note(world, id, "sim.wear")
+  if str.len(str.view(words)) == 0 { return result.ok(option.none()) }
+  match Wear_decode(words) {
+    ok(found) => { var held: Wear = found
+      match wear_problem(world, id, held) { ok(_) => result.ok(option.some(held)), err(why) => result.err(about(world, id, "sim.wear", why)), } },
+    err(why) => result.err(about(world, id, "sim.wear", why)),
+  }
+}
+pub fn set_wear(world: ref<scene.Scene>, id: u64, w: ref<Wear>) -> result<unit, codec.Error> effects {alloc} {
+  match wear_problem(world, id, w) { ok(_) => {}, err(why) => { return result.err(about(world, id, "sim.wear", why)) }, }
+  scene.set_note(world, id, "sim.wear", str.view(try Wear_encode(w)))
+}
+pub fn new_wear(cut: str, on: u64) -> Wear effects {alloc} { Wear {on: on, cut: string.copy(cut)} }
+// How broad somebody may be (who.Look.build, -1 to 1) for a coat; jackets sit right on everybody. By what was tried: tests/wear_grid.ai walks
+// people of every kind and build in both and measures. Up to this build 1 coat in 36 has a point of cloth more than 12 mm in the upper arm, above
+// it 4 in 54; of jackets on broad people 1 in 54.
+const BROADEST: f64 = 0.5
+// Why this piece should not be offered to this person; empty when it sits right on a body like that.
+pub fn doubt(world: ref<scene.Scene>, person: u64, cut: str) -> string effects {alloc} {
+  if not str.eq(cut, "coat") { return string.new() }
+  let slot: u64 = match scene.slot_of(world, scene.ACTORS, person) { some(value) => value, none => { return string.new() }, }
+  var l: who.Look = crowd.look_of(world, slot)
+  if l.build <= BROADEST { return string.new() }
+  var out: string = string.copy("A coat does not sit right on a body this broad yet: under the arms it would go into it. It does up to a build of ")
+  string.append(out, string.from_float(BROADEST))
+  string.append(out, " (People page). A jacket or a skirt is fine.")
+  out
+}
+// The same for somebody of this height: the usual lengths are for 1.7 metres, and a child's jacket is made of smaller squares.
+pub fn wear_for(cut: str, on: u64, height: f64) -> Wear effects {alloc} {
+  var out: Wear = new_wear(cut, on)
+  let usual: tailor.Cut = cut_of(out)
+  let by: f64 = height / 1.7
+  out.length = fl.round(usual.length * by * 100.0) / 100.0
+  if by < 1.0 {
+    out.spacing = space.clamp(fl.round(usual.spacing * by * 1000.0) / 1000.0, 0.012, usual.spacing)
+    if usual.ease > 0.0 { out.ease = fl.round(usual.ease * by * 10000.0) / 10000.0 }
+  }
+  out
+}
+// The cut in numbers, with what was left open filled in.
+pub fn cut_of(w: ref<Wear>) -> tailor.Cut effects {} {
+  let cut: str = str.view(struct.borrow(w, field=cut))
+  let coat: bool = str.eq(cut, "coat")
+  let skirt: bool = str.eq(cut, "skirt")
+  tailor.Cut {kind: if skirt { tailor.SKIRT } else { tailor.JACKET }, length: given(w.length, if skirt { 0.55 } else if coat { 1.0 } else { 0.62 }), ease: given(w.ease, if coat { 0.016 } else if skirt { 0.0 } else { 0.0085 }),
+    flare: given(w.flare, if skirt { 14.0 } else if coat { 5.0 } else { 2.0 }), open: given(w.open, 0.1), sleeve: given(w.sleeve, 1.0), spacing: w.spacing}
+}
+fn given(value: f64, usual: f64) -> f64 effects {} { if value >= 0.0 { value } else { usual } }
+fn fall_problem(world: ref<scene.Scene>, id: u64, f: ref<Fall>) -> result<unit, codec.Error> effects {alloc} {
+  if not option.is_some(scene.slot_of(world, scene.ACTORS, id)) { return result.err(bad("", "the id of a person", string.from_int(id))) }
+  try want(within(f.at, 0.0, 1.0e6), "at", "0 seconds or later", f.at)
+  try want(within(f.x, -50.0, 50.0), "x", "-50 to 50 metres a second", f.x)
+  try want(within(f.y, -50.0, 50.0), "y", "-50 to 50 metres a second", f.y)
+  try want(within(f.z, -50.0, 50.0), "z", "-50 to 50 metres a second", f.z)
+  try want(within(f.strength, 0.0, 1.0), "strength", "0 to 1", f.strength)
+  try want(within(f.awake, 0.0, 1.0), "awake", "0 to 1", f.awake)
+  try want(within(f.rest, 0.0, 3600.0), "rest", "0 to 3600 seconds", f.rest)
+  try want(within(f.push, 0.0, 50.0), "push", "0 to 50 metres a second", f.push)
+  try want(within(f.way, -360.0, 360.0), "way", "-360 to 360 degrees", f.way)
+  try want(f.mass == 0.0 or within(f.mass, 1.0, 500.0), "mass", "1 to 500 kilograms, or 0 for what goes with the height", f.mass)
+  result.ok(())
+}
+pub fn fall_of(world: ref<scene.Scene>, id: u64) -> result<option<Fall>, codec.Error> effects {alloc} {
+  let words: string = scene.note(world, id, "sim.fall")
+  if str.len(str.view(words)) == 0 { return result.ok(option.none()) }
+  match Fall_decode(words) {
+    ok(found) => { var held: Fall = found
+      match fall_problem(world, id, held) { ok(_) => result.ok(option.some(held)), err(why) => result.err(about(world, id, "sim.fall", why)), } },
+    err(why) => result.err(about(world, id, "sim.fall", why)),
+  }
+}
+// A body hits the floor hard and fast: contacts are looked for 240 times a second or more, each step in four.
+pub fn ready_for_falls(world: ref<scene.Scene>) -> result<unit, codec.Error> effects {alloc} {
+  var set: World = try world_of(world)
+  if set.rate * set.steps >= 240 and set.small >= 4 { return result.ok(()) }
+  if set.rate * set.steps < 240 { set.steps = (239 + set.rate) / set.rate }
+  if set.small < 4 { set.small = 4 }
+  set_world(world, set)
+}
+pub fn set_fall(world: ref<scene.Scene>, id: u64, f: ref<Fall>) -> result<unit, codec.Error> effects {alloc} {
+  match fall_problem(world, id, f) { ok(_) => {}, err(why) => { return result.err(about(world, id, "sim.fall", why)) }, }
+  scene.set_note(world, id, "sim.fall", str.view(try Fall_encode(f)))
+}
+fn wear_problem(world: ref<scene.Scene>, id: u64, w: ref<Wear>) -> result<unit, codec.Error> effects {alloc} {
+  if not is_group(world, id) { return result.err(bad("", "a group to keep the clothes", string.from_int(id))) }
+  let cut: str = str.view(struct.borrow(w, field=cut))
+  if not (str.eq(cut, "skirt") or str.eq(cut, "jacket") or str.eq(cut, "coat")) { return result.err(bad("cut", "skirt|jacket|coat", cut)) }
+  if not option.is_some(scene.slot_of(world, scene.ACTORS, w.on)) { return result.err(bad("on", "the id of a person", string.from_int(w.on))) }
+  let _ = try named_fabric(str.view(struct.borrow(w, field=fabric)))
+  let problem: str = tailor.cut_problem(cut_of(w))
+  if str.len(problem) > 0 { return result.err(bad("cut", problem, "something else")) }
+  try want(within(w.settle, 0.0, 20.0), "settle", "0 to 20 seconds", w.settle)
+  result.ok(())
+}
+pub fn named_fabric(name: str) -> result<cloth.Fabric, codec.Error> effects {alloc} {
+  var plain: Cloth = new_cloth(name)
+  fabric_of(plain)
+}
+pub fn new_joint(kind: str, a: u64, b: u64, at: space.Vec) -> Joint effects {alloc} { Joint {kind: string.copy(kind), a: a, b: b, x: at.x, y: at.y, z: at.z} }
+pub fn joint_of(world: ref<scene.Scene>, id: u64) -> result<option<Joint>, codec.Error> effects {alloc} {
+  let words: string = scene.note(world, id, "sim.joint")
+  if str.len(str.view(words)) == 0 { return result.ok(option.none()) }
+  match Joint_decode(words) {
+    ok(found) => { var held: Joint = found
+      match joint_problem(world, id, held) { ok(_) => result.ok(option.some(held)), err(why) => result.err(about(world, id, "sim.joint", why)), } },
+    err(why) => result.err(about(world, id, "sim.joint", why)),
+  }
+}
+pub fn set_joint(world: ref<scene.Scene>, id: u64, j: ref<Joint>) -> result<unit, codec.Error> effects {alloc} {
+  match joint_problem(world, id, j) { ok(_) => {}, err(why) => { return result.err(about(world, id, "sim.joint", why)) }, }
+  scene.set_note(world, id, "sim.joint", str.view(try Joint_encode(j)))
+}
+pub fn rope_of(world: ref<scene.Scene>, id: u64) -> result<option<Rope>, codec.Error> effects {alloc} {
+  let words: string = scene.note(world, id, "sim.rope")
+  if str.len(str.view(words)) == 0 { return result.ok(option.none()) }
+  match Rope_decode(words) {
+    ok(found) => { var held: Rope = found
+      match rope_problem(world, id, held) { ok(_) => result.ok(option.some(held)), err(why) => result.err(about(world, id, "sim.rope", why)), } },
+    err(why) => result.err(about(world, id, "sim.rope", why)),
+  }
+}
+pub fn set_rope(world: ref<scene.Scene>, id: u64, r: ref<Rope>) -> result<unit, codec.Error> effects {alloc} {
+  match rope_problem(world, id, r) { ok(_) => {}, err(why) => { return result.err(about(world, id, "sim.rope", why)) }, }
+  scene.set_note(world, id, "sim.rope", str.view(try Rope_encode(r)))
+}
+pub fn new_hair(style: str) -> Hair effects {alloc} { Hair {style: string.copy(style)} }
+pub fn hair_of(world: ref<scene.Scene>, id: u64) -> result<option<Hair>, codec.Error> effects {alloc} {
+  let words: string = scene.note(world, id, "sim.hair")
+  if str.len(str.view(words)) == 0 { return result.ok(option.none()) }
+  match Hair_decode(words) {
+    ok(found) => { var held: Hair = found
+      match hair_problem(world, id, held) { ok(_) => result.ok(option.some(held)), err(why) => result.err(about(world, id, "sim.hair", why)), } },
+    err(why) => result.err(about(world, id, "sim.hair", why)),
+  }
+}
+pub fn set_hair(world: ref<scene.Scene>, id: u64, h: ref<Hair>) -> result<unit, codec.Error> effects {alloc} {
+  match hair_problem(world, id, h) { ok(_) => {}, err(why) => { return result.err(about(world, id, "sim.hair", why)) }, }
+  scene.set_note(world, id, "sim.hair", str.view(try Hair_encode(h)))
+}
+// Take away what is said about a thing's simulation (0: the scene's own settings). Returns how many notes went.
+pub fn clear(world: ref<scene.Scene>, id: u64) -> u64 effects {alloc} {
+  var gone: u64 = 0
+  var kind: u64 = 0
+  loop {
+    if kind == NAMES { break }
+    let words: string = scene.note(world, id, note_name(kind))
+    if str.len(str.view(words)) > 0 {
+      let _ = scene.set_note(world, id, note_name(kind), "")
+      gone = gone + 1
+    }
+    kind = kind + 1
+  }
+  gone
+}
+// Everything the scene says about its simulation, read and checked; the error names the thing and the field.
+pub fn problem(world: ref<scene.Scene>) -> result<unit, codec.Error> effects {alloc} {
+  let _ = try world_of(world)
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(world, field=notes)) { break }
+    let owner: u64 = array.borrow(struct.borrow(world, field=notes), i).owner
+    let name: string = string.copy(str.view(struct.borrow(array.borrow(struct.borrow(world, field=notes), i), field=name)))
+    i = i + 1
+    if str.eq(str.view(name), "sim.body") { let _ = try body_of(world, owner) }
+    if str.eq(str.view(name), "sim.cloth") { let _ = try cloth_of(world, owner) }
+    if str.eq(str.view(name), "sim.wear") { let _ = try wear_of(world, owner) }
+    if str.eq(str.view(name), "sim.joint") { let _ = try joint_of(world, owner) }
+    if str.eq(str.view(name), "sim.fall") { let _ = try fall_of(world, owner) }
+    if str.eq(str.view(name), "sim.rope") { let _ = try rope_of(world, owner) }
+    if str.eq(str.view(name), "sim.hair") { let _ = try hair_of(world, owner) }
+  }
+  result.ok(())
+}
+
+// ---------------------------------------------------------------- whole operations
+// Saw a box into nx * ny * nz smaller ones, free and glued together, that come apart where the glue takes more than `strength`
+// newtons per square metre. The box becomes a group of the same name and place; its id, motion and notes stay with the group. The
+// answer is the number of pieces.
+pub fn saw(world: ref<scene.Scene>, id: u64, nx: u64, ny: u64, nz: u64, strength: f64) -> result<u64, codec.Error> effects {alloc} {
+  let slot: u64 = match scene.slot_of(world, scene.OBJECTS, id) { some(value) => value, none => { return result.err(bad("", "the id of a box", string.from_int(id))) }, }
+  let entry: ref<scene.Object> = array.borrow(struct.borrow(world, field=objects), slot)
+  if not str.eq(str.view(struct.borrow(entry, field=kind)), "box") { return result.err(bad("", "a box", str.view(struct.borrow(entry, field=kind)))) }
+  if nx > 2000 or ny > 2000 or nz > 2000 { return result.err(bad("pieces", "2 to 2000 pieces in all", "more")) }
+  if nx < 1 or ny < 1 or nz < 1 or nx * ny * nz < 2 or nx * ny * nz > 2000 { return result.err(bad("pieces", "2 to 2000 pieces in all", string.from_int(nx * ny * nz))) }
+  if not within(strength, 0.0, 1.0e12) { return result.err(bad("strength", "0 newtons per square metre or more", string.from_float(strength))) }
+  let size: space.Vec = entry.size
+  let name: string = string.copy(str.view(struct.borrow(entry, field=name)))
+  let r: u8 = entry.r
+  let g: u8 = entry.g
+  let b: u8 = entry.b
+  let colored: bool = entry.colored
+  let fx: f64 = cast.float(nx)
+  let fy: f64 = cast.float(ny)
+  let fz: f64 = cast.float(nz)
+  let one: space.Vec = space.vec(size.x / fx, size.y / fy, size.z / fz)
+  // On a copy, so that a refusal half way changes nothing.
+  var made: scene.Scene = scene.copy(world)
+  let given: option<Body> = try body_of(world, id)
+  var matter: Body = match given { some(value) => value, none => new_body("free"), }
+  let free: string = string.copy("free")
+  matter.role = free
+  matter.mass = 0.0
+  matter.release = 0.0
+  let _ = scene.set_note(made, id, "sim.body", "")
+  let changed: ref<scene.Object> = array.borrow(struct.borrow(made, field=objects), slot)
+  let _ = ref.swap(struct.borrow(changed, field=kind), string.copy("group"))
+  changed.checker = 0.0
+  let set: World = try world_of(world)
+  let place: space.Place = motion.object_place(world, slot, set.start)
+  var ids: array<u64> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == nx * ny * nz { break }
+    let x: f64 = cast.float(i % nx)
+    let y: f64 = cast.float(i / nx % ny)
+    let z: f64 = cast.float(i / nx / ny)
+    var words: string = string.copy(str.view(name))
+    string.append(words, " piece ")
+    string.append(words, string.from_int(i + 1))
+    var piece: scene.Object = scene.object(str.view(words), "box", one, space.vec((x + 0.5) * one.x - 0.5 * size.x, (y + 0.5) * one.y - 0.5 * size.y, (z + 0.5) * one.z - 0.5 * size.z))
+    piece.parent = id
+    piece.r = r
+    piece.g = g
+    piece.b = b
+    piece.colored = colored
+    let next: u64 = try scene.add_object(made, piece)
+    try set_body(made, next, matter)
+    array.push(ids, next)
+    i = i + 1
+  }
+  if strength > 0.0 {
+    i = 0
+    loop {
+      if i == array.len(ids) { break }
+      let at: ref<scene.Object> = array.borrow(struct.borrow(made, field=objects), option.unwrap(scene.slot_of(made, scene.OBJECTS, array.get(ids, i))))
+      let middle: space.Vec = at.at
+      var way: u64 = 0
+      loop {
+        if way == 3 { break }
+        let last: bool = if way == 0 { i % nx + 1 == nx } else if way == 1 { i / nx % ny + 1 == ny } else { i / nx / ny + 1 == nz }
+        if not last {
+          let other: u64 = i + (if way == 0 { 1 } else if way == 1 { nx } else { nx * ny })
+          let half: space.Vec = if way == 0 { space.vec(0.5 * one.x, 0.0, 0.0) } else if way == 1 { space.vec(0.0, 0.5 * one.y, 0.0) } else { space.vec(0.0, 0.0, 0.5 * one.z) }
+          let area: f64 = if way == 0 { one.y * one.z } else if way == 1 { one.x * one.z } else { one.x * one.y }
+          let thin: f64 = if way == 0 { if one.y < one.z { one.y } else { one.z } } else if way == 1 { if one.x < one.z { one.x } else { one.z } } else { if one.x < one.y { one.x } else { one.y } }
+          var words: string = string.copy(str.view(name))
+          string.append(words, " glue ")
+          string.append(words, string.from_int(array.get(ids, i)))
+          string.append(words, "-")
+          string.append(words, string.from_int(array.get(ids, other)))
+          var holder: scene.Object = scene.object(str.view(words), "group", space.vec(0.0, 0.0, 0.0), space.zero())
+          holder.parent = id
+          let keeper: u64 = try scene.add_object(made, holder)
+          var glue: Joint = new_joint("glue", array.get(ids, i), array.get(ids, other), space.point(place, space.plus(middle, half)))
+          glue.breaks = strength * area
+          // A joint of this area bent over its thinner side gives way at a sixth of that times its thickness.
+          glue.twist = strength * area * thin / 6.0
+          let _ = try set_joint(made, keeper, glue)
+        }
+        way = way + 1
+      }
+      i = i + 1
+    }
+  }
+  try scene.problem(made)
+  let _ = ref.swap(world, made)
+  result.ok(array.len(ids))
+}
+
+// ---------------------------------------------------------------- is a bake still right?
+// A text that says everything the motion depends on: the scene without what only concerns pictures and words. The same
+// text gives the same motion on the same kind of machine.
+pub fn matters(world: ref<scene.Scene>) -> result<string, codec.Error> effects {alloc} {
+  var bare: scene.Scene = scene.copy(world)
+  loop { match array.pop(struct.borrow(bare, field=shots)) { some(_) => {}, none => { break }, } }
+  var tracks: array<scene.Track> = ref.swap(struct.borrow(bare, field=tracks), array.new())
+  // Tracks keep their order; popping turns it round twice.
+  var turned: array<scene.Track> = array.new()
+  loop { match array.pop(tracks) { some(track) => { array.push(turned, track) }, none => { break }, } }
+  loop {
+    match array.pop(turned) {
+      some(track) => {
+        let target: u64 = track.target
+        if not option.is_some(scene.slot_of(world, scene.CAMERAS, target)) { array.push(struct.borrow(bare, field=tracks), track) } },
+      none => { break },
+    }
+  }
+  loop { match array.pop(struct.borrow(bare, field=cameras)) { some(_) => {}, none => { break }, } }
+  loop { match array.pop(struct.borrow(bare, field=kept)) { some(_) => {}, none => { break }, } }
+  var notes: array<scene.Note> = ref.swap(struct.borrow(bare, field=notes), array.new())
+  var kind: u64 = 0
+  loop {
+    if kind == NAMES { break }
+    var i: u64 = 0
+    loop {
+      if i == array.len(notes) { break }
+      let note: ref<scene.Note> = array.borrow(notes, i)
+      if str.eq(str.view(struct.borrow(note, field=name)), note_name(kind)) and option.is_some(owner_left(bare, note.owner)) {
+        array.push(struct.borrow(bare, field=notes), scene.Note {owner: note.owner, name: string.copy(note_name(kind)), text: string.copy(str.view(struct.borrow(note, field=text)))})
+      }
+      i = i + 1
+    }
+    kind = kind + 1
+  }
+  bare.name = string.new()
+  bare.next_id = 4294967295
+  bare.back_r = 0
+  bare.back_g = 0
+  bare.back_b = 0
+  bare.light = space.vec(0.0, 1.0, 0.0)
+  bare.ambient = 1.0
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(bare, field=objects)) { break }
+    let o: ref<scene.Object> = array.borrow(struct.borrow(bare, field=objects), i)
+    let _ = ref.swap(struct.borrow(o, field=name), string.copy("x"))
+    let _ = ref.swap(struct.borrow(o, field=label), string.new())
+    let _ = ref.swap(struct.borrow(o, field=about), string.new())
+    let _ = ref.swap(struct.borrow(o, field=picture), string.new())
+    o.r = 0
+    o.g = 0
+    o.b = 0
+    o.colored = false
+    o.checker = 0.0
+    o.lit = true
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(bare, field=actors)) { break }
+    let a: ref<scene.Actor> = array.borrow(struct.borrow(bare, field=actors), i)
+    let _ = ref.swap(struct.borrow(a, field=name), string.copy("x"))
+    let _ = ref.swap(struct.borrow(a, field=label), string.new())
+    let _ = ref.swap(struct.borrow(a, field=picture), string.new())
+    a.r = 0
+    a.g = 0
+    a.b = 0
+    i = i + 1
+  }
+  var out: string = string.copy("engine ")
+  string.append(out, string.from_int(ENGINE))
+  string.append(out, "\n")
+  string.append(out, str.view(try file.encode(bare)))
+  result.ok(out)
+}
+fn owner_left(bare: ref<scene.Scene>, id: u64) -> option<u64> effects {} {
+  if id == 0 { return option.some(0) }
+  match scene.find(bare, id) { some(_) => option.some(id), none => option.none(), }
+}
+pub fn fingerprint(world: ref<scene.Scene>) -> result<string, codec.Error> effects {alloc} {
+  let words: string = try matters(world)
+  result.ok(bytes.hex(bytes.view(hash.sha256(str.bytes(str.view(words))))))
+}

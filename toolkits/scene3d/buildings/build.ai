@@ -1,0 +1,885 @@
+// A plan becomes ordinary things of a scene, and stays joined to them: the building keeps its plan as a note, and which part of it became
+// which object. When the plan changes, objects that are still wanted keep their ids and only move, new ones come, others go; what a
+// person changed by hand is left alone, and furniture, people and cameras go along with the walls of the room they are in.
+//
+// Notes on the building: "plan" (the plan as text), "building" (form, land), "parts" (a line for each part: key=id:shape:looks, where the
+// last two are checksums of what was made, so that a change by hand is noticed).
+module toolkit.scene3d.buildings.build
+import "../model/bodies.ai" as bodies
+import "../model/body.ai" as body
+import "../model/letters.ai" as letters
+import "../model/make.ai" as make
+import "../motion.ai" as motion
+import "../scene.ai" as scene
+import "../space.ai" as space
+import "area.ai" as area
+import "bent_parts.ai" as bent_parts
+import "facade.ai" as facade
+import "fittings.ai" as fittings
+import "lift_keys.ai" as lift_keys
+import "parts.ai" as parts
+import "plan.ai" as plan
+import "storeys.ai" as storeys
+import "walls.ai" as walls
+import std.codec as codec
+import std.float as fl
+import std.text as text
+
+pub type Record = struct { key: string, id: u64, shape: u64, looks: u64 }
+// kept: parts left as somebody changed them. homeless: things whose room is gone; they stay where they were.
+pub type Report = struct { made: u64, changed: u64, removed: u64, kept: u64, carried: u64, homeless: u64 }
+
+fn told(failure: codec.Error own) -> string effects {alloc} { codec.describe(failure) }
+
+// ---------------------------------------------------------------- checksums
+fn stir(sum: u64, value: u64) -> u64 effects {} { mul.wrap(sum ^ value, 1099511628211) ^ (sum >> 29) }
+fn stir_real(sum: u64, value: f64) -> u64 effects {} {
+  // To a hundredth of a millimetre: the same after any detour through a file.
+  let v: i64 = cast.sat(fl.round(value * 100000.0))
+  stir(sum, cast.wrap(v))
+}
+fn stir_vec(sum: u64, v: space.Vec) -> u64 effects {} { stir_real(stir_real(stir_real(sum, v.x), v.y), v.z) }
+fn stir_text(sum: u64, words: str) -> u64 effects {} {
+  var out: u64 = sum
+  var i: u64 = 0
+  loop {
+    if i == str.len(words) { return stir(out, i + 7) }
+    let c: u8 = cast.bits(view.get(str.bytes(words), i))
+    out = stir(out, cast.wrap(c))
+    i += 1
+  }
+  out
+}
+const START: u64 = 14695981039346656037
+fn shape_sum(e: ref<scene.Object>) -> u64 effects {} {
+  var s: u64 = stir_vec(stir_vec(START, e.at), e.size)
+  s = stir_real(stir_real(stir_real(stir_real(s, e.turn.x), e.turn.y), e.turn.z), e.turn.w)
+  stir_text(stir_text(s, str.view(struct.borrow(e, field=kind))), str.view(struct.borrow(e, field=body))) % 4294967296
+}
+fn looks_sum(e: ref<scene.Object>) -> u64 effects {} {
+  let r: u64 = cast.wrap(e.r)
+  let g: u64 = cast.wrap(e.g)
+  let b: u64 = cast.wrap(e.b)
+  var s: u64 = stir(START, r * 65536 + g * 256 + b)
+  s = stir(s, if e.colored { 1 } else { 0 })
+  s = stir_real(s, e.checker)
+  stir_text(stir_text(s, str.view(struct.borrow(e, field=label))), str.view(struct.borrow(e, field=about))) % 4294967296
+}
+
+// ---------------------------------------------------------------- what a building knows of itself
+pub fn is_building(world: ref<scene.Scene>, id: u64) -> bool effects {alloc} { str.len(str.view(scene.note(world, id, "plan"))) > 0 }
+// The first building of a scene, or none.
+pub fn first(world: ref<scene.Scene>) -> option<u64> effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(world.notes) { return option.none() }
+    let n: ref<scene.Note> = array.borrow(world.notes, i)
+    if str.eq(str.view(struct.borrow(n, field=name)), "plan") and n.owner != 0 { return option.some(n.owner) }
+    i += 1
+  }
+  option.none()
+}
+pub fn plan_of(world: ref<scene.Scene>, id: u64) -> result<plan.Plan, string> effects {alloc} {
+  let words: string = scene.note(world, id, "plan")
+  if str.len(words) == 0 { return result.err("this is not a building made from a plan") }
+  match plan.read(words) { ok(p) => result.ok(p), err(why) => result.err(plan.two("the building's plan was damaged: ", why)), }
+}
+pub type Setting = struct { form: u64, ground: f64 }
+pub fn setting_of(world: ref<scene.Scene>, id: u64) -> Setting effects {alloc} {
+  let words: string = scene.note(world, id, "building")
+  var p: array<string> = text.split(words, "|")
+  if array.len(p) != 2 { return Setting {form: parts.PLAIN, ground: 0.0} }
+  let form: u64 = match parts.form_of(str.view(array.borrow(p, 0))) { some(v) => v, none => parts.PLAIN, }
+  Setting {form: form, ground: match text.parse_f64(str.view(array.borrow(p, 1))) { some(v) => space.clamp(v, 0.0, 1000.0), none => 0.0, }}
+}
+pub fn records(world: ref<scene.Scene>, id: u64) -> array<Record> effects {alloc} {
+  var out: array<Record> = array.new()
+  let words: string = scene.note(world, id, "parts")
+  var list: array<string> = text.lines(words)
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { break }
+    let line: str = str.view(array.borrow(list, i))
+    i += 1
+    let at: u64 = match str.find(line, "=") { some(v) => v, none => { continue }, }
+    var three: array<string> = text.split(str.slice(line, at + 1, str.len(line)), ":")
+    if array.len(three) != 3 { continue }
+    let a: u64 = match text.parse_u64(str.view(array.borrow(three, 0))) { some(v) => v, none => { continue }, }
+    let b: u64 = match text.parse_u64(str.view(array.borrow(three, 1))) { some(v) => v, none => 0, }
+    let c: u64 = match text.parse_u64(str.view(array.borrow(three, 2))) { some(v) => v, none => 0, }
+    array.push(out, Record {key: string.copy(str.slice(line, 0, at)), id: a, shape: b, looks: c})
+  }
+  if is_copy(world, id, out) { relinked(world, id, out) }
+  out
+}
+// A copied building still names the parts of the one it was copied from.
+fn is_copy(world: ref<scene.Scene>, id: u64, list: ref<array<Record>>) -> bool effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { return false }
+    match scene.slot_of(world, scene.OBJECTS, array.borrow(list, i).id) { some(slot) => { return not scene.is_within(world, slot, id) }, none => {}, }
+    i += 1
+  }
+  // Every part is gone, or the first building is: it has none of its own to speak of.
+  false
+}
+// Its own parts have the same names as the first one's.
+fn relinked(world: ref<scene.Scene>, id: u64, list: ref<array<Record>>) -> unit effects {alloc} {
+  var mine: array<u64> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(world.objects) { break }
+    if scene.is_within(world, i, id) { array.push(mine, i) }
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == array.len(list) { return () }
+    let r: ref<Record> = array.borrow(list, i)
+    i += 1
+    let from: u64 = match scene.slot_of(world, scene.OBJECTS, r.id) { some(v) => v, none => { continue }, }
+    let name: string = scene.name_at(world, scene.OBJECTS, from)
+    r.id = 0
+    var k: u64 = 0
+    loop {
+      if k == array.len(mine) { break }
+      if str.eq(str.view(struct.borrow(array.borrow(world.objects, array.get(mine, k)), field=name)), str.view(name)) {
+        r.id = array.borrow(world.objects, array.get(mine, k)).id
+        break
+      }
+      k += 1
+    }
+  }
+}
+pub fn record_of(list: ref<array<Record>>, key: str) -> option<u64> effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { return option.none() }
+    if str.eq(str.view(struct.borrow(array.borrow(list, i), field=key)), key) { return option.some(i) }
+    i += 1
+  }
+  option.none()
+}
+// The object a part became: "room:kitchen", "wall:hall|living", "door:hall|living", "stairs:hall|landing". None when it is gone.
+pub fn part_id(world: ref<scene.Scene>, building: u64, key: str) -> option<u64> effects {alloc} {
+  var list: array<Record> = records(world, building)
+  match record_of(list, key) {
+    some(i) => {
+      let id: u64 = array.borrow(list, i).id
+      if option.is_some(scene.slot_of(world, scene.OBJECTS, id)) { option.some(id) } else { option.none() } },
+    none => option.none(),
+  }
+}
+fn keep_records(world: ref<scene.Scene>, building: u64, list: ref<array<Record>>) -> result<unit, string> effects {alloc} {
+  var out: string = string.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { break }
+    let r: ref<Record> = array.borrow(list, i)
+    string.append(out, r.key)
+    string.append(out, "=")
+    string.append(out, string.from_int(r.id))
+    string.append(out, ":")
+    string.append(out, string.from_int(r.shape))
+    string.append(out, ":")
+    string.append(out, string.from_int(r.looks))
+    string.append(out, "\n")
+    i += 1
+  }
+  noted(world, building, "parts", out)
+}
+fn noted(world: ref<scene.Scene>, id: u64, name: str, words: str) -> result<unit, string> effects {alloc} {
+  match scene.set_note(world, id, name, words) { ok(_) => result.ok(()), err(failure) => result.err(told(failure)), }
+}
+
+// ---------------------------------------------------------------- shapes that are no boxes
+fn solid_of(places: ref<array<space.Vec>>, faces: ref<array<u32>>) -> result<body.Body, string> effects {alloc} { make.from_lists(places, faces, 0) }
+// words: what parts.ai said of it; size: its box. The font is only needed for letters.
+fn shaped(words: str, size: space.Vec, font: ref<bytes>) -> result<option<body.Body>, string> effects {alloc} {
+  let x: f64 = size.x * 0.5
+  let y: f64 = size.y * 0.5
+  let z: f64 = size.z * 0.5
+  if str.eq(words, "wedge") {
+    // A triangle with its top in the middle, as thick as the wall.
+    let peak: f64 = 0.0
+    var places: array<space.Vec> = [space.vec(-x, -y, z), space.vec(x, -y, z), space.vec(peak, y, z), space.vec(-x, -y, -z), space.vec(x, -y, -z), space.vec(peak, y, -z)]
+    var faces: array<u32> = [3, 0, 1, 2, 3, 5, 4, 3, 4, 0, 3, 4, 1, 4, 1, 4, 5, 2, 4, 2, 5, 3, 0]
+    return result.ok(option.some(try solid_of(places, faces)))
+  }
+  if str.starts_with(words, "solid ") {
+    let bar: u64 = match str.find(words, "|") { some(v) => v, none => { return result.err("a shape without faces") }, }
+    var places: array<space.Vec> = array.new()
+    var numbers: array<string> = text.split(str.slice(words, 6, bar), ",")
+    var i: u64 = 0
+    loop {
+      if i + 2 >= array.len(numbers) { break }
+      array.push(places, space.vec(float_of(str.view(array.borrow(numbers, i))), float_of(str.view(array.borrow(numbers, i + 1))), float_of(str.view(array.borrow(numbers, i + 2)))))
+      i += 3
+    }
+    var faces: array<u32> = array.new()
+    numbers = text.split(str.slice(words, bar + 1, str.len(words)), ",")
+    i = 0
+    loop {
+      if i == array.len(numbers) { break }
+      array.push(faces, match text.parse_u64(str.view(array.borrow(numbers, i))) { some(v) => cast.sat(v), none => 0, })
+      i += 1
+    }
+    return result.ok(option.some(try solid_of(places, faces)))
+  }
+  if str.starts_with(words, "letters ") and view.len(bytes.view(font)) > 0 {
+    let rest: str = str.slice(words, 8, str.len(words))
+    let at: u64 = match str.find(rest, " ") { some(v) => v, none => { return result.ok(option.none()) }, }
+    let em: f64 = match text.parse_f64(str.slice(rest, 0, at)) { some(v) => v, none => 0.3, }
+    var style: letters.Style = letters.style(em, size.z)
+    style.align = letters.MIDDLE
+    style.steps = 3
+    match letters.solid(bytes.copy(bytes.view(font)), str.slice(rest, at + 1, str.len(rest)), style) {
+      ok(made) => {
+        // Around the middle of the board, whatever the letters reach up to.
+        var b: body.Body = made
+        var low: space.Vec = space.vec(1.0e9, 1.0e9, 1.0e9)
+        var high: space.Vec = space.times(low, -1.0)
+        var i: u64 = 0
+        loop {
+          if i == body.vert_count(b) { break }
+          low = body.low_of(low, body.where(b, i))
+          high = body.high_of(high, body.where(b, i))
+          i += 1
+        }
+        if body.vert_count(b) == 0 { return result.ok(option.none()) }
+        body.placed(b, space.place(space.still(), space.times(space.between(low, high, 0.5), -1.0)))
+        return result.ok(option.some(b)) },
+      err(_) => {},
+    }
+  }
+  result.ok(option.none())
+}
+fn float_of(words: str) -> f64 effects {alloc} { match text.parse_f64(words) { some(v) => v, none => 0.0, } }
+fn append(to: ref<array<u32>>, more: ref<array<u32>>) -> unit effects {alloc} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(more) { return () }
+    array.push(to, array.get(more, i))
+    i += 1
+  }
+}
+
+// ---------------------------------------------------------------- one part
+fn dressed(e: ref<scene.Object>, p: ref<parts.Part>, form: u64) -> unit effects {alloc} {
+  e.r = p.tone
+  e.g = p.tone
+  e.b = p.tone
+  e.colored = false
+  if (form == parts.FULL) and str.len(p.paint) > 0 {
+    let t: scene.Tone = facade.tone(p.paint)
+    e.r = t.r
+    e.g = t.g
+    e.b = t.b
+    e.colored = true
+  }
+  e.checker = p.checker
+  e.label = string.copy(str.view(p.label))
+  e.about = string.copy(str.view(p.about))
+}
+fn given_body(world: ref<scene.Scene>, b: ref<bodies.Bodies>, id: u64, p: ref<parts.Part>, font: ref<bytes>) -> result<unit, string> effects {alloc} {
+  if str.len(p.body) == 0 { return result.ok(()) }
+  match try shaped(p.body, p.size, font) {
+    some(made) => bodies.give(b, world, option.unwrap(scene.slot_of(world, scene.OBJECTS, id)), made),
+    none => result.ok(()),
+  }
+}
+fn add_part(world: ref<scene.Scene>, b: ref<bodies.Bodies>, p: ref<parts.Part>, form: u64, up: u64, name: str, font: ref<bytes>) -> result<u64, string> effects {alloc} {
+  var made: scene.Object = scene.object(name, p.kind, p.size, p.at)
+  made.parent = up
+  made.turn = space.quat_unit(p.turn)
+  dressed(made, p, form)
+  let id: u64 = match scene.add_object(world, made) { ok(v) => v, err(failure) => { return result.err(told(failure)) }, }
+  try given_body(world, b, id, p, font)
+  try notes_in(world, id, p)
+  result.ok(id)
+}
+fn notes_in(world: ref<scene.Scene>, id: u64, p: ref<parts.Part>) -> result<unit, string> effects {alloc} {
+  var i: u64 = 0
+  loop {
+    if i + 1 >= array.len(p.notes) { return result.ok(()) }
+    try noted(world, id, str.view(array.borrow(p.notes, i)), str.view(array.borrow(p.notes, i + 1)))
+    i += 2
+  }
+  result.ok(())
+}
+fn name_taken(world: ref<scene.Scene>, name: str) -> bool effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(world.objects) { break }
+    if str.eq(str.view(struct.borrow(array.borrow(world.objects, i), field=name)), name) { return true }
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == array.len(world.actors) { break }
+    if str.eq(str.view(struct.borrow(array.borrow(world.actors, i), field=name)), name) { return true }
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == array.len(world.cameras) { return false }
+    if str.eq(str.view(struct.borrow(array.borrow(world.cameras, i), field=name)), name) { return true }
+    i += 1
+  }
+  false
+}
+pub fn free_name(world: ref<scene.Scene>, name: str) -> string effects {alloc} {
+  var out: string = string.copy(name)
+  var n: u64 = 2
+  loop {
+    if not name_taken(world, out) { return out }
+    out = plan.three(name, " ", string.from_int(n))
+    n += 1
+  }
+  out
+}
+// The name a part gets in the scene: behind that of its group, or one of its own that nothing else has.
+fn name_for(world: ref<scene.Scene>, p: ref<parts.Part>, up: u64, prefix: str) -> string effects {alloc} {
+  if str.starts_with(p.name, "-") {
+    let slot: u64 = option.unwrap(scene.slot_of(world, scene.OBJECTS, up))
+    return plan.two(scene.name_at(world, scene.OBJECTS, slot), p.name)
+  }
+  free_name(world, plan.two(prefix, p.name))
+}
+
+// ---------------------------------------------------------------- making a building
+fn letters_from(font: view<byte>) -> bytes effects {alloc} { bytes.copy(font) }
+// Put the building of a plan into a scene and give its id. name "" takes the plan's. parent 0 makes it a room of its own, which a shot can
+// show; inside something else it is a group. at: where the middle of its ground floor stands. ground: metres of land round it, or 0.
+// font: a font file for the letters of a sign, or nothing. Refused, the scene is as it was.
+pub fn add(world: ref<scene.Scene>, b: ref<bodies.Bodies>, p: ref<plan.Plan>, name: str, parent: u64, form: u64, at: space.Vec, yaw: f64, ground: f64, font: view<byte>) -> result<u64, string> effects {alloc} {
+  if form > 2 { return result.err("a form is mass, plain or full") }
+  if not space.finite(at) or not fl.is_finite(yaw) or not (ground >= 0.0 and ground <= 1000.0) { return result.err("a place, a direction and 0 to 1000 metres of land are numbers") }
+  try plan.problem(p)
+  let shell: walls.Shell = try walls.make(p)
+  let before: scene.Scene = scene.copy(world)
+  var held: walls.Shell = shell
+  match add_in(world, b, p, held, name, parent, form, at, yaw, ground, font) {
+    ok(id) => result.ok(id),
+    err(why) => {
+      let _ = ref.swap(world, before)
+      result.err(why) },
+  }
+}
+fn add_in(world: ref<scene.Scene>, b: ref<bodies.Bodies>, p: ref<plan.Plan>, shell: ref<walls.Shell>, name: str, parent: u64, form: u64, at: space.Vec, yaw: f64, ground: f64, font: view<byte>) -> result<u64, string> effects {alloc} {
+  let title: string = if str.len(name) > 0 { string.copy(name) } else if str.len(p.name) > 0 { string.copy(str.view(p.name)) } else { string.copy("House") }
+  let whole: string = free_name(world, title)
+  var root: scene.Object = scene.object(whole, if parent == 0 { "room" } else { "group" }, size_of(p, shell), at)
+  root.parent = parent
+  root.turn = space.yaw(yaw)
+  let look: facade.Facade = facade.named(p.facade)
+  root.about = string.copy(str.view(look.about))
+  let id: u64 = match scene.add_object(world, root) { ok(v) => v, err(failure) => { return result.err(told(failure)) }, }
+  try noted(world, id, "plan", plan.write(p))
+  try noted(world, id, "building", plan.three(parts.form_name(form), "|", parts.number(ground)))
+  var list: array<parts.Part> = storeys.make(p, shell, form, ground)
+  fittings.add(list, p, shell, form)
+  var kept: array<Record> = array.new()
+  var letters_file: bytes = letters_from(font)
+  let prefix: string = if parent == 0 { string.new() } else { plan.two(whole, " ") }
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { break }
+    let one: ref<parts.Part> = array.borrow(list, i)
+    let up: u64 = if str.len(one.up) == 0 { id } else { array.borrow(kept, option.unwrap(record_of(kept, one.up))).id }
+    let title: string = name_for(world, one, up, prefix)
+    let made: u64 = try add_part(world, b, one, form, up, title, letters_file)
+    let e: ref<scene.Object> = array.borrow(world.objects, option.unwrap(scene.slot_of(world, scene.OBJECTS, made)))
+    array.push(kept, Record {key: string.copy(str.view(one.key)), id: made, shape: shape_sum(e), looks: looks_sum(e)})
+    i += 1
+  }
+  try keep_records(world, id, kept)
+  result.ok(id)
+}
+// All it covers, and how high its rooms go: what a camera is kept inside of.
+fn size_of(p: ref<plan.Plan>, shell: ref<walls.Shell>) -> space.Vec effects {alloc} {
+  let r: area.Rect = parts.plan_middle(p, shell)
+  space.vec(plan.metres(area.wide(r)), plan.metres(array.get(shell.base, array.len(shell.base) - 1)), plan.metres(area.deep(r)))
+}
+
+// ---------------------------------------------------------------- changing one
+// How the ground moves from an old plan to a new one: a list of rooms with their clear floors before and after, in metres of the building.
+type Room = struct { key: string, storey: u64, gone: bool, low0: space.Vec, high0: space.Vec, low1: space.Vec, high1: space.Vec }
+type Drift = struct { rooms: array<Room>, bases0: array<f64>, bases1: array<f64>, all: Room }
+fn corner(r: area.Rect, middle: area.Rect, high: bool, y: f64) -> space.Vec effects {} {
+  let x: i64 = (middle.x0 + middle.x1) / 2
+  let z: i64 = (middle.z0 + middle.z1) / 2
+  if high { space.vec(plan.metres(r.x1 - x), y, plan.metres(r.z1 - z)) } else { space.vec(plan.metres(r.x0 - x), y, plan.metres(r.z0 - z)) }
+}
+fn drift_of(p0: ref<plan.Plan>, s0: ref<walls.Shell>, p1: ref<plan.Plan>, s1: ref<walls.Shell>) -> Drift effects {alloc} {
+  let m0: area.Rect = parts.plan_middle(p0, s0)
+  let m1: area.Rect = parts.plan_middle(p1, s1)
+  var d: Drift = Drift {rooms: array.new(), bases0: array.new(), bases1: array.new(),
+    all: Room {key: string.new(), storey: 0, gone: false, low0: corner(m0, m0, false, 0.0), high0: corner(m0, m0, true, 0.0), low1: corner(m1, m1, false, 0.0), high1: corner(m1, m1, true, 0.0)}}
+  var i: u64 = 0
+  loop {
+    if i == array.len(s0.base) { break }
+    array.push(d.bases0, plan.metres(array.get(s0.base, i)))
+    i += 1
+  }
+  // The same storey has another number when cellars come or go; one that is gone keeps its height.
+  i = 0
+  loop {
+    if i == array.len(s0.base) { break }
+    let there: bool = i + p1.below >= p0.below and i + p1.below < p0.below + array.len(s1.base)
+    array.push(d.bases1, if there { plan.metres(array.get(s1.base, i + p1.below - p0.below)) } else { array.get(d.bases0, i) })
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == array.len(p0.rooms) { break }
+    let r: ref<plan.Room> = array.borrow(p0.rooms, i)
+    let a: area.Rect = parts.room_middle(p0, s0, i)
+    var one: Room = Room {key: string.copy(str.view(r.key)), storey: r.storey, gone: true, low0: corner(a, m0, false, 0.0), high0: corner(a, m0, true, 0.0), low1: space.zero(), high1: space.zero()}
+    match plan.room_slot(p1, r.key) { some(k) => {
+      let c: area.Rect = parts.room_middle(p1, s1, k)
+      one.gone = false
+      one.low1 = corner(c, m1, false, 0.0)
+      one.high1 = corner(c, m1, true, 0.0) }, none => {}, }
+    array.push(d.rooms, one)
+    i += 1
+  }
+  d
+}
+// Along one axis: what is near a wall stays that far from it, what is in the middle stays in the middle.
+fn along(v: f64, low0: f64, high0: f64, low1: f64, high1: f64) -> f64 effects {} {
+  let a: f64 = v - low0
+  let b: f64 = high0 - v
+  if fl.abs(a - b) < (high0 - low0) * 0.12 { return (low1 + high1) * 0.5 + (a - b) * 0.5 }
+  if a < b { low1 + a } else { high1 - b }
+}
+fn moved_in(r: ref<Room>, v: space.Vec) -> space.Vec effects {} { space.vec(along(v.x, r.low0.x, r.high0.x, r.low1.x, r.high1.x), v.y, along(v.z, r.low0.z, r.high0.z, r.low1.z, r.high1.z)) }
+// A place in the building's old metres, in its new ones.
+fn moved(d: ref<Drift>, v: space.Vec) -> space.Vec effects {} {
+  var s: u64 = 0
+  loop {
+    if s + 2 >= array.len(d.bases0) { break }
+    if v.y < array.get(d.bases0, s + 1) - 0.2 { break }
+    s += 1
+  }
+  let lift: f64 = if s < array.len(d.bases1) { array.get(d.bases1, s) - array.get(d.bases0, s) } else { 0.0 }
+  var i: u64 = 0
+  loop {
+    if i == array.len(d.rooms) { break }
+    let r: ref<Room> = array.borrow(d.rooms, i)
+    if r.storey == s and not r.gone and v.x >= r.low0.x - 0.15 and v.x <= r.high0.x + 0.15 and v.z >= r.low0.z - 0.15 and v.z <= r.high0.z + 0.15 {
+      let to: space.Vec = moved_in(r, v)
+      return space.vec(to.x, v.y + lift, to.z)
+    }
+    i += 1
+  }
+  let to: space.Vec = moved_in(struct.borrow(d, field=all), v)
+  space.vec(to.x, v.y + lift, to.z)
+}
+fn same_vec(a: space.Vec, b: space.Vec) -> bool effects {} { fl.abs(a.x - b.x) < 0.000001 and fl.abs(a.y - b.y) < 0.000001 and fl.abs(a.z - b.z) < 0.000001 }
+fn is_part(ids: ref<array<bool>>, id: u64) -> bool effects {} { id < array.len(ids) and array.get(ids, id) }
+
+// Change a building to a new plan, another form, or both. font as in `add`. Refused, the scene is as it was.
+pub fn change(world: ref<scene.Scene>, b: ref<bodies.Bodies>, building: u64, p: ref<plan.Plan>, form: u64, ground: f64, font: view<byte>) -> result<Report, string> effects {alloc} {
+  if form > 2 { return result.err("a form is mass, plain or full") }
+  if not (ground >= 0.0 and ground <= 1000.0) { return result.err("0 to 1000 metres of land") }
+  try plan.problem(p)
+  var old: plan.Plan = try plan_of(world, building)
+  var shell0: walls.Shell = try walls.make(old)
+  var shell1: walls.Shell = try walls.make(p)
+  let before: scene.Scene = scene.copy(world)
+  match change_in(world, b, building, old, shell0, p, shell1, form, ground, font) {
+    ok(report) => result.ok(report),
+    err(why) => {
+      let used: u64 = world.next_id
+      let _ = ref.swap(world, before)
+      let _ = used
+      result.err(why) },
+  }
+}
+fn change_in(world: ref<scene.Scene>, b: ref<bodies.Bodies>, building: u64, p0: ref<plan.Plan>, s0: ref<walls.Shell>, p1: ref<plan.Plan>, s1: ref<walls.Shell>, form: u64, ground: f64, font: view<byte>) -> result<Report, string> effects {alloc} {
+  var report: Report = Report {made: 0, changed: 0, removed: 0, kept: 0, carried: 0, homeless: 0}
+  var old: array<Record> = records(world, building)
+  var list: array<parts.Part> = storeys.make(p1, s1, form, ground)
+  fittings.add(list, p1, s1, form)
+  var mine: array<bool> = array.repeat(false, world.next_id)
+  var i: u64 = 0
+  loop {
+    if i == array.len(old) { break }
+    let id: u64 = array.borrow(old, i).id
+    if id < array.len(mine) { array.set(mine, id, true) }
+    i += 1
+  }
+  let root: u64 = match scene.slot_of(world, scene.OBJECTS, building) { some(v) => v, none => { return result.err("the building is gone") }, }
+  // The building's origin is the middle of its plan; the plan itself stays where it is in the world.
+  let m0: area.Rect = parts.plan_middle(p0, s0)
+  let m1: area.Rect = parts.plan_middle(p1, s1)
+  let shift: space.Vec = space.vec(plan.metres((m1.x0 + m1.x1) / 2 - (m0.x0 + m0.x1) / 2), 0.0, plan.metres((m1.z0 + m1.z1) / 2 - (m0.z0 + m0.z1) / 2))
+  let place0: space.Place = motion.object_place(world, root, 0.0)
+  let e: ref<scene.Object> = array.borrow(struct.borrow(world, field=objects), root)
+  e.at = space.plus(e.at, space.turned(e.turn, shift))
+  e.size = size_of(p1, s1)
+  let place1: space.Place = motion.object_place(world, root, 0.0)
+  var d: Drift = drift_of(p0, s0, p1, s1)
+  // Parts that are no longer wanted.
+  var leaving: array<u64> = array.new()
+  i = 0
+  loop {
+    if i == array.len(old) { break }
+    let r: ref<Record> = array.borrow(old, i)
+    var wanted: bool = false
+    var k: u64 = 0
+    loop {
+      if k == array.len(list) or wanted { break }
+      wanted = str.eq(str.view(struct.borrow(array.borrow(list, k), field=key)), str.view(r.key))
+      k += 1
+    }
+    if not wanted { array.push(leaving, r.id) }
+    i += 1
+  }
+  // Things that were put into it by somebody, before any group they hang in changes.
+  try carry_things(world, building, old, mine, leaving, d, shift, report)
+  carry_world(world, d, place0, place1, report)
+  i = 0
+  loop {
+    if i == array.len(leaving) { break }
+    if option.is_some(scene.slot_of(world, scene.OBJECTS, array.get(leaving, i))) {
+      match scene.remove(world, array.get(leaving, i)) { ok(n) => { report.removed += n }, err(failure) => { return result.err(told(failure)) }, }
+    }
+    i += 1
+  }
+  var moving: array<lift_keys.Rest> = array.new()
+  i = 0
+  loop {
+    if i == array.len(old) { break }
+    lift_keys.note(moving, world, str.view(array.borrow(old, i).key), array.borrow(old, i).id)
+    i += 1
+  }
+  var fresh: array<Record> = array.new()
+  var letters_file: bytes = letters_from(font)
+  let nested: bool = array.borrow(world.objects, option.unwrap(scene.slot_of(world, scene.OBJECTS, building))).parent != 0
+  let prefix: string = if nested { plan.two(scene.name_at(world, scene.OBJECTS, option.unwrap(scene.slot_of(world, scene.OBJECTS, building))), " ") } else { string.new() }
+  i = 0
+  loop {
+    if i == array.len(list) { break }
+    let one: ref<parts.Part> = array.borrow(list, i)
+    i += 1
+    let up: u64 = if str.len(one.up) == 0 { building } else { match record_of(fresh, one.up) { some(k) => array.borrow(fresh, k).id, none => 0, } }
+    // Somebody took its group out: it stays out.
+    if up == 0 or not option.is_some(scene.slot_of(world, scene.OBJECTS, up)) {
+      array.push(fresh, Record {key: string.copy(str.view(one.key)), id: up_or(old, one.key), shape: 0, looks: 0})
+      continue
+    }
+    match record_of(old, one.key) {
+      some(k) => {
+        let was: ref<Record> = array.borrow(old, k)
+        let slot: u64 = match scene.slot_of(world, scene.OBJECTS, was.id) { some(v) => v, none => {
+          array.push(fresh, Record {key: string.copy(str.view(one.key)), id: was.id, shape: was.shape, looks: was.looks})
+          report.kept += 1
+          continue }, }
+        let _ = try renew(world, b, slot, one, was, form, letters_file, fresh, report)
+      },
+      none => {
+        let title: string = name_for(world, one, up, prefix)
+        let made: u64 = try add_part(world, b, one, form, up, title, letters_file)
+        let e: ref<scene.Object> = array.borrow(world.objects, option.unwrap(scene.slot_of(world, scene.OBJECTS, made)))
+        array.push(fresh, Record {key: string.copy(str.view(one.key)), id: made, shape: shape_sum(e), looks: looks_sum(e)})
+        report.made += 1
+      },
+    }
+  }
+  lift_keys.follow(world, moving, d.bases0, d.bases1, place0, place1)
+  rename_rooms(world, p0, p1, fresh)
+  try keep_records(world, building, fresh)
+  try noted(world, building, "plan", plan.write(p1))
+  try noted(world, building, "building", plan.three(parts.form_name(form), "|", parts.number(ground)))
+  match scene.problem(world) { ok(_) => result.ok(report), err(failure) => result.err(told(failure)), }
+}
+// A room with another name in the plan has it in the scene too, and so have its floor and ceiling, unless somebody named them.
+fn rename_rooms(world: ref<scene.Scene>, p0: ref<plan.Plan>, p1: ref<plan.Plan>, list: ref<array<Record>>) -> unit effects {alloc} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(p1.rooms) { return () }
+    let r: ref<plan.Room> = array.borrow(p1.rooms, i)
+    i += 1
+    let old: u64 = match plan.room_slot(p0, r.key) { some(v) => v, none => { continue }, }
+    let before: string = string.copy(str.view(struct.borrow(array.borrow(p0.rooms, old), field=name)))
+    if str.eq(str.view(before), str.view(r.name)) or str.len(str.view(r.name)) == 0 { continue }
+    let id: u64 = match record_of(list, str.view(parts.room_key(str.view(r.key)))) { some(k) => array.borrow(list, k).id, none => { continue }, }
+    let slot: u64 = match scene.slot_of(world, scene.OBJECTS, id) { some(v) => v, none => { continue }, }
+    let was: string = scene.name_at(world, scene.OBJECTS, slot)
+    if not str.starts_with(str.view(was), str.view(before)) { continue }
+    let now: string = free_name(world, str.view(r.name))
+    var k: u64 = 0
+    loop {
+      if k == array.len(world.objects) { break }
+      let name: string = scene.name_at(world, scene.OBJECTS, k)
+      let head: string = plan.two(str.view(was), "-")
+      if k == slot or (array.borrow(world.objects, k).parent == id and str.starts_with(str.view(name), str.view(head))) {
+        let fresh: string = if k == slot { string.copy(str.view(now)) } else { free_name(world, str.view(plan.two(str.view(now), str.slice(str.view(name), str.len(str.view(was)), str.len(str.view(name)))))) }
+        let e: ref<scene.Object> = array.borrow(struct.borrow(world, field=objects), k)
+        e.name = fresh
+      }
+      k += 1
+    }
+  }
+}
+fn up_or(old: ref<array<Record>>, key: str) -> u64 effects {} { match record_of(old, key) { some(k) => array.borrow(old, k).id, none => 0, } }
+fn renew(world: ref<scene.Scene>, b: ref<bodies.Bodies>, slot: u64, one: ref<parts.Part>, was: ref<Record>, form: u64, font: ref<bytes>, fresh: ref<array<Record>>, report: ref<Report>) -> result<unit, string> effects {alloc} {
+  let id: u64 = was.id
+  let first: ref<scene.Object> = array.borrow(world.objects, slot)
+  let shape_same: bool = shape_sum(first) == was.shape
+  let looks_same: bool = looks_sum(first) == was.looks
+  let from: u64 = shape_sum(first) ^ (looks_sum(first) << 1)
+  var shape: u64 = was.shape
+  var looks: u64 = was.looks
+  if shape_same {
+    let e: ref<scene.Object> = array.borrow(struct.borrow(world, field=objects), slot)
+    e.kind = string.copy(str.view(one.kind))
+    e.at = one.at
+    e.turn = space.quat_unit(one.turn)
+    e.size = one.size
+    e.body = string.new()
+    let _ = try given_body(world, b, id, one, font)
+    let _ = try notes_in(world, id, one)
+    shape = shape_sum(array.borrow(world.objects, slot))
+  }
+  if looks_same {
+    let e: ref<scene.Object> = array.borrow(struct.borrow(world, field=objects), slot)
+    dressed(e, one, form)
+    if scene.is_body(e) { e.checker = 0.0 }
+    looks = looks_sum(array.borrow(world.objects, slot))
+  }
+  if not shape_same or not looks_same { report.kept += 1 }
+  let now: ref<scene.Object> = array.borrow(world.objects, slot)
+  if from != shape_sum(now) ^ (looks_sum(now) << 1) { report.changed += 1 }
+  array.push(fresh, Record {key: string.copy(str.view(one.key)), id: id, shape: shape, looks: looks})
+  result.ok(())
+}
+
+// ---------------------------------------------------------------- what goes along
+// Is one thing standing on another, or was it put with it ("with" is a note furnish.ai writes)?
+fn host_of(world: ref<scene.Scene>, things: ref<array<u64>>, at: u64) -> option<u64> effects {alloc} {
+  let id: u64 = array.get(things, at)
+  match text.parse_u64(str.view(scene.note(world, id, "with"))) { some(v) => { if v != id and has(things, v) { return option.some(v) } }, none => {}, }
+  let me: ref<scene.Object> = array.borrow(world.objects, option.unwrap(scene.slot_of(world, scene.OBJECTS, id)))
+  if me.at.y < 0.05 { return option.none() }
+  var best: option<u64> = option.none()
+  var near: f64 = 0.8
+  var i: u64 = 0
+  loop {
+    if i == array.len(things) { return best }
+    let o: ref<scene.Object> = array.borrow(world.objects, option.unwrap(scene.slot_of(world, scene.OBJECTS, array.get(things, i))))
+    let far: f64 = space.distance(space.flat(me.at), space.flat(o.at))
+    if i != at and o.parent == me.parent and o.at.y < me.at.y - 0.01 and far < near {
+      near = far
+      best = option.some(o.id)
+    }
+    i += 1
+  }
+  best
+}
+fn has(list: ref<array<u64>>, value: u64) -> bool effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { return false }
+    if array.get(list, i) == value { return true }
+    i += 1
+  }
+  false
+}
+fn carry_things(world: ref<scene.Scene>, building: u64, old: ref<array<Record>>, mine: ref<array<bool>>, leaving: ref<array<u64>>, d: ref<Drift>, shift: space.Vec, report: ref<Report>) -> result<unit, string> effects {alloc} {
+  var things: array<u64> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(world.objects) { break }
+    let e: ref<scene.Object> = array.borrow(world.objects, i)
+    if not is_part(mine, e.id) and (e.parent == building or is_part(mine, e.parent)) { array.push(things, e.id) }
+    i += 1
+  }
+  // Where each goes is worked out before any of them moves.
+  var by: array<space.Vec> = array.new()
+  var homes: array<u64> = array.new()
+  var turns: array<space.Quat> = array.new()
+  let root: space.Place = motion.object_place(world, option.unwrap(scene.slot_of(world, scene.OBJECTS, building)), 0.0)
+  let undo: space.Place = match space.inverse(root) { some(v) => v, none => { return result.err("the building is squashed flat") }, }
+  i = 0
+  loop {
+    if i == array.len(things) { break }
+    let slot: u64 = option.unwrap(scene.slot_of(world, scene.OBJECTS, array.get(things, i)))
+    let e: ref<scene.Object> = array.borrow(world.objects, slot)
+    var delta: space.Vec = space.zero()
+    var home: u64 = e.parent
+    var turn: space.Quat = e.turn
+    if e.parent == building {
+      let to: space.Vec = moved(d, e.at)
+      delta = space.minus(to, e.at)
+    } else if has(leaving, e.parent) {
+      // Out of the room that goes, to the same spot of the building.
+      home = building
+      let there: space.Place = space.inside(undo, motion.object_place(world, slot, 0.0))
+      delta = space.minus(space.minus(there.at, shift), e.at)
+      turn = space.rotation(there)
+      report.homeless += 1
+    } else {
+      var k: u64 = 0
+      loop {
+        if k == array.len(d.rooms) { break }
+        let r: ref<Room> = array.borrow(d.rooms, k)
+        if not r.gone and up_or(old, parts.room_key(r.key)) == e.parent {
+          let middle0: space.Vec = space.between(r.low0, r.high0, 0.5)
+          let to: space.Vec = moved_in(r, space.plus(middle0, e.at))
+          delta = space.minus(space.minus(to, space.between(r.low1, r.high1, 0.5)), e.at)
+          break
+        }
+        k += 1
+      }
+    }
+    array.push(by, delta)
+    array.push(homes, home)
+    array.push(turns, turn)
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == array.len(things) { break }
+    var lead: u64 = i
+    var steps: u64 = 0
+    loop {
+      if steps == 5 { break }
+      match host_of(world, things, lead) { some(h) => {
+        var k: u64 = 0
+        loop {
+          if array.get(things, k) == h { break }
+          k += 1
+        }
+        if array.get(homes, k) != array.get(homes, i) { break }
+        lead = k }, none => { break }, }
+      steps += 1
+    }
+    if lead != i { array.set(by, i, space.vec(array.get(by, lead).x, array.get(by, i).y, array.get(by, lead).z)) }
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == array.len(things) { break }
+    let id: u64 = array.get(things, i)
+    let delta: space.Vec = array.get(by, i)
+    let slot: u64 = option.unwrap(scene.slot_of(world, scene.OBJECTS, id))
+    let e: ref<scene.Object> = array.borrow(struct.borrow(world, field=objects), slot)
+    e.parent = array.get(homes, i)
+    e.turn = array.get(turns, i)
+    if space.length(delta) > 0.000001 {
+      e.at = space.plus(e.at, delta)
+      report.carried += 1
+      shift_keys(world, id, delta)
+    }
+    i += 1
+  }
+  result.ok(())
+}
+fn shift_keys(world: ref<scene.Scene>, id: u64, by: space.Vec) -> unit effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(world.tracks) { return () }
+    let t: ref<scene.Track> = array.borrow(struct.borrow(world, field=tracks), i)
+    if t.target == id and str.eq(str.view(struct.borrow(t, field=channel)), "position") {
+      var k: u64 = 0
+      loop {
+        if k == array.len(t.keys) { break }
+        let key: ref<scene.Key> = array.borrow(struct.borrow(t, field=keys), k)
+        let v: ref<array<f64>> = struct.borrow(key, field=value)
+        array.set(v, 0, array.get(v, 0) + by.x)
+        array.set(v, 1, array.get(v, 1) + by.y)
+        array.set(v, 2, array.get(v, 2) + by.z)
+        k += 1
+      }
+    }
+    i += 1
+  }
+}
+// People and cameras stand in the world, not in the building.
+type Trip = struct { undo: space.Place, to: space.Place, near: f64 }
+fn travelled(d: ref<Drift>, t: Trip, v: space.Vec) -> space.Vec effects {} {
+  let here: space.Vec = space.point(t.undo, v)
+  // Only what is in the building or close to it.
+  let all: ref<Room> = struct.borrow(d, field=all)
+  if here.x < all.low0.x - t.near or here.x > all.high0.x + t.near or here.z < all.low0.z - t.near or here.z > all.high0.z + t.near { return v }
+  let there: space.Vec = space.point(t.to, moved(d, here))
+  // No crumbs from the way there and back when nothing moves.
+  if same_vec(there, v) { v } else { there }
+}
+fn carry_world(world: ref<scene.Scene>, d: ref<Drift>, place0: space.Place, place1: space.Place, report: ref<Report>) -> unit effects {alloc} {
+  let undo: space.Place = match space.inverse(place0) { some(v) => v, none => { return () }, }
+  let t: Trip = Trip {undo: undo, to: place1, near: 12.0}
+  var i: u64 = 0
+  loop {
+    if i == array.len(world.actors) { break }
+    let e: ref<scene.Actor> = array.borrow(struct.borrow(world, field=actors), i)
+    let to: space.Vec = travelled(d, t, e.at)
+    if not same_vec(to, e.at) { report.carried += 1 }
+    e.at = to
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == array.len(world.cameras) { break }
+    let e: ref<scene.Camera> = array.borrow(struct.borrow(world, field=cameras), i)
+    let to: space.Vec = travelled(d, t, e.at)
+    if not same_vec(to, e.at) { report.carried += 1 }
+    e.at = to
+    e.aim = travelled(d, t, e.aim)
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == array.len(world.walks) { break }
+    let e: ref<scene.Walk> = array.borrow(struct.borrow(world, field=walks), i)
+    let path: ref<array<f64>> = struct.borrow(e, field=path)
+    var k: u64 = 0
+    loop {
+      if k + 1 >= array.len(path) { break }
+      // A walk keeps no height; the ground floor stands for it.
+      let to: space.Vec = travelled(d, t, space.vec(array.get(path, k), place0.at.y, array.get(path, k + 1)))
+      array.set(path, k, to.x)
+      array.set(path, k + 1, to.z)
+      k += 2
+    }
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == array.len(world.tracks) { break }
+    let e: ref<scene.Track> = array.borrow(struct.borrow(world, field=tracks), i)
+    let who: u64 = e.target
+    let channel: str = str.view(struct.borrow(e, field=channel))
+    if (str.eq(channel, "position") or str.eq(channel, "aim")) and not option.is_some(scene.slot_of(world, scene.OBJECTS, who)) {
+      let one: ref<scene.Track> = array.borrow(struct.borrow(world, field=tracks), i)
+      var k: u64 = 0
+      loop {
+        if k == array.len(one.keys) { break }
+        let v: ref<array<f64>> = struct.borrow(array.borrow(struct.borrow(one, field=keys), k), field=value)
+        let to: space.Vec = travelled(d, t, space.vec(array.get(v, 0), array.get(v, 1), array.get(v, 2)))
+        array.set(v, 0, to.x)
+        array.set(v, 1, to.y)
+        array.set(v, 2, to.z)
+        k += 1
+      }
+    }
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == array.len(world.reaches) { break }
+    let e: ref<scene.Reach> = array.borrow(struct.borrow(world, field=reaches), i)
+    if e.target == 0 { e.at = travelled(d, t, e.at) }
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == array.len(world.looks) { break }
+    let e: ref<scene.Look> = array.borrow(struct.borrow(world, field=looks), i)
+    if e.target == 0 and not e.ahead { e.at = travelled(d, t, e.at) }
+    i += 1
+  }
+}

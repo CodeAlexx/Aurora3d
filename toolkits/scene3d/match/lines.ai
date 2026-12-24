@@ -1,0 +1,479 @@
+// Straight edges in a picture, found to a fraction of a pixel. Brightness slopes are thinned to ridges one pixel wide, whose
+// place across the edge comes from a parabola through three slopes (Canny, 1986; Devernay, 1995). Neighbouring ridge pixels
+// that agree in direction are gathered, strongest first (as in von Gioi and others, "LSD", 2010), and a chain that bends is cut
+// where it is farthest from its chord (Douglas and Peucker). A lens that bends lines therefore gives several short pieces of
+// one long edge, each straight, and the pieces still say how the edge bends.
+module toolkit.scene3d.match.lines
+import "numbers.ai" as numbers
+import "lens.ai" as lens
+import std.draw as draw
+import std.float as fl
+
+// Brightness as the eye counts it, 0 to 1, row by row.
+pub type Grey = struct { wide: u64, high: u64, light: array<f32> }
+// One piece of an edge: its ends, how strong it is, and `count` places along it from `first` on in Found.places (x, y, weight).
+pub type Piece = struct { a: lens.Spot, b: lens.Spot, long: f64, strong: f64, first: u64, count: u64, error: f64 }
+pub type Found = struct { pieces: array<Piece>, places: array<f64>, wide: u64, high: u64, sharp: f64 }
+
+pub fn copy_found(f: ref<Found>) -> Found effects {alloc} {
+  Found {pieces: array.copy(array.view(f.pieces)), places: array.copy(array.view(f.places)), wide: f.wide, high: f.high, sharp: f.sharp}
+}
+fn u8_of(s: ref<draw.Surface>, i: u64) -> f64 effects {} {
+  let v: u8 = cast.bits(array.get(s.pixels, i))
+  cast.float(v)
+}
+pub fn grey(s: ref<draw.Surface>) -> Grey effects {alloc} {
+  let w: u64 = cast.wrap(s.width)
+  let h: u64 = cast.wrap(s.height)
+  var light: array<f32> = array.new()
+  array.reserve(light, w * h)
+  var i: u64 = 0
+  loop {
+    if i == w * h { break }
+    array.push(light, cast.float((0.299 * u8_of(s, i * 4) + 0.587 * u8_of(s, i * 4 + 1) + 0.114 * u8_of(s, i * 4 + 2)) / 255.0))
+    i += 1
+  }
+  Grey {wide: w, high: h, light: light}
+}
+// A dark picture as light as others, so that its edges count as much. Pictures of ordinary light stay as they are, to the last bit.
+pub fn brighten(g: ref<Grey>) -> unit effects {alloc} {
+  var some: array<f64> = array.new()
+  let n: u64 = array.len(g.light)
+  let step: u64 = 1 + n / 20000
+  var i: u64 = step / 2
+  loop {
+    if i >= n { break }
+    array.push(some, cast.float(array.get(g.light, i)))
+    i += step
+  }
+  let high: f64 = numbers.quantile(some, 0.9)
+  if high >= 0.3 or high < 0.002 { return }
+  let k: f64 = numbers.least(0.6 / high, 14.0)
+  i = 0
+  loop {
+    if i == n { break }
+    let v: f64 = cast.float(array.get(g.light, i))
+    array.set(g.light, i, cast.float(numbers.least(1.0, k * v)))
+    i += 1
+  }
+}
+fn lit(g: ref<Grey>, x: u64, y: u64) -> f64 effects {} { cast.float(array.get(g.light, y * g.wide + x)) }
+// Blurred by 1 4 6 4 1 both ways; the rim repeats.
+pub fn soft(g: ref<Grey>) -> Grey effects {alloc} {
+  let w: u64 = g.wide
+  let h: u64 = g.high
+  var half: Grey = Grey {wide: w, high: h, light: array.repeat(0.0, w * h)}
+  var out: Grey = Grey {wide: w, high: h, light: array.repeat(0.0, w * h)}
+  var y: u64 = 0
+  loop {
+    if y == h { break }
+    var x: u64 = 0
+    loop {
+      if x == w { break }
+      let l1: u64 = if x > 0 { x - 1 } else { 0 }
+      let l2: u64 = if x > 1 { x - 2 } else { 0 }
+      let r1: u64 = if x + 1 < w { x + 1 } else { w - 1 }
+      let r2: u64 = if x + 2 < w { x + 2 } else { w - 1 }
+      array.set(half.light, y * w + x, cast.float((lit(g, l2, y) + lit(g, r2, y) + 4.0 * (lit(g, l1, y) + lit(g, r1, y)) + 6.0 * lit(g, x, y)) / 16.0))
+      x += 1
+    }
+    y += 1
+  }
+  y = 0
+  loop {
+    if y == h { break }
+    let u1: u64 = if y > 0 { y - 1 } else { 0 }
+    let u2: u64 = if y > 1 { y - 2 } else { 0 }
+    let d1: u64 = if y + 1 < h { y + 1 } else { h - 1 }
+    let d2: u64 = if y + 2 < h { y + 2 } else { h - 1 }
+    var x: u64 = 0
+    loop {
+      if x == w { break }
+      array.set(out.light, y * w + x, cast.float((lit(half, x, u2) + lit(half, x, d2) + 4.0 * (lit(half, x, u1) + lit(half, x, d1)) + 6.0 * lit(half, x, y)) / 16.0))
+      x += 1
+    }
+    y += 1
+  }
+  out
+}
+
+type Ridge = struct { x: f64, y: f64, way: f64, strong: f64 }
+type Work = struct { ridges: array<Ridge>, at: array<u32>, wide: u64, high: u64 }
+const NOTHING: u32 = 4294967295
+
+fn around(a: f64) -> f64 effects {} {
+  // An angle between -pi and pi.
+  if a > 3.141592653589793 { return a - 6.283185307179586 }
+  if a < -3.141592653589793 { return a + 6.283185307179586 }
+  a
+}
+fn ridges_of(g: ref<Grey>, floor: f64) -> Work effects {alloc} {
+  let w: u64 = g.wide
+  let h: u64 = g.high
+  var slope: array<f32> = array.repeat(0.0, w * h)
+  var y: u64 = 1
+  loop {
+    if y + 1 >= h { break }
+    var x: u64 = 1
+    loop {
+      if x + 1 >= w { break }
+      let gx: f64 = 0.5 * (lit(g, x + 1, y) - lit(g, x - 1, y))
+      let gy: f64 = 0.5 * (lit(g, x, y + 1) - lit(g, x, y - 1))
+      array.set(slope, y * w + x, cast.float(fl.sqrt(gx * gx + gy * gy)))
+      x += 1
+    }
+    y += 1
+  }
+  var out: Work = Work {ridges: array.new(), at: array.repeat(NOTHING, w * h), wide: w, high: h}
+  y = 2
+  loop {
+    if y + 2 >= h { break }
+    var x: u64 = 2
+    loop {
+      if x + 2 >= w { break }
+      let i: u64 = y * w + x
+      let m: f64 = cast.float(array.get(slope, i))
+      if m > floor {
+        let gx: f64 = 0.5 * (lit(g, x + 1, y) - lit(g, x - 1, y))
+        let gy: f64 = 0.5 * (lit(g, x, y + 1) - lit(g, x, y - 1))
+        // The two neighbours across the edge, on the larger of the two axes, mixed from the pixels either side.
+        let ax: f64 = fl.abs(gx)
+        let ay: f64 = fl.abs(gy)
+        var before: f64 = 0.0
+        var after: f64 = 0.0
+        if ax >= ay {
+          let t: f64 = ay / ax
+          let same: bool = (gx > 0.0) == (gy > 0.0)
+          let left: f64 = cast.float(array.get(slope, i - 1))
+          let right: f64 = cast.float(array.get(slope, i + 1))
+          let left_far: f64 = cast.float(array.get(slope, if same { i - 1 - w } else { i - 1 + w }))
+          let right_far: f64 = cast.float(array.get(slope, if same { i + 1 + w } else { i + 1 - w }))
+          before = left * (1.0 - t) + left_far * t
+          after = right * (1.0 - t) + right_far * t
+        } else {
+          let t: f64 = ax / ay
+          let same: bool = (gx > 0.0) == (gy > 0.0)
+          let up: f64 = cast.float(array.get(slope, i - w))
+          let low: f64 = cast.float(array.get(slope, i + w))
+          let up_far: f64 = cast.float(array.get(slope, if same { i - w - 1 } else { i - w + 1 }))
+          let low_far: f64 = cast.float(array.get(slope, if same { i + w + 1 } else { i + w - 1 }))
+          before = up * (1.0 - t) + up_far * t
+          after = low * (1.0 - t) + low_far * t
+        }
+        if m >= before and m > after {
+          let bow: f64 = before - 2.0 * m + after
+          let off: f64 = if bow < -1.0e-12 { 0.5 * (before - after) / bow } else { 0.0 }
+          // One step along the larger axis; `before` lies toward smaller x (or y).
+          var dx: f64 = 0.0
+          var dy: f64 = 0.0
+          if ax >= ay {
+            dx = off
+            dy = off * gy / gx
+          } else {
+            dy = off
+            dx = off * gx / gy
+          }
+          array.set(out.at, i, cast.wrap(array.len(out.ridges)))
+          array.push(out.ridges, Ridge {x: cast.float(x) + 0.5 + dx, y: cast.float(y) + 0.5 + dy, way: fl.atan2(gy, gx), strong: m})
+        }
+      }
+      x += 1
+    }
+    y += 1
+  }
+  out
+}
+
+type Fit = struct { mx: f64, my: f64, ux: f64, uy: f64, error: f64 }
+// The straight line through ridges of `list` from first to last (excluded), least squares across the line.
+fn fit(w: ref<Work>, list: ref<array<u32>>, first: u64, last: u64) -> Fit effects {} {
+  var n: f64 = 0.0
+  var mx: f64 = 0.0
+  var my: f64 = 0.0
+  var i: u64 = first
+  loop {
+    if i == last { break }
+    let r: Ridge = array.get(w.ridges, cast.wrap(array.get(list, i)))
+    n = n + 1.0
+    mx = mx + r.x
+    my = my + r.y
+    i += 1
+  }
+  mx = mx / n
+  my = my / n
+  var xx: f64 = 0.0
+  var xy: f64 = 0.0
+  var yy: f64 = 0.0
+  i = first
+  loop {
+    if i == last { break }
+    let r: Ridge = array.get(w.ridges, cast.wrap(array.get(list, i)))
+    let x: f64 = r.x - mx
+    let y: f64 = r.y - my
+    xx = xx + x * x
+    xy = xy + x * y
+    yy = yy + y * y
+    i += 1
+  }
+  let turn: f64 = 0.5 * fl.atan2(2.0 * xy, xx - yy)
+  let ux: f64 = fl.cos(turn)
+  let uy: f64 = fl.sin(turn)
+  let across: f64 = xx * uy * uy - 2.0 * xy * ux * uy + yy * ux * ux
+  Fit {mx: mx, my: my, ux: ux, uy: uy, error: fl.sqrt(numbers.most(across, 0.0) / n)}
+}
+// Sorts list[first..last] by how far along (ux, uy) each lies.
+fn line_up(w: ref<Work>, list: ref<array<u32>>, first: u64, last: u64, f: Fit) -> unit effects {alloc} {
+  let n: u64 = last - first
+  var keys: array<f64> = array.new()
+  var held: array<u32> = array.new()
+  var low: f64 = 1.0e30
+  var i: u64 = first
+  loop {
+    if i == last { break }
+    let r: Ridge = array.get(w.ridges, cast.wrap(array.get(list, i)))
+    let along: f64 = (r.x - f.mx) * f.ux + (r.y - f.my) * f.uy
+    low = numbers.least(low, along)
+    array.push(keys, along)
+    array.push(held, array.get(list, i))
+    i += 1
+  }
+  // Counting into slots of a quarter pixel, which is as fine as the order needs to be.
+  var high: f64 = low
+  i = 0
+  loop {
+    if i == n { break }
+    high = numbers.most(high, array.get(keys, i))
+    i += 1
+  }
+  let slots: u64 = cast.sat((high - low) * 4.0 + 2.0)
+  var starts: array<u64> = array.repeat(0, slots + 1)
+  i = 0
+  loop {
+    if i == n { break }
+    let s: u64 = cast.sat((array.get(keys, i) - low) * 4.0)
+    array.set(starts, s + 1, array.get(starts, s + 1) + 1)
+    i += 1
+  }
+  i = 1
+  loop {
+    if i > slots { break }
+    array.set(starts, i, array.get(starts, i) + array.get(starts, i - 1))
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == n { break }
+    let s: u64 = cast.sat((array.get(keys, i) - low) * 4.0)
+    let to: u64 = array.get(starts, s)
+    array.set(list, first + to, array.get(held, i))
+    array.set(starts, s, to + 1)
+    i += 1
+  }
+}
+fn keep(w: ref<Work>, list: ref<array<u32>>, first: u64, last: u64, shortest: f64, out: ref<Found>, depth: u64) -> unit effects {alloc} {
+  if last - first < 6 { return () }
+  let f: Fit = fit(w, list, first, last)
+  line_up(w, list, first, last, f)
+  let from: Ridge = array.get(w.ridges, cast.wrap(array.get(list, first)))
+  let to: Ridge = array.get(w.ridges, cast.wrap(array.get(list, last - 1)))
+  let s0: f64 = (from.x - f.mx) * f.ux + (from.y - f.my) * f.uy
+  let s1: f64 = (to.x - f.mx) * f.ux + (to.y - f.my) * f.uy
+  let long: f64 = s1 - s0
+  if long < shortest { return () }
+  // Mean distance from the line in twelve stretches; a bow shows as a run on one side.
+  let parts: u64 = 12
+  var sums: array<f64> = numbers.zeros(parts * 4)
+  var strong: f64 = 0.0
+  var i: u64 = first
+  loop {
+    if i == last { break }
+    let r: Ridge = array.get(w.ridges, cast.wrap(array.get(list, i)))
+    let along: f64 = (r.x - f.mx) * f.ux + (r.y - f.my) * f.uy
+    var slot: u64 = cast.sat((along - s0) / long * numbers.whole(parts))
+    if slot >= parts { slot = parts - 1 }
+    array.set(sums, slot * 4, array.get(sums, slot * 4) + r.x)
+    array.set(sums, slot * 4 + 1, array.get(sums, slot * 4 + 1) + r.y)
+    array.set(sums, slot * 4 + 2, array.get(sums, slot * 4 + 2) + 1.0)
+    strong = strong + r.strong
+    i += 1
+  }
+  let count: f64 = numbers.whole(last - first)
+  var worst: f64 = 0.0
+  var where_at: f64 = 0.0
+  i = 0
+  loop {
+    if i == parts { break }
+    let n: f64 = array.get(sums, i * 4 + 2)
+    if n > 0.0 {
+      let x: f64 = array.get(sums, i * 4) / n - f.mx
+      let y: f64 = array.get(sums, i * 4 + 1) / n - f.my
+      let off: f64 = fl.abs(y * f.ux - x * f.uy)
+      if off > worst and i > 0 and i + 1 < parts {
+        worst = off
+        where_at = x * f.ux + y * f.uy
+      }
+    }
+    i += 1
+  }
+  if (worst > 0.45 or f.error > 0.9) and depth < 8 {
+    // Cut where it is farthest off, or in the middle.
+    let cut: f64 = if worst > 0.45 { where_at } else { 0.5 * (s0 + s1) }
+    var at: u64 = first
+    loop {
+      if at == last { break }
+      let r: Ridge = array.get(w.ridges, cast.wrap(array.get(list, at)))
+      if (r.x - f.mx) * f.ux + (r.y - f.my) * f.uy > cut { break }
+      at += 1
+    }
+    if at > first and at < last {
+      keep(w, list, first, at, shortest, out, depth + 1)
+      keep(w, list, at, last, shortest, out, depth + 1)
+    }
+    return ()
+  }
+  if f.error > 0.9 { return () }
+  // Holes: an edge fills most of its length.
+  if count < 0.6 * long / numbers.most(fl.abs(f.ux), fl.abs(f.uy)) * 0.8 { return () }
+  let start: u64 = array.len(out.places) / 3
+  var kept: u64 = 0
+  i = 0
+  loop {
+    if i == parts { break }
+    let n: f64 = array.get(sums, i * 4 + 2)
+    if n > 0.0 {
+      array.push(out.places, array.get(sums, i * 4) / n)
+      array.push(out.places, array.get(sums, i * 4 + 1) / n)
+      array.push(out.places, n)
+      kept += 1
+    }
+    i += 1
+  }
+  array.push(out.pieces, Piece {a: lens.spot(f.mx + s0 * f.ux, f.my + s0 * f.uy), b: lens.spot(f.mx + s1 * f.ux, f.my + s1 * f.uy), long: long,
+    strong: strong / count, first: start, count: kept, error: f.error})
+}
+// Every straight edge at least `shortest` pixels long, in the picture's own pixels, the longest first. floor: the weakest slope that
+// counts, in brightness per pixel; 0 chooses it from the picture's noise.
+pub fn find(g: ref<Grey>, shortest: f64, floor: f64) -> Found effects {alloc} {
+  var out: Found = Found {pieces: array.new(), places: array.new(), wide: g.wide, high: g.high, sharp: 0.0}
+  if g.wide < 16 or g.high < 16 { return out }
+  var smooth: Grey = soft(g)
+  var limit: f64 = floor
+  if limit <= 0.0 {
+    // The middle slope of a picture is mostly noise and shading.
+    var some: array<f64> = array.new()
+    var i: u64 = g.wide + 1
+    let step: u64 = 1 + g.wide * g.high / 40000
+    loop {
+      if i + g.wide + 1 >= g.wide * g.high { break }
+      let x: u64 = i % g.wide
+      if x > 0 and x + 1 < g.wide {
+        let gx: f64 = 0.5 * (lit(smooth, x + 1, i / g.wide) - lit(smooth, x - 1, i / g.wide))
+        let gy: f64 = 0.5 * (lit(smooth, x, i / g.wide + 1) - lit(smooth, x, i / g.wide - 1))
+        array.push(some, fl.hypot(gx, gy))
+      }
+      i += step
+    }
+    limit = space_between(3.0 * numbers.median(some), 0.006, 0.03)
+    out.sharp = numbers.quantile(some, 0.99)
+  }
+  var w: Work = ridges_of(smooth, limit)
+  let n: u64 = array.len(w.ridges)
+  // Strongest first, by counting.
+  var top: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == n { break }
+    top = numbers.most(top, array.get(w.ridges, i).strong)
+    i += 1
+  }
+  let bins: u64 = 1024
+  var starts: array<u64> = array.repeat(0, bins + 1)
+  i = 0
+  loop {
+    if i == n { break }
+    let b: u64 = bins - 1 - cast.sat(array.get(w.ridges, i).strong / top * 1023.0)
+    array.set(starts, b + 1, array.get(starts, b + 1) + 1)
+    i += 1
+  }
+  i = 1
+  loop {
+    if i > bins { break }
+    array.set(starts, i, array.get(starts, i) + array.get(starts, i - 1))
+    i += 1
+  }
+  var order: array<u32> = array.repeat(0, n)
+  i = 0
+  loop {
+    if i == n { break }
+    let b: u64 = bins - 1 - cast.sat(array.get(w.ridges, i).strong / top * 1023.0)
+    array.set(order, array.get(starts, b), cast.wrap(i))
+    array.set(starts, b, array.get(starts, b) + 1)
+    i += 1
+  }
+  var used: array<bool> = array.repeat(false, n)
+  var chain: array<u32> = array.new()
+  i = 0
+  loop {
+    if i == n { break }
+    let seed: u64 = cast.wrap(array.get(order, i))
+    i += 1
+    if array.get(used, seed) { continue }
+    loop { match array.pop(chain) { some(_) => {}, none => { break }, } }
+    array.set(used, seed, true)
+    array.push(chain, cast.wrap(seed))
+    var way: f64 = array.get(w.ridges, seed).way
+    var cs: f64 = fl.cos(way)
+    var sn: f64 = fl.sin(way)
+    var k: u64 = 0
+    loop {
+      if k == array.len(chain) { break }
+      let r: Ridge = array.get(w.ridges, cast.wrap(array.get(chain, k)))
+      k += 1
+      let cx: u64 = cast.sat(fl.floor(r.x))
+      let cy: u64 = cast.sat(fl.floor(r.y))
+      var j: u64 = 0
+      loop {
+        if j == 25 { break }
+        let nx: u64 = cx + j % 5
+        let ny: u64 = cy + j / 5
+        j += 1
+        if nx < 2 or ny < 2 or nx >= w.wide + 2 or ny >= w.high + 2 { continue }
+        let other: u32 = array.get(w.at, (ny - 2) * w.wide + nx - 2)
+        if other == NOTHING { continue }
+        let o: u64 = cast.wrap(other)
+        if array.get(used, o) { continue }
+        let q: Ridge = array.get(w.ridges, o)
+        if fl.abs(around(q.way - way)) > 0.3 { continue }
+        array.set(used, o, true)
+        array.push(chain, other)
+        cs = cs + fl.cos(q.way)
+        sn = sn + fl.sin(q.way)
+        way = fl.atan2(sn, cs)
+      }
+    }
+    if numbers.whole(array.len(chain)) >= 0.6 * shortest { keep(w, chain, 0, array.len(chain), shortest, out, 0) }
+  }
+  // Longest first.
+  var a: u64 = 0
+  var lengths: array<f64> = array.new()
+  loop {
+    if a == array.len(out.pieces) { break }
+    array.push(lengths, array.get(out.pieces, a).long)
+    a += 1
+  }
+  a = 1
+  loop {
+    if a >= array.len(out.pieces) { break }
+    var b: u64 = a
+    loop {
+      if b == 0 { break }
+      if not (array.get(lengths, b - 1) < array.get(lengths, b)) { break }
+      array.swap(lengths, b - 1, b)
+      array.swap(out.pieces, b - 1, b)
+      b -= 1
+    }
+    a += 1
+  }
+  out
+}
+fn space_between(v: f64, low: f64, high: f64) -> f64 effects {} { if v < low { low } else if v > high { high } else { v } }

@@ -1,0 +1,206 @@
+// scene3d-film FILM.txt FOLDER [--replace yes]
+//
+// A whole film from one storyboard (STORYBOARD.md): everything `scene3d storyboard` makes, and with the graphics card the rest.
+//
+//   FOLDER/clips/01-name/   one finished shot package for each clip, in the order of the film (SHOT_PACKAGE.md): clip.mp4,
+//                           room.png, frame0.png, shot.json with the prompt and the references, and prompt.txt
+//   FOLDER/film.mp4         all block clips one after another, to judge the rhythm; only when they have one size and frame rate
+//   FOLDER/storyboard.png   the sheet
+//   FOLDER/scenes, prompts  every scene file and prompt
+//   FOLDER/storyboard.json  written last: when it is there, everything is
+//
+// No window. Clips need FFmpeg (AIR_FFMPEG and AIR_FFPROBE, or PATH). Exit 0: done. 1: refused. 2: not understood. 77: no GPU.
+module toolkit.scene3d.film
+import "frame.ai" as frame
+import "scene.ai" as scene
+import "sample.ai" as sample
+import "render.ai" as render
+import "clip.ai" as clip
+import "look.ai" as look
+import "tool.ai" as tool
+import "library/storyboard.ai" as storyboard
+import "editor/package.ai" as package
+import std.codec as codec
+import std.draw as draw
+import std.files as files
+import std.float as fl
+import std.image as image
+import std.path as path
+import std.text as text
+
+// Which frames make a clip: shots of a scene one after another. For the whole film, all clips.
+type Piece = struct { scene: u64, shot: u64, frames: u64 }
+type Reel = struct { film: storyboard.Film, pieces: array<Piece> }
+
+fn reel_picture(reel: ref<Reel>, number: u64) -> result<frame.Frame, string> effects {alloc} {
+  var left: u64 = number
+  var i: u64 = 0
+  loop {
+    if i + 1 >= array.len(struct.borrow(reel, field=pieces)) { break }
+    let long: u64 = struct.get(array.borrow(struct.borrow(reel, field=pieces), i), field=frames)
+    if left < long { break }
+    left = left - long
+    i = i + 1
+  }
+  let p: Piece = array.get(struct.borrow(reel, field=pieces), i)
+  match storyboard.drawn(struct.borrow(reel, field=film), p.scene, p.shot, left, true) { ok(made) => result.ok(made), err(problem) => result.err(codec.describe(problem)), }
+}
+fn go_on(reel: ref<Reel>, done: u64) -> bool effects {alloc, fs.meta, fs.read, io.write, sync, thread, time} { true }
+fn pieces_of(film: ref<storyboard.Film>, clip_index: u64, out: ref<array<Piece>>) -> unit effects {alloc} {
+  let c: ref<storyboard.Clip> = array.borrow(struct.borrow(film, field=clips), clip_index)
+  let which: u64 = c.scene
+  let world: ref<scene.Scene> = struct.borrow(array.borrow(struct.borrow(film, field=scenes), which), field=world)
+  var k: u64 = 0
+  loop {
+    if k == array.len(struct.borrow(c, field=shots)) { return () }
+    let shot: u64 = array.get(struct.borrow(c, field=shots), k)
+    array.push(out, Piece {scene: which, shot: shot, frames: sample.frame_count(world, shot)})
+    k = k + 1
+  }
+  ()
+}
+type Shape = struct { width: u64, height: u64, fps: f64 }
+fn shape_of(reel: ref<Reel>, i: u64) -> Shape effects {} {
+  let p: Piece = array.get(struct.borrow(reel, field=pieces), i)
+  let e: ref<scene.Shot> = array.borrow(struct.borrow(struct.borrow(array.borrow(struct.borrow(struct.borrow(reel, field=film), field=scenes), p.scene), field=world), field=shots), p.shot)
+  Shape {width: e.width, height: e.height, fps: e.fps}
+}
+fn one_shape(reel: ref<Reel>) -> bool effects {} {
+  let first: Shape = shape_of(reel, 0)
+  var i: u64 = 1
+  loop {
+    if i == array.len(struct.borrow(reel, field=pieces)) { return true }
+    let s: Shape = shape_of(reel, i)
+    if s.width != first.width or s.height != first.height or s.fps != first.fps { return false }
+    i = i + 1
+  }
+  true
+}
+fn encode(context: ref<GpuContext>, r: ref<render.Renderer>, reel: ref<Reel>, name: str) -> result<unit, string> effects {alloc, env, fs.meta, fs.read, fs.write, gpu, io.write, process, sync, thread, time} {
+  let s: Shape = shape_of(reel, 0)
+  var frames: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(reel, field=pieces)) { break }
+    frames = frames + struct.get(array.borrow(struct.borrow(reel, field=pieces), i), field=frames)
+    i = i + 1
+  }
+  let rate: u64 = cast.sat(fl.round(s.fps))
+  var wanted: clip.Settings = clip.settings(cast.sat(s.width), cast.sat(s.height), rate, frames)
+  if fl.abs(s.fps - cast.float(rate)) > 0.0001 {
+    wanted.fps_num = rate * 1000
+    wanted.fps_den = 1001
+  }
+  match clip.export_mp4(context, r, name, wanted, reel, reel_picture, go_on) { ok(_) => result.ok(()), err(problem) => { var why: clip.Problem = problem
+    result.err(clip.message(why)) }, }
+}
+fn still(context: ref<GpuContext>, r: ref<render.Renderer>, film: ref<storyboard.Film>, scene_index: u64, shot: u64, people: bool, name: str) -> result<unit, string> effects {alloc, fs.meta, fs.read, fs.write, gpu, time} {
+  var picture: frame.Frame = match storyboard.drawn(film, scene_index, shot, 0, people) { ok(made) => made, err(problem) => { return result.err(codec.describe(problem)) }, }
+  let e: ref<scene.Shot> = array.borrow(struct.borrow(struct.borrow(array.borrow(struct.borrow(film, field=scenes), scene_index), field=world), field=shots), shot)
+  let short: u64 = if e.width < e.height { e.width } else { e.height }
+  // The empty room is a picture to work from: large, in whole multiples of the shot, so its shape is exactly the clip's.
+  let times: u64 = if people or short >= 768 { 1 } else { (768 + short - 1) / short }
+  match clip.export_png(context, r, name, picture, cast.sat(e.width * times), cast.sat(e.height * times), if people { 3 } else { 5 }) { ok(_) => result.ok(()), err(problem) => { var why: clip.Problem = problem
+    result.err(clip.message(why)) }, }
+}
+// Take away what an older run made, and nothing else.
+fn old_away(name: str) -> result<unit, string> effects {alloc, fs.meta, fs.write} {
+  let have: bool = match files.is_file(name) { ok(found) => found, err(_) => false, }
+  if not have { return result.ok(()) }
+  match files.remove(name) { ok(_) => result.ok(()), err(problem) => result.err(text.concat(text.concat("cannot replace ", name), text.concat(": ", files.error_text(problem)))), }
+}
+fn package_clip(context: ref<GpuContext>, r: ref<render.Renderer>, film: storyboard.Film own, index: u64, out: str) -> result<storyboard.Film, string> effects {alloc, env, fs.meta, fs.read, fs.write, gpu, io.write, process, sync, thread, time} {
+  var reel: Reel = Reel {film: film, pieces: array.new()}
+  var pieces: array<Piece> = array.new()
+  pieces_of(struct.borrow(reel, field=film), index, pieces)
+  reel.pieces = pieces
+  let folder: string = path.join(path.join(out, "clips"), storyboard.stem(struct.borrow(reel, field=film), index))
+  match files.mkdirs(folder) { ok(_) => {}, err(problem) => { return result.err(text.concat("cannot make a folder: ", files.error_text(problem))) }, }
+  // shot.json goes first and comes last: a folder that has it is complete.
+  try old_away(path.join(folder, "shot.json"))
+  try old_away(path.join(folder, "clip.mp4"))
+  try old_away(path.join(folder, "room.png"))
+  try old_away(path.join(folder, "frame0.png"))
+  try encode(context, r, reel, path.join(folder, "clip.mp4"))
+  let first: Piece = array.get(struct.borrow(reel, field=pieces), 0)
+  let made: ref<storyboard.Film> = struct.borrow(reel, field=film)
+  try still(context, r, made, first.scene, first.shot, false, path.join(folder, "room.png"))
+  try still(context, r, made, first.scene, first.shot, true, path.join(folder, "frame0.png"))
+  let prompt_name: string = path.join(folder, "prompt.txt")
+  match files.write_text(prompt_name, storyboard.prompt_of(made, index)) { ok(_) => {}, err(problem) => { return result.err(text.concat("cannot write the prompt: ", files.error_text(problem))) }, }
+  let c: ref<storyboard.Clip> = array.borrow(struct.borrow(made, field=clips), index)
+  let scene_path: string = path.join(out, storyboard.scene_file(made, first.scene))
+  let world: ref<scene.Scene> = struct.borrow(array.borrow(struct.borrow(made, field=scenes), first.scene), field=world)
+  let words: string = try package.describe(world, scene_path, struct.borrow(c, field=shots), struct.borrow(made, field=layout), "clip.mp4", "room.png", "frame0.png", false)
+  try package.seal(folder, words)
+  result.ok(struct.replace(reel, storyboard.no_film(), field=film))
+}
+fn sheet(context: ref<GpuContext>, r: ref<render.Renderer>, film: ref<storyboard.Film>, name: str) -> result<unit, string> effects {alloc, fs.read, fs.write, gpu} {
+  var p: storyboard.Sheet = storyboard.plan(film)
+  var whole: draw.Surface = try storyboard.paper(p)
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(p, field=slots)) { break }
+    let s: storyboard.Slot = array.get(struct.borrow(p, field=slots), i)
+    var picture: frame.Frame = match storyboard.drawn(film, s.scene, s.shot, s.frame, true) { ok(made) => made, err(problem) => { return result.err(codec.describe(problem)) }, }
+    match render.draw(context, r, picture, cast.sat(s.wide), cast.sat(s.high), 3) { ok(_) => {}, err(words) => { return result.err(words) }, }
+    var one: draw.Surface = try render.surface(context, r)
+    look.lay(whole, one, s.x, s.y)
+    i = i + 1
+  }
+  match image.write_file(name, bytes.view(image.encode_png(whole))) { ok(_) => result.ok(()), err(problem) => result.err(text.concat("cannot write the sheet: ", files.error_text(problem))), }
+}
+fn complain(words: str) -> i32 effects {io.write} {
+  io.ewrite("scene3d-film: ")
+  io.ewrite(words)
+  io.ewrite("\n")
+  1
+}
+fn made(context: ref<GpuContext>, r: ref<render.Renderer>, first: storyboard.Film own, source_path: str, out: str) -> result<unit, string> effects {alloc, env, fs.meta, fs.read, fs.write, gpu, io.write, process, sync, thread, time} {
+  var film: storyboard.Film = first
+  // The index says that everything is there, so it goes first and is written last.
+  try old_away(path.join(out, "storyboard.json"))
+  try storyboard.write_scenes(film, out)
+  let clips: u64 = array.len(struct.borrow(film, field=clips))
+  var i: u64 = 0
+  loop {
+    if i == clips { break }
+    let name: string = storyboard.stem(film, i)
+    film = try package_clip(context, r, film, i, out)
+    io.write(name)
+    io.write("\n")
+    i = i + 1
+  }
+  try sheet(context, r, film, path.join(out, "storyboard.png"))
+  var pieces: array<Piece> = array.new()
+  i = 0
+  loop {
+    if i == clips { break }
+    pieces_of(film, i, pieces)
+    i = i + 1
+  }
+  var reel: Reel = Reel {film: film, pieces: pieces}
+  let whole: string = path.join(out, "film.mp4")
+  try old_away(whole)
+  if one_shape(reel) { let _ = try encode(context, r, reel, whole) } else { io.write("The clips differ in size or frame rate, so there is no film.mp4.\n") }
+  storyboard.write_index(struct.borrow(reel, field=film), source_path, out, true)
+}
+pub fn main(args: view<str>) -> i32 effects {alloc, env, fs.meta, fs.read, fs.write, gpu, io.write, process, sync, thread, time} {
+  let replace: bool = view.len(args) == 5 and str.eq(view.get(args, 3), "--replace") and str.eq(view.get(args, 4), "yes")
+  if view.len(args) != 3 and not replace {
+    io.write("scene3d-film FILM.txt FOLDER [--replace yes]\n")
+    return 2
+  }
+  let source: string = match files.read_text(view.get(args, 1)) { ok(words) => words, err(problem) => { return complain(text.concat("cannot read the storyboard: ", files.error_text(problem))) }, }
+  match storyboard.may_write(view.get(args, 2), replace) { ok(_) => {}, err(problem) => { return complain(problem) }, }
+  var film: storyboard.Film = match storyboard.build(source, view.get(args, 1), tool.apply) { ok(value) => value, err(problem) => { return complain(problem) }, }
+  io.write(storyboard.summary(film))
+  var context: GpuContext = match render.open_gpu() { ok(value) => value, err(problem) => {
+    let _ = complain(problem)
+    return 77 }, }
+  var r: render.Renderer = match render.open(context) { ok(value) => value, err(problem) => { return complain(problem) }, }
+  let outcome: result<unit, string> = made(context, r, film, view.get(args, 1), view.get(args, 2))
+  let _ = render.close(r)
+  match outcome { ok(_) => { io.write("done\n")
+      0 }, err(problem) => complain(problem), }
+}

@@ -1,0 +1,118 @@
+// Writes a WAV file of a length known beforehand piece by piece, so a mix of any length needs little memory. The file gets its name when
+// it is whole.
+module toolkit.scene3d.sound.wave
+import std.files as files
+import std.float as fl
+import std.text as text
+
+// bits: 16 or 24, whole numbers, or 32, floating point.
+pub type Tape = struct { sink: option<files.Sink>, bits: u64, left: u64, room: array<byte> }
+fn word(out: ref<array<byte>>, value: u64, size: u64) -> unit effects {alloc} {
+  var v: u64 = value
+  var i: u64 = 0
+  loop {
+    if i == size { return () }
+    let low: u8 = cast.wrap(v & 255)
+    array.push(out, cast.bits(low))
+    v = v >> 8
+    i += 1
+  }
+}
+fn letters(out: ref<array<byte>>, words: str) -> unit effects {alloc} {
+  var i: u64 = 0
+  loop {
+    if i == str.len(words) { return () }
+    array.push(out, view.get(str.bytes(words), i))
+    i += 1
+  }
+}
+fn told(why: fs.error) -> string effects {alloc} { text.concat("The sound file cannot be written: ", str.view(files.error_text(why))) }
+// The 44 bytes before the samples of a file with two channels.
+pub fn head(rate: u64, bits: u64, count: u64) -> array<byte> effects {alloc} {
+  var out: array<byte> = array.new()
+  let size: u64 = bits / 8
+  letters(out, "RIFF")
+  word(out, 36 + count * 2 * size, 4)
+  letters(out, "WAVEfmt ")
+  word(out, 16, 4)
+  word(out, if bits == 32 { 3 } else { 1 }, 2)
+  word(out, 2, 2)
+  word(out, rate, 4)
+  word(out, rate * 2 * size, 4)
+  word(out, 2 * size, 2)
+  word(out, bits, 2)
+  letters(out, "data")
+  word(out, count * 2 * size, 4)
+  out
+}
+// How many moments fit into one file.
+pub fn most(bits: u64) -> u64 effects {} { (4294967295 - 36) / (2 * (bits / 8)) }
+pub fn begin(file: str, rate: u64, bits: u64, count: u64) -> result<Tape, string> effects {alloc, fs.write, time} {
+  if bits != 16 and bits != 24 and bits != 32 { return result.err(string.copy("a sound file is written with 16, 24 or 32 bits")) }
+  if count > most(bits) { return result.err(string.copy("this is longer than a WAV file can be (4 gigabytes); mix it in pieces")) }
+  var spare: string = string.copy(file)
+  string.append(spare, ".")
+  string.append(spare, str.view(string.from_int(time.monotonic_ns())))
+  string.append(spare, ".part")
+  match files.sink_create(file, str.view(spare)) { ok(sink) => result.ok(Tape {sink: option.some(sink), bits: bits, left: count, room: head(rate, bits, count)}), err(why) => result.err(told(why)), }
+}
+fn flush(t: ref<Tape>) -> result<unit, string> effects {alloc, fs.write} {
+  let ready: bytes = bytes.from_array(struct.replace(t, array.new(), field=room))
+  match struct.borrow(t, field=sink) {
+    some(sink) => match files.sink_write(sink, bytes.view(ready)) { ok(_) => result.ok(()), err(why) => result.err(told(why)), },
+    none => result.err(string.copy("the sound file is closed")),
+  }
+}
+// A sample as a whole number of so many bits: 1 is one step more than there is, as everywhere, and what is louder is cut off.
+pub fn whole(v: f64, bits: u64) -> i64 effects {} {
+  let top: f64 = if bits == 16 { 32768.0 } else { 8388608.0 }
+  let r: f64 = fl.round(v * top)
+  if r >= top - 1.0 { cast.sat(top - 1.0) } else if r > -top { cast.sat(r) } else if r <= -top { cast.sat(-top) } else { 0 }
+}
+// Pairs of samples, left and right.
+pub fn add(t: ref<Tape>, samples: ref<array<f64>>, count: u64) -> result<unit, string> effects {alloc, fs.write} {
+  if count > t.left { return result.err(string.copy("more sound than the file was begun for")) }
+  let room: ref<array<byte>> = struct.borrow(t, field=room)
+  let bits: u64 = t.bits
+  var i: u64 = 0
+  loop {
+    if i == count * 2 { break }
+    let v: f64 = array.get(samples, i)
+    if bits == 32 {
+      let single: f32 = cast.float(v)
+      let raw: u32 = cast.bits(single)
+      word(room, cast.wrap(raw), 4)
+    } else {
+      let n: u64 = cast.bits(whole(v, bits))
+      word(room, n, bits / 8)
+    }
+    i += 1
+  }
+  t.left = t.left - count
+  flush(t)
+}
+fn away(t: ref<Tape>) -> unit effects {alloc, fs.write} {
+  match ref.swap(struct.borrow(t, field=sink), option.none()) { some(sink) => { let _ = files.sink_discard(sink) }, none => {}, }
+  ()
+}
+pub fn drop(t: Tape own) -> unit effects {alloc, fs.write} {
+  var held: Tape = t
+  away(held)
+}
+// replace: whether a file that is there already goes.
+pub fn finish(t: Tape own, replace: bool) -> result<unit, string> effects {alloc, fs.meta, fs.read, fs.write} {
+  var held: Tape = t
+  if held.left > 0 {
+    away(held)
+    return result.err(string.copy("the sound file has not got all its samples"))
+  }
+  match flush(held) { ok(_) => {}, err(why) => {
+    away(held)
+    return result.err(why) }, }
+  match ref.swap(struct.borrow(held, field=sink), option.none()) {
+    some(sink) => {
+      if replace { return match files.sink_publish(sink, false) { ok(_) => result.ok(()), err(why) => result.err(told(why)), } }
+      match files.sink_publish_new(sink, false) { ok(_) => result.ok(()), err(why) => result.err(told(why)), } },
+    none => result.err(string.copy("the sound file is closed")),
+  }
+}

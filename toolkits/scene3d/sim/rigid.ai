@@ -1,0 +1,2044 @@
+// Solid bodies that fall, push, stack, swing and break.
+//
+//   var w: rigid.World = rigid.create(space.vec(0.0, -9.81, 0.0))
+//   let floor: u64 = try rigid.add(w, rigid.body(1, rigid.FIXED, place), shapes, matter)
+//   let ball: u64 = try rigid.add(w, rigid.body(2, rigid.FREE, place), shapes, matter)
+//   try rigid.step(w, 1.0 / 96.0, 4)
+//
+// One step finds contacts once and then solves them in several small steps, each with a push that treats a contact as
+// a very stiff, well damped spring and a second pass without the spring, so that depth is worked off without adding
+// speed (E. Catto, "Solver2D", 2024; M. Macklin et al., "Small steps in physics simulation", 2019). Fast bodies meet
+// what lies on their way because contacts are looked for along the whole way of a step (collide.sweep).
+//
+// Everything runs on one thread in 64-bit floats, in an order that depends only on the bodies' numbers, so the same
+// start gives the same bits. `pack` and `unpack` carry the whole state, contacts included, so a run may stop and go
+// on later exactly as if it had not.
+module toolkit.scene3d.sim.rigid
+import "../space.ai" as space
+import "shape.ai" as shape
+import "collide.ai" as collide
+import std.float as fl
+
+// A body stays where it is (FIXED), goes where it is told (LED), or is moved by forces (FREE).
+pub const FIXED: u64 = 0
+pub const LED: u64 = 1
+pub const FREE: u64 = 2
+// Kilograms per cubic metre, friction (Coulomb), and the share of speed kept in a bounce.
+// roll: how much it minds rolling, as a share of its own size: 0 for a hard ball, 0.01 to 0.05 for most things.
+pub type Matter = struct { density: f64, friction: f64, bounce: f64, roll: f64 = 0.0 }
+// id: whose body it is, for messages and pictures. mass 0: from the shapes and their density. at: the middle of
+// mass. offset: where the owner's origin lies seen from the middle of mass. gravity: 1 is the world's. drag, spin_drag:
+// share of speed lost per second. limb: part of a living body, which is pushed out of what it is in without haste. from_..., to_...: a step's start, and where a LED body should be at its end.
+pub type Body = struct { id: u64, mode: u64, mass: f64, about: shape.Six, about_undo: shape.Six, offset: space.Vec, gravity: f64, drag: f64, spin_drag: f64,
+  first: u64, count: u64, thin: f64, reach: f64, still: f64, asleep: bool, from_at: space.Vec, from_turn: space.Quat, to_at: space.Vec, to_turn: space.Quat, soft: bool, limb: bool }
+pub type Motion = struct { v: space.Vec, w: space.Vec }
+type Weight = struct { inv: f64, undo: shape.Six }
+// One shape of a body. low, high: the box around all it may do in the last step.
+pub type Part = struct { body: u64, shape: u64, friction: f64, bounce: f64, roll: f64, low: space.Vec, high: space.Vec }
+
+pub const BALL: u64 = 0
+pub const HINGE: u64 = 1
+pub const GLUE: u64 = 2
+pub const ROPE: u64 = 3
+pub const SOCKET: u64 = 4
+// Of a SOCKET, a ball joint whose turn is held within limits: radians about X (bend), Z (side) and its own Y (twist), as space.to_turn counts them, seen
+// from body a. bend and side together are the cone. at_low, at_high: how hard each end pushes, times time.
+pub type Limits = struct { low: space.Vec, high: space.Vec, at_low: space.Vec, at_high: space.Vec }
+// A spring and damper that turns b toward `aim` as seen from a: newton metres for each radian, and for each radian a second; `most`: the most it can.
+// go: how fast the aim itself turns, radians a second as seen from a; the damping is only against what differs from that.
+pub type Muscle = struct { stiff: f64, damp: f64, most: f64, aim: space.Quat, effort: space.Vec, go: space.Vec }
+// a may be a fixed body. pa, pb: the joint's place seen from each body's middle of mass. qa, qb: its directions; a hinge
+// turns about their X. low, high: a hinge's angles in radians (low > high: free), a rope's lengths. drive, torque: a
+// hinge's own speed and the most it may push for it. breaks, twist: newtons and newton metres it stands; 0 never breaks.
+pub type Joint = struct { id: u64, kind: u64, a: u64, b: u64, pa: space.Vec, pb: space.Vec, qa: space.Quat, qb: space.Quat, low: f64, high: f64,
+  drive: f64, torque: f64, breaks: f64, twist: f64, touch: bool, broken: bool, push: space.Vec, turn: space.Vec, at_low: f64, at_high: f64, motor: f64,
+  load: f64, load_twist: f64, limits: Limits, muscle: Muscle }
+
+pub type Contact = struct { pa: u64, pb: u64, a: u64, b: u64, way: space.Vec, side: space.Vec, over: space.Vec, friction: f64, bounce: f64, first: u64, count: u64, hard: bool, roll: f64, turn: space.Vec,
+  round_a: f64, round_b: f64, out: f64 }
+// la, lb: the point on each body's core, seen from the body, so that a ball may roll under it. ra, rb: from the middles of
+// mass to the point on the surface. base: the gap when both core points are at one place. n, s, o: how hard it pushes along way, side and over, times time. rel: the fastest approach seen; most: the hardest push.
+pub type Spot = struct { la: space.Vec, lb: space.Vec, ra: space.Vec, rb: space.Vec, base: f64, n: f64, s: f64, o: f64, mn: f64, ms: f64, mo: f64, rel: f64, most: f64, far: bool }
+
+// pass: pairs of bodies that never touch, as joined ones do not. tangled: pairs of parts that were in each other when they were let go; they do not touch
+// until they have been apart once.
+pub type World = struct { gravity: space.Vec, bodies: array<Body>, at: array<space.Vec>, turns: array<space.Quat>, moves: array<Motion>, weights: array<Weight>,
+  parts: array<Part>, shapes: array<shape.Shape>, posed: array<collide.Posed>, joints: array<Joint>, contacts: array<Contact>, spots: array<Spot>,
+  order: array<u64>, bench: collide.Bench, found: collide.Found, time: f64, steps: u64, pass: array<u64>, tangled: array<u64> }
+
+// Slower than this (metres a second, at the body's rim) for this long, and a body is put to sleep with all it touches.
+const STILL: f64 = 0.04
+const REST: f64 = 0.5
+// Slower impacts than this do not bounce.
+const SOFTLY: f64 = 0.25
+const FASTEST_OUT: f64 = 3.0
+// The same for a limb, and for two limbs of one body: a hand that lay on a thigh when the body was let go is not flung away.
+const LIMB_OUT: f64 = 0.4
+const OWN_LIMB_OUT: f64 = 0.25
+// A chain of light and heavy limbs that is hit hard needs several goes at each small step.
+const LIMB_ROUNDS: u64 = 12
+// They go on until the joints agree to so many metres a second, or so many times; few steps need it.
+const AGREED: f64 = 0.02
+const MOST_ROUNDS: u64 = 100
+// How much of what the end of a turn (KEEP) or a limb's contact held a small step ago it holds at the beginning of the next. A blow passes at once, and all of it would throw back.
+const KEEP: f64 = 0.5
+const KEEP_PUSH: f64 = 0.8
+pub const MOST_BODIES: u64 = 20000
+
+pub fn create(gravity: space.Vec) -> World effects {alloc} {
+  World {gravity: gravity, bodies: array.new(), at: array.new(), turns: array.new(), moves: array.new(), weights: array.new(), parts: array.new(),
+    shapes: array.new(), posed: array.new(), joints: array.new(), contacts: array.new(), spots: array.new(), order: array.new(),
+    bench: collide.bench(), found: collide.found(), time: 0.0, steps: 0, pass: array.new(), tangled: array.new()}
+}
+pub fn matter(density: f64, friction: f64, bounce: f64) -> Matter effects {} { Matter {density: density, friction: friction, bounce: bounce} }
+// A body whose owner stands at `at`, turned by `turn`.
+pub fn body(id: u64, mode: u64, at: space.Vec, turn: space.Quat) -> Body effects {} {
+  Body {id: id, mode: mode, mass: 0.0, about: shape.six(0.0, 0.0, 0.0), about_undo: shape.six(0.0, 0.0, 0.0), offset: space.zero(), gravity: 1.0, drag: 0.0,
+    spin_drag: 0.05, first: 0, count: 0, thin: 0.0, reach: 0.0, still: 0.0, asleep: false, from_at: at, from_turn: turn, to_at: at, to_turn: turn, soft: true, limb: false}
+}
+// Cloth and hair pass a body that is only a plain stand-in for a surface they meet itself.
+pub fn hide_from_soft(w: ref<World>, number: u64) -> unit effects {} {
+  let b: ref<Body> = array.borrow(struct.borrow(w, field=bodies), number)
+  b.soft = false
+}
+fn words(a: str, id: u64, b: str) -> string effects {alloc} {
+  var out: string = string.copy(a)
+  string.append(out, string.from_int(id))
+  string.append(out, b)
+  out
+}
+// Add a body made of shapes given in its owner's space, one matter for each. A FREE body gets its middle of mass and
+// its inertia from them. The answer is its number in the world.
+pub fn add(w: ref<World>, wanted: Body, shapes: array<shape.Shape> own, stuff: ref<array<Matter>>) -> result<u64, string> effects {alloc} {
+  var b: Body = wanted
+  var list: array<shape.Shape> = shapes
+  let count: u64 = array.len(list)
+  if array.len(struct.borrow(w, field=bodies)) >= MOST_BODIES { return result.err(string.copy("more than 20000 bodies")) }
+  if array.len(stuff) != count { return result.err(words("body ", b.id, " needs one matter for each shape")) }
+  if not space.finite(b.from_at) { return result.err(words("body ", b.id, " stands nowhere")) }
+  var centre: space.Vec = space.zero()
+  var weight: Weight = Weight {inv: 0.0, undo: shape.six(0.0, 0.0, 0.0)}
+  if b.mode == FREE {
+    if count == 0 { return result.err(words("body ", b.id, " is free but has no shape")) }
+    var total: f64 = 0.0
+    var sum: space.Vec = space.zero()
+    var i: u64 = 0
+    loop {
+      if i == count { break }
+      if shape.is_mesh(array.borrow(list, i)) { return result.err(words("body ", b.id, " is a triangle mesh, which cannot be moved by forces; use its solid outline")) }
+      let m: shape.Mass = shape.mass(array.borrow(list, i))
+      let kilos: f64 = m.volume * array.get(stuff, i).density
+      if not (kilos > 0.0 and fl.is_finite(kilos)) { return result.err(words("body ", b.id, " has a part without mass")) }
+      total = total + kilos
+      sum = space.plus(sum, space.times(m.centre, kilos))
+      i = i + 1
+    }
+    centre = space.times(sum, 1.0 / total)
+    var about: shape.Six = shape.six(0.0, 0.0, 0.0)
+    i = 0
+    loop {
+      if i == count { break }
+      let m: shape.Mass = shape.mass(array.borrow(list, i))
+      let density: f64 = array.get(stuff, i).density
+      about = shape.six_plus(about, m.about, density)
+      about = shape.six_plus(about, shape.six_point(space.minus(m.centre, centre)), m.volume * density)
+      i = i + 1
+    }
+    let scale: f64 = if b.mass > 0.0 { b.mass / total } else { 1.0 }
+    b.mass = total * scale
+    b.about = shape.six_plus(shape.six(0.0, 0.0, 0.0), about, scale)
+    b.about_undo = shape.six_inverse(b.about)
+    if b.about_undo.xx <= 0.0 { return result.err(words("body ", b.id, " is too small or too thin to turn")) }
+    weight = Weight {inv: 1.0 / b.mass, undo: shape.six_turned(b.about_undo, space.place(b.from_turn, space.zero()))}
+  }
+  b.offset = space.times(centre, -1.0)
+  b.from_at = space.plus(b.from_at, space.turned(b.from_turn, centre))
+  b.to_at = b.from_at
+  b.to_turn = b.from_turn
+  b.first = array.len(struct.borrow(w, field=parts))
+  b.count = count
+  b.thin = 1.0e300
+  let number: u64 = array.len(struct.borrow(w, field=bodies))
+  var i: u64 = 0
+  loop {
+    if array.len(list) == 0 { break }
+    let one_left: shape.Shape = option.unwrap(array.pop(list))
+    var one: shape.Shape = one_left
+    shape.shift(one, b.offset)
+    if one.thin < b.thin { b.thin = one.thin }
+    if one.reach > b.reach { b.reach = one.reach }
+    let m: Matter = array.get(stuff, array.len(list))
+    let at: u64 = array.len(struct.borrow(w, field=shapes))
+    array.push(struct.borrow(w, field=shapes), one)
+    array.push(struct.borrow(w, field=posed), collide.posed())
+    array.push(struct.borrow(w, field=order), array.len(struct.borrow(w, field=parts)))
+    array.push(struct.borrow(w, field=parts), Part {body: number, shape: at, friction: m.friction, bounce: m.bounce, roll: m.roll, low: space.zero(), high: space.zero()})
+    i = i + 1
+  }
+  array.push(struct.borrow(w, field=at), b.from_at)
+  array.push(struct.borrow(w, field=turns), b.from_turn)
+  array.push(struct.borrow(w, field=moves), Motion {v: space.zero(), w: space.zero()})
+  array.push(struct.borrow(w, field=weights), weight)
+  array.push(struct.borrow(w, field=bodies), b)
+  pose_parts(w, number)
+  result.ok(number)
+}
+fn pose_parts(w: ref<World>, number: u64) -> unit effects {alloc} {
+  let first: u64 = array.borrow(struct.borrow(w, field=bodies), number).first
+  let count: u64 = array.borrow(struct.borrow(w, field=bodies), number).count
+  let m: space.Place = space.place(array.get(struct.borrow(w, field=turns), number), array.get(struct.borrow(w, field=at), number))
+  var i: u64 = first
+  loop {
+    if i == first + count { break }
+    let which: u64 = array.get(struct.borrow(w, field=parts), i).shape
+    collide.put(array.borrow(struct.borrow(w, field=shapes), which), m, array.borrow(struct.borrow(w, field=posed), which))
+    i = i + 1
+  }
+  ()
+}
+
+// ---------------------------------------------------------------- reading and setting
+pub fn count(w: ref<World>) -> u64 effects {} { array.len(struct.borrow(w, field=bodies)) }
+// Where the owner of a body stands.
+pub fn owner_place(w: ref<World>, number: u64) -> space.Place effects {} {
+  let turn: space.Quat = array.get(struct.borrow(w, field=turns), number)
+  let offset: space.Vec = array.borrow(struct.borrow(w, field=bodies), number).offset
+  space.place(turn, space.plus(array.get(struct.borrow(w, field=at), number), space.turned(turn, offset)))
+}
+pub fn owner_turn(w: ref<World>, number: u64) -> space.Quat effects {} { array.get(struct.borrow(w, field=turns), number) }
+// Take a FREE body in hand: it goes where `lead` says until it is let go, and then on with the speed it had.
+pub fn take_in_hand(w: ref<World>, number: u64) -> unit effects {} {
+  let b: ref<Body> = array.borrow(struct.borrow(w, field=bodies), number)
+  b.mode = LED
+  b.asleep = false
+  array.set(struct.borrow(w, field=weights), number, Weight {inv: 0.0, undo: shape.six(0.0, 0.0, 0.0)})
+}
+pub fn let_go(w: ref<World>, number: u64) -> unit effects {} {
+  let b: ref<Body> = array.borrow(struct.borrow(w, field=bodies), number)
+  if b.mode != LED or b.mass <= 0.0 { return () }
+  b.mode = FREE
+  b.asleep = false
+  b.still = 0.0
+  let inv: f64 = 1.0 / b.mass
+  let undo: shape.Six = b.about_undo
+  let turn: space.Quat = array.get(struct.borrow(w, field=turns), number)
+  array.set(struct.borrow(w, field=weights), number, Weight {inv: inv, undo: shape.six_turned(undo, space.place(turn, space.zero()))})
+}
+pub fn mode_of(w: ref<World>, number: u64) -> u64 effects {} { array.borrow(struct.borrow(w, field=bodies), number).mode }
+// How much a point of a free body yields to a unit push along `way`, and how the body turns for a push there.
+pub fn yields(w: ref<World>, number: u64, at: space.Vec, way: space.Vec) -> f64 effects {} {
+  let weight: Weight = array.get(struct.borrow(w, field=weights), number)
+  let r: space.Vec = space.cross(space.minus(at, array.get(struct.borrow(w, field=at), number)), way)
+  weight.inv + space.dot(r, shape.six_times(weight.undo, r))
+}
+pub fn turned_by(w: ref<World>, number: u64, twist: space.Vec) -> space.Vec effects {} { shape.six_times(array.get(struct.borrow(w, field=weights), number).undo, twist) }
+pub fn mass_of(w: ref<World>, number: u64) -> f64 effects {} { array.borrow(struct.borrow(w, field=bodies), number).mass }
+pub fn part_count(w: ref<World>) -> u64 effects {} { array.len(struct.borrow(w, field=parts)) }
+pub fn part_at(w: ref<World>, i: u64) -> Part effects {} { array.get(struct.borrow(w, field=parts), i) }
+// Make a free body harder to turn, `times` over, without making it heavier: a light part between two heavy ones is hard to hold together.
+pub fn harder_to_turn(w: ref<World>, number: u64, times: f64) -> unit effects {} {
+  let turn: space.Quat = array.get(struct.borrow(w, field=turns), number)
+  let b: ref<Body> = array.borrow(struct.borrow(w, field=bodies), number)
+  b.about = shape.six_plus(shape.six(0.0, 0.0, 0.0), b.about, times)
+  b.about_undo = shape.six_inverse(b.about)
+  let inv: f64 = 1.0 / b.mass
+  let undo: shape.Six = shape.six_turned(b.about_undo, space.place(turn, space.zero()))
+  array.set(struct.borrow(w, field=weights), number, Weight {inv: inv, undo: undo})
+}
+// The same only about its length, its owner's Y: not less than `share` of what it is crosswise. A thin arm between two joints spins like a drill otherwise.
+pub fn rounder(w: ref<World>, number: u64, share: f64) -> unit effects {} {
+  let turn: space.Quat = array.get(struct.borrow(w, field=turns), number)
+  let b: ref<Body> = array.borrow(struct.borrow(w, field=bodies), number)
+  var about: shape.Six = b.about
+  if about.yy < share * about.xx { about.yy = share * about.xx }
+  b.about = about
+  b.about_undo = shape.six_inverse(about)
+  let inv: f64 = 1.0 / b.mass
+  let undo: shape.Six = shape.six_turned(b.about_undo, space.place(turn, space.zero()))
+  array.set(struct.borrow(w, field=weights), number, Weight {inv: inv, undo: undo})
+}
+// The way a body went in the last step.
+pub fn went(w: ref<World>, number: u64) -> collide.Path effects {} {
+  let b: ref<Body> = array.borrow(struct.borrow(w, field=bodies), number)
+  let from_at: space.Vec = b.from_at
+  let from_turn: space.Quat = b.from_turn
+  collide.Path {from_at: from_at, to_at: array.get(struct.borrow(w, field=at), number), from_turn: from_turn, to_turn: array.get(struct.borrow(w, field=turns), number)}
+}
+pub fn lightness(w: ref<World>, number: u64) -> f64 effects {} { array.get(struct.borrow(w, field=weights), number).inv }
+pub fn middle_of(w: ref<World>, number: u64) -> space.Vec effects {} { array.get(struct.borrow(w, field=at), number) }
+// How fast the point of a body that is at `p` goes.
+pub fn speed_at(w: ref<World>, number: u64, p: space.Vec) -> space.Vec effects {} {
+  let m: Motion = array.get(struct.borrow(w, field=moves), number)
+  space.plus(m.v, space.cross(m.w, space.minus(p, array.get(struct.borrow(w, field=at), number))))
+}
+pub fn is_free(w: ref<World>, number: u64) -> bool effects {} { array.borrow(struct.borrow(w, field=bodies), number).mode == FREE }
+pub fn motion(w: ref<World>, number: u64) -> Motion effects {} { array.get(struct.borrow(w, field=moves), number) }
+pub fn is_asleep(w: ref<World>, number: u64) -> bool effects {} { array.borrow(struct.borrow(w, field=bodies), number).asleep }
+pub fn set_motion(w: ref<World>, number: u64, v: space.Vec, spin: space.Vec) -> unit effects {} {
+  array.set(struct.borrow(w, field=moves), number, Motion {v: v, w: spin})
+  wake(w, number)
+}
+pub fn wake(w: ref<World>, number: u64) -> unit effects {} {
+  let b: ref<Body> = array.borrow(struct.borrow(w, field=bodies), number)
+  b.asleep = false
+  b.still = 0.0
+}
+// Push a free body: newton seconds at a point of the world.
+pub fn strike(w: ref<World>, number: u64, at: space.Vec, push: space.Vec) -> unit effects {} {
+  let weight: Weight = array.get(struct.borrow(w, field=weights), number)
+  if weight.inv == 0.0 { return () }
+  let m: Motion = array.get(struct.borrow(w, field=moves), number)
+  let r: space.Vec = space.minus(at, array.get(struct.borrow(w, field=at), number))
+  array.set(struct.borrow(w, field=moves), number, Motion {v: space.plus(m.v, space.times(push, weight.inv)), w: space.plus(m.w, shape.six_times(weight.undo, space.cross(r, push)))})
+}
+// The same from a push and its turning force about the middle of mass, as cloth and hair give it, and how far they have
+// moved it already. A push too small to
+// matter does not wake a sleeping body.
+pub fn push_on(w: ref<World>, number: u64, push: space.Vec, twist: space.Vec, shift: space.Vec, tilt: space.Vec) -> unit effects {alloc} {
+  let weight: Weight = array.get(struct.borrow(w, field=weights), number)
+  if weight.inv == 0.0 { return () }
+  let dv: space.Vec = space.times(push, weight.inv)
+  let dw: space.Vec = shape.six_times(weight.undo, twist)
+  let b: ref<Body> = array.borrow(struct.borrow(w, field=bodies), number)
+  if b.asleep {
+    if space.length(dv) + space.length(dw) * b.reach < STILL { return () }
+    b.asleep = false
+    b.still = 0.0
+  }
+  let angle: f64 = space.length(tilt)
+  if angle > 1.0e-14 {
+    let turned: space.Quat = space.quat_unit(space.then_by(space.about(tilt, angle), array.get(struct.borrow(w, field=turns), number)))
+    array.set(struct.borrow(w, field=turns), number, turned)
+    let undo: shape.Six = array.borrow(struct.borrow(w, field=bodies), number).about_undo
+    array.set(struct.borrow(w, field=weights), number, Weight {inv: weight.inv, undo: shape.six_turned(undo, space.place(turned, space.zero()))})
+    pose_parts(w, number)
+  }
+  if shift.x != 0.0 or shift.y != 0.0 or shift.z != 0.0 {
+    let was: space.Vec = array.get(struct.borrow(w, field=at), number)
+    array.set(struct.borrow(w, field=at), number, space.plus(was, shift))
+    pose_parts(w, number)
+  }
+  let m: Motion = array.get(struct.borrow(w, field=moves), number)
+  array.set(struct.borrow(w, field=moves), number, Motion {v: space.plus(m.v, dv), w: space.plus(m.w, dw)})
+}
+// Where a LED body's owner is to be at the end of the next step.
+pub fn lead(w: ref<World>, number: u64, at: space.Vec, turn: space.Quat) -> unit effects {} {
+  let b: ref<Body> = array.borrow(struct.borrow(w, field=bodies), number)
+  b.to_at = space.minus(at, space.turned(turn, b.offset))
+  b.to_turn = turn
+}
+// Swap the box of a body part that stretches as it moves; `size` is its new size.
+pub fn stretch(w: ref<World>, number: u64, part: u64, size: space.Vec) -> unit effects {alloc} {
+  let first: u64 = array.borrow(struct.borrow(w, field=bodies), number).first
+  let which: u64 = array.get(struct.borrow(w, field=parts), first + part).shape
+  shape.reshape_box(array.borrow(struct.borrow(w, field=shapes), which), size)
+}
+pub fn momentum(w: ref<World>) -> Motion effects {} {
+  var p: space.Vec = space.zero()
+  var l: space.Vec = space.zero()
+  var i: u64 = 0
+  loop {
+    if i == count(w) { break }
+    let b: Body = array.get(struct.borrow(w, field=bodies), i)
+    if b.mode == FREE {
+      let m: Motion = array.get(struct.borrow(w, field=moves), i)
+      let push: space.Vec = space.times(m.v, b.mass)
+      p = space.plus(p, push)
+      l = space.plus(l, space.plus(space.cross(array.get(struct.borrow(w, field=at), i), push), spin_of(b, array.get(struct.borrow(w, field=turns), i), m.w)))
+    }
+    i = i + 1
+  }
+  Motion {v: p, w: l}
+}
+fn spin_of(b: Body, turn: space.Quat, spin: space.Vec) -> space.Vec effects {} {
+  let back: space.Quat = space.back(turn)
+  space.turned(turn, shape.six_times(b.about, space.turned(back, spin)))
+}
+// Joules: motion, spin and height.
+pub fn energy(w: ref<World>) -> f64 effects {} {
+  var sum: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == count(w) { break }
+    let b: Body = array.get(struct.borrow(w, field=bodies), i)
+    if b.mode == FREE {
+      let m: Motion = array.get(struct.borrow(w, field=moves), i)
+      sum = sum + 0.5 * b.mass * space.dot(m.v, m.v) + 0.5 * space.dot(m.w, spin_of(b, array.get(struct.borrow(w, field=turns), i), m.w)) -
+        b.mass * b.gravity * space.dot(w.gravity, array.get(struct.borrow(w, field=at), i))
+    }
+    i = i + 1
+  }
+  sum
+}
+
+// ---------------------------------------------------------------- joints
+// A joint at a point of the world between two bodies as they stand now. axis: a hinge's; low > high leaves it free.
+pub fn joint(w: ref<World>, id: u64, kind: u64, a: u64, b: u64, at: space.Vec, axis: space.Vec) -> Joint effects {} {
+  let ta: space.Quat = array.get(struct.borrow(w, field=turns), a)
+  let tb: space.Quat = array.get(struct.borrow(w, field=turns), b)
+  let across: space.Vec = space.unit_or(axis, space.vec(1.0, 0.0, 0.0))
+  let away: space.Vec = if fl.abs(across.y) < 0.9 { space.vec(0.0, 1.0, 0.0) } else { space.vec(1.0, 0.0, 0.0) }
+  let z: space.Vec = space.unit_or(space.cross(across, away), space.vec(0.0, 0.0, 1.0))
+  let frame: space.Quat = space.rotation(space.Place {x: across, y: space.cross(z, across), z: z, at: space.zero()})
+  Joint {id: id, kind: kind, a: a, b: b, pa: space.turned(space.back(ta), space.minus(at, array.get(struct.borrow(w, field=at), a))),
+    pb: space.turned(space.back(tb), space.minus(at, array.get(struct.borrow(w, field=at), b))),
+    qa: space.then_by(space.back(ta), frame), qb: space.then_by(space.back(tb), frame), low: 1.0, high: -1.0, drive: 0.0, torque: 0.0,
+    breaks: 0.0, twist: 0.0, touch: false, broken: false, push: space.zero(), turn: space.zero(), at_low: 0.0, at_high: 0.0, motor: 0.0, load: 0.0, load_twist: 0.0,
+    limits: Limits {low: space.zero(), high: space.zero(), at_low: space.zero(), at_high: space.zero()}, muscle: Muscle {stiff: 0.0, damp: 0.0, most: 0.0, aim: space.still(), effort: space.zero(), go: space.zero()}}
+}
+// A socket at a point of the world. low, high: degrees. Unturned, both bodies stand alike.
+pub fn socket(w: ref<World>, id: u64, a: u64, b: u64, at: space.Vec, low: space.Turn, high: space.Turn) -> Joint effects {} {
+  var made: Joint = joint(w, id, SOCKET, a, b, at, space.vec(1.0, 0.0, 0.0))
+  made.qa = space.still()
+  made.qb = space.still()
+  made.limits.low = space.vec(space.radians(low.bend), space.radians(low.side), space.radians(low.twist))
+  made.limits.high = space.vec(space.radians(high.bend), space.radians(high.side), space.radians(high.twist))
+  made
+}
+// What a socket's muscle wants from now on; what it does just now goes on from there. follows: the aim is on its way, `dt` seconds after the last one.
+const FASTEST_AIM: f64 = 14.0
+pub fn set_muscle(w: ref<World>, number: u64, wanted: Muscle, follows: bool, dt: f64) -> unit effects {} {
+  let j: ref<Joint> = array.borrow(struct.borrow(w, field=joints), number)
+  let effort: space.Vec = j.muscle.effort
+  var next: Muscle = wanted
+  next.effort = effort
+  next.go = space.zero()
+  if follows {
+    var by: space.Quat = space.then_by(wanted.aim, space.back(j.muscle.aim))
+    if by.w < 0.0 { by = space.quat(-by.x, -by.y, -by.z, -by.w) }
+    var go: space.Vec = space.times(space.vec(by.x, by.y, by.z), 2.0 / dt)
+    if space.length(go) > FASTEST_AIM { go = space.times(go, FASTEST_AIM / space.length(go)) }
+    next.go = go
+  }
+  j.muscle = next
+}
+// Let a socket go as far as this turn, if it may not yet.
+pub fn allow(w: ref<World>, number: u64, turn: space.Quat) -> unit effects {} {
+  let t: space.Turn = space.to_turn(turn)
+  let j: ref<Joint> = array.borrow(struct.borrow(w, field=joints), number)
+  let low: space.Vec = j.limits.low
+  let high: space.Vec = j.limits.high
+  let now: space.Vec = space.vec(space.radians(t.bend), space.radians(t.side), space.radians(t.twist))
+  j.limits.low = shape.low_of(low, now)
+  j.limits.high = shape.high_of(high, now)
+}
+// How b is turned as seen from a.
+pub fn turn_between(w: ref<World>, number: u64) -> space.Quat effects {} {
+  let j: Joint = array.get(struct.borrow(w, field=joints), number)
+  space.then_by(space.back(space.then_by(array.get(struct.borrow(w, field=turns), j.a), j.qa)), space.then_by(array.get(struct.borrow(w, field=turns), j.b), j.qb))
+}
+// Two bodies that never touch.
+pub fn let_pass(w: ref<World>, a: u64, b: u64) -> unit effects {alloc} {
+  array.push(struct.borrow(w, field=pass), if a < b { a << 32 | b } else { b << 32 | a })
+  sort_numbers(struct.borrow(w, field=pass))
+}
+// A line between a point of each body that may be from `low` to `high` metres long.
+pub fn rope(w: ref<World>, id: u64, a: u64, at_a: space.Vec, b: u64, at_b: space.Vec, low: f64, high: f64) -> Joint effects {} {
+  var made: Joint = joint(w, id, ROPE, a, b, at_a, space.vec(1.0, 0.0, 0.0))
+  made.pb = space.turned(space.back(array.get(struct.borrow(w, field=turns), b)), space.minus(at_b, array.get(struct.borrow(w, field=at), b)))
+  made.low = low
+  made.high = high
+  made.touch = true
+  made
+}
+pub fn add_joint(w: ref<World>, wanted: Joint) -> result<u64, string> effects {alloc} {
+  if wanted.a >= count(w) or wanted.b >= count(w) or wanted.a == wanted.b { return result.err(words("joint ", wanted.id, " needs two different bodies")) }
+  if array.get(struct.borrow(w, field=weights), wanted.a).inv + array.get(struct.borrow(w, field=weights), wanted.b).inv == 0.0 {
+    return result.err(words("joint ", wanted.id, " needs at least one body that moves freely"))
+  }
+  array.push(struct.borrow(w, field=joints), wanted)
+  result.ok(array.len(struct.borrow(w, field=joints)) - 1)
+}
+
+type Soft = struct { rate: f64, mass: f64, back: f64 }
+fn soft(hertz: f64, damping: f64, h: f64) -> Soft effects {} {
+  let most: f64 = 0.25 / h
+  let omega: f64 = 2.0 * space.pi() * (if hertz < most { hertz } else { most })
+  let a1: f64 = 2.0 * damping + h * omega
+  let a2: f64 = h * omega * a1
+  let a3: f64 = 1.0 / (1.0 + a2)
+  Soft {rate: omega / a1, mass: a2 * a3, back: a3}
+}
+fn push_both(w: ref<World>, a: u64, b: u64, ra: space.Vec, rb: space.Vec, push: space.Vec) -> unit effects {} {
+  let wa: Weight = array.get(struct.borrow(w, field=weights), a)
+  let wb: Weight = array.get(struct.borrow(w, field=weights), b)
+  let ma: Motion = array.get(struct.borrow(w, field=moves), a)
+  let mb: Motion = array.get(struct.borrow(w, field=moves), b)
+  array.set(struct.borrow(w, field=moves), a, Motion {v: space.minus(ma.v, space.times(push, wa.inv)), w: space.minus(ma.w, shape.six_times(wa.undo, space.cross(ra, push)))})
+  array.set(struct.borrow(w, field=moves), b, Motion {v: space.plus(mb.v, space.times(push, wb.inv)), w: space.plus(mb.w, shape.six_times(wb.undo, space.cross(rb, push)))})
+}
+fn turn_both(w: ref<World>, a: u64, b: u64, turn: space.Vec) -> unit effects {} {
+  let wa: Weight = array.get(struct.borrow(w, field=weights), a)
+  let wb: Weight = array.get(struct.borrow(w, field=weights), b)
+  let ma: Motion = array.get(struct.borrow(w, field=moves), a)
+  let mb: Motion = array.get(struct.borrow(w, field=moves), b)
+  array.set(struct.borrow(w, field=moves), a, Motion {v: ma.v, w: space.minus(ma.w, shape.six_times(wa.undo, turn))})
+  array.set(struct.borrow(w, field=moves), b, Motion {v: mb.v, w: space.plus(mb.w, shape.six_times(wb.undo, turn))})
+}
+// How far a unit push along `way` moves the two points apart.
+fn give(w: ref<World>, a: u64, b: u64, ra: space.Vec, rb: space.Vec, way: space.Vec) -> f64 effects {} {
+  let wa: Weight = array.get(struct.borrow(w, field=weights), a)
+  let wb: Weight = array.get(struct.borrow(w, field=weights), b)
+  let ca: space.Vec = space.cross(ra, way)
+  let cb: space.Vec = space.cross(rb, way)
+  wa.inv + wb.inv + space.dot(ca, shape.six_times(wa.undo, ca)) + space.dot(cb, shape.six_times(wb.undo, cb))
+}
+fn point_give(w: Weight, r: space.Vec) -> shape.Six effects {} {
+  // inv I - [r] undo [r]
+  let m: shape.Six = w.undo
+  let x: space.Vec = shape.six_times(m, space.cross(r, space.vec(1.0, 0.0, 0.0)))
+  let y: space.Vec = shape.six_times(m, space.cross(r, space.vec(0.0, 1.0, 0.0)))
+  let z: space.Vec = shape.six_times(m, space.cross(r, space.vec(0.0, 0.0, 1.0)))
+  let cx: space.Vec = space.cross(r, space.vec(1.0, 0.0, 0.0))
+  let cy: space.Vec = space.cross(r, space.vec(0.0, 1.0, 0.0))
+  let cz: space.Vec = space.cross(r, space.vec(0.0, 0.0, 1.0))
+  shape.Six {xx: w.inv + space.dot(cx, x), yy: w.inv + space.dot(cy, y), zz: w.inv + space.dot(cz, z), xy: space.dot(cx, y), xz: space.dot(cx, z), yz: space.dot(cy, z)}
+}
+fn is_quiet(w: ref<World>, a: u64, b: u64) -> bool effects {} {
+  (array.get(struct.borrow(w, field=weights), a).inv == 0.0 or array.borrow(struct.borrow(w, field=bodies), a).asleep) and
+    (array.get(struct.borrow(w, field=weights), b).inv == 0.0 or array.borrow(struct.borrow(w, field=bodies), b).asleep)
+}
+fn arm_of(w: ref<World>, number: u64, local: space.Vec) -> space.Vec effects {} { space.turned(array.get(struct.borrow(w, field=turns), number), local) }
+fn hinge_angle(xa: space.Place, xb: space.Place) -> f64 effects {} {
+  fl.atan2(space.dot(space.cross(xa.y, xb.y), xa.x), space.dot(xa.y, xb.y))
+}
+// How a joint stands: a hinge's angle in radians, a rope's length.
+pub fn joint_value(w: ref<World>, number: u64) -> f64 effects {} {
+  let j: Joint = array.get(struct.borrow(w, field=joints), number)
+  if j.kind == ROPE {
+    return space.distance(space.plus(array.get(struct.borrow(w, field=at), j.a), arm_of(w, j.a, j.pa)), space.plus(array.get(struct.borrow(w, field=at), j.b), arm_of(w, j.b, j.pb)))
+  }
+  hinge_angle(space.place(space.then_by(array.get(struct.borrow(w, field=turns), j.a), j.qa), space.zero()),
+    space.place(space.then_by(array.get(struct.borrow(w, field=turns), j.b), j.qb), space.zero()))
+}
+// The three angles of a socket, and for each the direction in the world along which a spin of b against a changes that angle alone, by so much.
+type Angles = struct { now: space.Vec, bend: space.Vec, side: space.Vec, twist: space.Vec }
+fn angles_of(from: space.Quat, to: space.Quat) -> Angles effects {} {
+  let m: space.Place = space.place(space.then_by(space.back(from), to), space.zero())
+  let bend: f64 = fl.atan2(m.y.z, m.y.y)
+  let side: f64 = fl.asin(space.clamp(-m.y.x, -1.0, 1.0))
+  let first: space.Vec = space.vec(1.0, 0.0, 0.0)
+  let second: space.Vec = space.vec(0.0, -fl.sin(bend), fl.cos(bend))
+  // X, Z and Y in this order are left-handed, hence the products the other way round. Where the side reaches 90 degrees the other two are one and the same; no limit comes so near.
+  let open: f64 = 1.0 / (if fl.cos(side) > 0.1 { fl.cos(side) } else { 0.1 })
+  Angles {now: space.vec(bend, side, fl.atan2(m.z.x, m.x.x)), bend: space.turned(from, space.times(space.cross(m.y, second), open)), side: space.turned(from, second),
+    twist: space.turned(from, space.times(space.cross(second, first), open))}
+}
+// An angle counted from the middle of what is allowed, so that what lies past half a turn is past the nearer end.
+fn from_middle(angle: f64, low: f64, high: f64) -> f64 effects {} {
+  let middle: f64 = 0.5 * (low + high)
+  let off: f64 = angle - middle
+  if off > space.pi() { return angle - 2.0 * space.pi() }
+  if off < -space.pi() { return angle + 2.0 * space.pi() }
+  angle
+}
+// A joint past its end comes back at no more than this many radians a second: it was stopped there, not thrown back.
+const BACK: f64 = 1.0
+fn home(speed: f64) -> f64 effects {} { if speed < -BACK { -BACK } else { speed } }
+// One angle's two ends; the answer is how hard each pushes now. Room to spare is speed it may use up in this small step.
+fn solve_ends(w: ref<World>, j: Joint, both: shape.Six, way: space.Vec, angle: f64, low: f64, high: f64, at_low: f64, at_high: f64, s: Soft, h: f64, bias: bool) -> space.Vec effects {} {
+  let rate: f64 = if bias { s.rate } else { 0.0 }
+  let hold: f64 = if bias { s.mass } else { 1.0 }
+  let back: f64 = if bias { s.back } else { 0.0 }
+  let k: f64 = 1.0 / space.dot(way, shape.six_times(both, way))
+  let now: f64 = from_middle(angle, low, high)
+  let over: f64 = now - low
+  var speed: f64 = space.dot(way, spin_apart(w, j.a, j.b))
+  var push: f64 = if over > 0.0 { -k * (speed + over / h) } else { -k * hold * (speed + home(rate * over)) - back * at_low }
+  let low_now: f64 = if at_low + push > 0.0 { at_low + push } else { 0.0 }
+  turn_both(w, j.a, j.b, space.times(way, low_now - at_low))
+  let spare: f64 = high - now
+  speed = -space.dot(way, spin_apart(w, j.a, j.b))
+  push = if spare > 0.0 { -k * (speed + spare / h) } else { -k * hold * (speed + home(rate * spare)) - back * at_high }
+  let high_now: f64 = if at_high + push > 0.0 { at_high + push } else { 0.0 }
+  turn_both(w, j.a, j.b, space.times(way, at_high - high_now))
+  space.vec(low_now, high_now, 0.0)
+}
+fn solve_socket(w: ref<World>, given: Joint, s: Soft, h: f64, bias: bool) -> Joint effects {} {
+  var j: Joint = given
+  let from: space.Quat = space.then_by(array.get(struct.borrow(w, field=turns), j.a), j.qa)
+  let to: space.Quat = space.then_by(array.get(struct.borrow(w, field=turns), j.b), j.qb)
+  let both: shape.Six = shape.six_plus(array.get(struct.borrow(w, field=weights), j.a).undo, array.get(struct.borrow(w, field=weights), j.b).undo, 1.0)
+  if bias and j.muscle.stiff + j.muscle.damp > 0.0 {
+    // A spring and damper worked out backward in time, so that it is steady however stiff it is and however light the hand.
+    var off: space.Quat = space.then_by(space.then_by(space.back(from), to), space.back(j.muscle.aim))
+    if off.w < 0.0 { off = space.quat(-off.x, -off.y, -off.z, -off.w) }
+    let axis: space.Vec = space.vec(off.x, off.y, off.z)
+    let sine: f64 = space.length(axis)
+    let angle: space.Vec = if sine > 1.0e-12 { space.times(axis, 2.0 * fl.atan2(sine, off.w) / sine) } else { space.zero() }
+    let yield: f64 = 1.0 / (h * (j.muscle.damp + h * j.muscle.stiff))
+    let ahead: space.Vec = space.times(space.turned(from, j.muscle.go), j.muscle.damp / (j.muscle.damp + h * j.muscle.stiff))
+    let want: space.Vec = space.plus(space.plus(space.minus(spin_apart(w, j.a, j.b), ahead), space.times(space.turned(from, angle), j.muscle.stiff / (j.muscle.damp + h * j.muscle.stiff))), space.times(j.muscle.effort, yield))
+    let push: space.Vec = space.times(shape.six_times(shape.six_inverse(shape.six_plus(both, shape.six(1.0, 1.0, 1.0), yield)), want), -1.0)
+    var total: space.Vec = space.plus(j.muscle.effort, push)
+    let size: f64 = space.length(total)
+    if size > j.muscle.most * h { total = space.times(total, j.muscle.most * h / size) }
+    turn_both(w, j.a, j.b, space.minus(total, j.muscle.effort))
+    j.muscle.effort = total
+  }
+  let a: Angles = angles_of(from, to)
+  var turn_of: u64 = 0
+  loop {
+    if turn_of == 2 { break }
+    let one: space.Vec = solve_ends(w, j, both, a.bend, a.now.x, j.limits.low.x, j.limits.high.x, j.limits.at_low.x, j.limits.at_high.x, s, h, bias)
+    let two: space.Vec = solve_ends(w, j, both, a.side, a.now.y, j.limits.low.y, j.limits.high.y, j.limits.at_low.y, j.limits.at_high.y, s, h, bias)
+    let three: space.Vec = solve_ends(w, j, both, a.twist, a.now.z, j.limits.low.z, j.limits.high.z, j.limits.at_low.z, j.limits.at_high.z, s, h, bias)
+    j.limits.at_low = space.vec(one.x, two.x, three.x)
+    j.limits.at_high = space.vec(one.y, two.y, three.y)
+    turn_of = turn_of + 1
+  }
+  j
+}
+fn warm_joint(w: ref<World>, number: u64) -> unit effects {} {
+  let j: Joint = array.get(struct.borrow(w, field=joints), number)
+  if j.broken or is_quiet(w, j.a, j.b) { return () }
+  let ra: space.Vec = arm_of(w, j.a, j.pa)
+  let rb: space.Vec = arm_of(w, j.b, j.pb)
+  if j.kind == ROPE {
+    let way: space.Vec = rope_way(w, j, ra, rb)
+    push_both(w, j.a, j.b, ra, rb, space.times(way, j.at_low - j.at_high))
+    return ()
+  }
+  push_both(w, j.a, j.b, ra, rb, j.push)
+  var turn: space.Vec = j.turn
+  if j.kind == HINGE {
+    let axis: space.Vec = space.turned(space.then_by(array.get(struct.borrow(w, field=turns), j.a), j.qa), space.vec(1.0, 0.0, 0.0))
+    turn = space.plus(turn, space.times(axis, j.motor + j.at_low - j.at_high))
+  }
+  if j.kind == SOCKET {
+    let a: Angles = angles_of(space.then_by(array.get(struct.borrow(w, field=turns), j.a), j.qa), space.then_by(array.get(struct.borrow(w, field=turns), j.b), j.qb))
+    let low: space.Vec = space.times(j.limits.at_low, KEEP)
+    let high: space.Vec = space.times(j.limits.at_high, KEEP)
+    let held: ref<Joint> = array.borrow(struct.borrow(w, field=joints), number)
+    held.limits.at_low = low
+    held.limits.at_high = high
+    let ends: space.Vec = space.minus(low, high)
+    turn = space.plus(j.muscle.effort, space.plus(space.times(a.bend, ends.x), space.plus(space.times(a.side, ends.y), space.times(a.twist, ends.z))))
+  }
+  if j.kind != BALL { turn_both(w, j.a, j.b, turn) }
+  ()
+}
+fn rope_way(w: ref<World>, j: Joint, ra: space.Vec, rb: space.Vec) -> space.Vec effects {} {
+  space.unit_or(space.minus(space.plus(array.get(struct.borrow(w, field=at), j.b), rb), space.plus(array.get(struct.borrow(w, field=at), j.a), ra)), space.vec(0.0, 1.0, 0.0))
+}
+fn solve_joint(w: ref<World>, number: u64, s: Soft, h: f64, bias: bool) -> unit effects {} {
+  var j: Joint = array.get(struct.borrow(w, field=joints), number)
+  if j.broken or is_quiet(w, j.a, j.b) { return () }
+  let ra: space.Vec = arm_of(w, j.a, j.pa)
+  let rb: space.Vec = arm_of(w, j.b, j.pb)
+  let rate: f64 = if bias { s.rate } else { 0.0 }
+  let hold: f64 = if bias { s.mass } else { 1.0 }
+  let back: f64 = if bias { s.back } else { 0.0 }
+  let gap: space.Vec = space.minus(space.plus(array.get(struct.borrow(w, field=at), j.b), rb), space.plus(array.get(struct.borrow(w, field=at), j.a), ra))
+  if j.kind == ROPE {
+    let long: f64 = space.length(gap)
+    let way: space.Vec = space.unit_or(gap, space.vec(0.0, 1.0, 0.0))
+    let k: f64 = 1.0 / give(w, j.a, j.b, ra, rb, way)
+    // Too long pulls, too short pushes. Room to spare is speed it may use up in this small step.
+    let spare: f64 = j.high - long
+    var speed: f64 = -space.dot(way, apart_speed(w, j.a, j.b, ra, rb))
+    var push: f64 = if spare > 0.0 { -k * (speed + spare / h) } else { -k * hold * (speed + rate * spare) - back * j.at_high }
+    var total: f64 = if j.at_high + push > 0.0 { j.at_high + push } else { 0.0 }
+    push_both(w, j.a, j.b, ra, rb, space.times(way, j.at_high - total))
+    j.at_high = total
+    let over: f64 = long - j.low
+    if j.low > 0.0 {
+      speed = space.dot(way, apart_speed(w, j.a, j.b, ra, rb))
+      push = if over > 0.0 { -k * (speed + over / h) } else { -k * hold * (speed + rate * over) - back * j.at_low }
+      total = if j.at_low + push > 0.0 { j.at_low + push } else { 0.0 }
+      push_both(w, j.a, j.b, ra, rb, space.times(way, total - j.at_low))
+      j.at_low = total
+    }
+    array.set(struct.borrow(w, field=joints), number, j)
+    return ()
+  }
+  if j.kind == SOCKET { j = solve_socket(w, j, s, h, bias) }
+  if j.kind != BALL and j.kind != SOCKET {
+    let xa: space.Place = space.place(space.then_by(array.get(struct.borrow(w, field=turns), j.a), j.qa), space.zero())
+    let xb: space.Place = space.place(space.then_by(array.get(struct.borrow(w, field=turns), j.b), j.qb), space.zero())
+    let wa: Weight = array.get(struct.borrow(w, field=weights), j.a)
+    let wb: Weight = array.get(struct.borrow(w, field=weights), j.b)
+    let both: shape.Six = shape.six_plus(wa.undo, wb.undo, 1.0)
+    if j.kind == HINGE {
+      let k: f64 = 1.0 / space.dot(xa.x, shape.six_times(both, xa.x))
+      if j.torque > 0.0 {
+        let most: f64 = j.torque * h
+        let push: f64 = -k * (space.dot(xa.x, spin_apart(w, j.a, j.b)) - j.drive)
+        let total: f64 = space.clamp(j.motor + push, -most, most)
+        turn_both(w, j.a, j.b, space.times(xa.x, total - j.motor))
+        j.motor = total
+      }
+      if j.low <= j.high {
+        let angle: f64 = hinge_angle(xa, xb)
+        let over: f64 = angle - j.low
+        var speed: f64 = space.dot(xa.x, spin_apart(w, j.a, j.b))
+        var push: f64 = if over > 0.0 { -k * (speed + over / h) } else { -k * hold * (speed + rate * over) - back * j.at_low }
+        var total: f64 = if j.at_low + push > 0.0 { j.at_low + push } else { 0.0 }
+        turn_both(w, j.a, j.b, space.times(xa.x, total - j.at_low))
+        j.at_low = total
+        let spare: f64 = j.high - angle
+        speed = -space.dot(xa.x, spin_apart(w, j.a, j.b))
+        push = if spare > 0.0 { -k * (speed + spare / h) } else { -k * hold * (speed + rate * spare) - back * j.at_high }
+        total = if j.at_high + push > 0.0 { j.at_high + push } else { 0.0 }
+        turn_both(w, j.a, j.b, space.times(xa.x, j.at_high - total))
+        j.at_high = total
+      }
+      // The two axes stay in line: the part of the turn across the axis.
+      let off: space.Vec = space.cross(xa.x, xb.x)
+      var side: u64 = 0
+      loop {
+        if side == 2 { break }
+        let way: space.Vec = if side == 0 { xa.y } else { xa.z }
+        let give_way: f64 = 1.0 / space.dot(way, shape.six_times(both, way))
+        let held: f64 = space.dot(j.turn, way)
+        let push: f64 = -give_way * hold * (space.dot(way, spin_apart(w, j.a, j.b)) + rate * space.dot(way, off)) - back * held
+        turn_both(w, j.a, j.b, space.times(way, push))
+        j.turn = space.plus(j.turn, space.times(way, push))
+        side = side + 1
+      }
+    } else {
+      var off: space.Quat = space.then_by(space.then_by(array.get(struct.borrow(w, field=turns), j.b), j.qb), space.back(space.then_by(array.get(struct.borrow(w, field=turns), j.a), j.qa)))
+      if off.w < 0.0 { off = space.quat(-off.x, -off.y, -off.z, -off.w) }
+      let twist: space.Vec = space.vec(2.0 * off.x, 2.0 * off.y, 2.0 * off.z)
+      let want: space.Vec = space.plus(spin_apart(w, j.a, j.b), space.times(twist, rate))
+      let push: space.Vec = space.minus(space.times(shape.six_times(shape.six_inverse(both), want), -hold), space.times(j.turn, back))
+      turn_both(w, j.a, j.b, push)
+      j.turn = space.plus(j.turn, push)
+    }
+  }
+  let k: shape.Six = shape.six_plus(point_give(array.get(struct.borrow(w, field=weights), j.a), ra), point_give(array.get(struct.borrow(w, field=weights), j.b), rb), 1.0)
+  var close: space.Vec = space.times(gap, rate)
+  if j.kind == SOCKET and space.length(close) > 1.0 { close = space.times(close, 1.0 / space.length(close)) }
+  let want: space.Vec = space.plus(apart_speed(w, j.a, j.b, ra, rb), close)
+  let push: space.Vec = space.minus(space.times(shape.six_times(shape.six_inverse(k), want), -hold), space.times(j.push, back))
+  push_both(w, j.a, j.b, ra, rb, push)
+  j.push = space.plus(j.push, push)
+  array.set(struct.borrow(w, field=joints), number, j)
+}
+fn apart_speed(w: ref<World>, a: u64, b: u64, ra: space.Vec, rb: space.Vec) -> space.Vec effects {} {
+  let ma: Motion = array.get(struct.borrow(w, field=moves), a)
+  let mb: Motion = array.get(struct.borrow(w, field=moves), b)
+  space.minus(space.plus(mb.v, space.cross(mb.w, rb)), space.plus(ma.v, space.cross(ma.w, ra)))
+}
+fn spin_apart(w: ref<World>, a: u64, b: u64) -> space.Vec effects {} {
+  space.minus(array.get(struct.borrow(w, field=moves), b).w, array.get(struct.borrow(w, field=moves), a).w)
+}
+
+// ---------------------------------------------------------------- who may touch whom
+pub fn sort_numbers(list: ref<array<u64>>) -> unit effects {} { collide.sort_numbers(list) }
+// Pairs of parts whose boxes, grown by the way they may go in this step, meet; as part * 2^32 + part.
+fn pairs(w: ref<World>, dt: f64) -> array<u64> effects {alloc} {
+  let total: u64 = array.len(struct.borrow(w, field=parts))
+  var i: u64 = 0
+  loop {
+    if i == total { break }
+    let part: Part = array.get(struct.borrow(w, field=parts), i)
+    let b: ref<Body> = array.borrow(struct.borrow(w, field=bodies), part.body)
+    let mode: u64 = b.mode
+    let reach: f64 = b.reach
+    let m: Motion = array.get(struct.borrow(w, field=moves), part.body)
+    let at: space.Vec = array.get(struct.borrow(w, field=at), part.body)
+    let box: collide.Reach = collide.around(array.borrow(struct.borrow(w, field=shapes), part.shape), space.place(array.get(struct.borrow(w, field=turns), part.body), at))
+    var go: space.Vec = space.times(m.v, dt)
+    if mode == FREE { go = space.plus(go, space.times(w.gravity, dt * dt)) }
+    // A turning body sweeps out more than its box, up to the ball around it.
+    var spin: f64 = space.length(m.w) * reach * dt
+    if spin > 2.0 * reach { spin = 2.0 * reach }
+    let more: f64 = 0.011 + spin
+    let extra: space.Vec = space.vec(more, more, more)
+    let held: ref<Part> = array.borrow(struct.borrow(w, field=parts), i)
+    held.low = space.minus(shape.low_of(box.low, space.plus(box.low, go)), extra)
+    held.high = space.plus(shape.high_of(box.high, space.plus(box.high, go)), extra)
+    i = i + 1
+  }
+  // Sweep along X; the order of the last step is nearly the order of this one.
+  i = 1
+  loop {
+    if i >= total { break }
+    var j: u64 = i
+    loop {
+      if j == 0 { break }
+      let one: u64 = array.get(struct.borrow(w, field=order), j - 1)
+      let two: u64 = array.get(struct.borrow(w, field=order), j)
+      let x1: f64 = array.borrow(struct.borrow(w, field=parts), one).low.x
+      let x2: f64 = array.borrow(struct.borrow(w, field=parts), two).low.x
+      if x1 < x2 or (x1 == x2 and one < two) { break }
+      array.swap(struct.borrow(w, field=order), j, j - 1)
+      j = j - 1
+    }
+    i = i + 1
+  }
+  var out: array<u64> = array.new()
+  i = 0
+  loop {
+    if i == total { break }
+    let one: u64 = array.get(struct.borrow(w, field=order), i)
+    let p: Part = array.get(struct.borrow(w, field=parts), one)
+    let p_free: bool = array.borrow(struct.borrow(w, field=bodies), p.body).mode == FREE
+    var j: u64 = i + 1
+    loop {
+      if j == total { break }
+      let two: u64 = array.get(struct.borrow(w, field=order), j)
+      let q: Part = array.get(struct.borrow(w, field=parts), two)
+      if q.low.x > p.high.x { break }
+      if p.body != q.body and p.low.y <= q.high.y and q.low.y <= p.high.y and p.low.z <= q.high.z and q.low.z <= p.high.z {
+        if p_free or array.borrow(struct.borrow(w, field=bodies), q.body).mode == FREE {
+          array.push(out, if one < two { one << 32 | two } else { two << 32 | one })
+        }
+      }
+      j = j + 1
+    }
+    i = i + 1
+  }
+  sort_numbers(out)
+  out
+}
+fn joined(w: ref<World>, ties: ref<array<u64>>, a: u64, b: u64) -> bool effects {} {
+  if array.len(ties) == 0 { return false }
+  let key: u64 = if a < b { a << 32 | b } else { b << 32 | a }
+  var low: u64 = 0
+  var high: u64 = array.len(ties)
+  loop {
+    if low >= high { break }
+    let middle: u64 = (low + high) / 2
+    let held: u64 = array.get(ties, middle)
+    if held == key { return true }
+    if held < key { low = middle + 1 } else { high = middle }
+  }
+  false
+}
+
+// ---------------------------------------------------------------- contacts of a step
+fn path_of(w: ref<World>, number: u64, dt: f64) -> collide.Path effects {} {
+  let at: space.Vec = array.get(struct.borrow(w, field=at), number)
+  let turn: space.Quat = array.get(struct.borrow(w, field=turns), number)
+  let b: Body = array.get(struct.borrow(w, field=bodies), number)
+  if b.mode == FIXED { return collide.Path {from_at: at, to_at: at, from_turn: turn, to_turn: turn} }
+  if b.mode == LED { return collide.Path {from_at: at, to_at: b.to_at, from_turn: turn, to_turn: b.to_turn} }
+  let m: Motion = array.get(struct.borrow(w, field=moves), number)
+  let go: space.Vec = space.plus(m.v, space.times(w.gravity, 0.5 * dt * b.gravity))
+  collide.Path {from_at: at, to_at: space.plus(at, space.times(go, dt)), from_turn: turn, to_turn: spun(turn, m.w, dt)}
+}
+// Turn on at a steady speed.
+pub fn spun(turn: space.Quat, spin: space.Vec, dt: f64) -> space.Quat effects {} {
+  let speed: f64 = space.length(spin)
+  if speed * dt < 1.0e-12 { return turn }
+  space.quat_unit(space.then_by(space.about(spin, speed * dt), turn))
+}
+fn lists_emptied(w: ref<World>) -> unit effects {} {
+  loop { match array.pop(struct.borrow(w, field=contacts)) { some(_) => {}, none => { break }, } }
+  loop { match array.pop(struct.borrow(w, field=spots)) { some(_) => {}, none => { break }, } }
+  ()
+}
+// Would the limbs `first` and after, one for each place, be deeper than `most` in something that is not a limb if their owners stood there?
+pub fn is_in_the_way(w: ref<World>, first: u64, places: ref<array<space.Place>>, most: f64) -> bool effects {alloc} {
+  var bench: collide.Bench = collide.bench()
+  var n: u64 = 0
+  loop {
+    if n == array.len(places) { return false }
+    let b: Body = array.get(struct.borrow(w, field=bodies), first + n)
+    let turn: space.Quat = space.rotation(array.get(places, n))
+    let pose_a: space.Place = space.place(turn, space.minus(array.get(places, n).at, space.turned(turn, b.offset)))
+    n = n + 1
+    var i: u64 = b.first
+    loop {
+      if i == b.first + b.count { break }
+      let mine: u64 = array.get(struct.borrow(w, field=parts), i).shape
+      i = i + 1
+      let box: collide.Reach = collide.around(array.borrow(struct.borrow(w, field=shapes), mine), pose_a)
+      var posed_a: collide.Posed = collide.posed()
+      collide.put(array.borrow(struct.borrow(w, field=shapes), mine), pose_a, posed_a)
+      var k: u64 = 0
+      loop {
+        if k == array.len(struct.borrow(w, field=parts)) { break }
+        let q: Part = array.get(struct.borrow(w, field=parts), k)
+        k = k + 1
+        if array.borrow(struct.borrow(w, field=bodies), q.body).limb { continue }
+        let pose_b: space.Place = space.place(array.get(struct.borrow(w, field=turns), q.body), array.get(struct.borrow(w, field=at), q.body))
+        let its: collide.Reach = collide.around(array.borrow(struct.borrow(w, field=shapes), q.shape), pose_b)
+        if not shape.meet(box.low, box.high, its.low, its.high) { continue }
+        var got: collide.Found = collide.found()
+        collide.touch(array.borrow(struct.borrow(w, field=shapes), mine), pose_a, posed_a, array.borrow(struct.borrow(w, field=shapes), q.shape), pose_b,
+          array.borrow(struct.borrow(w, field=posed), q.shape), 0.0005, bench, got)
+        var g: u64 = 0
+        loop {
+          if g == array.len(struct.borrow(got, field=gaps)) { break }
+          if -array.get(struct.borrow(got, field=gaps), g) > most { return true }
+          g = g + 1
+        }
+      }
+    }
+  }
+  false
+}
+// The height of whatever is under a point, down to `deep` metres, the limbs of bodies left out; none when there is nothing.
+pub fn below(w: ref<World>, from: space.Vec, deep: f64) -> option<f64> effects {alloc} {
+  let size: f64 = 0.01
+  let to: space.Vec = space.vec(from.x, from.y - deep, from.z)
+  let path: collide.Path = collide.Path {from_at: from, to_at: to, from_turn: space.still(), to_turn: space.still()}
+  var drop: shape.Shape = shape.ball(size, space.zero())
+  var bench: collide.Bench = collide.bench()
+  var best: option<f64> = option.none()
+  var first: f64 = 2.0
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(w, field=parts)) { return best }
+    let p: Part = array.get(struct.borrow(w, field=parts), i)
+    i = i + 1
+    let its: Body = array.get(struct.borrow(w, field=bodies), p.body)
+    if its.limb { continue }
+    let turn: space.Quat = array.get(struct.borrow(w, field=turns), p.body)
+    let at: space.Vec = array.get(struct.borrow(w, field=at), p.body)
+    let box: collide.Reach = collide.around(array.borrow(struct.borrow(w, field=shapes), p.shape), space.place(turn, at))
+    if box.low.x > from.x + size or box.high.x < from.x - size or box.low.z > from.z + size or box.high.z < from.z - size or box.low.y > from.y { continue }
+    match collide.sweep(drop, path, array.borrow(struct.borrow(w, field=shapes), p.shape), collide.Path {from_at: at, to_at: at, from_turn: turn, to_turn: turn}, 0.0, bench) {
+      some(t) => { if t < first {
+        first = t
+        best = option.some(from.y - t * deep - size)
+      } },
+      none => {},
+    }
+  }
+  best
+}
+// How deep two parts are in each other as they stand, in metres.
+fn overlap(w: ref<World>, one: u64, two: u64) -> f64 effects {alloc} {
+  let p: Part = array.get(struct.borrow(w, field=parts), one)
+  let q: Part = array.get(struct.borrow(w, field=parts), two)
+  let pose_a: space.Place = space.place(array.get(struct.borrow(w, field=turns), p.body), array.get(struct.borrow(w, field=at), p.body))
+  let pose_b: space.Place = space.place(array.get(struct.borrow(w, field=turns), q.body), array.get(struct.borrow(w, field=at), q.body))
+  var bench: collide.Bench = collide.bench()
+  var got: collide.Found = collide.found()
+  collide.touch(array.borrow(struct.borrow(w, field=shapes), p.shape), pose_a, array.borrow(struct.borrow(w, field=posed), p.shape),
+    array.borrow(struct.borrow(w, field=shapes), q.shape), pose_b, array.borrow(struct.borrow(w, field=posed), q.shape), 0.0005, bench, got)
+  var most: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(got, field=gaps)) { return most }
+    let gap: f64 = array.get(struct.borrow(got, field=gaps), i)
+    if -gap > most { most = -gap }
+    i = i + 1
+  }
+  most
+}
+// Limbs of one body, `count` of them from `first` on, that are in each other just now (crossed arms, a hand on the hip) may stay so and come out by themselves:
+// pushed apart they would fly.
+const TANGLED: f64 = 0.004
+pub fn untangle(w: ref<World>, first: u64, count: u64) -> unit effects {alloc} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(w, field=parts)) { break }
+    let a: u64 = array.get(struct.borrow(w, field=parts), i).body
+    var k: u64 = i + 1
+    loop {
+      if k == array.len(struct.borrow(w, field=parts)) or a < first or a >= first + count { break }
+      let b: u64 = array.get(struct.borrow(w, field=parts), k).body
+      if b != a and b >= first and b < first + count and overlap(w, i, k) > TANGLED { array.push(struct.borrow(w, field=tangled), i << 32 | k) }
+      k = k + 1
+    }
+    i = i + 1
+  }
+  ()
+}
+// Are these two still in each other since they were let go?
+fn is_tangled(w: ref<World>, key: u64) -> bool effects {alloc} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(w, field=tangled)) { return false }
+    if array.get(struct.borrow(w, field=tangled), i) == key { break }
+    i = i + 1
+  }
+  if overlap(w, key >> 32, key & 4294967295) > 0.25 * TANGLED { return true }
+  let last: u64 = array.len(struct.borrow(w, field=tangled)) - 1
+  array.swap(struct.borrow(w, field=tangled), i, last)
+  match array.pop(struct.borrow(w, field=tangled)) { some(_) => {}, none => {}, }
+  false
+}
+fn find_contacts(w: ref<World>, dt: f64) -> unit effects {alloc} {
+  var list: array<u64> = pairs(w, dt)
+  var ties: array<u64> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(w, field=joints)) { break }
+    let j: Joint = array.get(struct.borrow(w, field=joints), i)
+    if not j.broken and not j.touch { array.push(ties, if j.a < j.b { j.a << 32 | j.b } else { j.b << 32 | j.a }) }
+    i = i + 1
+  }
+  sort_numbers(ties)
+  let before: array<Contact> = ref.swap(struct.borrow(w, field=contacts), array.new())
+  let before_spots: array<Spot> = ref.swap(struct.borrow(w, field=spots), array.new())
+  var old: array<Contact> = before
+  var old_spots: array<Spot> = before_spots
+  var next: u64 = 0
+  i = 0
+  loop {
+    if i == array.len(list) { break }
+    let key: u64 = array.get(list, i)
+    i = i + 1
+    let one: u64 = key >> 32
+    let two: u64 = key & 4294967295
+    let p: Part = array.get(struct.borrow(w, field=parts), one)
+    let q: Part = array.get(struct.borrow(w, field=parts), two)
+    // The contacts this pair had: both lists are in the same order.
+    loop {
+      if next == array.len(old) { break }
+      let held: ref<Contact> = array.borrow(old, next)
+      if held.pa << 32 | held.pb >= key { break }
+      next = next + 1
+    }
+    var last: u64 = next
+    loop {
+      if last == array.len(old) { break }
+      let held: ref<Contact> = array.borrow(old, last)
+      if held.pa << 32 | held.pb != key { break }
+      last = last + 1
+    }
+    if joined(w, ties, p.body, q.body) or joined(w, struct.borrow(w, field=pass), p.body, q.body) { continue }
+    if is_tangled(w, key) { continue }
+    if is_idle(w, p.body) and is_idle(w, q.body) {
+      // Both rest: what held them holds them still.
+      loop {
+        if next == last { break }
+        var kept: Contact = array.get(old, next)
+        let first: u64 = kept.first
+        kept.first = array.len(struct.borrow(w, field=spots))
+        kept.hard = is_hard(w, kept.a, kept.b)
+        var n: u64 = 0
+        loop {
+          if n == kept.count { break }
+          var p: Spot = array.get(old_spots, first + n)
+          p.ra = space.plus(arm_of(w, kept.a, p.la), space.times(kept.way, kept.round_a))
+          p.rb = space.minus(arm_of(w, kept.b, p.lb), space.times(kept.way, kept.round_b))
+          p.mn = 1.0 / give(w, kept.a, kept.b, p.ra, p.rb, kept.way)
+          p.ms = 1.0 / give(w, kept.a, kept.b, p.ra, p.rb, kept.side)
+          p.mo = 1.0 / give(w, kept.a, kept.b, p.ra, p.rb, kept.over)
+          p.rel = 0.0
+          p.most = 0.0
+          p.far = false
+          array.push(struct.borrow(w, field=spots), p)
+          n = n + 1
+        }
+        array.push(struct.borrow(w, field=contacts), kept)
+        next = next + 1
+      }
+      continue
+    }
+    pair_contacts(w, one, p, two, q, dt, old, old_spots, next, last)
+    next = last
+  }
+  ()
+}
+fn is_idle(w: ref<World>, number: u64) -> bool effects {} {
+  let b: ref<Body> = array.borrow(struct.borrow(w, field=bodies), number)
+  if b.mode == FREE { return b.asleep }
+  if b.mode == FIXED { return true }
+  let a: space.Vec = array.get(struct.borrow(w, field=moves), number).v
+  let s: space.Vec = array.get(struct.borrow(w, field=moves), number).w
+  space.dot(a, a) == 0.0 and space.dot(s, s) == 0.0
+}
+fn roll_arm(w: ref<World>, p: Part, q: Part) -> f64 effects {} {
+  let one: f64 = if array.borrow(struct.borrow(w, field=bodies), p.body).mode == FREE { p.roll * array.borrow(struct.borrow(w, field=shapes), p.shape).thin } else { 0.0 }
+  let two: f64 = if array.borrow(struct.borrow(w, field=bodies), q.body).mode == FREE { q.roll * array.borrow(struct.borrow(w, field=shapes), q.shape).thin } else { 0.0 }
+  if one > two { one } else { two }
+}
+fn is_hard(w: ref<World>, a: u64, b: u64) -> bool effects {} {
+  array.get(struct.borrow(w, field=weights), a).inv == 0.0 or array.get(struct.borrow(w, field=weights), b).inv == 0.0
+}
+// How fast what is in each other is pushed apart.
+fn way_out(w: ref<World>, a: u64, b: u64) -> f64 effects {} {
+  let one: Body = array.get(struct.borrow(w, field=bodies), a)
+  let two: Body = array.get(struct.borrow(w, field=bodies), b)
+  if one.limb and two.limb and one.id == two.id { return OWN_LIMB_OUT }
+  if one.limb or two.limb { LIMB_OUT } else { FASTEST_OUT }
+}
+fn root(a: f64) -> f64 effects {} { if a > 0.0 { fl.sqrt(a) } else { 0.0 } }
+fn pair_contacts(w: ref<World>, one: u64, p: Part, two: u64, q: Part, dt: f64, old: ref<array<Contact>>, old_spots: ref<array<Spot>>, old_first: u64, old_last: u64) -> unit effects {alloc} {
+  let thin_p: f64 = array.borrow(struct.borrow(w, field=shapes), p.shape).thin
+  let thin_q: f64 = array.borrow(struct.borrow(w, field=shapes), q.shape).thin
+  let margin: f64 = space.clamp(0.1 * (if thin_p < thin_q { thin_p } else { thin_q }), 0.0005, 0.01)
+  let ta: space.Quat = array.get(struct.borrow(w, field=turns), p.body)
+  let tb: space.Quat = array.get(struct.borrow(w, field=turns), q.body)
+  let at_a: space.Vec = array.get(struct.borrow(w, field=at), p.body)
+  let at_b: space.Vec = array.get(struct.borrow(w, field=at), q.body)
+  var pose_a: space.Place = space.place(ta, at_a)
+  var pose_b: space.Place = space.place(tb, at_b)
+  // Taken out for the call, which needs them beside the rest of the world.
+  var bench: collide.Bench = ref.swap(struct.borrow(w, field=bench), collide.bench())
+  var got: collide.Found = ref.swap(struct.borrow(w, field=found), collide.found())
+  collide.forget(got)
+  collide.touch(array.borrow(struct.borrow(w, field=shapes), p.shape), pose_a, array.borrow(struct.borrow(w, field=posed), p.shape),
+    array.borrow(struct.borrow(w, field=shapes), q.shape), pose_b, array.borrow(struct.borrow(w, field=posed), q.shape), margin, bench, got)
+  var met_later: bool = false
+  let quick: bool = (rim_speed(w, p.body) + rim_speed(w, q.body)) * dt > 0.05 * (if thin_p < thin_q { thin_p } else { thin_q })
+  if array.len(struct.borrow(got, field=ways)) == 0 {
+    // Nothing near now; may they meet on the way?
+    let path_a: collide.Path = path_of(w, p.body, dt)
+    let path_b: collide.Path = path_of(w, q.body, dt)
+    let ma: Motion = array.get(struct.borrow(w, field=moves), p.body)
+    let mb: Motion = array.get(struct.borrow(w, field=moves), q.body)
+    let go: f64 = space.length(space.minus(space.minus(path_b.to_at, path_b.from_at), space.minus(path_a.to_at, path_a.from_at))) +
+      dt * (space.length(ma.w) * array.borrow(struct.borrow(w, field=shapes), p.shape).reach + space.length(mb.w) * array.borrow(struct.borrow(w, field=shapes), q.shape).reach)
+    if go > margin {
+      match collide.sweep(array.borrow(struct.borrow(w, field=shapes), p.shape), path_a, array.borrow(struct.borrow(w, field=shapes), q.shape), path_b, 0.5 * margin, bench) {
+        some(t) => {
+          met_later = true
+          pose_a = collide.path_place(path_a, t)
+          pose_b = collide.path_place(path_b, t)
+          var pa: collide.Posed = collide.posed()
+          var pb: collide.Posed = collide.posed()
+          collide.put(array.borrow(struct.borrow(w, field=shapes), p.shape), pose_a, pa)
+          collide.put(array.borrow(struct.borrow(w, field=shapes), q.shape), pose_b, pb)
+          collide.touch(array.borrow(struct.borrow(w, field=shapes), p.shape), pose_a, pa, array.borrow(struct.borrow(w, field=shapes), q.shape), pose_b, pb, margin, bench, got)
+        },
+        none => {},
+      }
+    }
+  }
+  var m: u64 = 0
+  loop {
+    if m == array.len(struct.borrow(got, field=ways)) { break }
+    let way: space.Vec = array.get(struct.borrow(got, field=ways), m)
+    let first: u64 = array.get(struct.borrow(got, field=firsts), m)
+    let size: u64 = array.get(struct.borrow(got, field=counts), m)
+    let away: space.Vec = if fl.abs(way.x) < 0.6 { space.vec(1.0, 0.0, 0.0) } else { space.vec(0.0, 1.0, 0.0) }
+    let side: space.Vec = space.unit_or(space.cross(way, away), space.vec(0.0, 0.0, 1.0))
+    let over: space.Vec = space.cross(way, side)
+    let start: u64 = array.len(struct.borrow(w, field=spots))
+    let round_a: f64 = array.borrow(struct.borrow(w, field=shapes), p.shape).round
+    let round_b: f64 = array.borrow(struct.borrow(w, field=shapes), q.shape).round
+    let limbs: bool = array.borrow(struct.borrow(w, field=bodies), p.body).limb or array.borrow(struct.borrow(w, field=bodies), q.body).limb
+    var turn: space.Vec = space.zero()
+    var n: u64 = 0
+    loop {
+      if n == size { break }
+      let at: space.Vec = array.get(struct.borrow(got, field=spots), first + n)
+      let gap: f64 = array.get(struct.borrow(got, field=gaps), first + n)
+      // Seen from each body where they were found, and from there to where they stand now.
+      let la: space.Vec = back_along(pose_a, space.minus(space.minus(at, space.times(way, round_a)), pose_a.at))
+      let lb: space.Vec = back_along(pose_b, space.minus(space.plus(at, space.times(way, round_b)), pose_b.at))
+      let ra: space.Vec = space.plus(space.turned(ta, la), space.times(way, round_a))
+      let rb: space.Vec = space.minus(space.turned(tb, lb), space.times(way, round_b))
+      let far: bool = met_later or quick or limbs
+      var made: Spot = Spot {la: la, lb: lb, ra: ra, rb: rb, base: gap - round_a - round_b, n: 0.0, s: 0.0, o: 0.0, mn: 0.0, ms: 0.0, mo: 0.0, rel: 0.0, most: 0.0, far: far}
+      made.mn = 1.0 / give(w, p.body, q.body, ra, rb, way)
+      made.ms = 1.0 / give(w, p.body, q.body, ra, rb, side)
+      made.mo = 1.0 / give(w, p.body, q.body, ra, rb, over)
+      // The push it had, if it is still the same point.
+      var near: f64 = 4.0 * margin * margin + 0.0004 * thin_p * thin_p
+      var c: u64 = old_first
+      loop {
+        if c == old_last { break }
+        let held: Contact = array.get(old, c)
+        if space.dot(held.way, way) > 0.9 {
+          turn = held.turn
+          var k: u64 = held.first
+          loop {
+            if k == held.first + held.count { break }
+            let was: Spot = array.get(old_spots, k)
+            let off: space.Vec = space.minus(was.la, la)
+            let far: f64 = space.dot(off, off)
+            if far < near {
+              near = far
+              let rub: space.Vec = space.plus(space.times(held.side, was.s), space.times(held.over, was.o))
+              made.n = was.n
+              made.s = space.dot(rub, side)
+              made.o = space.dot(rub, over)
+            }
+            k = k + 1
+          }
+        }
+        c = c + 1
+      }
+      array.push(struct.borrow(w, field=spots), made)
+      n = n + 1
+    }
+    let hard: bool = is_hard(w, p.body, q.body)
+    let out: f64 = way_out(w, p.body, q.body)
+    let roll: f64 = roll_arm(w, p, q)
+    array.push(struct.borrow(w, field=contacts), Contact {pa: one, pb: two, a: p.body, b: q.body, way: way, side: side, over: over,
+      friction: root(p.friction * q.friction), bounce: if p.bounce > q.bounce { p.bounce } else { q.bounce }, first: start, count: size, hard: hard,
+      roll: roll, turn: turn, round_a: round_a, round_b: round_b, out: out})
+    // Something awake wakes what it hits; two things at rest side by side let each other sleep.
+    if size > 0 { rouse(w, p.body, q.body) }
+    m = m + 1
+  }
+  let _ = ref.swap(struct.borrow(w, field=bench), bench)
+  let _ = ref.swap(struct.borrow(w, field=found), got)
+  ()
+}
+fn back_along(m: space.Place, v: space.Vec) -> space.Vec effects {} { space.vec(space.dot(m.x, v), space.dot(m.y, v), space.dot(m.z, v)) }
+fn rim_speed(w: ref<World>, number: u64) -> f64 effects {} {
+  let m: Motion = array.get(struct.borrow(w, field=moves), number)
+  space.length(m.v) + space.length(m.w) * array.borrow(struct.borrow(w, field=bodies), number).reach
+}
+fn rouse(w: ref<World>, a: u64, b: u64) -> unit effects {} {
+  let fast: f64 = if rim_speed(w, a) > rim_speed(w, b) { rim_speed(w, a) } else { rim_speed(w, b) }
+  var side: u64 = 0
+  loop {
+    if side == 2 { break }
+    let one: ref<Body> = array.borrow(struct.borrow(w, field=bodies), if side == 0 { a } else { b })
+    if one.asleep {
+      one.asleep = false
+      if fast > 2.0 * STILL { one.still = 0.0 }
+    }
+    side = side + 1
+  }
+  ()
+}
+
+// ---------------------------------------------------------------- solving
+fn warm_contacts(w: ref<World>) -> unit effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(w, field=contacts)) { break }
+    let c: Contact = array.get(struct.borrow(w, field=contacts), i)
+    i = i + 1
+    if is_quiet(w, c.a, c.b) { continue }
+    let limbs: bool = array.borrow(struct.borrow(w, field=bodies), c.a).limb or array.borrow(struct.borrow(w, field=bodies), c.b).limb
+    if c.roll > 0.0 { turn_both(w, c.a, c.b, c.turn) }
+    var k: u64 = c.first
+    loop {
+      if k == c.first + c.count { break }
+      var p: Spot = array.get(struct.borrow(w, field=spots), k)
+      if limbs {
+        p.n = KEEP_PUSH * p.n
+        p.s = KEEP_PUSH * p.s
+        p.o = KEEP_PUSH * p.o
+        array.set(struct.borrow(w, field=spots), k, p)
+      }
+      if p.far {
+        // They move fast past each other: the points as they stand now, not as at the start of the step.
+        p.ra = space.plus(arm_of(w, c.a, p.la), space.times(c.way, c.round_a))
+        p.rb = space.minus(arm_of(w, c.b, p.lb), space.times(c.way, c.round_b))
+        p.mn = 1.0 / give(w, c.a, c.b, p.ra, p.rb, c.way)
+        p.ms = 1.0 / give(w, c.a, c.b, p.ra, p.rb, c.side)
+        p.mo = 1.0 / give(w, c.a, c.b, p.ra, p.rb, c.over)
+        array.set(struct.borrow(w, field=spots), k, p)
+      }
+      push_both(w, c.a, c.b, p.ra, p.rb, space.plus(space.times(c.way, p.n), space.plus(space.times(c.side, p.s), space.times(c.over, p.o))))
+      k = k + 1
+    }
+  }
+  ()
+}
+// Those with something that cannot give way come last, so that theirs is the last word: else a small stone under a heavy block would be
+// pushed into the floor.
+fn solve_contacts(w: ref<World>, plain: Soft, hard: Soft, h: f64, bias: bool, notes: bool) -> unit effects {} {
+  let all: u64 = array.len(struct.borrow(w, field=contacts))
+  var turn_of: u64 = 0
+  // What a few of its own weights give in a small step, as a speed.
+  let own_weights: f64 = 50.0 * space.length(w.gravity) * h
+  let usual: f64 = if own_weights > 0.02 { own_weights } else { 0.02 }
+  loop {
+    if turn_of == 2 * all { break }
+    let i: u64 = turn_of % all
+    let c: Contact = array.get(struct.borrow(w, field=contacts), i)
+    let is_last: bool = turn_of >= all
+    turn_of = turn_of + 1
+    if c.hard != is_last { continue }
+    if is_quiet(w, c.a, c.b) { continue }
+    let s: Soft = if c.hard { hard } else { plain }
+    let wa: Weight = array.get(struct.borrow(w, field=weights), c.a)
+    let wb: Weight = array.get(struct.borrow(w, field=weights), c.b)
+    var ma: Motion = array.get(struct.borrow(w, field=moves), c.a)
+    var mb: Motion = array.get(struct.borrow(w, field=moves), c.b)
+    let off: space.Vec = space.minus(space.minus(array.get(struct.borrow(w, field=at), c.b), array.get(struct.borrow(w, field=at), c.a)),
+      space.minus(array.borrow(struct.borrow(w, field=bodies), c.b).from_at, array.borrow(struct.borrow(w, field=bodies), c.a).from_at))
+    let start_apart: space.Vec = space.minus(array.borrow(struct.borrow(w, field=bodies), c.b).from_at, array.borrow(struct.borrow(w, field=bodies), c.a).from_at)
+    let ta: space.Quat = array.get(struct.borrow(w, field=turns), c.a)
+    let tb: space.Quat = array.get(struct.borrow(w, field=turns), c.b)
+    var k: u64 = c.first
+    if c.roll > 0.0 {
+      var pressed_by: f64 = 0.0
+      loop {
+        if k == c.first + c.count { break }
+        pressed_by = pressed_by + array.get(struct.borrow(w, field=spots), k).n
+        k = k + 1
+      }
+      k = c.first
+      var turn: space.Vec = space.minus(c.turn, shape.six_times(shape.six_inverse(shape.six_plus(wa.undo, wb.undo, 1.0)), space.minus(mb.w, ma.w)))
+      let size: f64 = space.length(turn)
+      let most: f64 = c.roll * pressed_by
+      if size > most { turn = space.times(turn, most / size) }
+      let by: space.Vec = space.minus(turn, c.turn)
+      ma = Motion {v: ma.v, w: space.minus(ma.w, shape.six_times(wa.undo, by))}
+      mb = Motion {v: mb.v, w: space.plus(mb.w, shape.six_times(wb.undo, by))}
+      let held: ref<Contact> = array.borrow(struct.borrow(w, field=contacts), i)
+      held.turn = turn
+    }
+    loop {
+      if k == c.first + c.count { break }
+      var p: Spot = array.get(struct.borrow(w, field=spots), k)
+      // The gap as it is now: both points carried along by their bodies.
+      let now: space.Vec = space.plus(space.plus(start_apart, off), space.minus(space.turned(tb, p.lb), space.turned(ta, p.la)))
+      let gap: f64 = space.dot(now, c.way) + p.base
+      var apart: space.Vec = space.minus(space.plus(mb.v, space.cross(mb.w, p.rb)), space.plus(ma.v, space.cross(ma.w, p.ra)))
+      let speed: f64 = space.dot(apart, c.way)
+      if notes and speed < p.rel { p.rel = speed }
+      var push: f64 = 0.0
+      if gap > 0.0 { push = -p.mn * (speed + gap / h) } else if bias {
+        var out: f64 = s.rate * gap
+        if out < -c.out { out = -c.out }
+        // A contact gives like a spring made for the lighter of the two. Loaded with far more than that one's own weight it would sink in
+        // for good, so it gives the less the more it carries.
+        let carries: f64 = p.n / p.mn
+        let back: f64 = if carries > usual { s.back * usual / carries } else { s.back }
+        push = -p.mn * (1.0 - back) * (speed + out) - back * p.n
+      } else { push = -p.mn * speed }
+      let total: f64 = if p.n + push > 0.0 { p.n + push } else { 0.0 }
+      push = total - p.n
+      p.n = total
+      if total > p.most { p.most = total }
+      var both: space.Vec = space.times(c.way, push)
+      ma = Motion {v: space.minus(ma.v, space.times(both, wa.inv)), w: space.minus(ma.w, shape.six_times(wa.undo, space.cross(p.ra, both)))}
+      mb = Motion {v: space.plus(mb.v, space.times(both, wb.inv)), w: space.plus(mb.w, shape.six_times(wb.undo, space.cross(p.rb, both)))}
+      // Rubbing: any direction along the surface, at most friction times the push.
+      apart = space.minus(space.plus(mb.v, space.cross(mb.w, p.rb)), space.plus(ma.v, space.cross(ma.w, p.ra)))
+      var s1: f64 = p.s - p.ms * space.dot(apart, c.side)
+      var s2: f64 = p.o - p.mo * space.dot(apart, c.over)
+      let most: f64 = c.friction * p.n
+      let size: f64 = fl.sqrt(s1 * s1 + s2 * s2)
+      if size > most {
+        let k2: f64 = if size > 0.0 { most / size } else { 0.0 }
+        s1 = s1 * k2
+        s2 = s2 * k2
+      }
+      both = space.plus(space.times(c.side, s1 - p.s), space.times(c.over, s2 - p.o))
+      p.s = s1
+      p.o = s2
+      ma = Motion {v: space.minus(ma.v, space.times(both, wa.inv)), w: space.minus(ma.w, shape.six_times(wa.undo, space.cross(p.ra, both)))}
+      mb = Motion {v: space.plus(mb.v, space.times(both, wb.inv)), w: space.plus(mb.w, shape.six_times(wb.undo, space.cross(p.rb, both)))}
+      array.set(struct.borrow(w, field=spots), k, p)
+      k = k + 1
+    }
+    array.set(struct.borrow(w, field=moves), c.a, ma)
+    array.set(struct.borrow(w, field=moves), c.b, mb)
+  }
+  ()
+}
+// How fast things meet, before anything is solved: with several rounds the speeds in between are nobody's.
+fn note_speeds(w: ref<World>) -> unit effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(w, field=contacts)) { break }
+    let c: Contact = array.get(struct.borrow(w, field=contacts), i)
+    i = i + 1
+    if is_quiet(w, c.a, c.b) { continue }
+    var k: u64 = c.first
+    loop {
+      if k == c.first + c.count { break }
+      var p: Spot = array.get(struct.borrow(w, field=spots), k)
+      let speed: f64 = space.dot(c.way, apart_speed(w, c.a, c.b, p.ra, p.rb))
+      if speed < p.rel {
+        p.rel = speed
+        array.set(struct.borrow(w, field=spots), k, p)
+      }
+      k = k + 1
+    }
+  }
+  ()
+}
+// After the step: whatever came in fast goes out with its share of the speed.
+fn bounce(w: ref<World>) -> unit effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(w, field=contacts)) { break }
+    let c: Contact = array.get(struct.borrow(w, field=contacts), i)
+    i = i + 1
+    if c.bounce == 0.0 or is_quiet(w, c.a, c.b) { continue }
+    var k: u64 = c.first
+    loop {
+      if k == c.first + c.count { break }
+      var p: Spot = array.get(struct.borrow(w, field=spots), k)
+      if p.rel < -SOFTLY and p.most > 0.0 {
+        let speed: f64 = space.dot(c.way, apart_speed(w, c.a, c.b, p.ra, p.rb))
+        let push: f64 = -p.mn * (speed + c.bounce * p.rel)
+        let total: f64 = if p.n + push > 0.0 { p.n + push } else { 0.0 }
+        push_both(w, c.a, c.b, p.ra, p.rb, space.times(c.way, total - p.n))
+        p.n = total
+        array.set(struct.borrow(w, field=spots), k, p)
+      }
+      k = k + 1
+    }
+  }
+  ()
+}
+fn speed_up(w: ref<World>, h: f64) -> unit effects {} {
+  var i: u64 = 0
+  loop {
+    if i == count(w) { break }
+    let b: ref<Body> = array.borrow(struct.borrow(w, field=bodies), i)
+    if b.mode == FREE and not b.asleep {
+      let gravity: f64 = b.gravity
+      let drag: f64 = b.drag
+      let spin_drag: f64 = b.spin_drag
+      let m: Motion = array.get(struct.borrow(w, field=moves), i)
+      array.set(struct.borrow(w, field=moves), i, Motion {v: space.times(space.plus(m.v, space.times(w.gravity, h * gravity)), 1.0 / (1.0 + h * drag)), w: space.times(m.w, 1.0 / (1.0 + h * spin_drag))})
+    }
+    i = i + 1
+  }
+  ()
+}
+fn move_on(w: ref<World>, h: f64) -> unit effects {} {
+  var i: u64 = 0
+  loop {
+    if i == count(w) { break }
+    let b: Body = array.get(struct.borrow(w, field=bodies), i)
+    if b.mode == FIXED or b.asleep {
+      i = i + 1
+      continue
+    }
+    let m: Motion = array.get(struct.borrow(w, field=moves), i)
+    let was: space.Vec = array.get(struct.borrow(w, field=at), i)
+    array.set(struct.borrow(w, field=at), i, space.plus(was, space.times(m.v, h)))
+    let turn: space.Quat = array.get(struct.borrow(w, field=turns), i)
+    if b.mode == LED {
+      array.set(struct.borrow(w, field=turns), i, spun(turn, m.w, h))
+    } else {
+      // What a free body keeps is its angular momentum, not its spin: the spin half way gives the turn, and the
+      // new turn gives the new spin.
+      let whole: space.Vec = spin_of(b, turn, m.w)
+      let half: space.Quat = spun(turn, m.w, 0.5 * h)
+      let middle: space.Vec = space.turned(half, shape.six_times(b.about_undo, space.turned(space.back(half), whole)))
+      let next: space.Quat = spun(turn, middle, h)
+      array.set(struct.borrow(w, field=turns), i, next)
+      array.set(struct.borrow(w, field=moves), i, Motion {v: m.v, w: space.turned(next, shape.six_times(b.about_undo, space.turned(space.back(next), whole)))})
+      let inv: f64 = array.get(struct.borrow(w, field=weights), i).inv
+      array.set(struct.borrow(w, field=weights), i, Weight {inv: inv, undo: shape.six_turned(b.about_undo, space.place(next, space.zero()))})
+    }
+    i = i + 1
+  }
+  ()
+}
+// Do some joints of a chain still pull apart, or turn on past their ends? rate: how fast gaps are being closed just now.
+fn is_loose(w: ref<World>, rate: f64, h: f64) -> bool effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(w, field=joints)) { return false }
+    let j: Joint = array.get(struct.borrow(w, field=joints), i)
+    i = i + 1
+    if j.kind != SOCKET or is_quiet(w, j.a, j.b) { continue }
+    let ra: space.Vec = arm_of(w, j.a, j.pa)
+    let rb: space.Vec = arm_of(w, j.b, j.pb)
+    let gap: space.Vec = space.minus(space.plus(array.get(struct.borrow(w, field=at), j.b), rb), space.plus(array.get(struct.borrow(w, field=at), j.a), ra))
+    var close: space.Vec = space.times(gap, rate)
+    if space.length(close) > 1.0 { close = space.times(close, 1.0 / space.length(close)) }
+    if space.length(space.plus(apart_speed(w, j.a, j.b, ra, rb), close)) > AGREED { return true }
+    let a: Angles = angles_of(space.then_by(array.get(struct.borrow(w, field=turns), j.a), j.qa), space.then_by(array.get(struct.borrow(w, field=turns), j.b), j.qb))
+    let spin: space.Vec = spin_apart(w, j.a, j.b)
+    if turns_past(a.now.x, space.dot(a.bend, spin), j.limits.low.x, j.limits.high.x, h) or turns_past(a.now.y, space.dot(a.side, spin), j.limits.low.y, j.limits.high.y, h) or
+      turns_past(a.now.z, space.dot(a.twist, spin), j.limits.low.z, j.limits.high.z, h) { return true }
+  }
+  false
+}
+// The spin along one of the directions of Angles is not yet the angle's own speed, but as good for telling.
+fn turns_past(angle: f64, speed: f64, low: f64, high: f64, h: f64) -> bool effects {} {
+  let now: f64 = from_middle(angle, low, high)
+  let next: f64 = now + speed * h
+  (next < low and speed < -2.0 * AGREED) or (next > high and speed > 2.0 * AGREED)
+}
+// ---------------------------------------------------------------- a whole step
+// Move everything on by dt seconds in `small` small steps. An error names a body whose numbers ran away; the world is
+// then of no use any more.
+pub fn step(w: ref<World>, dt: f64, small: u64) -> result<unit, string> effects {alloc} {
+  let parts: f64 = cast.float(small)
+  let h: f64 = dt / parts
+  var i: u64 = 0
+  loop {
+    if i == count(w) { break }
+    let at: space.Vec = array.get(struct.borrow(w, field=at), i)
+    let turn: space.Quat = array.get(struct.borrow(w, field=turns), i)
+    let b: ref<Body> = array.borrow(struct.borrow(w, field=bodies), i)
+    b.from_at = at
+    b.from_turn = turn
+    if b.mode == LED {
+      // The turn that takes it there, the short way, as a steady spin.
+      var by: space.Quat = space.then_by(b.to_turn, space.back(turn))
+      if by.w < 0.0 { by = space.quat(-by.x, -by.y, -by.z, -by.w) }
+      let axis: space.Vec = space.vec(by.x, by.y, by.z)
+      let sine: f64 = space.length(axis)
+      let angle: f64 = 2.0 * fl.atan2(sine, by.w)
+      let spin: space.Vec = if sine > 1.0e-14 { space.times(axis, angle / (sine * dt)) } else { space.zero() }
+      let go: space.Vec = space.times(space.minus(b.to_at, at), 1.0 / dt)
+      array.set(struct.borrow(w, field=moves), i, Motion {v: go, w: spin})
+    }
+    i = i + 1
+  }
+  find_contacts(w, dt)
+  let plain: Soft = soft(60.0, 10.0, h)
+  let hard: Soft = soft(120.0, 10.0, h)
+  let tie: Soft = soft(120.0, 5.0, h)
+  // Joints of a body give nothing, and close a fifth of what is open in each small step.
+  let limb_tie: Soft = Soft {rate: 0.2 / h, mass: 1.0, back: 0.0}
+  let joints: u64 = array.len(struct.borrow(w, field=joints))
+  var rounds: u64 = 1
+  i = 0
+  loop {
+    if i == joints { break }
+    let j: ref<Joint> = array.borrow(struct.borrow(w, field=joints), i)
+    j.load = 0.0
+    j.load_twist = 0.0
+    if j.kind == SOCKET { rounds = LIMB_ROUNDS }
+    i = i + 1
+  }
+  var turn_number: u64 = 0
+  loop {
+    if turn_number == small { break }
+    speed_up(w, h)
+    if rounds > 1 { note_speeds(w) }
+    i = 0
+    loop {
+      if i == joints { break }
+      warm_joint(w, i)
+      i = i + 1
+    }
+    warm_contacts(w)
+    var round: u64 = 0
+    loop {
+      if round == rounds and (rounds == 1 or not is_loose(w, limb_tie.rate, h)) { break }
+      if round > rounds and (round == MOST_ROUNDS or (round % 4 == 0 and not is_loose(w, limb_tie.rate, h))) { break }
+      i = 0
+      loop {
+        if i == joints { break }
+        solve_joint(w, i, if array.borrow(struct.borrow(w, field=joints), i).kind == SOCKET { limb_tie } else { tie }, h, true)
+        i = i + 1
+      }
+      solve_contacts(w, plain, hard, h, true, rounds == 1)
+      round = round + 1
+    }
+    // An arm wedged between a body and the ground: its joints have the last word, and the flesh gives.
+    i = 0
+    loop {
+      if i == joints or rounds == 1 { break }
+      solve_joint(w, i, if array.borrow(struct.borrow(w, field=joints), i).kind == SOCKET { limb_tie } else { tie }, h, true)
+      i = i + 1
+    }
+    move_on(w, h)
+    i = 0
+    loop {
+      if i == joints { break }
+      solve_joint(w, i, if array.borrow(struct.borrow(w, field=joints), i).kind == SOCKET { limb_tie } else { tie }, h, false)
+      let j: ref<Joint> = array.borrow(struct.borrow(w, field=joints), i)
+      let pull: f64 = if j.kind == ROPE { j.at_high + j.at_low } else { space.length(j.push) }
+      j.load = j.load + pull / dt
+      j.load_twist = j.load_twist + space.length(j.turn) / dt
+      i = i + 1
+    }
+    solve_contacts(w, plain, hard, h, false, rounds == 1)
+    round = 1
+    loop {
+      if round == rounds and (rounds == 1 or not is_loose(w, 0.0, h)) { break }
+      if round > rounds and (round == MOST_ROUNDS or (round % 4 == 0 and not is_loose(w, 0.0, h))) { break }
+      i = 0
+      loop {
+        if i == joints { break }
+        solve_joint(w, i, if array.borrow(struct.borrow(w, field=joints), i).kind == SOCKET { limb_tie } else { tie }, h, false)
+        i = i + 1
+      }
+      solve_contacts(w, plain, hard, h, false, rounds == 1)
+      round = round + 1
+    }
+    i = 0
+    loop {
+      if i == joints or rounds == 1 { break }
+      solve_joint(w, i, if array.borrow(struct.borrow(w, field=joints), i).kind == SOCKET { limb_tie } else { tie }, h, false)
+      i = i + 1
+    }
+    turn_number = turn_number + 1
+  }
+  bounce(w)
+  i = 0
+  loop {
+    if i == joints { break }
+    let j: ref<Joint> = array.borrow(struct.borrow(w, field=joints), i)
+    if not j.broken and ((j.breaks > 0.0 and j.load > j.breaks) or (j.twist > 0.0 and j.load_twist > j.twist)) {
+      j.broken = true
+      let a: u64 = j.a
+      let b: u64 = j.b
+      wake(w, a)
+      wake(w, b)
+    }
+    i = i + 1
+  }
+  stop_strays(w)
+  i = 0
+  loop {
+    if i == count(w) { break }
+    let b: Body = array.get(struct.borrow(w, field=bodies), i)
+    if b.mode == LED {
+      array.set(struct.borrow(w, field=at), i, b.to_at)
+      array.set(struct.borrow(w, field=turns), i, b.to_turn)
+    }
+    if b.mode == FREE {
+      let m: Motion = array.get(struct.borrow(w, field=moves), i)
+      let at: space.Vec = array.get(struct.borrow(w, field=at), i)
+      if not (space.length(at) < 1.0e7 and space.length(m.v) < 1.0e6 and space.length(m.w) < 1.0e7) {
+        return result.err(words("the body of thing ", b.id, " was thrown out of the world; something pushes it impossibly hard"))
+      }
+    }
+    if b.mode != FIXED and not b.asleep { pose_parts(w, i) }
+    i = i + 1
+  }
+  rest(w, dt)
+  w.time = w.time + dt
+  w.steps = w.steps + 1
+  result.ok(())
+}
+// A body that was pushed hard during the step may have gone farther than anyone looked. Stop it at the first fixed
+// or led thing on the way.
+fn stop_strays(w: ref<World>) -> unit effects {alloc} {
+  var i: u64 = 0
+  loop {
+    if i == count(w) { break }
+    let b: Body = array.get(struct.borrow(w, field=bodies), i)
+    let at: space.Vec = array.get(struct.borrow(w, field=at), i)
+    let turn: space.Quat = array.get(struct.borrow(w, field=turns), i)
+    // A limb is not put back by itself: that would tear it off. The contacts found on its way have to do.
+    if b.mode == FREE and not b.asleep and not b.limb and space.distance(at, b.from_at) > 0.4 * b.thin {
+      let path: collide.Path = collide.Path {from_at: b.from_at, to_at: at, from_turn: b.from_turn, to_turn: turn}
+      var first: f64 = 2.0
+      var what: collide.Path = path
+      var p: u64 = b.first
+      loop {
+        if p == b.first + b.count { break }
+        let mine: u64 = array.get(struct.borrow(w, field=parts), p).shape
+        let one: collide.Reach = collide.around(array.borrow(struct.borrow(w, field=shapes), mine), collide.path_place(path, 0.0))
+        let two: collide.Reach = collide.around(array.borrow(struct.borrow(w, field=shapes), mine), collide.path_place(path, 1.0))
+        let low: space.Vec = shape.low_of(one.low, two.low)
+        let high: space.Vec = shape.high_of(one.high, two.high)
+        let thin: f64 = array.borrow(struct.borrow(w, field=shapes), mine).thin
+        var heart: shape.Shape = shape.ball(0.2 * thin, space.between(array.borrow(struct.borrow(w, field=shapes), mine).low, array.borrow(struct.borrow(w, field=shapes), mine).high, 0.5))
+        var q: u64 = 0
+        loop {
+          if q == array.len(struct.borrow(w, field=parts)) { break }
+          let other: Part = array.get(struct.borrow(w, field=parts), q)
+          if array.borrow(struct.borrow(w, field=bodies), other.body).mode != FREE and shape.meet(low, high, other.low, other.high) {
+            let held: Body = array.get(struct.borrow(w, field=bodies), other.body)
+            let its: collide.Path = collide.Path {from_at: held.from_at, to_at: held.to_at, from_turn: held.from_turn, to_turn: held.to_turn}
+            var bench: collide.Bench = ref.swap(struct.borrow(w, field=bench), collide.bench())
+            let hit: option<f64> = if in_contact(w, p, q) {
+              // Its contact was with one point; what turns round that point may still go through. Its heart may not,
+              // and is stopped a little before, so that the next step still sees it on its own side.
+              match collide.sweep(heart, path, array.borrow(struct.borrow(w, field=shapes), other.shape), its, 0.0, bench) {
+                some(t) => if t > 0.0 { collide.sweep(heart, path, array.borrow(struct.borrow(w, field=shapes), other.shape), its, 0.1 * thin, bench) } else { option.none() },
+                none => option.none(),
+              }
+            } else { collide.sweep(array.borrow(struct.borrow(w, field=shapes), mine), path, array.borrow(struct.borrow(w, field=shapes), other.shape), its, 0.0005, bench) }
+            match hit {
+              // Already touching at the start is the contacts' business.
+              some(t) => { if (t > 0.0 or in_contact(w, p, q)) and t < first {
+                first = t
+                what = its
+              } },
+              none => {},
+            }
+            let _ = ref.swap(struct.borrow(w, field=bench), bench)
+          }
+          q = q + 1
+        }
+        p = p + 1
+      }
+      if first < 1.0 {
+        // From there on it goes with what it hit.
+        let wall: space.Place = space.inside(collide.path_place(what, 1.0), space.view_of(collide.path_place(what, first)))
+        let stop: space.Quat = space.quat_unit(space.then_by(space.rotation(wall), space.slerp(b.from_turn, turn, first)))
+        array.set(struct.borrow(w, field=at), i, space.point(wall, space.between(b.from_at, at, first)))
+        array.set(struct.borrow(w, field=turns), i, stop)
+        let inv: f64 = array.get(struct.borrow(w, field=weights), i).inv
+        array.set(struct.borrow(w, field=weights), i, Weight {inv: inv, undo: shape.six_turned(b.about_undo, space.place(stop, space.zero()))})
+      }
+    }
+    i = i + 1
+  }
+  ()
+}
+fn in_contact(w: ref<World>, p: u64, q: u64) -> bool effects {} {
+  let key: u64 = if p < q { p << 32 | q } else { q << 32 | p }
+  var low: u64 = 0
+  var high: u64 = array.len(struct.borrow(w, field=contacts))
+  loop {
+    if low >= high { break }
+    let middle: u64 = (low + high) / 2
+    let held: ref<Contact> = array.borrow(struct.borrow(w, field=contacts), middle)
+    let its: u64 = held.pa << 32 | held.pb
+    if its == key { return true }
+    if its < key { low = middle + 1 } else { high = middle }
+  }
+  false
+}
+fn leader(of: ref<array<u64>>, number: u64) -> u64 effects {} {
+  var at: u64 = number
+  loop {
+    let above: u64 = array.get(of, at)
+    if above == at { break }
+    let next: u64 = array.get(of, above)
+    array.set(of, at, next)
+    at = next
+  }
+  at
+}
+fn tie_up(of: ref<array<u64>>, a: u64, b: u64) -> unit effects {} {
+  let x: u64 = leader(of, a)
+  let y: u64 = leader(of, b)
+  if x < y { array.set(of, y, x) } else { array.set(of, x, y) }
+}
+// Everything that hangs together sleeps together.
+fn rest(w: ref<World>, dt: f64) -> unit effects {alloc} {
+  var of: array<u64> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == count(w) { break }
+    array.push(of, i)
+    let fast: f64 = rim_speed(w, i)
+    let b: ref<Body> = array.borrow(struct.borrow(w, field=bodies), i)
+    if b.mode == FREE and not b.asleep {
+      // A twitch as a contact changes over sets it back a little; real motion starts the clock again.
+      let still: f64 = b.still
+      b.still = if fast < STILL { still + dt } else if fast < 5.0 * STILL and still > 2.0 * dt { still - 2.0 * dt } else { 0.0 }
+    }
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(w, field=contacts)) { break }
+    let c: Contact = array.get(struct.borrow(w, field=contacts), i)
+    var held: bool = false
+    var k: u64 = c.first
+    loop {
+      if k == c.first + c.count { break }
+      if array.get(struct.borrow(w, field=spots), k).n > 0.0 { held = true }
+      k = k + 1
+    }
+    if held { hang(w, of, c.a, c.b) }
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(w, field=joints)) { break }
+    let j: Joint = array.get(struct.borrow(w, field=joints), i)
+    if not j.broken { hang(w, of, j.a, j.b) }
+    if not j.broken and j.torque > 0.0 and j.drive != 0.0 { stir(w, j.a, j.b) }
+    i = i + 1
+  }
+  var least: array<f64> = array.repeat(1.0e300, count(w))
+  i = 0
+  loop {
+    if i == count(w) { break }
+    let b: ref<Body> = array.borrow(struct.borrow(w, field=bodies), i)
+    if b.mode == FREE {
+      let still: f64 = b.still
+      let top: u64 = leader(of, i)
+      if still < array.get(least, top) { array.set(least, top, still) }
+    }
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == count(w) { break }
+    if array.borrow(struct.borrow(w, field=bodies), i).mode == FREE {
+      let quiet: bool = array.get(least, leader(of, i)) >= REST
+      let b: ref<Body> = array.borrow(struct.borrow(w, field=bodies), i)
+      if quiet and not b.asleep {
+        b.asleep = true
+        array.set(struct.borrow(w, field=moves), i, Motion {v: space.zero(), w: space.zero()})
+      } else {
+        // One of a group that woke wakes the rest.
+        if not quiet and b.asleep { b.asleep = false }
+      }
+    }
+    i = i + 1
+  }
+  ()
+}
+fn hang(w: ref<World>, of: ref<array<u64>>, a: u64, b: u64) -> unit effects {} {
+  let a_free: bool = array.borrow(struct.borrow(w, field=bodies), a).mode == FREE
+  let b_free: bool = array.borrow(struct.borrow(w, field=bodies), b).mode == FREE
+  if a_free and b_free { tie_up(of, a, b) } else {
+    // Whatever stands on a moving thing stays awake.
+    if not is_idle(w, if a_free { b } else { a }) { stir(w, a, b) }
+  }
+  ()
+}
+fn stir(w: ref<World>, a: u64, b: u64) -> unit effects {} {
+  let one: ref<Body> = array.borrow(struct.borrow(w, field=bodies), a)
+  one.still = 0.0
+  let two: ref<Body> = array.borrow(struct.borrow(w, field=bodies), b)
+  two.still = 0.0
+}
+// What presses on a body in newtons, for looking at: the sum of its contacts' pushes in the last small step.
+pub fn pressed(w: ref<World>, number: u64, h: f64) -> space.Vec effects {} {
+  var sum: space.Vec = space.zero()
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(w, field=contacts)) { break }
+    let c: Contact = array.get(struct.borrow(w, field=contacts), i)
+    if c.a == number or c.b == number {
+      var k: u64 = c.first
+      loop {
+        if k == c.first + c.count { break }
+        sum = space.plus(sum, space.times(c.way, (if c.b == number { 1.0 } else { -1.0 }) * array.get(struct.borrow(w, field=spots), k).n / h))
+        k = k + 1
+      }
+    }
+    i = i + 1
+  }
+  sum
+}
+// How deep the two things of a contact are in each other just now, in metres; below 0 they are apart.
+pub fn depth_of(w: ref<World>, c: Contact) -> f64 effects {} {
+  var most: f64 = -1.0e300
+  var k: u64 = c.first
+  loop {
+    if k == c.first + c.count { break }
+    let p: Spot = array.get(struct.borrow(w, field=spots), k)
+    let gap: f64 = space.dot(c.way, space.minus(space.plus(array.get(struct.borrow(w, field=at), c.b), arm_of(w, c.b, p.lb)), space.plus(array.get(struct.borrow(w, field=at), c.a), arm_of(w, c.a, p.la)))) + p.base
+    if -gap > most { most = -gap }
+    k = k + 1
+  }
+  most
+}
+// The deepest any two things are in each other just now, in metres.
+pub fn deepest(w: ref<World>) -> f64 effects {} {
+  var most: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(w, field=contacts)) { break }
+    let deep: f64 = depth_of(w, array.get(struct.borrow(w, field=contacts), i))
+    if deep > most { most = deep }
+    i = i + 1
+  }
+  most
+}
+
+// ---------------------------------------------------------------- the whole state as numbers
+fn put3(out: ref<array<f64>>, v: space.Vec) -> unit effects {alloc} {
+  array.push(out, v.x)
+  array.push(out, v.y)
+  array.push(out, v.z)
+  ()
+}
+fn put_count(out: ref<array<f64>>, n: u64) -> unit effects {alloc} {
+  array.push(out, cast.float(n))
+  ()
+}
+// Everything that changes while running; what the bodies are made of is not in it.
+pub fn pack(w: ref<World>, out: ref<array<f64>>) -> unit effects {alloc} {
+  array.push(out, w.time)
+  put_count(out, w.steps)
+  put_count(out, count(w))
+  var i: u64 = 0
+  loop {
+    if i == count(w) { break }
+    let b: Body = array.get(struct.borrow(w, field=bodies), i)
+    let q: space.Quat = array.get(struct.borrow(w, field=turns), i)
+    let m: Motion = array.get(struct.borrow(w, field=moves), i)
+    put3(out, array.get(struct.borrow(w, field=at), i))
+    array.push(out, q.x)
+    array.push(out, q.y)
+    array.push(out, q.z)
+    array.push(out, q.w)
+    put3(out, m.v)
+    put3(out, m.w)
+    array.push(out, b.still)
+    array.push(out, if b.asleep { 1.0 } else { 0.0 })
+    put_count(out, b.mode)
+    i = i + 1
+  }
+  put_count(out, array.len(struct.borrow(w, field=joints)))
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(w, field=joints)) { break }
+    let j: Joint = array.get(struct.borrow(w, field=joints), i)
+    array.push(out, if j.broken { 1.0 } else { 0.0 })
+    put3(out, j.push)
+    put3(out, j.turn)
+    array.push(out, j.at_low)
+    array.push(out, j.at_high)
+    array.push(out, j.motor)
+    if j.kind == SOCKET {
+      put3(out, j.limits.at_low)
+      put3(out, j.limits.at_high)
+      put3(out, j.muscle.effort)
+      array.push(out, j.muscle.aim.x)
+      array.push(out, j.muscle.aim.y)
+      array.push(out, j.muscle.aim.z)
+      array.push(out, j.muscle.aim.w)
+    }
+    i = i + 1
+  }
+  if array.len(struct.borrow(w, field=pass)) > 0 {
+    put_count(out, array.len(struct.borrow(w, field=tangled)))
+    i = 0
+    loop {
+      if i == array.len(struct.borrow(w, field=tangled)) { break }
+      put_count(out, array.get(struct.borrow(w, field=tangled), i) >> 32)
+      put_count(out, array.get(struct.borrow(w, field=tangled), i) & 4294967295)
+      i = i + 1
+    }
+  }
+  put_count(out, array.len(struct.borrow(w, field=contacts)))
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(w, field=contacts)) { break }
+    let c: Contact = array.get(struct.borrow(w, field=contacts), i)
+    put_count(out, c.pa)
+    put_count(out, c.pb)
+    put3(out, c.way)
+    put3(out, c.side)
+    put3(out, c.turn)
+    put_count(out, c.count)
+    var k: u64 = c.first
+    loop {
+      if k == c.first + c.count { break }
+      let p: Spot = array.get(struct.borrow(w, field=spots), k)
+      put3(out, p.la)
+      put3(out, p.lb)
+      array.push(out, p.base)
+      array.push(out, p.n)
+      array.push(out, p.s)
+      array.push(out, p.o)
+      k = k + 1
+    }
+    i = i + 1
+  }
+  ()
+}
+pub type Reader = struct { at: u64, good: bool }
+// The next number, or 0 and good = false past the end.
+pub fn next_number(values: view<f64>, r: ref<Reader>) -> f64 effects {} {
+  if r.at >= view.len(values) {
+    r.good = false
+    return 0.0
+  }
+  let value: f64 = view.get(values, r.at)
+  r.at = r.at + 1
+  if not fl.is_finite(value) { r.good = false }
+  value
+}
+pub fn next_count(values: view<f64>, r: ref<Reader>, most: u64) -> u64 effects {} {
+  let value: f64 = next_number(values, r)
+  let top: f64 = cast.float(most)
+  if not (value >= 0.0 and value <= top and fl.floor(value) == value) {
+    r.good = false
+    return 0
+  }
+  cast.trunc(value)
+}
+pub fn next_vec(values: view<f64>, r: ref<Reader>) -> space.Vec effects {} {
+  let x: f64 = next_number(values, r)
+  let y: f64 = next_number(values, r)
+  let z: f64 = next_number(values, r)
+  space.vec(x, y, z)
+}
+// Put a packed state back into a world made the same way. false: the numbers do not fit it.
+pub fn unpack(w: ref<World>, values: view<f64>, r: ref<Reader>) -> bool effects {alloc} {
+  w.time = next_number(values, r)
+  w.steps = next_count(values, r, 9007199254740992)
+  if next_count(values, r, MOST_BODIES) != count(w) { return false }
+  var i: u64 = 0
+  loop {
+    if i == count(w) or not r.good { break }
+    let at: space.Vec = next_vec(values, r)
+    let axis: space.Vec = next_vec(values, r)
+    let turn: space.Quat = space.quat(axis.x, axis.y, axis.z, next_number(values, r))
+    let v: space.Vec = next_vec(values, r)
+    let spin: space.Vec = next_vec(values, r)
+    let still: f64 = next_number(values, r)
+    let asleep: bool = next_count(values, r, 1) == 1
+    let mode: u64 = next_count(values, r, FREE)
+    if fl.abs(space.quat_length(turn) - 1.0) > 0.000001 { return false }
+    array.set(struct.borrow(w, field=at), i, at)
+    array.set(struct.borrow(w, field=turns), i, turn)
+    array.set(struct.borrow(w, field=moves), i, Motion {v: v, w: spin})
+    let b: ref<Body> = array.borrow(struct.borrow(w, field=bodies), i)
+    b.still = still
+    b.asleep = asleep
+    if mode != b.mode and (mode == FIXED or b.mode == FIXED or b.mass <= 0.0) { return false }
+    b.mode = mode
+    let undo: shape.Six = b.about_undo
+    let inv: f64 = if mode == FREE { 1.0 / b.mass } else { 0.0 }
+    array.set(struct.borrow(w, field=weights), i, if mode == FREE { Weight {inv: inv, undo: shape.six_turned(undo, space.place(turn, space.zero()))} } else { Weight {inv: 0.0, undo: shape.six(0.0, 0.0, 0.0)} })
+    pose_parts(w, i)
+    i = i + 1
+  }
+  if next_count(values, r, 1000000) != array.len(struct.borrow(w, field=joints)) { return false }
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(w, field=joints)) or not r.good { break }
+    let broken: bool = next_count(values, r, 1) == 1
+    let push: space.Vec = next_vec(values, r)
+    let turn: space.Vec = next_vec(values, r)
+    let low: f64 = next_number(values, r)
+    let high: f64 = next_number(values, r)
+    let motor: f64 = next_number(values, r)
+    let j: ref<Joint> = array.borrow(struct.borrow(w, field=joints), i)
+    j.broken = broken
+    j.push = push
+    j.turn = turn
+    j.at_low = low
+    j.at_high = high
+    j.motor = motor
+    if j.kind == SOCKET {
+      let ends_low: space.Vec = next_vec(values, r)
+      let ends_high: space.Vec = next_vec(values, r)
+      let effort: space.Vec = next_vec(values, r)
+      let aim_axis: space.Vec = next_vec(values, r)
+      let aim: space.Quat = space.quat(aim_axis.x, aim_axis.y, aim_axis.z, next_number(values, r))
+      j.limits.at_low = ends_low
+      j.limits.at_high = ends_high
+      j.muscle.effort = effort
+      j.muscle.aim = aim
+    }
+    i = i + 1
+  }
+  lists_emptied(w)
+  let total: u64 = array.len(struct.borrow(w, field=parts))
+  loop { match array.pop(struct.borrow(w, field=tangled)) { some(_) => {}, none => { break }, } }
+  if array.len(struct.borrow(w, field=pass)) > 0 {
+    let tangles: u64 = next_count(values, r, 1000000)
+    i = 0
+    loop {
+      if i == tangles or not r.good { break }
+      let one: u64 = next_count(values, r, 4294967295)
+      let two: u64 = next_count(values, r, 4294967295)
+      if one >= total or two >= total { return false }
+      array.push(struct.borrow(w, field=tangled), one << 32 | two)
+      i = i + 1
+    }
+  }
+  let contacts: u64 = next_count(values, r, 100000000)
+  i = 0
+  loop {
+    if i == contacts or not r.good { break }
+    let one: u64 = next_count(values, r, 4294967295)
+    let two: u64 = next_count(values, r, 4294967295)
+    let way: space.Vec = next_vec(values, r)
+    let side: space.Vec = next_vec(values, r)
+    let turn: space.Vec = next_vec(values, r)
+    let size: u64 = next_count(values, r, 4)
+    if not r.good or one >= total or two >= total { return false }
+    let first: u64 = array.len(struct.borrow(w, field=spots))
+    var k: u64 = 0
+    loop {
+      if k == size { break }
+      let la: space.Vec = next_vec(values, r)
+      let lb: space.Vec = next_vec(values, r)
+      let base: f64 = next_number(values, r)
+      let n: f64 = next_number(values, r)
+      let s: f64 = next_number(values, r)
+      let o: f64 = next_number(values, r)
+      array.push(struct.borrow(w, field=spots), Spot {la: la, lb: lb, ra: space.zero(), rb: space.zero(), base: base, n: n, s: s, o: o, mn: 0.0, ms: 0.0, mo: 0.0, rel: 0.0, most: 0.0, far: false})
+      k = k + 1
+    }
+    let p: Part = array.get(struct.borrow(w, field=parts), one)
+    let q: Part = array.get(struct.borrow(w, field=parts), two)
+    let out: f64 = way_out(w, p.body, q.body)
+    let roll: f64 = roll_arm(w, p, q)
+    let round_a: f64 = array.borrow(struct.borrow(w, field=shapes), p.shape).round
+    let round_b: f64 = array.borrow(struct.borrow(w, field=shapes), q.shape).round
+    array.push(struct.borrow(w, field=contacts), Contact {pa: one, pb: two, a: p.body, b: q.body, way: way, side: side, over: space.cross(way, side),
+      friction: root(p.friction * q.friction), bounce: if p.bounce > q.bounce { p.bounce } else { q.bounce }, first: first, count: size, hard: false, roll: roll, turn: turn, round_a: round_a, round_b: round_b, out: out})
+    i = i + 1
+  }
+  r.good
+}

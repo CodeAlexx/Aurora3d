@@ -1,0 +1,626 @@
+// What a person's skin looks like from close by, painted on the places closer.ai lays out: a colour, a roughness and a height for every bit
+// of skin. Pores, fine lines, freckles and moles come from the material "complexion" of the materials library, with settings for each part of the
+// body; what belongs to a face and to hands is said here: redness of cheeks, nose, ears and knuckles, oil on forehead and nose, lighter
+// palms, the shadow of a shaved beard, lips. All of it follows from the look (who.ai) and its seed, the same every time.
+module toolkit.scene3d.rig.complexion
+import "../space.ai" as space
+import "../materials/compile.ai" as compile
+import "../materials/library.ai" as library
+import "../materials/run.ai" as run
+import "../materials/shelf.ai" as shelf
+import "closer.ai" as closer
+import "face.ai" as face
+import "form.ai" as form
+import "people.ai" as people
+import "skin.ai" as skin
+import "who.ai" as who
+import std.codec as codec
+import std.draw as draw
+import std.float as fl
+import std.float_format as number_words
+import std.tasks as tasks
+import std.text as text
+
+// Heights go from the lowest to DEEP metres above it; what is neither pore nor mole is at LEVEL of that.
+pub const DEEP: f64 = 0.0012
+const LEVEL: f64 = 0.62
+pub type Lin = struct { r: f64, g: f64, b: f64 }
+// Everything the painting asks, as plain numbers, so that it can be handed to many threads. knuckles: x y z of the finger joints of the left hand,
+// the knuckle, two joints and the tip of each finger. codes: the material for the face, for oily places, for the body and for lips.
+pub type Person = struct { f: face.Face, tone: Lin, lips: Lin, skin: f64, flush: f64, lines: f64, oil: f64, old: bool, young: bool, shaved: f64, wide: f64, seed: u64, knuckles: array<f64>,
+  codes: array<array<u32>>,
+  // What the hair covers, its colour, and how freckled he is.
+  hair: form.Form, hair_tone: Lin, freckles: f64 }
+
+fn linear(c: u32) -> f64 effects {} {
+  let v: f64 = cast.float(c & 255) / 255.0
+  if v <= 0.04045 { v / 12.92 } else { fl.pow((v + 0.055) / 1.055, 2.4) }
+}
+fn lin(c: u32) -> Lin effects {} { Lin {r: linear(c >> 16), g: linear(c >> 8), b: linear(c)} }
+fn screen(v: f64) -> u8 effects {} {
+  let x: f64 = space.clamp(v, 0.0, 1.0)
+  let s: f64 = if x <= 0.0031308 { x * 12.92 } else { 1.055 * fl.pow(x, 1.0 / 2.4) - 0.055 }
+  cast.sat(fl.round(s * 255.0))
+}
+fn setting(out: ref<string>, name: str, value: f64) -> unit effects {alloc} {
+  string.append(out, " ")
+  string.append(out, name)
+  string.append(out, "=")
+  string.append(out, number_words.repr(fl.round(value * 10000.0) / 10000.0))
+}
+fn hex(c: u32) -> string effects {alloc} {
+  let digits: str = "0123456789abcdef"
+  var out: string = string.copy("#")
+  var i: u32 = 0
+  loop {
+    if i == 6 { return out }
+    let d: u64 = cast.wrap((c >> (20 - i * 4)) & 15)
+    string.append(out, str.slice(digits, d, d + 1))
+    i = i + 1
+  }
+  out
+}
+// The settings of the material for a part: 0 the face, 1 forehead, nose and chin, 2 hands, neck and the rest, 3 lips, 4 the face without freckles.
+fn settings(l: ref<who.Look>, part: u64, k: f64) -> string effects {alloc} {
+  let tone: u32 = who.near_colour(l)
+  let dark: f64 = l.skin
+  let kind: str = str.view(struct.borrow(l, field=kind))
+  let young: bool = str.eq(kind, "boy") or str.eq(kind, "girl")
+  let man: bool = str.eq(kind, "man") or str.eq(kind, "old man")
+  let lines: f64 = who.mark(l, "lines")
+  let oil: f64 = who.mark(l, "oil")
+  var out: string = string.copy("colour=")
+  string.append(out, str.view(hex(if part == 3 { people.near_lip_colour(l) } else { tone })))
+  // Blood is red through light skin and hardly seen through dark; freckles are a darker shade of the skin's own brown.
+  string.append(out, " blood=")
+  string.append(out, str.view(hex(who.mixed(who.mixed(tone, 0xB8392E, 0.62), tone, 0.75 * dark))))
+  string.append(out, " brown=")
+  string.append(out, str.view(hex(who.mixed(tone, if dark < 0.55 { 0x7A3F1E } else { 0x1C100B }, 0.62))))
+  string.append(out, " mole=")
+  string.append(out, str.view(hex(who.mixed(tone, 0x24130D, 0.74))))
+  // Of the size of the head: a child's are nearer together.
+  setting(out, "size", space.clamp((if part == 1 { 0.0115 } else if part == 2 { 0.0085 } else { 0.0095 }) * k, 0.0004, 0.004))
+  setting(out, "pores", if part == 3 { 0.0 } else { space.clamp((if young { 0.12 } else { 0.32 + 0.4 * oil + (if man { 0.12 } else { 0.0 }) }) * (if part == 1 { 1.5 } else if part == 2 { 0.5 } else { 1.0 }), 0.0, 1.0) })
+  setting(out, "lines", space.clamp(lines * (if part == 2 { 1.25 } else if part == 3 { 0.6 } else { 0.85 }), 0.0, 1.0))
+  setting(out, "freckles", if part == 3 or part == 4 { 0.0 } else { who.mark(l, "freckles") * (if part == 1 { 0.7 } else if part == 2 { 0.1 } else { 1.0 }) })
+  setting(out, "moles", if part == 3 { 0.0 } else { who.mark(l, "moles") })
+  setting(out, "uneven", (if young { 0.3 } else { 0.4 + 0.35 * lines }) * (if part == 3 { 0.6 } else { 1.0 }))
+  setting(out, "rough", (if part == 3 { 0.42 } else if part == 1 { 0.52 - 0.12 * oil } else if part == 2 { 0.57 } else { 0.55 - 0.06 * oil }) + 0.07 * dark)
+  out
+}
+pub fn person(l: ref<who.Look>, height: f64, wide: f64) -> result<Person, string> effects {alloc} {
+  let f: face.Face = people.face_measures(l, height)
+  let kind: str = str.view(struct.borrow(l, field=kind))
+  let old: bool = str.starts_with(kind, "old")
+  let young: bool = str.eq(kind, "boy") or str.eq(kind, "girl")
+  let shaved: f64 = if (str.eq(kind, "man") or str.eq(kind, "old man")) and str.eq(str.view(struct.borrow(l, field=beard)), "none") { 0.25 + 0.75 * who.chance(l.seed, 811) } else { 0.0 }
+  var out: Person = Person {f: f, tone: lin(who.near_colour(l)), lips: lin(people.near_lip_colour(l)), skin: l.skin, flush: 0.55 + 0.6 * who.chance(l.seed, 810), lines: who.mark(l, "lines"), oil: who.mark(l, "oil"),
+    old: old, young: young, shaved: shaved, wide: wide, seed: l.seed, knuckles: array.new(), codes: array.new(), hair: people.hair_cap(l, height), hair_tone: times(lin(l.hair_colour), 0.62, 0.6, 0.58), freckles: who.mark(l, "freckles")}
+  var finger: u64 = 0
+  loop {
+    if finger == 20 { break }
+    let p: space.Vec = people.finger_joint(l, height, finger / 4, finger % 4)
+    array.push(struct.borrow(out, field=knuckles), p.x)
+    array.push(struct.borrow(out, field=knuckles), p.y)
+    array.push(struct.borrow(out, field=knuckles), p.z)
+    finger = finger + 1
+  }
+  var part: u64 = 0
+  loop {
+    if part == 5 { return result.ok(out) }
+    let words: string = settings(l, part, f.k)
+    var g: compile.Graph = match library.material("complexion, tan") { ok(value) => value, err(problem) => { return result.err(codec.describe(problem)) }, }
+    var code: compile.Code = match shelf.made(g, str.view(words)) { ok(value) => value, err(problem) => { return result.err(codec.describe(problem)) }, }
+    array.push(struct.borrow(out, field=codes), array.copy(array.view(struct.borrow(code, field=words))))
+    part = part + 1
+  }
+  result.ok(out)
+}
+
+// ---------------------------------------------------------------- one place
+pub type Seen = struct { colour: Lin, rough: f64, height: f64 }
+fn bell(x: f64, y: f64, wide: f64, high: f64) -> f64 effects {} { fl.exp(-(x * x) / (wide * wide) - (y * y) / (high * high)) }
+fn asked(w: ref<Person>, part: u64, p: space.Vec, n: space.Vec, texel: f64, room: ref<run.Room>) -> Seen effects {} {
+  let code: view<u32> = array.view(array.borrow(struct.borrow(w, field=codes), part))
+  // Far from where the noise begins, and elsewhere for everybody.
+  let off: f64 = 3.0 + 0.37 * cast.float(w.seed % 1000)
+  run.surface(code, 0, run.v4(cast.float(p.x + off), cast.float(p.y + 1.7), cast.float(p.z + 2.3), cast.float(texel)), run.v4(cast.float(n.x), cast.float(n.y), cast.float(n.z), 0.0),
+    run.v4(-9.0, -9.0, -9.0, 0.0), run.v4(9.0, 9.0, 9.0, 0.0), run.v4(1.0, 0.0, 0.0, 0.0), 0, cast.wrap(w.seed % 65536 + 1), run.v4(0.5, 0.5, 0.5, 0.0), 0, room)
+  let o: ref<array<f32>> = struct.borrow(room, field=o)
+  Seen {colour: Lin {r: cast.float(array.get(o, 0)), g: cast.float(array.get(o, 1)), b: cast.float(array.get(o, 2))}, rough: cast.float(array.get(o, 3)), height: cast.float(array.get(o, 19))}
+}
+fn blended(a: Seen, b: Seen, t: f64) -> Seen effects {} {
+  Seen {colour: Lin {r: space.mix(a.colour.r, b.colour.r, t), g: space.mix(a.colour.g, b.colour.g, t), b: space.mix(a.colour.b, b.colour.b, t)}, rough: space.mix(a.rough, b.rough, t), height: space.mix(a.height, b.height, t)}
+}
+// Blood takes green and blue away, less so where the skin itself does already.
+fn blushed(c: Lin, much: f64, dark: f64) -> Lin effects {} {
+  let a: f64 = much * (1.0 - 0.72 * dark)
+  Lin {r: c.r * fl.exp(-0.10 * a), g: c.g * fl.exp(-0.62 * a), b: c.b * fl.exp(-0.52 * a)}
+}
+fn times(c: Lin, r: f64, g: f64, b: f64) -> Lin effects {} { Lin {r: c.r * r, g: c.g * g, b: c.b * b} }
+// How oily a place of the face is: forehead and nose, the chin hardly.
+pub fn oily(p: space.Vec) -> f64 effects {} {
+  if p.z < 0.05 { return 0.0 }
+  let brow: f64 = bell(p.x, p.y - 0.46, 0.38, 0.2)
+  let nose: f64 = 0.92 * bell(p.x, p.y + 0.1, 0.15, 0.24)
+  let chin: f64 = 0.2 * bell(p.x, p.y + 0.8, 0.17, 0.11)
+  space.smooth((p.z - 0.05) / 0.45) * space.clamp(brow + nose + chin, 0.0, 1.0)
+}
+// How red a place of the head is, whoever it is.
+pub fn redness(p: space.Vec, wide: f64) -> f64 effects {} {
+  let x: f64 = fl.abs(p.x)
+  let ear: f64 = space.smooth((x - 0.93 * wide) / 0.09) * space.smooth((0.32 - fl.abs(p.y + 0.08)) / 0.08)
+  if p.z < 0.02 { return 0.85 * ear }
+  let front: f64 = space.smooth((p.z - 0.02) / 0.3)
+  let cheek: f64 = 0.4 * bell(x - 0.43, p.y + 0.25, 0.2, 0.16)
+  let nose: f64 = 0.45 * bell(x, p.y + 0.23, 0.13, 0.09)
+  let wing: f64 = 0.35 * bell(x - 0.13, p.y + 0.27, 0.05, 0.07)
+  let chin: f64 = 0.22 * bell(x, p.y + 0.8, 0.16, 0.1)
+  let lid: f64 = 0.3 * bell(x - 0.285, p.y, 0.15, 0.07)
+  space.clamp(front * (cheek + nose + wing + chin + lid) + 0.85 * ear, 0.0, 1.0)
+}
+// Where freckles are, 0 to 1: over the nose and the cheeks under the eyes.
+pub fn freckled(h: space.Vec) -> f64 effects {} {
+  let x: f64 = fl.abs(h.x)
+  space.clamp(0.1 + 1.15 * bell(x - 0.27, h.y + 0.19, 0.21, 0.13) + bell(x, h.y + 0.13, 0.16, 0.12), 0.0, 1.0) * space.smooth((h.z - 0.1) / 0.3)
+}
+// The place p at rest, in metres, on the skin or on the lips. texel: how wide a dot of the picture is there.
+pub fn seen(w: ref<Person>, lips: bool, p: space.Vec, n: space.Vec, texel: f64, room: ref<run.Room>) -> Seen effects {} {
+  let f: face.Face = w.f
+  let raw: space.Vec = space.vec(p.x / f.k, (p.y - f.mid) / f.k, p.z / f.k)
+  let h: space.Vec = face.plain(f, raw)
+  if lips { return lip(w, h, p, n, texel, room) }
+  let dark: f64 = w.skin
+  if h.y > -1.35 {
+    // The head and the upper neck.
+    let shiny: f64 = oily(h)
+    let below: f64 = space.smooth((-1.0 - h.y) / 0.3)
+    var out: Seen = asked(w, 0, p, n, texel, room)
+    // Freckles are for nose and cheeks; elsewhere they are few and pale.
+    if w.freckles > 0.04 {
+      let there: f64 = freckled(h)
+      if there < 0.98 { out = blended(asked(w, 4, p, n, texel, room), out, there) }
+    }
+    if shiny > 0.02 { out = blended(out, asked(w, 1, p, n, texel, room), shiny) }
+    if below > 0.02 { out = blended(out, asked(w, 2, p, n, texel, room), below) }
+    // On dark skin the shine is most of what is seen: only the oily places may have it.
+    out.rough = out.rough + 0.2 * dark * (1.0 - shiny) * (1.0 - below)
+    let x: f64 = fl.abs(h.x)
+    out.colour = blushed(out.colour, w.flush * redness(h, w.wide), dark)
+    if h.z > 0.15 {
+      // Thin skin under the eyes is darker and bluer; lids a little darker.
+      let under: f64 = bell(x - 0.27, h.y + 0.145, 0.13, 0.05) * (if w.old { 0.2 } else if w.young { 0.05 } else { 0.11 })
+      out.colour = times(out.colour, 1.0 - 1.25 * under, 1.0 - 1.35 * under, 1.0 - 0.95 * under)
+      let lid: f64 = 0.1 * bell(x - 0.285, h.y - 0.055, 0.14, 0.05)
+      out.colour = times(out.colour, 1.0 - lid, 1.0 - 1.15 * lid, 1.0 - 1.05 * lid)
+      if w.shaved > 0.0 {
+        // Where a beard would grow: hair under the skin, bluish through light skin, simply darker through dark.
+        let low: f64 = space.smooth((h.z - 0.15) / 0.35) * space.smooth((-0.33 - h.y) / 0.16) * space.smooth((h.y + 1.05) / 0.16)
+        let mouth: f64 = 1.0 - bell(x, h.y + 0.51, 0.24, 0.075)
+        let much: f64 = 0.3 * w.shaved * low * mouth * (1.0 - 0.5 * dark)
+        out.colour = times(out.colour, 1.0 - 0.95 * much, 1.0 - 0.8 * much, 1.0 - 0.62 * much)
+        out.rough = out.rough + 0.05 * low * w.shaved
+      }
+    }
+    // Round the lips the pores are finer.
+    out.height = out.height * (1.0 - 0.36 * bell(x * 0.8, h.y + 0.507, 0.24, 0.17) * space.smooth((h.z - 0.3) / 0.3))
+    // Under the brows the skin is darker by the roots.
+    if raw.z > 0.2 {
+      let brow: face.Brow = face.brow(f, x)
+      if brow.half > 0.0 {
+        let v: f64 = (raw.y - brow.y) / (brow.half * 1.25)
+        // Not at its inner end, where single hairs begin.
+        let t: f64 = 0.45 * fl.exp(-v * v * v * v) * space.smooth((x - f.brow_from - 0.015) / 0.07)
+        out.colour = Lin {r: space.mix(out.colour.r, w.hair_tone.r, t), g: space.mix(out.colour.g, w.hair_tone.g, t), b: space.mix(out.colour.b, w.hair_tone.b, t)}
+      }
+    }
+    // Hair is seen through the skin before it begins, thinning out.
+    if h.y > -0.45 {
+      let far: f64 = form.value(struct.borrow(w, field=hair), p) / f.k
+      if far < 0.085 {
+        let near: f64 = space.clamp(1.0 - far / 0.085, 0.0, 1.0)
+        let grain: f64 = 0.88 + 0.12 * fl.sin(fl.atan2(h.x, h.y) * 260.0 + 5.0 * fl.sin(h.z * 9.0))
+        // Under the hair it is darker than the hair itself, for little light gets there.
+        let deep: f64 = space.smooth((0.01 - far) / 0.05)
+        let t: f64 = space.mix(0.72 * near * near * (3.0 - 2.0 * near) * grain, 0.86, deep)
+        out.colour = Lin {r: space.mix(out.colour.r, w.hair_tone.r, t), g: space.mix(out.colour.g, w.hair_tone.g, t), b: space.mix(out.colour.b, w.hair_tone.b, t)}
+        out.rough = space.mix(out.rough, 0.7, t)
+      }
+    }
+    // The lines of the face that are there while it rests, as shallow as the age makes them.
+    var share: f64 = 0.0
+    var target: u64 = 1
+    loop {
+      if target == 4 { break }
+      share = share + face.crease(target, f, h, w.seed) * (if target == 1 { 0.55 } else { 1.0 })
+      target = target + 1
+    }
+    out.height = out.height + share * f.k * (if w.young { 0.0 } else { 0.05 + 0.3 * w.lines * w.lines })
+    if share < 0.0 { out.colour = blushed(out.colour, space.clamp(-share * 30.0 * w.lines, 0.0, 0.5), dark) }
+    return out
+  }
+  var out: Seen = asked(w, 2, p, n, texel, room)
+  // Hands: knuckles and tips are redder, palms too and, in dark skin, much lighter.
+  let side: f64 = if p.x < 0.0 { -1.0 } else { 1.0 }
+  var near: f64 = 1.0e9
+  var red: f64 = 0.0
+  var thumb: f64 = 1.0e9
+  var others: f64 = 1.0e9
+  let size: f64 = f.k * 0.085
+  var i: u64 = 0
+  loop {
+    if i == 20 { break }
+    let q: space.Vec = space.vec(array.get(struct.borrow(w, field=knuckles), i * 3) * side, array.get(struct.borrow(w, field=knuckles), i * 3 + 1), array.get(struct.borrow(w, field=knuckles), i * 3 + 2))
+    let d: f64 = space.distance(p, q)
+    if d < near { near = d }
+    if i > 16 { if d < thumb { thumb = d } } else if d < others { others = d }
+    let much: f64 = (if i % 4 == 3 { 0.8 } else { 0.75 }) * fl.exp(-(d * d) / (size * size * (if i % 4 == 0 { 2.2 } else { 1.0 })))
+    if much > red { red = much }
+    i = i + 1
+  }
+  let hand: f64 = space.smooth((0.085 * w.f.mid - near) / (0.03 * w.f.mid))
+  if hand <= 0.0 { return out }
+  // The thumb is turned: its inner side looks another way than the palm.
+  let turned: f64 = space.smooth((others - thumb) / (0.012 * w.f.mid) + 0.5)
+  let facing: f64 = space.mix(n.x * side, 0.6 * n.x * side + 0.8 * n.z, turned)
+  let palm: f64 = hand * space.smooth((-facing - 0.15) / 0.5)
+  let pale: Lin = lin(0xD9A284)
+  let t: f64 = palm * 0.62 * dark
+  out.colour = Lin {r: space.mix(out.colour.r, pale.r, t), g: space.mix(out.colour.g, pale.g, t), b: space.mix(out.colour.b, pale.b, t)}
+  out.colour = blushed(out.colour, w.flush * (red * hand * (1.0 - palm) + 0.22 * palm), dark * (1.0 - palm))
+  fingers(w, out, p, n, side)
+}
+fn joint_at(w: ref<Person>, i: u64) -> space.Vec effects {} { space.vec(array.get(struct.borrow(w, field=knuckles), i * 3), array.get(struct.borrow(w, field=knuckles), i * 3 + 1), array.get(struct.borrow(w, field=knuckles), i * 3 + 2)) }
+// Folds over the finger joints, and nails: paler and smoother than the skin, in a small groove, with a pale moon and a pale edge.
+fn fingers(w: ref<Person>, skin_there: Seen, place: space.Vec, normal: space.Vec, side: f64) -> Seen effects {} {
+  var out: Seen = skin_there
+  let p: space.Vec = space.vec(place.x * side, place.y, place.z)
+  let n: space.Vec = space.vec(normal.x * side, normal.y, normal.z)
+  var finger: u64 = 0
+  loop {
+    if finger == 5 { return out }
+    let tip: space.Vec = joint_at(w, finger * 4 + 3)
+    let last: space.Vec = joint_at(w, finger * 4 + 2)
+    let middle: space.Vec = joint_at(w, finger * 4 + 1)
+    finger = finger + 1
+    let long: f64 = space.distance(tip, last)
+    if space.distance(p, last) > 3.0 * long { continue }
+    let along: space.Vec = space.unit_or(space.minus(tip, last), space.vec(0.0, -1.0, 0.0))
+    // The thumb shows its back more to the front than the fingers.
+    let raw: space.Vec = if finger == 5 { space.vec(0.6, 0.0, 0.8) } else { space.vec(1.0, 0.0, 0.0) }
+    let back: space.Vec = space.unit_or(space.minus(raw, space.times(along, space.dot(raw, along))), raw)
+    let across: space.Vec = space.cross(along, back)
+    let upward: f64 = space.dot(n, back)
+    if upward < 0.1 or space.dot(space.minus(p, last), back) < 0.0 { continue }
+    // Folds: three short lines over each joint.
+    var j: u64 = 0
+    loop {
+      if j == 2 { break }
+      let q: space.Vec = space.minus(p, if j == 0 { last } else { middle })
+      let v: f64 = space.dot(q, along) / long
+      let u: f64 = space.dot(q, across) / long
+      j = j + 1
+      if fl.abs(v) > 0.3 or fl.abs(u) > 0.45 { continue }
+      let wave: f64 = 0.5 + 0.5 * fl.cos((v + 0.25 * u * u * (if v < 0.0 { -1.0 } else { 1.0 })) * 48.0)
+      let deep: f64 = space.smooth((0.3 - fl.abs(v)) / 0.2) * space.smooth((0.45 - fl.abs(u)) / 0.2) * space.smooth((upward - 0.1) / 0.4) * (if w.young { 0.35 } else { 0.55 + 0.6 * w.lines })
+      let line: f64 = wave * wave * wave * deep
+      out.height = out.height - 0.00016 * line
+      out.colour = times(out.colour, 1.0 - 0.12 * line, 1.0 - 0.17 * line, 1.0 - 0.17 * line)
+    }
+    let q: space.Vec = space.minus(p, tip)
+    let v: f64 = (space.dot(q, along) / long + 0.08) / 0.32
+    let u: f64 = space.dot(q, across) / long / 0.27
+    let far: f64 = fl.pow(u * u, 1.4) + fl.pow(v * v, if v < 0.0 { 1.2 } else { 1.7 })
+    if far > 1.7 { continue }
+    let inside: f64 = space.smooth((1.04 - far) / 0.12)
+    let bed: Lin = lin(who.mixed(0xEFC3B2, 0xB98873, w.skin))
+    let moon: f64 = 0.35 * space.smooth((-0.55 - v) / 0.2)
+    let edge: f64 = 0.7 * space.smooth((v - 0.72) / 0.1)
+    let pale: Lin = lin(who.mixed(0xF3E6DC, 0xD9BFAE, w.skin))
+    let light: f64 = if moon > edge { moon } else { edge }
+    let t: f64 = (0.72 - 0.24 * w.skin) * inside
+    out.colour = Lin {r: space.mix(out.colour.r, space.mix(bed.r, pale.r, light), t), g: space.mix(out.colour.g, space.mix(bed.g, pale.g, light), t), b: space.mix(out.colour.b, space.mix(bed.b, pale.b, light), t)}
+    out.rough = space.mix(out.rough, 0.27, inside)
+    // The groove round it; the nail itself is even.
+    let groove: f64 = fl.exp(-(far - 1.12) * (far - 1.12) / 0.018) * space.smooth((0.75 - v) / 0.2)
+    out.height = space.mix(out.height, 0.00006, inside) - 0.0002 * groove
+    out.colour = times(out.colour, 1.0 - 0.14 * groove, 1.0 - 0.22 * groove, 1.0 - 0.22 * groove)
+  }
+  out
+}
+fn lip(w: ref<Person>, h: space.Vec, p: space.Vec, n: space.Vec, texel: f64, room: ref<run.Room>) -> Seen effects {} {
+  var out: Seen = asked(w, 3, p, n, texel, room)
+  // Fine folds from top to bottom, wandering, no two alike.
+  let a: f64 = 6.0 * who.chance(w.seed, 820)
+  let b: f64 = 6.0 * who.chance(w.seed, 821)
+  let bend: f64 = 0.9 * fl.sin(h.x * 31.0 + a) + 0.7 * fl.sin(h.y * 40.0 + h.x * 17.0 + b)
+  let one: f64 = 0.5 + 0.5 * fl.sin(h.x * 260.0 + bend)
+  let two: f64 = 0.5 + 0.5 * fl.sin(h.x * 171.0 + 1.7 * bend + b)
+  let fold: f64 = space.smooth((one - 0.62) / 0.38) * 0.7 + space.smooth((two - 0.6) / 0.4) * 0.6
+  let some: f64 = 0.5 + 0.5 * fl.sin(h.x * 23.0 + a + b)
+  let deep: f64 = (if w.young { 0.4 } else { 0.6 + 0.6 * w.lines }) * (0.45 + 0.55 * some)
+  out.height = out.height - 0.00009 * fold * deep
+  out.colour = times(out.colour, 1.0 - 0.1 * fold * deep, 1.0 - 0.16 * fold * deep, 1.0 - 0.14 * fold * deep)
+  out.rough = out.rough + 0.05 * fold * deep
+  // The upper lip looks down and is darker, the lower one is moister and catches the light.
+  let line: f64 = h.y + 0.5055 + 0.0035 * space.clamp(fl.abs(h.x) / w.f.mouth, 0.0, 1.0)
+  let above: f64 = space.smooth(0.5 + line / 0.01)
+  // In dark skin the upper lip is nearly as dark as the skin above it.
+  out.colour = times(out.colour, 1.0 - (0.17 + 0.36 * w.skin) * above, 1.0 - (0.23 + 0.36 * w.skin) * above, 1.0 - (0.21 + 0.36 * w.skin) * above)
+  out.rough = out.rough + (0.12 + 0.1 * w.skin) * above - 0.09 * (1.0 - above) * bell(h.x, h.y + 0.548, 0.13, 0.03)
+  // Where the lips meet no light gets out: the darkest line of the face, a little softer toward the corners.
+  let shut: f64 = fl.exp(-(line * line) / (0.0068 * 0.0068)) * (1.0 - 0.3 * space.smooth((fl.abs(h.x) / w.f.mouth - 0.85) / 0.3))
+  out.colour = times(out.colour, 1.0 - 0.8 * shut, 1.0 - 0.9 * shut, 1.0 - 0.88 * shut)
+  out.rough = space.mix(out.rough, 0.8, shut)
+  // The red goes over into the skin around it.
+  let off: f64 = h.y + 0.507
+  let edge: f64 = fl.abs(off) - (if off > 0.0 { 0.037 } else { 0.053 }) * (1.0 - space.clamp(h.x * h.x / (1.35 * w.f.mouth * w.f.mouth), 0.0, 0.9))
+  let skin_there: f64 = 0.92 * space.smooth(edge / 0.022) * (1.0 - shut)
+  if skin_there > 0.01 { out = blended(out, asked(w, 0, p, n, texel, room), skin_there) }
+  out
+}
+
+// ---------------------------------------------------------------- the pictures
+// colour: how it looks in the values of a screen; rough: 0 to 1; bump: heights. side texels each, colour half of that.
+pub type Painted = struct { colour: draw.Surface, rough: draw.Surface, bump: draw.Surface }
+// The triangles of all layers with where they lie: 21 numbers each: the three places on the picture, at rest, and the normals; then 1 for lips.
+type Sheet = struct { side: u64, triangles: array<f32>, who: Person }
+type Strip = struct { first: u64, texels: array<byte> }
+const ROWS: u64 = 64
+const EACH: u64 = 25
+
+fn copied(w: ref<Person>) -> Person effects {alloc} {
+  var codes: array<array<u32>> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(w, field=codes)) { break }
+    array.push(codes, array.copy(array.view(array.borrow(struct.borrow(w, field=codes), i))))
+    i = i + 1
+  }
+  var hair: form.Form = form.create(true)
+  form.add(hair, struct.borrow(w, field=hair), 0.0)
+  Person {f: w.f, tone: w.tone, lips: w.lips, skin: w.skin, flush: w.flush, lines: w.lines, oil: w.oil, old: w.old, young: w.young, shaved: w.shaved, wide: w.wide, seed: w.seed, knuckles: array.copy(array.view(struct.borrow(w, field=knuckles))), codes: codes, hair: hair, hair_tone: w.hair_tone, freckles: w.freckles}
+}
+// Only the triangles that reach these rows.
+fn sheet_for(s: ref<Sheet>, first: u64) -> Sheet effects {alloc} {
+  var some: array<f32> = array.new()
+  let low: f32 = cast.float(first)
+  let high: f32 = cast.float(first + ROWS)
+  let all: ref<array<f32>> = struct.borrow(s, field=triangles)
+  var i: u64 = 0
+  loop {
+    if i >= array.len(all) { break }
+    let a: f32 = array.get(all, i + 1)
+    let b: f32 = array.get(all, i + 3)
+    let c: f32 = array.get(all, i + 5)
+    let least: f32 = if a < b and a < c { a } else if b < c { b } else { c }
+    let most: f32 = if a > b and a > c { a } else if b > c { b } else { c }
+    if most >= low - 3.0 and least <= high + 3.0 {
+      var k: u64 = 0
+      loop {
+        if k == EACH { break }
+        array.push(some, array.get(all, i + k))
+        k = k + 1
+      }
+    }
+    i = i + EACH
+  }
+  Sheet {side: s.side, triangles: some, who: copied(struct.borrow(s, field=who))}
+}
+fn wide_number(all: ref<array<f32>>, i: u64) -> f64 effects {} { cast.float(array.get(all, i)) }
+fn strip(first: u64, wanted: Sheet own) -> Strip effects {alloc} {
+  var s: Sheet = wanted
+  let side: u64 = s.side
+  var room: run.Room = run.room()
+  let level: u8 = cast.sat(fl.round(LEVEL * 255.0))
+  let tone: Lin = struct.borrow(s, field=who).tone
+  // Where nothing lies there is plain skin, so that smaller copies of the picture mix nothing foreign in.
+  var out: array<byte> = array.new()
+  array.reserve(out, side * ROWS * 5)
+  var i: u64 = 0
+  loop {
+    if i == side * ROWS { break }
+    array.push(out, cast.bits(screen(tone.r)))
+    array.push(out, cast.bits(screen(tone.g)))
+    array.push(out, cast.bits(screen(tone.b)))
+    array.push(out, cast.bits(byte_of(0.5)))
+    array.push(out, cast.bits(level))
+    i = i + 1
+  }
+  // 2 where a triangle covers it, 1 where one is near.
+  var taken: array<u8> = array.repeat(0, side * ROWS)
+  // How far away the triangle is that a place beside all of them was painted from; the nearest one wins.
+  var away: array<f32> = array.repeat(40.0, side * ROWS)
+  let all: ref<array<f32>> = struct.borrow(s, field=triangles)
+  let end: u64 = array.len(all)
+  let low_row: f64 = cast.float(first)
+  var turn: u64 = 0
+  loop {
+    if turn == 2 { break }
+    i = 0
+    loop {
+      if i >= end { break }
+      let t: u64 = i
+      i = i + EACH
+      let ax: f64 = wide_number(all, t)
+      let ay: f64 = wide_number(all, t + 1) - low_row
+      let bx: f64 = wide_number(all, t + 2)
+      let by: f64 = wide_number(all, t + 3) - low_row
+      let cx: f64 = wide_number(all, t + 4)
+      let cy: f64 = wide_number(all, t + 5) - low_row
+      let det: f64 = (bx - ax) * (cy - ay) - (cx - ax) * (by - ay)
+      if fl.abs(det) < 0.0000001 { continue }
+      // First exactly, then some texels further, for what reads between texels and from smaller copies.
+      let room_for: f64 = if turn == 0 { 0.0 } else { 6.0 }
+      let x0: f64 = fl.floor(least3(ax, bx, cx) - room_for)
+      let x1: f64 = fl.ceil(most3(ax, bx, cx) + room_for)
+      let y0: f64 = fl.floor(least3(ay, by, cy) - room_for)
+      let y1: f64 = fl.ceil(most3(ay, by, cy) + room_for)
+      // How many texels a metre is, from the triangle itself.
+      let pa: space.Vec = vec_at(all, t + 6)
+      let pb: space.Vec = vec_at(all, t + 9)
+      let pc: space.Vec = vec_at(all, t + 12)
+      let area: f64 = space.length(space.cross(space.minus(pb, pa), space.minus(pc, pa)))
+      let texel: f64 = fl.sqrt(area / fl.abs(det))
+      let lips: bool = array.get(all, t + 24) > 0.5
+      var y: f64 = if y0 < 0.0 { 0.0 } else { y0 }
+      loop {
+        if y > y1 or y >= 64.0 { break }
+        var x: f64 = if x0 < 0.0 { 0.0 } else { x0 }
+        loop {
+          if x > x1 or x >= cast.float(side) { break }
+          let px: f64 = x + 0.5
+          let py: f64 = y + 0.5
+          var wb: f64 = ((px - ax) * (cy - ay) - (cx - ax) * (py - ay)) / det
+          var wc: f64 = ((bx - ax) * (py - ay) - (px - ax) * (by - ay)) / det
+          var wa: f64 = 1.0 - wb - wc
+          let column: u64 = cast.sat(x)
+          let row: u64 = cast.sat(y)
+          let at: u64 = row * side + column
+          x = x + 1.0
+          let inside: bool = wa >= -0.000001 and wb >= -0.000001 and wc >= -0.000001
+          let already: u8 = array.get(taken, at)
+          if turn == 0 {
+            if not inside or already == 2 { continue }
+          } else {
+            if already == 2 { continue }
+            // To the nearest place of the triangle; too far is nobody's.
+            wa = if wa < 0.0 { 0.0 } else { wa }
+            wb = if wb < 0.0 { 0.0 } else { wb }
+            wc = if wc < 0.0 { 0.0 } else { wc }
+            let sum: f64 = wa + wb + wc
+            wa = wa / sum
+            wb = wb / sum
+            wc = wc / sum
+            let qx: f64 = wa * ax + wb * bx + wc * cx - px
+            let qy: f64 = wa * ay + wb * by + wc * cy - py
+            let far: f32 = cast.float(qx * qx + qy * qy)
+            if far >= array.get(away, at) { continue }
+            array.set(away, at, far)
+          }
+          array.set(taken, at, if turn == 0 { 2 } else { 1 })
+          let p: space.Vec = space.plus(space.plus(space.times(pa, wa), space.times(pb, wb)), space.times(pc, wc))
+          let n: space.Vec = space.unit_or(space.plus(space.plus(space.times(vec_at(all, t + 15), wa), space.times(vec_at(all, t + 18), wb)), space.times(vec_at(all, t + 21), wc)), space.vec(0.0, 0.0, 1.0))
+          let one: Seen = seen(struct.borrow(s, field=who), lips, p, n, texel, room)
+          array.set(out, at * 5, cast.bits(screen(one.colour.r)))
+          array.set(out, at * 5 + 1, cast.bits(screen(one.colour.g)))
+          array.set(out, at * 5 + 2, cast.bits(screen(one.colour.b)))
+          array.set(out, at * 5 + 3, cast.bits(byte_of(one.rough)))
+          array.set(out, at * 5 + 4, cast.bits(byte_of(LEVEL + one.height / DEEP)))
+        }
+        y = y + 1.0
+      }
+    }
+    turn = turn + 1
+  }
+  Strip {first: first, texels: out}
+}
+fn byte_of(v: f64) -> u8 effects {} { cast.sat(fl.round(space.clamp(v, 0.0, 1.0) * 255.0)) }
+fn vec_at(all: ref<array<f32>>, i: u64) -> space.Vec effects {} { space.vec(wide_number(all, i), wide_number(all, i + 1), wide_number(all, i + 2)) }
+fn least3(a: f64, b: f64, c: f64) -> f64 effects {} { if a < b and a < c { a } else if b < c { b } else { c } }
+fn most3(a: f64, b: f64, c: f64) -> f64 effects {} { if a > b and a > c { a } else if b > c { b } else { c } }
+
+// Paint everything a layout has a place for, on so many threads. The answer does not depend on their number.
+pub fn paint(surfaces: ref<array<skin.Surface>>, l: ref<closer.Layout>, w: ref<Person>, threads: u64) -> result<Painted, string> effects {alloc, thread} {
+  let side: u64 = l.side
+  var s: Sheet = Sheet {side: side, triangles: array.new(), who: copied(w)}
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(l, field=layers)) { break }
+    let layer: ref<closer.Layer> = array.borrow(struct.borrow(l, field=layers), i)
+    let of: ref<skin.Surface> = array.borrow(surfaces, layer.surface)
+    let lips: f32 = if str.eq(str.view(struct.borrow(of, field=name)), "lips") { 1.0 } else { 0.0 }
+    var t: u64 = 0
+    loop {
+      if t == array.len(struct.borrow(layer, field=indices)) { break }
+      var c: u64 = 0
+      loop {
+        if c == 3 { break }
+        let v: u64 = cast.wrap(array.get(struct.borrow(layer, field=indices), t + c))
+        array.push(struct.borrow(s, field=triangles), array.get(struct.borrow(layer, field=places), v * 2))
+        array.push(struct.borrow(s, field=triangles), array.get(struct.borrow(layer, field=places), v * 2 + 1))
+        c = c + 1
+      }
+      c = 0
+      loop {
+        if c == 6 { break }
+        let v: u64 = cast.wrap(array.get(struct.borrow(layer, field=from), cast.wrap(array.get(struct.borrow(layer, field=indices), t + c % 3))))
+        let one: space.Vec = if c < 3 { skin.point_at(struct.borrow(of, field=positions), v) } else { skin.point_at(struct.borrow(of, field=normals), v) }
+        skin.push(struct.borrow(s, field=triangles), one)
+        c = c + 1
+      }
+      array.push(struct.borrow(s, field=triangles), lips)
+      t = t + 3
+    }
+    i = i + 1
+  }
+  var strips: array<Strip> = array.new()
+  var first: u64 = 0
+  loop {
+    if first >= side { break }
+    task.scope {
+      var handles: array<task<Strip>> = array.new()
+      loop {
+        if array.len(handles) >= threads or first >= side { break }
+        let mine: Sheet = sheet_for(s, first)
+        array.push(handles, task.spawn(first, mine, fn=strip))
+        first = first + ROWS
+      }
+      loop {
+        if array.len(handles) == 0 { break }
+        array.push(strips, tasks.join_index<Strip>(handles, 0))
+      }
+    }
+  }
+  let half: u64 = side / 2
+  var colour: array<byte> = array.repeat(cast.bits(byte_of(1.0)), half * half * 4)
+  var rough: array<byte> = array.repeat(cast.bits(byte_of(1.0)), half * half * 4)
+  var bump: array<byte> = array.repeat(cast.bits(byte_of(1.0)), side * side * 4)
+  i = 0
+  loop {
+    if i == array.len(strips) { break }
+    let one: ref<Strip> = array.borrow(strips, i)
+    let from: ref<array<byte>> = struct.borrow(one, field=texels)
+    var y: u64 = 0
+    loop {
+      if y == ROWS { break }
+      var x: u64 = 0
+      loop {
+        if x == side { break }
+        let at: u64 = (y * side + x) * 5
+        let to: u64 = ((one.first + y) * side + x) * 4
+        let high: byte = array.get(from, at + 4)
+        array.set(bump, to, high)
+        array.set(bump, to + 1, high)
+        array.set(bump, to + 2, high)
+        if x % 2 == 0 and y % 2 == 0 {
+          let small: u64 = ((one.first + y) / 2 * half + x / 2) * 4
+          var k: u64 = 0
+          loop {
+            if k == 3 { break }
+            array.set(colour, small + k, mean(from, at + k, side))
+            array.set(rough, small + k, mean(from, at + 3, side))
+            k = k + 1
+          }
+        }
+        x = x + 1
+      }
+      y = y + 1
+    }
+    i = i + 1
+  }
+  let c: draw.Surface = match draw.surface_from_rgba(cast.wrap(half), cast.wrap(half), array.view(colour)) { some(made) => made, none => { return result.err(string.copy("The picture of the skin could not be made.")) }, }
+  let r: draw.Surface = match draw.surface_from_rgba(cast.wrap(half), cast.wrap(half), array.view(rough)) { some(made) => made, none => { return result.err(string.copy("The picture of the skin could not be made.")) }, }
+  let b: draw.Surface = match draw.surface_from_rgba(cast.wrap(side), cast.wrap(side), array.view(bump)) { some(made) => made, none => { return result.err(string.copy("The picture of the skin could not be made.")) }, }
+  result.ok(Painted {colour: c, rough: r, bump: b})
+}
+// Four texels as one.
+fn mean(from: ref<array<byte>>, at: u64, side: u64) -> byte effects {} {
+  let a: u32 = number(array.get(from, at)) + number(array.get(from, at + 5)) + number(array.get(from, at + side * 5)) + number(array.get(from, at + side * 5 + 5))
+  let m: u8 = cast.wrap((a + 2) / 4)
+  cast.bits(m)
+}
+fn number(b: byte) -> u32 effects {} {
+  let v: u8 = cast.bits(b)
+  cast.wrap(v)
+}

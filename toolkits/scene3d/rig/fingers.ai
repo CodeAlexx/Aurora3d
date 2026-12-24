@@ -1,0 +1,363 @@
+// Fingers that close: each folds joint by joint, within what fingers do, until its skin lies on the thing, and not into it. The
+// thing is told in the hand's own axes (-Y along the hand, +Z to the thumb, -X out of a left palm, +X out of a right one), so the
+// answer depends on nothing but the hand, the thing and how it lies in the hand: the same at every moment it is held.
+module toolkit.scene3d.rig.fingers
+import "../space.ai" as space
+import "skeleton.ai" as skeleton
+import "pose.ai" as pose
+import "people.ai" as people
+import "touch.ai" as touch
+import std.float as fl
+import std.text as text
+
+// near, far: how thick it is at its two ends, skin included, in metres.
+type Joint = struct { slot: u64, at: space.Vec, turn: space.Quat, hinge: space.Vec, tail: space.Vec, near: f64, far: f64 }
+type Finger = struct { a: Joint, b: Joint, c: Joint }
+// long: from the wrist to the tip of the middle finger, in metres; 0 when this is no hand with fingers.
+pub type Hand = struct { long: f64, left: bool, fingers: array<Finger> }
+// How far a finger folds at its three joints, how far it leans to the thumb's side, and, for a thumb, how far it comes round
+// before the palm; degrees from straight.
+pub type Bend = struct { a: f64, b: f64, c: f64, side: f64, round: f64 }
+pub fn bend(a: f64, b: f64, c: f64) -> Bend effects {} { Bend {a: a, b: b, c: c, side: 0.0, round: 0.0} }
+
+fn thick(finger: u64, joint: u64, far: bool) -> f64 effects {} {
+  if finger == 4 { return if joint == 0 { if far { 0.066 } else { 0.095 } } else if joint == 1 { 0.0595 } else { 0.0535 } }
+  let much: f64 = if finger == 3 { 0.88 } else { 1.0 }
+  much * (if joint == 0 { if far { 0.049 } else { 0.056 } } else if joint == 1 { 0.0465 } else if far { 0.0385 } else { 0.0435 })
+}
+fn joint_of(s: ref<skeleton.Skeleton>, left: bool, finger: u64, joint: u64, long: f64) -> option<Joint> effects {alloc} {
+  var name: string = string.copy(if left { "left_" } else { "right_" })
+  string.append(name, people.finger_name(finger))
+  string.append(name, if joint == 0 { "_1" } else if joint == 1 { "_2" } else { "_3" })
+  let slot: u64 = match skeleton.named(s, str.view(name)) { some(value) => value, none => { return option.none() }, }
+  let b: ref<skeleton.Bone> = array.borrow(struct.borrow(s, field=bones), slot)
+  option.some(Joint {slot: slot, at: b.at, turn: b.turn, hinge: b.hinge, tail: b.tail, near: thick(finger, joint, false) * long, far: thick(finger, joint, true) * long})
+}
+pub fn hand_of(s: ref<skeleton.Skeleton>, left: bool) -> Hand effects {alloc} {
+  var out: Hand = Hand {long: 0.0, left: left, fingers: array.new()}
+  let knuckle: u64 = match skeleton.named(s, if left { "left_middle_1" } else { "right_middle_1" }) { some(slot) => slot, none => { return out }, }
+  let long: f64 = space.length(array.borrow(struct.borrow(s, field=bones), knuckle).at) / 0.508
+  var finger: u64 = 0
+  loop {
+    if finger == 5 { break }
+    match joint_of(s, left, finger, 0, long) { some(a) => { match joint_of(s, left, finger, 1, long) { some(b) => { match joint_of(s, left, finger, 2, long) { some(c) => {
+      array.push(struct.borrow(out, field=fingers), Finger {a: a, b: b, c: c}) }, none => {}, } }, none => {}, } }, none => {}, }
+    finger = finger + 1
+  }
+  if array.len(struct.borrow(out, field=fingers)) == 5 { out.long = long }
+  out
+}
+// The turn of a finger's first joint.
+fn first_turn(j: Joint, b: Bend, left: bool) -> space.Quat effects {} {
+  var q: space.Quat = space.then_by(j.turn, space.about(space.vec(1.0, 0.0, 0.0), space.radians(-b.side)))
+  q = space.then_by(q, space.about(space.vec(0.0, 1.0, 0.0), space.radians(if left { -b.round } else { b.round })))
+  space.quat_unit(space.then_by(q, space.about(j.hinge, space.radians(b.a))))
+}
+fn later_turn(j: Joint, degrees: f64) -> space.Quat effects {} { space.quat_unit(space.then_by(j.turn, space.about(j.hinge, space.radians(degrees)))) }
+type Bones = struct { a: space.Place, b: space.Place, c: space.Place }
+fn bones_at(f: Finger, b: Bend, left: bool) -> Bones effects {} {
+  let one: space.Place = space.place(first_turn(f.a, b, left), f.a.at)
+  let two: space.Place = space.inside(one, space.place(later_turn(f.b, b.b), f.b.at))
+  Bones {a: one, b: two, c: space.inside(two, space.place(later_turn(f.c, b.c), f.c.at))}
+}
+// The pad of a fingertip: the middle of the finger there, how thick it is, and the way its inner side looks.
+pub type Pad = struct { at: space.Vec, thick: f64, way: space.Vec, along: space.Vec }
+pub fn pad_of(h: ref<Hand>, finger: u64, b: Bend) -> Pad effects {} {
+  let f: Finger = array.get(struct.borrow(h, field=fingers), finger)
+  let at: space.Place = bones_at(f, b, h.left).c
+  let along: space.Vec = space.unit_or(space.along(at, f.c.tail), space.vec(0.0, -1.0, 0.0))
+  Pad {at: space.point(at, space.times(f.c.tail, 0.52)), thick: space.mix(f.c.near, f.c.far, 0.52), way: space.unit_or(space.cross(space.along(at, f.c.hinge), along), space.vec(1.0, 0.0, 0.0)), along: along}
+}
+// What a finger may not go into besides the thing: the palm, the heel of the thumb, and other fingers.
+type Rod = struct { a: space.Vec, b: space.Vec, thick: f64 }
+fn from_rod(r: Rod, p: space.Vec) -> f64 effects {} {
+  let way: space.Vec = space.minus(r.b, r.a)
+  let part: f64 = space.clamp(space.dot(space.minus(p, r.a), way) / (space.dot(way, way) + 1.0e-12), 0.0, 1.0)
+  space.distance(p, space.plus(r.a, space.times(way, part))) - r.thick
+}
+fn from_egg(p: space.Vec, at: space.Vec, half: space.Vec) -> f64 effects {} {
+  let q: space.Vec = space.minus(p, at)
+  let least: f64 = if half.x < half.y { half.x } else { half.y }
+  (space.length(space.vec(q.x / half.x, q.y / half.y, q.z / half.z)) - 1.0) * least
+}
+fn from_palm(h: ref<Hand>, p: space.Vec) -> f64 effects {} {
+  let k: f64 = h.long
+  let x: f64 = if h.left { k } else { -k }
+  let a: f64 = from_egg(p, space.vec(0.0, -0.27 * k, 0.0), space.vec(0.105 * k, 0.3 * k, 0.23 * k))
+  let b: f64 = from_egg(p, space.vec(-0.045 * x, -0.2 * k, 0.11 * k), space.vec(0.08 * k, 0.17 * k, 0.1 * k))
+  if a < b { a } else { b }
+}
+// How a finger is to lie. bones: how much each of its three parts wants to be on the thing. rest: how it lies when nothing is there,
+// loose: how much it wants that. goal: where its pad is to be, when a place is asked for.
+type Wish = struct { a: f64, b: f64, c: f64, rest: Bend, loose: f64, goal: option<space.Vec>, thumb: bool }
+type Felt = struct { gap: f64, deep: f64 }
+fn feel(hand: ref<Hand>, parts: ref<array<touch.Solid>>, shield: ref<array<touch.Solid>>, rods: ref<array<Rod>>, at: space.Place, j: Joint, steps: u64, part_of: u64, thumb: bool) -> Felt effects {} {
+  let k: f64 = hand.long
+  var out: Felt = Felt {gap: 0.6, deep: 0.0}
+  var i: u64 = 0
+  let long: f64 = space.length(j.tail)
+  // The last part is round at its end.
+  let end: f64 = if part_of == 2 { 1.0 - j.far / long } else { 1.0 }
+  loop {
+    if i == steps { return out }
+    let t: f64 = end * (cast.float(i) + (if part_of == 0 { 0.6 } else { 0.35 })) / (cast.float(steps) - (if part_of == 0 { 0.4 } else { 0.65 }))
+    let p: space.Vec = space.point(at, space.times(j.tail, t))
+    let r: f64 = space.mix(j.near, j.far, t)
+    let d: f64 = (touch.from_all(parts, p, 0.6 * k) - r) / k
+    if d < out.gap { out.gap = d }
+    if d < 0.0 and -d > out.deep { out.deep = -d }
+    if array.len(shield) > 0 {
+      let e: f64 = (r - touch.from_all(shield, p, 0.6 * k)) / k
+      if e > out.deep { out.deep = e }
+    }
+    if part_of > 0 {
+      // Skin gives a little where a finger lies on the hand itself.
+      if not thumb {
+        let e: f64 = (0.85 * r - from_palm(hand, p)) / k
+        if e > out.deep { out.deep = e }
+      }
+      var o: u64 = 0
+      loop {
+        if o == array.len(rods) { break }
+        let e: f64 = (0.9 * r - from_rod(array.get(rods, o), p)) / k
+        if e > out.deep { out.deep = e }
+        o = o + 1
+      }
+    }
+    i = i + 1
+  }
+  out
+}
+fn worth(hand: ref<Hand>, f: Finger, parts: ref<array<touch.Solid>>, shield: ref<array<touch.Solid>>, rods: ref<array<Rod>>, w: Wish, b: Bend) -> f64 effects {} {
+  let bones: Bones = bones_at(f, b, hand.left)
+  let one: Felt = feel(hand, parts, shield, rods, bones.a, f.a, 3, 0, w.thumb)
+  let two: Felt = feel(hand, parts, shield, rods, bones.b, f.b, 4, 1, w.thumb)
+  let three: Felt = feel(hand, parts, shield, rods, bones.c, f.c, 4, 2, w.thumb)
+  let deepest: f64 = if one.deep > two.deep { if one.deep > three.deep { one.deep } else { three.deep } } else if two.deep > three.deep { two.deep } else { three.deep }
+  var out: f64 = 60.0 * (one.deep + two.deep + three.deep) + (if deepest > 0.001 { 1.0 } else { 0.0 })
+  out = out + w.a * one.gap + w.b * two.gap + w.c * three.gap
+  match w.goal {
+    some(goal) => { out = out + 6.0 * space.distance(space.point(bones.c, space.times(f.c.tail, 0.52)), goal) / hand.long },
+    none => {},
+  }
+  let x: f64 = (b.a - w.rest.a) / 90.0
+  let y: f64 = (b.b - w.rest.b) / 90.0
+  let z: f64 = (b.c - w.rest.c) / 90.0
+  // The last joint follows the one before it.
+  let tied: f64 = (b.c - 0.6 * b.b) / 90.0
+  let s: f64 = (b.side - w.rest.side) / 45.0
+  let r: f64 = (b.round - w.rest.round) / 45.0
+  out + w.loose * (x * x + y * y + z * z + s * s + r * r) + (if w.thumb { 0.0 } else { 0.05 * tied * tied + 0.04 * s * s })
+}
+fn held(v: f64, low: f64, high: f64) -> f64 effects {} { if v < low { low } else if v > high { high } else { v } }
+// What fingers and thumbs do.
+fn within(b: Bend, thumb: bool, free: bool) -> Bend effects {} {
+  if thumb { return Bend {a: held(b.a, -30.0, 45.0), b: held(b.b, -5.0, 60.0), c: held(b.c, -12.0, 70.0), side: held(b.side, -30.0, 30.0), round: held(b.round, -15.0, 60.0)} }
+  let lean: f64 = if free { 14.0 } else { 0.0 }
+  Bend {a: held(b.a, -22.0, 90.0), b: held(b.b, 0.0, 105.0), c: held(b.c, -4.0, 75.0), side: held(b.side, -lean, lean), round: 0.0}
+}
+fn with(b: Bend, which: u64, by: f64) -> Bend effects {} {
+  var out: Bend = b
+  if which == 0 { out.a = b.a + by }
+  if which == 1 { out.b = b.b + by }
+  if which == 2 { out.c = b.c + by }
+  if which == 3 { out.side = b.side + by }
+  if which == 4 { out.round = b.round + by }
+  // All at once, as a finger closes.
+  if which == 5 {
+    out.a = b.a + by
+    out.b = b.b + by
+    out.c = b.c + 0.6 * by
+  }
+  if which == 6 {
+    out.a = b.a + by
+    out.b = b.b - by
+  }
+  out
+}
+fn settled(hand: ref<Hand>, finger: u64, parts: ref<array<touch.Solid>>, shield: ref<array<touch.Solid>>, rods: ref<array<Rod>>, w: Wish) -> Bend effects {} {
+  let f: Finger = array.get(struct.borrow(hand, field=fingers), finger)
+  var best: Bend = w.rest
+  var least: f64 = 1.0e300
+  var start: u64 = 0
+  loop {
+    if start == 5 { return best }
+    var b: Bend = w.rest
+    if start > 0 and not w.thumb { b = if start == 1 { bend(5.0, 10.0, 5.0) } else if start == 2 { bend(45.0, 50.0, 30.0) } else if start == 3 { bend(80.0, 85.0, 45.0) } else { bend(20.0, 80.0, 40.0) } }
+    if start > 0 and w.thumb { b = if start == 1 { bend(-10.0, 5.0, 5.0) } else if start == 2 { Bend {a: 5.0, b: 20.0, c: 20.0, side: 0.0, round: 35.0} } else if start == 3 { Bend {a: 25.0, b: 25.0, c: 25.0, side: -10.0, round: 15.0} } else { Bend {a: 10.0, b: 35.0, c: 35.0, side: -12.0, round: 48.0} } }
+    b.side = w.rest.side
+    var now: f64 = worth(hand, f, parts, shield, rods, w, b)
+    var step: f64 = 16.0
+    loop {
+      if step < 0.2 { break }
+      var better: bool = false
+      var which: u64 = 0
+      loop {
+        if which == 7 { break }
+        var sign: u64 = 0
+        loop {
+          if sign == 2 { break }
+          let trial: Bend = within(with(b, which, if sign == 0 { step } else { -step }), w.thumb, finger < 4)
+          let v: f64 = worth(hand, f, parts, shield, rods, w, trial)
+          if v < now - 1.0e-9 {
+            now = v
+            b = trial
+            better = true
+          }
+          sign = sign + 1
+        }
+        which = which + 1
+      }
+      if not better { step = step * 0.5 }
+    }
+    if now < least {
+      least = now
+      best = b
+    }
+    start = start + 1
+  }
+  best
+}
+// How a hand closes round something; by the words of seat.ai. parts: the thing in the hand's axes; shield: where no finger may be (before
+// the screen of a phone). grip may also be "tips": from above, by the fingertips. through: how thick the thing is between thumb and forefinger, for a pinch.
+pub type Closed = struct { fingers: array<Bend> }
+pub fn close_on(h: ref<Hand>, parts: ref<array<touch.Solid>>, shield: ref<array<touch.Solid>>, grip: str, through: f64) -> Closed effects {alloc} {
+  var out: Closed = Closed {fingers: array.new()}
+  var rods: array<Rod> = array.new()
+  let flat: bool = str.eq(grip, "flat")
+  var finger: u64 = 0
+  loop {
+    if finger == 4 { break }
+    let n: f64 = cast.float(finger)
+    var w: Wish = Wish {a: 0.5, b: 0.9, c: 1.3, rest: bend(40.0, 45.0, 27.0), loose: 0.012, goal: option.none(), thumb: false}
+    if str.eq(grip, "cradle") {
+      w.a = 0.3
+      w.b = 0.6
+      w.rest = bend(10.0, 30.0, 25.0)
+    }
+    if str.eq(grip, "pinch") { w = Wish {a: 0.0, b: if finger == 0 { 1.2 } else { 0.2 }, c: if finger == 0 { 0.6 } else { 0.2 }, rest: if finger == 0 { bend(10.0, 22.0, 13.0) } else { bend(18.0 + 9.0 * n, 34.0 + 6.0 * n, 20.0) }, loose: 0.1, goal: option.none(), thumb: false} }
+    if str.eq(grip, "pen") {
+      w = Wish {a: 0.0, b: 0.0, c: if finger == 0 { 1.5 } else if finger == 1 { 0.8 } else { 0.0 }, rest: if finger == 0 { index_at_pen() } else { bend(36.0 + 13.0 * n, 42.0 + 10.0 * n, 25.0 + 5.0 * n) }, loose: if finger == 0 { 0.08 } else { 0.3 }, goal: option.none(), thumb: false}
+    }
+    let tips: bool = str.eq(grip, "tips")
+    if tips { w = Wish {a: 0.0, b: 0.0, c: 1.0, rest: bend(20.0 + 7.0 * n, 26.0 + 4.0 * n, 14.0), loose: 0.15, goal: option.none(), thumb: false} }
+    if flat { w = Wish {a: 0.8, b: 0.8, c: 0.8, rest: bend(4.0, 6.0, 4.0), loose: 0.05, goal: option.none(), thumb: false} }
+    let b: Bend = settled(h, finger, parts, shield, rods, w)
+    array.push(struct.borrow(out, field=fingers), b)
+    finger = finger + 1
+  }
+  finger = 0
+  loop {
+    if finger == 3 { break }
+    let f: Finger = array.get(struct.borrow(h, field=fingers), finger)
+    let at: Bones = bones_at(f, array.get(struct.borrow(out, field=fingers), finger), h.left)
+    array.push(rods, Rod {a: at.a.at, b: at.b.at, thick: f.a.far * 0.9})
+    array.push(rods, Rod {a: at.b.at, b: at.c.at, thick: f.b.far * 0.9})
+    array.push(rods, Rod {a: at.c.at, b: space.point(at.c, space.times(f.c.tail, 0.75)), thick: f.c.far * 0.9})
+    finger = finger + 1
+  }
+  var w: Wish = Wish {a: 0.2, b: 0.5, c: 1.4, rest: Bend {a: 0.0, b: 12.0, c: 12.0, side: 0.0, round: 20.0}, loose: 0.02, goal: option.none(), thumb: true}
+  if str.eq(grip, "cradle") { w.rest = Bend {a: -5.0, b: 5.0, c: 10.0, side: 12.0, round: 5.0} }
+  if str.eq(grip, "tips") { w = Wish {a: 0.0, b: 0.0, c: 1.0, rest: Bend {a: 0.0, b: 10.0, c: 10.0, side: 2.0, round: 26.0}, loose: 0.12, goal: option.none(), thumb: true} }
+  if flat { w = Wish {a: 0.0, b: 0.4, c: 0.8, rest: bend(-4.0, 0.0, 0.0), loose: 0.05, goal: option.none(), thumb: true} }
+  if str.eq(grip, "pinch") or str.eq(grip, "pen") {
+    let thumb: Pad = pad_of(h, 4, bend(0.0, 0.0, 0.0))
+    if str.eq(grip, "pinch") {
+      let k: f64 = h.long
+      let x: f64 = 0.078 * k + through + thumb.thick
+      w = Wish {a: 0.0, b: 0.0, c: 0.6, rest: Bend {a: 12.0, b: 14.0, c: 12.0, side: 0.0, round: 25.0}, loose: 0.05, goal: option.some(space.vec(if h.left { -x } else { x }, -0.63 * k, 0.175 * k)), thumb: true}
+    } else {
+      w = Wish {a: 0.0, b: 0.3, c: 1.5, rest: thumb_at_pen(), loose: 0.05, goal: option.none(), thumb: true}
+    }
+  }
+  array.push(struct.borrow(out, field=fingers), settled(h, 4, parts, shield, rods, w))
+  out
+}
+pub fn index_at_pen() -> Bend effects {} { bend(42.0, 48.0, 22.0) }
+fn thumb_at_pen() -> Bend effects {} { Bend {a: 8.0, b: 14.0, c: 18.0, side: 0.0, round: 35.0} }
+// An open hand on its way to a thing, or just after letting go.
+pub fn open(grip: str) -> Closed effects {alloc} {
+  var out: Closed = Closed {fingers: array.new()}
+  let pinch: bool = str.eq(grip, "pinch") or str.eq(grip, "pen")
+  var finger: u64 = 0
+  loop {
+    if finger == 4 { break }
+    let n: f64 = cast.float(finger)
+    array.push(struct.borrow(out, field=fingers), if pinch { if finger == 0 { bend(24.0, 26.0, 12.0) } else { bend(26.0 + 11.0 * n, 32.0 + 9.0 * n, 20.0 + 4.0 * n) } } else { bend(5.0 + 2.0 * n, 16.0 + 2.0 * n, 9.0) })
+    finger = finger + 1
+  }
+  array.push(struct.borrow(out, field=fingers), if pinch { Bend {a: -8.0, b: 8.0, c: 8.0, side: 4.0, round: 26.0} } else { Bend {a: -14.0, b: 2.0, c: 4.0, side: 8.0, round: 22.0} })
+  out
+}
+// The hand from which one closes like this: every finger away from the thing on the way it comes.
+pub fn opened(how: ref<Closed>, grip: str) -> Closed effects {alloc} {
+  var out: Closed = Closed {fingers: array.new()}
+  let little: bool = str.eq(grip, "pinch") or str.eq(grip, "pen") or str.eq(grip, "tips")
+  var i: u64 = 0
+  loop {
+    if i == 5 { return out }
+    let b: Bend = array.get(struct.borrow(how, field=fingers), i)
+    var o: Bend = b
+    o.a = b.a - (if little { 16.0 } else if i == 4 { 34.0 } else { 30.0 })
+    o.b = b.b * (if little { 0.7 } else { 0.35 })
+    o.c = b.c * (if little { 0.7 } else { 0.35 })
+    o.side = b.side * 0.5
+    if i == 4 and not little and b.a > 15.0 {
+      // A thumb that points out of the palm beside the thing stays so: the thing comes in before it.
+      o = b
+      o.a = b.a + 4.0
+      o.b = b.b * 0.4
+      o.c = b.c * 0.3
+    }
+    array.push(struct.borrow(out, field=fingers), Bend {a: held(o.a, if i == 4 { -34.0 } else { -14.0 }, 60.0), b: o.b, c: o.c, side: o.side, round: o.round})
+    i = i + 1
+  }
+  out
+}
+// The middle between the pads of thumb and forefinger of a hand open for a pinch, in the hand's axes.
+pub fn tips_open(h: ref<Hand>) -> space.Vec effects {alloc} {
+  var o: Closed = open("pinch")
+  space.between(pad_of(h, 0, array.get(struct.borrow(o, field=fingers), 0)).at, pad_of(h, 4, array.get(struct.borrow(o, field=fingers), 4)).at, 0.5)
+}
+// How far the lowest point of such a hand is above its wrist when it is turned so; below 0 under it.
+pub fn lowest_open(h: ref<Hand>, turned: space.Place) -> f64 effects {alloc} {
+  var o: Closed = open("pinch")
+  var least: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == 5 { return least }
+    let f: Finger = array.get(struct.borrow(h, field=fingers), i)
+    let at: Bones = bones_at(f, array.get(struct.borrow(o, field=fingers), i), h.left)
+    let a: f64 = space.along(turned, space.point(at.c, space.times(f.c.tail, 0.8))).y - f.c.far
+    let b: f64 = space.along(turned, at.c.at).y - f.c.near
+    if a < least { least = a }
+    if b < least { least = b }
+    i = i + 1
+  }
+  least
+}
+fn mixed(a: Bend, b: Bend, t: f64) -> Bend effects {} { Bend {a: space.mix(a.a, b.a, t), b: space.mix(a.b, b.b, t), c: space.mix(a.c, b.c, t), side: space.mix(a.side, b.side, t), round: space.mix(a.round, b.round, t)} }
+pub fn between(a: ref<Closed>, b: ref<Closed>, t: f64) -> Closed effects {alloc} {
+  var out: Closed = Closed {fingers: array.new()}
+  var i: u64 = 0
+  loop {
+    if i == 5 { return out }
+    array.push(struct.borrow(out, field=fingers), mixed(array.get(struct.borrow(a, field=fingers), i), array.get(struct.borrow(b, field=fingers), i), t))
+    i = i + 1
+  }
+  out
+}
+// Put it on the hand of a person. part: 0 as the fingers were, 1 wholly so.
+pub fn wear(h: ref<Hand>, p: ref<pose.Pose>, how: ref<Closed>, part: f64) -> unit effects {} {
+  var i: u64 = 0
+  loop {
+    if i == 5 { return () }
+    let f: Finger = array.get(struct.borrow(h, field=fingers), i)
+    let b: Bend = array.get(struct.borrow(how, field=fingers), i)
+    pose.set_turn(p, f.a.slot, space.slerp(pose.turn_of(p, f.a.slot), first_turn(f.a, b, h.left), part))
+    pose.set_turn(p, f.b.slot, space.slerp(pose.turn_of(p, f.b.slot), later_turn(f.b, b.b), part))
+    pose.set_turn(p, f.c.slot, space.slerp(pose.turn_of(p, f.c.slot), later_turn(f.c, b.c), part))
+    i = i + 1
+  }
+  ()
+}

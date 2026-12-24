@@ -1,0 +1,283 @@
+// Font files, opened with care: TrueType outlines (.ttf), OpenType ones with cubic curves (.otf) and collections of several fonts
+// (.ttc). A file is not trusted: what is broken is refused with a sentence, or gives an empty letter, and never stops the program.
+// Nothing here opens a file by itself but `read_file`; machine.ai knows where fonts are.
+module toolkit.scene3d.text.fonts
+import "../model/body.ai" as body
+import "curves.ai" as curves
+import "forms.ai" as forms
+import "region.ai" as region
+import std.files as files
+import std.float as fl
+import std.font as font
+import std.font.cff as cff
+import std.font.charmap as charmap
+import std.font.colour as colour
+import std.font.ft as ft
+import std.font.layout as layout
+import std.font.names as names
+import std.font.sfnt as sfnt
+import std.font.tt as tt
+import std.font.variable as variable
+import std.text as text
+
+// Letters are laid out on a grid of so many steps to their height.
+pub const GRID: u64 = 1000
+pub const MOST_BYTES: u64 = 100000000
+const MOST_TABLES: u64 = 128
+
+// One font. One of the lists holds its outlines. print: the beginning of the SHA-256 of its file. kern: it has only the old table of
+// pairs that move closer, which the layout does not read.
+// axes, forms: what can be set of a variable font, and the settings it has names for; place: how it is set; whole: the font before that, kept
+// for other settings. sets: how many sets of colours its letters have.
+pub type Member = struct { tts: array<tt.Face>, cffs: array<cff.Face>, em: f64, kern: bool, name: string, print: string, data: bytes, info: sfnt.Info,
+  axes: array<variable.Axis>, forms: array<variable.Form>, place: array<f64>, whole: bytes, sets: u64 }
+// The font a text is set in, and others for letters it has not got, in order. With no member it is no font at all.
+pub type Fonts = struct { type_: layout.Typeface, members: array<Member> }
+
+// ---------------------------------------------------------------- bytes
+// How many fonts a file holds: 1, or more in a collection; 0 for no font.
+pub fn count_in(data: view<byte>) -> u64 effects {} {
+  if view.len(data) < 12 { return 0 }
+  let kind: u64 = sfnt.u32_at(data, 0)
+  if kind == sfnt.tag(116, 116, 99, 102) {
+    let n: u64 = sfnt.u32_at(data, 8)
+    return if n > 256 or 12 + n * 4 > view.len(data) { 0 } else { n }
+  }
+  if kind == 65536 or kind == sfnt.tag(79, 84, 84, 79) or kind == sfnt.tag(116, 114, 117, 101) { 1 } else { 0 }
+}
+fn add_number(out: ref<array<byte>>, value: u64, size: u64) -> unit effects {alloc} {
+  var i: u64 = size
+  loop {
+    if i == 0 { return () }
+    i -= 1
+    let part: u8 = cast.wrap(value >> cast.wrap(i * 8))
+    array.push(out, cast.bits(part))
+  }
+}
+// One font of a collection as a file of its own; a file with one font is that already.
+pub fn single(data: view<byte>, index: u64) -> result<bytes, string> effects {alloc} {
+  let n: u64 = count_in(data)
+  if n == 0 { return result.err("this is not a font file") }
+  if index >= n { return result.err(text.concat("the file holds only so many fonts: ", string.from_int(n))) }
+  if sfnt.u32_at(data, 0) != sfnt.tag(116, 116, 99, 102) { return result.ok(bytes.copy(data)) }
+  let at: u64 = sfnt.u32_at(data, 12 + index * 4)
+  let tables: u64 = sfnt.u16_at(data, at + 4)
+  if at + 12 > view.len(data) or tables == 0 or tables > MOST_TABLES or at + 12 + tables * 16 > view.len(data) { return result.err("the font file is damaged: its list of tables") }
+  var out: array<byte> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == 12 { break }
+    array.push(out, view.get(data, at + i))
+    i += 1
+  }
+  var place: u64 = 12 + tables * 16
+  let nothing: u8 = 0
+  i = 0
+  loop {
+    if i == tables { break }
+    let r: u64 = at + 12 + i * 16
+    let from: u64 = sfnt.u32_at(data, r + 8)
+    let long: u64 = sfnt.u32_at(data, r + 12)
+    if from + long > view.len(data) or place + long > 2 * view.len(data) + 4096 { return result.err("the font file is damaged: a table lies outside it") }
+    add_number(out, sfnt.u32_at(data, r), 4)
+    add_number(out, sfnt.u32_at(data, r + 4), 4)
+    add_number(out, place, 4)
+    add_number(out, long, 4)
+    place += (long + 3) / 4 * 4
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == tables { break }
+    let r: u64 = at + 12 + i * 16
+    let from: u64 = sfnt.u32_at(data, r + 8)
+    let long: u64 = sfnt.u32_at(data, r + 12)
+    var k: u64 = 0
+    loop {
+      if k == (long + 3) / 4 * 4 { break }
+      array.push(out, if k < long { view.get(data, from + k) } else { cast.bits(nothing) })
+      k += 1
+    }
+    i += 1
+  }
+  result.ok(bytes.from_array(out))
+}
+pub fn print_of(data: view<byte>) -> string effects {alloc} {
+  let digest: bytes = hash.sha256(data)
+  bytes.hex(view.slice(bytes.view(digest), 0, 8))
+}
+
+// ---------------------------------------------------------------- names
+// What the font calls itself. which: 1 family, 2 style, 4 both. The English name where there is one.
+pub fn name_in(table: view<byte>, which: u64) -> string effects {alloc} { names.name_in(table, which) }
+fn full_name(data: view<byte>) -> string effects {alloc} {
+  let t: sfnt.Table = sfnt.find_table(data, sfnt.tag(110, 97, 109, 101))
+  if not t.present { return string.copy("a font without a name") }
+  let table: view<byte> = view.slice(data, t.offset, t.offset + t.length)
+  let all: string = name_in(table, 4)
+  if str.len(all) > 0 { return all }
+  let family: string = name_in(table, 1)
+  if str.len(family) > 0 { family } else { string.copy("a font without a name") }
+}
+
+// ---------------------------------------------------------------- opening
+fn no_fonts() -> layout.Typeface effects {alloc} { layout.typeface(font.new(GRID)) }
+pub fn none() -> Fonts effects {alloc} { Fonts {type_: no_fonts(), members: array.new()} }
+pub fn is_none(f: ref<Fonts>) -> bool effects {} { array.len(f.members) == 0 }
+
+type One = struct { face: font.Face, member: Member }
+fn refused(words: str) -> string effects {alloc} { text.concat("the font cannot be used: ", words) }
+fn open_one(raw: bytes own, print: str) -> result<One, string> effects {alloc} {
+  let data: bytes = raw
+  let d: view<byte> = bytes.view(data)
+  if colour.is_pictures(d) { return result.err(refused("its letters are small pictures and no outlines, so they can have no depth")) }
+  let info: sfnt.Info = match sfnt.info(d) { ok(value) => value, err(words) => { return result.err(refused(words)) }, }
+  let em: i64 = info.units_per_em
+  if em < 16 or em > 16384 { return result.err(refused("it does not say how large its letters are")) }
+  if info.num_hmetrics == 0 or info.num_glyphs == 0 { return result.err(refused("it has no letters")) }
+  let cubic: bool = sfnt.u32_at(d, 0) == sfnt.tag(79, 84, 84, 79)
+  var tts: array<tt.Face> = array.new()
+  var cffs: array<cff.Face> = array.new()
+  let hhea: sfnt.Table = sfnt.find_table(d, sfnt.tag(104, 104, 101, 97))
+  let gpos: sfnt.Table = sfnt.find_table(d, sfnt.tag(71, 80, 79, 83))
+  let up: i64 = sfnt.i16_at(d, hhea.offset + 4)
+  let down: i64 = sfnt.i16_at(d, hhea.offset + 6)
+  let gap: i64 = sfnt.i16_at(d, hhea.offset + 8)
+  let name: string = full_name(d)
+  let face: font.Face = if cubic {
+    if info.cmap_format != 4 and info.cmap_format != 12 { return result.err(refused("its list of letters is of an old kind")) }
+    var held: cff.Face = match cff.open(bytes.copy(d)) { ok(value) => value, err(words) => { return result.err(refused(words)) }, }
+    cff.set_size(held, em * 64)
+    array.push(cffs, held)
+    font.Face {data: bytes.copy(d), upem: cast.wrap(em), num_glyphs: info.num_glyphs, long_loca: false, loca_off: 0, loca_len: 0, glyf_off: 0, glyf_len: 0, cmap_off: info.cmap_offset,
+      cmap_fmt: info.cmap_format, hmtx_off: info.hmtx_offset, num_hmetrics: info.num_hmetrics, ascent: up, descent: down, line_gap: gap, source: string.copy(str.view(name)), directory: 0}
+  } else {
+    match tt.open(bytes.copy(d)) { ok(value) => { array.push(tts, value) }, err(words) => { return result.err(refused(words)) }, }
+    match font.parse(bytes.copy(d), str.view(name)) { ok(value) => value, err(problem) => { return result.err(refused(font.message(problem))) }, }
+  }
+  let kern: bool = not gpos.present and info.kern_avail != 0
+  result.ok(One {face: face, member: Member {tts: tts, cffs: cffs, em: cast.float(em), kern: kern, name: name, print: string.copy(print), data: data, info: info,
+    axes: array.new(), forms: array.new(), place: array.new(), whole: bytes.copy(b""), sets: colour.palettes(d)}})
+}
+// Put a font behind the ones that are there. index: which of a collection.
+pub fn add(f: ref<Fonts>, data: view<byte>, index: u64) -> result<unit, string> effects {alloc} { add_as(f, data, index, "") }
+// The same in one of its forms, as a style says it: "wght=650,wdth=80".
+pub fn add_as(f: ref<Fonts>, data: view<byte>, index: u64, axes: str) -> result<unit, string> effects {alloc} {
+  let one: bytes = try single(data, index)
+  put_in(f, one, print_of(data), axes)
+}
+// A font that is held, in another form; without reading its file again.
+pub fn add_again(f: ref<Fonts>, held: ref<Member>, axes: str) -> result<unit, string> effects {alloc} {
+  let print: string = match str.find(str.view(held.print), " ") { some(at) => string.copy(str.slice(str.view(held.print), 0, at)), none => string.copy(str.view(held.print)), }
+  put_in(f, bytes.copy(bytes.view(if array.len(held.axes) > 0 { struct.borrow(held, field=whole) } else { struct.borrow(held, field=data) })), print, axes)
+}
+fn put_in(f: ref<Fonts>, one: bytes own, print: str, said: str) -> result<unit, string> effects {alloc} {
+  var whole: bytes = one
+  if sfnt.u16_at(bytes.view(whole), 4) > MOST_TABLES { return result.err(refused("its list of tables is damaged")) }
+  var list: array<variable.Axis> = match variable.axes(bytes.view(whole)) { ok(value) => value, err(words) => { return result.err(refused(words)) }, }
+  var named: array<variable.Form> = variable.forms(bytes.view(whole))
+  var usual: array<f64> = forms.usual(list)
+  var place: array<f64> = try forms.read(said, list, named, usual)
+  let set: bool = not forms.is_usual(list, place)
+  // As it is by itself a font goes in untouched, but for cubic letters that cannot be read so.
+  let cut: bool = set or (array.len(list) > 0 and sfnt.find_table(bytes.view(whole), sfnt.tag(67, 70, 70, 50)).present)
+  var ready: bytes = if cut { match variable.instance(bytes.view(whole), array.view(place)) { ok(value) => value, err(words) => { return result.err(refused(words)) }, } } else { bytes.copy(bytes.view(whole)) }
+  if not charmap.is_readable(bytes.view(ready)) and sfnt.find_table(bytes.view(ready), sfnt.tag(99, 109, 97, 112)).present {
+    ready = match charmap.readable(bytes.view(ready)) { ok(value) => value, err(words) => { return result.err(refused(words)) }, }
+  }
+  var made: One = try open_one(ready, if set { text.concat(text.concat(print, " "), forms.write(list, place)) } else { string.copy(print) })
+  let m: ref<Member> = struct.borrow(made, field=member)
+  m.forms = named
+  m.place = place
+  if array.len(list) > 0 { m.whole = whole }
+  m.axes = list
+  // A typeface is made with all its fonts at once.
+  var kept: font.Font = font.new(GRID)
+  let old: layout.Typeface = ref.swap(struct.borrow(f, field=type_), no_fonts())
+  var had: layout.Typeface = old
+  let list: ref<array<font.Face>> = struct.borrow(struct.borrow(had, field=font), field=faces)
+  var back: array<font.Face> = array.new()
+  loop { match array.pop(list) { some(face) => { array.push(back, face) }, none => { break }, } }
+  loop { match array.pop(back) { some(face) => { font.add_face(kept, face) }, none => { break }, } }
+  let blank: font.Face = struct.replace(made, empty_face(), field=face)
+  font.add_face(kept, blank)
+  let _ = ref.swap(struct.borrow(f, field=type_), layout.typeface(kept))
+  array.push(f.members, struct.replace(made, empty_member(), field=member))
+  result.ok(())
+}
+fn empty_face() -> font.Face effects {alloc} {
+  font.Face {data: bytes.copy(b""), upem: 1000, num_glyphs: 0, long_loca: false, loca_off: 0, loca_len: 0, glyf_off: 0, glyf_len: 0, cmap_off: 0, cmap_fmt: 4, hmtx_off: 0, num_hmetrics: 1, ascent: 0, descent: 0, line_gap: 0,
+    source: string.new(), directory: 0}
+}
+fn empty_member() -> Member effects {alloc} {
+  Member {tts: array.new(), cffs: array.new(), em: 1.0, kern: false, name: string.new(), print: string.new(), data: bytes.copy(b""), info: sfnt.Info {units_per_em: 1000, head_flags: 0, index_to_loc_format: 0, num_glyphs: 0,
+    ascender: 0, descender: 0, height: 0, max_advance_width: 0, num_hmetrics: 1, hmtx_offset: 0, fixed_pitch: false, cmap_offset: 0, cmap_format: 0, kern_offset: 0, kern_length: 0, kern_tables: 0, kern_avail: 0, kern_ordered: 0},
+    axes: array.new(), forms: array.new(), place: array.new(), whole: bytes.copy(b""), sets: 0}
+}
+pub fn read_file(path: str) -> result<bytes, string> effects {alloc, fs.read} {
+  match files.read_limited(path, MOST_BYTES) { ok(data) => result.ok(data), err(_) => result.err(text.concat("cannot read the font file ", path)), }
+}
+
+// ---------------------------------------------------------------- letters
+pub fn has(f: ref<Fonts>, letter: u32) -> bool effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(f.members) { return false }
+    if font.has_glyph(font.face_at(struct.borrow(f.type_, field=font), i), letter) { return true }
+    i += 1
+  }
+  false
+}
+// How much closer two signs of one font stand by the old table, in steps of GRID.
+pub fn closer(f: ref<Fonts>, which: u64, left: u64, right: u64) -> f64 effects {} {
+  let m: ref<Member> = array.borrow(f.members, which)
+  if not m.kern { return 0.0 }
+  let em: f64 = m.em
+  let units: f64 = cast.float(sfnt.kerning_units(bytes.view(m.data), struct.borrow(m, field=info), left, right))
+  units / em * body.count_f(GRID)
+}
+// The outline of a sign as a clean region, 1 being the height of a line of type, its foot at 0. Empty for a blank. A sign the font
+// has damaged is an error.
+pub fn outline(f: ref<Fonts>, which: u64, gid: u64, fine: curves.Fine) -> result<region.Loops, string> effects {alloc} {
+  let m: ref<Member> = array.borrow(f.members, which)
+  let em: f64 = m.em
+  let cubic: bool = array.len(m.cffs) > 0
+  let slot: result<ft.Slot, string> = if cubic { cff.load_glyph(array.borrow(m.cffs, 0), gid, false) } else { tt.load_glyph(array.borrow(m.tts, 0), gid, tt.MODE_UNSCALED()) }
+  var held: ft.Slot = match slot { ok(value) => value, err(words) => { return result.err(text.concat("a letter of the font is damaged: ", words)) }, }
+  let unit: f64 = 1.0 / (if cubic { em * 64.0 } else { em })
+  let o: ref<ft.Outline> = struct.borrow(held, field=outline)
+  var raw: region.Loops = region.none()
+  var from: u64 = 0
+  var c: u64 = 0
+  loop {
+    if c == ft.outline_contours(o) { break }
+    let last: i64 = ft.contour_end(o, c)
+    c += 1
+    if last < 0 { continue }
+    let to: u64 = cast.wrap(last)
+    if not (to < ft.outline_points(o)) { return result.err("a letter of the font is damaged: its outline runs past its points") }
+    var xs: array<f64> = array.new()
+    var ys: array<f64> = array.new()
+    var tags: array<u64> = array.new()
+    var i: u64 = from
+    loop {
+      if i > to { break }
+      let x: f64 = cast.float(ft.point_x(o, i))
+      let y: f64 = cast.float(ft.point_y(o, i))
+      if fl.abs(x * unit) > 100.0 or fl.abs(y * unit) > 100.0 { return result.err("a letter of the font is damaged: a point of it is far away") }
+      array.push(xs, x * unit)
+      array.push(ys, y * unit)
+      let tag: i64 = ft.point_tag(o, i) & 3
+      array.push(tags, if tag & 1 == 1 { 1 } else if tag == 2 { 2 } else { 0 })
+      i += 1
+    }
+    from = to + 1
+    curves.outline(xs, ys, tags, fine, raw)
+    if (array.len(raw.at) > region.MOST_POINTS) { return result.err("a letter of the font has more points than can be worked with") }
+  }
+  region.clean(raw, region.ANY)
+}
+// How far the pen goes on after a sign, in the font's own steps.
+pub fn advance(f: ref<Fonts>, which: u64, gid: u64) -> u64 effects {} { font.advance_units(font.face_at(struct.borrow(struct.borrow(f, field=type_), field=font), which), gid) }
+// Whether a sign is painted in runs of colour, which nothing here reads.
+pub fn is_painted(f: ref<Fonts>, which: u64, gid: u64) -> bool effects {} { colour.is_painted(bytes.view(struct.borrow(array.borrow(f.members, which), field=data)), gid) }

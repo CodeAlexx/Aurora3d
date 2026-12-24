@@ -1,0 +1,783 @@
+// Brushes: paint that follows the surface of a body, with no window.
+//
+//     var k: brush.Stroke = try brush.begin(e, layer_id, false, b, load)
+//     brush.to(e, k, hit, 1.0)                 // pointer down, and every time it moves; hit from `pick`
+//     ... easel.freshen(e) shows it ...
+//     let _ = brush.finish(e, k, "Paint")      // one step of undo; or brush.cancel(e, k)
+//
+// A brush is a ball round a place on the surface, in metres. Paint goes to what of the surface can be reached from that place without
+// leaving the ball or turning a corner sharper than `bend`: never to the other side of a wall, nor to what only lies near. Which island
+// of the unwrapping a triangle is on plays no part, so strokes run across seams.
+//
+// Within one stroke cover builds up to `opacity` and no further, however often the brush goes over a place.
+module toolkit.scene3d.paint.brush
+import "../space.ai" as space
+import "../model/body.ai" as body
+import "../model/move.ai" as move
+import "../model/tree.ai" as tree
+import "easel.ai" as easel
+import "flatten.ai" as flatten
+import "layers.ai" as layers
+import "noise.ai" as noise
+import "picture.ai" as picture
+import "sheet.ai" as sheet
+import "surface.ai" as surface
+import std.float as fl
+
+pub const PAINT: u64 = 0
+pub const ERASE: u64 = 1
+pub const SMUDGE: u64 = 2
+pub const CLONE: u64 = 3
+pub const SOFTEN: u64 = 4
+pub fn mode_of(name: str) -> option<u64> effects {} {
+  if str.eq(name, "paint") { option.some(PAINT) } else if str.eq(name, "erase") { option.some(ERASE) } else if str.eq(name, "smudge") { option.some(SMUDGE) } else if str.eq(name, "clone") { option.some(CLONE) } else if str.eq(name, "soften") { option.some(SOFTEN) } else { option.none() }
+}
+// radius: metres. soft: the part of the radius over which the rim fades, 0 to 1; a hard rim still fades over one texel. flow: how much one
+// touch lays down. opacity: the most a stroke covers. spacing: from touch to touch, in radii. squash: height of the brush over its width.
+// tilt: degrees the brush leans over, which makes it longer. turn: degrees it is turned; follow: its width goes along the stroke instead.
+// bend: how far round a corner it paints, in degrees. through: everything in the ball, whatever it faces. mirrors: 1 for x, 2 for y,
+// 4 for z, added up. scatter: how far touches stray, in radii. taper: which part of its width and flow a whole stroke (`along`) loses to its end.
+pub type Brush = struct { mode: u64 = 0, radius: f64 = 0.05, soft: f64 = 0.5, flow: f64 = 1.0, opacity: f64 = 1.0, spacing: f64 = 0.15, squash: f64 = 1.0, tilt: f64 = 0.0, turn: f64 = 0.0,
+  follow: bool = false, bend: f64 = 80.0, through: bool = false, mirrors: u64 = 0, scatter: f64 = 0.0, seed: u64 = 1, taper: f64 = 0.0 }
+// What is on the brush: which channels it paints and with what. height is -1 to 1 of half the painting's bump. shade: for a mask.
+pub type Load = struct { colour: bool = true, ink: u32 = 0, rough: bool = false, roughness: f64 = 0.5, metal: bool = false, metalness: f64 = 0.0, height: bool = false, high: f64 = 0.0,
+  glow: bool = false, glow_ink: u32 = 0, shade: f64 = 1.0 }
+// A picture on the brush, by its name among the painting's: its opacity shapes the brush, and with `colours` its colours are the paint.
+pub type Tip = struct { name: string, colours: bool }
+// A picture held in front of the body through which paint goes: dark places of it, or clear ones, keep paint off. place: its middle, x to the
+// right and y up in it. inverted: light places keep off instead.
+pub type Stencil = struct { name: string, place: space.Place, wide: f64, high: f64, repeat: bool, inverted: bool }
+
+type Dab = struct { at: space.Vec, n: space.Vec, x: space.Vec, y: space.Vec, a: f64, b: f64, flow: f64 }
+// cover: how far each texel is covered, as a part of 2^32 - 1. stain: colours that differ from texel to texel, one sheet a channel.
+// was: the tiles as they were, found by `held`. told: for each triangle the touch that reached it last and which mirror images did.
+// carried: what a smudging brush has picked up, a square of numbers for each mirror image and channel.
+pub type Stroke = struct { layer: u64, onto_mask: bool, brush: Brush, load: Load, tip: u32, tip_colours: bool, stencil: u32, back: space.Place, wide: f64, high: f64, repeat: bool, inverted: bool,
+  cover: sheet.Sheet, stain: array<sheet.Sheet>, was: array<easel.Was>, held: body.Pairs, told: array<u32>, sides: array<u32>, touch: u32, any: bool, last: space.Vec, last_n: space.Vec, way: space.Vec,
+  owed: f64, touches: u64, has_source: bool, source: space.Vec, source_n: space.Vec, start: array<Dab>, carried: array<f64>, carries: bool }
+
+fn wrong(words: str) -> result<unit, string> effects {alloc} { result.err(string.copy(words)) }
+pub fn fault(b: Brush) -> result<unit, string> effects {alloc} {
+  if b.mode > SOFTEN { return wrong("unknown brush") }
+  if not (b.radius >= 0.000001 and b.radius <= 10000.0) { return wrong("the radius goes from 0.000001 to 10000 metres") }
+  if not (b.soft >= 0.0 and b.soft <= 1.0) or not (b.flow >= 0.0 and b.flow <= 1.0) or not (b.opacity >= 0.0 and b.opacity <= 1.0) { return wrong("soft, flow and opacity go from 0 to 1") }
+  if not (b.spacing >= 0.01 and b.spacing <= 10.0) { return wrong("the spacing goes from 0.01 to 10") }
+  if not (b.squash >= 0.02 and b.squash <= 1.0) { return wrong("squash goes from 0.02 to 1") }
+  if not (b.tilt >= 0.0 and b.tilt <= 80.0) { return wrong("the tilt goes from 0 to 80 degrees") }
+  if not (b.turn >= -100000.0 and b.turn <= 100000.0) { return wrong("the turn is in degrees") }
+  if not (b.bend >= 5.0 and b.bend <= 180.0) { return wrong("the bend goes from 5 to 180 degrees") }
+  if not (b.scatter >= 0.0 and b.scatter <= 10.0) { return wrong("scatter goes from 0 to 10") }
+  if not (b.taper >= 0.0 and b.taper <= 1.0) { return wrong("taper goes from 0 to 1") }
+  if b.mirrors > 7 { return wrong("mirrors are x, y and z") }
+  result.ok(())
+}
+pub fn load_fault(l: Load) -> result<unit, string> effects {alloc} {
+  if not (l.roughness >= 0.0 and l.roughness <= 1.0) or not (l.metalness >= 0.0 and l.metalness <= 1.0) or not (l.shade >= 0.0 and l.shade <= 1.0) { return wrong("roughness, metal and the shade of a mask go from 0 to 1") }
+  if not (l.high >= -1.0 and l.high <= 1.0) { return wrong("the height is out of range: at most half of the painting's bump") }
+  result.ok(())
+}
+pub fn paints(l: Load, onto_mask: bool, c: u64) -> bool effects {} {
+  if onto_mask { return c == layers.MASK }
+  if (c == layers.COLOUR) { l.colour } else if (c == layers.ROUGH) { l.rough } else if (c == layers.METAL) { l.metal } else if (c == layers.HEIGHT) { l.height } else if (c == layers.GLOW) { l.glow } else { false }
+}
+// The load of a channel as a texel of full opacity.
+pub fn loaded(l: Load, c: u64) -> u32 effects {} {
+  if (c == layers.COLOUR) { return l.ink | 4278190080 }
+  if (c == layers.GLOW) { return l.glow_ink | 4278190080 }
+  sheet.number_with(if (c == layers.ROUGH) { l.roughness } else if (c == layers.METAL) { l.metalness } else if (c == layers.HEIGHT) { l.high * 0.5 + 0.5 } else { l.shade }, 1.0)
+}
+// Whether a layer can take paint at all: any can on its mask, only a paint layer in its channels.
+pub fn target(e: ref<easel.Easel>, layer: u64, onto_mask: bool) -> result<unit, string> effects {alloc} {
+  match layers.slot_of(struct.borrow(e, field=doc), layer) {
+    some(slot) => {
+      if not onto_mask and not str.eq(str.view(struct.borrow(easel.layer_at(e, slot), field=kind)), "paint") { return result.err("only a paint layer takes paint; paint on the mask of this one, or add a paint layer") } },
+    none => { return result.err("there is no such layer") },
+  }
+  result.ok(())
+}
+const TURN: u64 = 33
+pub fn begin(e: ref<easel.Easel>, layer: u64, onto_mask: bool, b: Brush, l: Load) -> result<Stroke, string> effects {alloc} {
+  try fault(b)
+  try load_fault(l)
+  try target(e, layer, onto_mask)
+  if (b.mode == PAINT) and not onto_mask and not (l.colour or l.rough or l.metal or l.height or l.glow) { return result.err("nothing is on the brush: choose at least one channel") }
+  let size: u64 = e.doc.size
+  var k: Stroke = Stroke {layer: layer, onto_mask: onto_mask, brush: b, load: l, tip: body.NONE, tip_colours: false, stencil: body.NONE, back: space.here(), wide: 1.0, high: 1.0, repeat: false, inverted: false,
+    cover: sheet.empty(size), stain: array.new(), was: array.new(), held: body.pairs(64), told: array.repeat(0, surface.count(struct.borrow(e, field=floor))),
+    sides: array.repeat(0, surface.count(struct.borrow(e, field=floor))), touch: 0, any: false, last: space.zero(), last_n: space.zero(), way: space.zero(), owed: 0.0, touches: 0,
+    has_source: false, source: space.zero(), source_n: space.zero(), start: array.new(), carried: array.new(), carries: false}
+  if (b.mode == CLONE) or (b.mode == SOFTEN) { own_stains(k, size) }
+  if (b.mode == SMUDGE) { k.carried = array.repeat(0.0, 8 * 6 * 4 * TURN * TURN) }
+  result.ok(k)
+}
+fn own_stains(k: ref<Stroke>, size: u64) -> unit effects {alloc} {
+  loop {
+    if (array.len(k.stain) > layers.CHANNELS) { break }
+    array.push(k.stain, sheet.empty(size))
+  }
+}
+pub fn with_tip(e: ref<easel.Easel>, k: ref<Stroke>, tip: ref<Tip>) -> result<unit, string> effects {alloc} {
+  match picture.slot_of(struct.borrow(e, field=pictures), tip.name) { some(i) => { k.tip = body.slim(i) }, none => { return result.err("the picture for the brush is not held") }, }
+  k.tip_colours = tip.colours
+  if tip.colours { own_stains(k, e.doc.size) }
+  result.ok(())
+}
+pub fn with_stencil(e: ref<easel.Easel>, k: ref<Stroke>, s: ref<Stencil>) -> result<unit, string> effects {alloc} {
+  match picture.slot_of(struct.borrow(e, field=pictures), s.name) { some(i) => { k.stencil = body.slim(i) }, none => { return result.err("the picture for the stencil is not held") }, }
+  if not (s.wide > 0.0 and s.wide < 1.0e6 and s.high > 0.0 and s.high < 1.0e6) { return result.err("a stencil is wider than 0 metres") }
+  k.back = match space.inverse(s.place) { some(m) => m, none => { return result.err("the place of the stencil is no place") }, }
+  k.wide = s.wide
+  k.high = s.high
+  k.repeat = s.repeat
+  k.inverted = s.inverted
+  result.ok(())
+}
+// Where a cloning brush takes from: the first touch gets what is here, the rest goes along.
+pub fn with_source(k: ref<Stroke>, hit: surface.Hit) -> unit effects {} {
+  k.has_source = true
+  k.source = hit.at
+  k.source_n = hit.normal
+}
+// Where a line of sight in the body's own space first meets it.
+pub fn pick(e: ref<easel.Easel>, ray: space.Ray) -> option<surface.Hit> effects {alloc} {
+  if not space.finite(ray.from_point) or not space.finite(ray.along) or space.length(ray.along) == 0.0 { return option.none() }
+  var todo: array<u32> = array.new()
+  surface.meet(struct.borrow(e, field=floor), ray, 0.0, 1.0e300, surface.FIRST, todo)
+}
+pub fn near(e: ref<easel.Easel>, p: space.Vec, n: space.Vec, within: f64) -> option<surface.Hit> effects {alloc} {
+  if not space.finite(p) or not space.finite(n) { return option.none() }
+  surface.nearest(struct.borrow(e, field=floor), p, n, within, struct.borrow(e, field=todo))
+}
+
+// ---------------------------------------------------------------- strokes
+// Go on to a place. The first call touches down there; later ones touch wherever the way since then has another `spacing` in it.
+// press: 0 to 1, multiplies the flow. Returns how many touches were made.
+pub fn to(e: ref<easel.Easel>, k: ref<Stroke>, hit: surface.Hit, press: f64) -> u64 effects {alloc} {
+  if not space.finite(hit.at) or not (press >= 0.0) { return 0 }
+  let much: f64 = body.lesser(press, 1.0)
+  if not k.any {
+    k.any = true
+    k.last = hit.at
+    k.last_n = hit.normal
+    // Which way it goes is only known from the next place; a brush that follows waits for it.
+    if k.brush.follow { return 0 }
+    touch(e, k, hit.at, hit.normal, much)
+    return 1
+  }
+  let from_here: space.Vec = k.last
+  let from_n: space.Vec = k.last_n
+  let long: f64 = space.distance(from_here, hit.at)
+  if not (long > 0.0) { return 0 }
+  k.way = space.times(space.minus(hit.at, from_here), 1.0 / long)
+  let step: f64 = k.brush.spacing * k.brush.radius
+  var made: u64 = 0
+  var at: f64 = if k.brush.follow and k.touches == 0 { 0.0 } else { step - k.owed }
+  loop {
+    if at > long or made == 100000 { break }
+    let t: f64 = at / long
+    let p: space.Vec = space.between(from_here, hit.at, t)
+    let n: space.Vec = body.direction(space.between(from_n, hit.normal, t), hit.normal)
+    match surface.nearest(struct.borrow(e, field=floor), p, n, long + k.brush.radius, struct.borrow(e, field=todo)) {
+      some(on) => {
+        touch(e, k, on.at, on.normal, much)
+        made += 1 },
+      none => {},
+    }
+    at += step
+  }
+  k.owed = long - (at - step)
+  k.last = hit.at
+  k.last_n = hit.normal
+  made
+}
+// A whole stroke along places on or near the surface: straight from one to the next, pressed onto it.
+pub fn along(e: ref<easel.Easel>, k: ref<Stroke>, points: ref<array<space.Vec>>) -> result<u64, string> effects {alloc} {
+  if array.len(points) == 0 { return result.err("a stroke needs at least one place") }
+  let size: f64 = space.distance(e.floor.low, e.floor.high) + 1.0e-9
+  var made: u64 = 0
+  let full: f64 = k.brush.radius
+  var whole: f64 = 0.0
+  var gone: f64 = 0.0
+  var i: u64 = 1
+  loop {
+    if i >= array.len(points) { break }
+    whole += space.distance(array.get(points, i - 1), array.get(points, i))
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == array.len(points) { break }
+    if not space.finite(array.get(points, i)) { return result.err("a place that is not a number") }
+    match near(e, array.get(points, i), space.zero(), 1.0e9) {
+      some(hit) => {
+        if hit.distance > size { return result.err("a place far away from the body") }
+        // Long ways are cut into pieces, each of them pressed on, so that a stroke round a body keeps to it.
+        if k.any {
+          let from_here: space.Vec = k.last
+          let long: f64 = space.distance(from_here, hit.at)
+          let pieces: u64 = surface.at_least_0(body.lesser(long / full, 1000.0)) + (if k.brush.taper > 0.0 { 12 } else { 1 })
+          var j: u64 = 1
+          loop {
+            if j == pieces { break }
+            match near(e, space.between(from_here, hit.at, body.count_f(j) / body.count_f(pieces)), space.zero(), 1.0e9) { some(on) => {
+              let left: f64 = 1.0 - k.brush.taper * (if whole > 0.0 { body.lesser((gone + long * body.count_f(j) / body.count_f(pieces)) / whole, 1.0) } else { 0.0 })
+              k.brush.radius = body.greater(full * left, 0.000001)
+              made += to(e, k, on, left) }, none => {}, }
+            j += 1
+          }
+          gone += long
+        }
+        made += to(e, k, hit, 1.0 - k.brush.taper * (if whole > 0.0 { body.lesser(gone / whole, 1.0) } else { 0.0 })) },
+      none => { return result.err("there is no surface") },
+    }
+    i += 1
+  }
+  k.brush.radius = full
+  // A single place with a brush that follows: it has nowhere to follow to.
+  if made == 0 and k.touches == 0 {
+    touch(e, k, k.last, k.last_n, 1.0)
+    made = 1
+  }
+  result.ok(made)
+}
+fn flipped(v: space.Vec, sides: u64) -> space.Vec effects {} { space.vec(if sides & 1 != 0 { -v.x } else { v.x }, if sides & 2 != 0 { -v.y } else { v.y }, if sides & 4 != 0 { -v.z } else { v.z }) }
+fn dab_at(b: Brush, at: space.Vec, n: space.Vec, way: space.Vec, flow: f64) -> Dab effects {} {
+  let f: flatten.Frame = flatten.frame_of(n)
+  let along_it: space.Vec = space.minus(way, space.times(n, space.dot(way, n)))
+  let x0: space.Vec = if b.follow and space.length(along_it) > 1.0e-9 { body.direction(along_it, f.x) } else { f.x }
+  let y0: space.Vec = space.cross(n, x0)
+  let c: f64 = fl.cos(space.radians(b.turn))
+  let s: f64 = fl.sin(space.radians(b.turn))
+  let x: space.Vec = space.plus(space.times(x0, c), space.times(y0, s))
+  Dab {at: at, n: n, x: x, y: space.cross(n, x), a: b.radius / fl.cos(space.radians(b.tilt)), b: b.radius * b.squash, flow: flow}
+}
+fn touch(e: ref<easel.Easel>, k: ref<Stroke>, at: space.Vec, n: space.Vec, press: f64) -> unit effects {alloc} {
+  let b: Brush = k.brush
+  var place: space.Vec = at
+  var facing: space.Vec = n
+  if b.scatter > 0.0 {
+    let h: u64 = noise.mixed(add.wrap(b.seed, mul.wrap(k.touches, 0x9E3779B9)))
+    let f: flatten.Frame = flatten.frame_of(n)
+    let far: f64 = b.scatter * b.radius * fl.sqrt(noise.part(h, 0))
+    let round: f64 = noise.part(h, 1) * 2.0 * space.pi()
+    let p: space.Vec = space.plus(at, space.plus(space.times(f.x, far * fl.cos(round)), space.times(f.y, far * fl.sin(round))))
+    match near(e, p, n, b.radius * (1.0 + b.scatter)) { some(on) => {
+      place = on.at
+      facing = on.normal }, none => { return () }, }
+  }
+  k.touches += 1
+  var dabs: array<Dab> = array.new()
+  var which: array<u32> = array.new()
+  var m: u64 = 0
+  loop {
+    if m == 8 { break }
+    if m & ~b.mirrors == 0 {
+      if m == 0 {
+        array.push(dabs, dab_at(b, place, facing, k.way, b.flow * press))
+        array.push(which, 0)
+      } else {
+        match near(e, flipped(place, m), flipped(facing, m), b.radius * 0.5) {
+          some(on) => {
+            // The very mirror image, frame and all: the turn goes the other way for one or three mirrors.
+            let own_dab: Dab = array.get(dabs, 0)
+            array.push(dabs, Dab {at: on.at, n: flipped(own_dab.n, m), x: flipped(own_dab.x, m), y: flipped(own_dab.y, m), a: own_dab.a, b: own_dab.b, flow: own_dab.flow})
+            array.push(which, body.slim(m)) },
+          none => {},
+        }
+      }
+    }
+    m += 1
+  }
+  if array.len(k.start) == 0 { k.start = array.copy(array.view(dabs)) }
+  // Which triangles each of them reaches.
+  k.touch += 1
+  var tris: array<u32> = array.new()
+  m = 0
+  loop {
+    if m == array.len(dabs) { break }
+    reach(e, k, array.get(dabs, m), m, tris)
+    m += 1
+  }
+  if (b.mode == SMUDGE) {
+    if k.carries { lay_all(e, k, dabs, which, tris) }
+    m = 0
+    loop {
+      if m == array.len(dabs) { break }
+      pick_up(e, k, array.get(dabs, m), body.at32(which, m))
+      m += 1
+    }
+    k.carries = true
+    return ()
+  }
+  lay_all(e, k, dabs, which, tris)
+}
+fn tell(k: ref<Stroke>, t: u64, m: u64, tris: ref<array<u32>>) -> bool effects {alloc} {
+  if (array.get(k.told, t) != k.touch) {
+    array.set(k.told, t, k.touch)
+    array.set(k.sides, t, 0)
+    array.push(tris, body.slim(t))
+  }
+  let bit: u32 = 1 << body.slim(m)
+  if array.get(k.sides, t) & bit != 0 { return false }
+  array.set(k.sides, t, array.get(k.sides, t) | bit)
+  true
+}
+fn reach(e: ref<easel.Easel>, k: ref<Stroke>, d: Dab, m: u64, tris: ref<array<u32>>) -> unit effects {alloc} {
+  let far: f64 = body.greater(d.a, k.brush.radius)
+  if k.brush.through {
+    let box: space.Vec = space.vec(far, far, far)
+    var list: array<u32> = array.new()
+    tree.touching(struct.borrow(struct.borrow(e, field=floor), field=boxes), space.minus(d.at, box), space.plus(d.at, box), list)
+    var i: u64 = 0
+    loop {
+      if i == array.len(list) { break }
+      let _ = tell(k, body.at32(list, i), m, tris)
+      i += 1
+    }
+    return ()
+  }
+  let first: surface.Hit = match near(e, d.at, d.n, far) { some(hit) => hit, none => { return () }, }
+  var list: array<u32> = [body.slim(first.tri)]
+  let _ = tell(k, first.tri, m, tris)
+  let least: f64 = fl.cos(space.radians(body.lesser(k.brush.bend + 10.0, 180.0)))
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { break }
+    let t: u64 = body.at32(list, i)
+    var j: u64 = 0
+    loop {
+      if j == 3 { break }
+      let other: u32 = array.get(e.floor.beside, t * 3 + j)
+      if (other != surface.NONE) {
+        let o: u64 = body.wide(other) / 3
+        if space.dot(array.get(e.floor.flat, o), d.n) >= least and close(struct.borrow(e, field=floor), o, d.at, far) { if tell(k, o, m, tris) { array.push(list, body.slim(o)) } }
+      }
+      j += 1
+    }
+    i += 1
+  }
+}
+fn close(f: ref<surface.Surface>, t: u64, p: space.Vec, far: f64) -> bool effects {} {
+  let q: space.Vec = move.on_triangle(array.get(f.at, t * 3), array.get(f.at, t * 3 + 1), array.get(f.at, t * 3 + 2), p)
+  space.distance(p, q) <= far
+}
+// Which part of its strength a brush has where the surface faces another way than it does.
+fn faced(k: ref<Stroke>, flat: space.Vec, n: space.Vec) -> f64 effects {} {
+  if k.brush.through { return 1.0 }
+  let angle: f64 = space.degrees(fl.acos(space.clamp(space.dot(flat, n), -1.0, 1.0)))
+  space.smooth(space.clamp((k.brush.bend + 10.0 - angle) / 20.0, 0.0, 1.0))
+}
+type Range = struct { x0: u64, x1: u64, y0: u64, y1: u64 }
+fn range(f: ref<surface.Surface>, t: u64, d: Dab, far: f64) -> option<Range> effects {} {
+  // Where the ball meets the plane of the triangle is a disc; this is the box round it on the picture, and round the triangle.
+  let r: surface.Rect = surface.rect_of(f, t)
+  let slope: surface.Slope = surface.slope(f, t)
+  let p: space.Vec = array.get(f.at, t * 3)
+  let q: space.Vec = space.minus(d.at, p)
+  let x: f64 = array.get(f.px, t * 3) + space.dot(slope.x, q)
+  let y: f64 = array.get(f.py, t * 3) + space.dot(slope.y, q)
+  let wide: f64 = space.length(slope.x) * far
+  let high: f64 = space.length(slope.y) * far
+  let room: f64 = body.count_f(f.margin) + 1.0
+  let known: bool = wide + high > 0.0 and fl.is_finite(x + y + wide + high)
+  let low_x: f64 = body.greater(r.low_x, if known { x - wide } else { r.low_x }) - room
+  let low_y: f64 = body.greater(r.low_y, if known { y - high } else { r.low_y }) - room
+  let high_x: f64 = body.lesser(r.high_x, if known { x + wide } else { r.high_x }) + room
+  let high_y: f64 = body.lesser(r.high_y, if known { y + high } else { r.high_y }) + room
+  if high_x < 0.0 or high_y < 0.0 or high_x < low_x or high_y < low_y { return option.none() }
+  let last: u64 = f.size - 1
+  let x1: u64 = surface.at_least_0(high_x)
+  let y1: u64 = surface.at_least_0(high_y)
+  option.some(Range {x0: surface.at_least_0(low_x), x1: if x1 < last { x1 } else { last }, y0: surface.at_least_0(low_y), y1: if y1 < last { y1 } else { last }})
+}
+fn lay_all(e: ref<easel.Easel>, k: ref<Stroke>, dabs: ref<array<Dab>>, which: ref<array<u32>>, tris: ref<array<u32>>) -> unit effects {alloc} {
+  let count: u64 = array.len(dabs)
+  // A rim is never sharper than a texel.
+  let texel: f64 = if e.floor.per_metre > 0.0 { 1.0 / e.floor.per_metre } else { 0.0 }
+  let fade: f64 = body.lesser(body.greater(k.brush.soft, texel / k.brush.radius), 1.0)
+  var i: u64 = 0
+  loop {
+    if i == array.len(tris) { break }
+    let t: u64 = body.at32(tris, i)
+    i += 1
+    let mine: u32 = array.get(k.sides, t)
+    var whole: option<Range> = option.none()
+    var m: u64 = 0
+    loop {
+      if m == count { break }
+      if mine >> body.slim(m) & 1 == 1 {
+        let d: Dab = array.get(dabs, m)
+        match range(struct.borrow(e, field=floor), t, d, body.greater(d.a, k.brush.radius)) {
+          some(r) => {
+            whole = match whole {
+              some(w) => option.some(Range {x0: if r.x0 < w.x0 { r.x0 } else { w.x0 }, x1: if r.x1 > w.x1 { r.x1 } else { w.x1 }, y0: if r.y0 < w.y0 { r.y0 } else { w.y0 }, y1: if r.y1 > w.y1 { r.y1 } else { w.y1 }}),
+              none => option.some(r),
+            } },
+          none => {},
+        }
+      }
+      m += 1
+    }
+    let r: Range = match whole { some(value) => value, none => { continue }, }
+    let name: u32 = body.slim(t)
+    var y: u64 = r.y0
+    loop {
+      if y > r.y1 { break }
+      var x: u64 = r.x0
+      loop {
+        if x > r.x1 { break }
+        if (surface.owner_of(struct.borrow(e, field=floor), x, y) == name) {
+          let p: surface.Point = surface.point(struct.borrow(e, field=floor), x, y)
+          var best: f64 = 0.0
+          var by: u64 = 0
+          m = 0
+          loop {
+            if m == count { break }
+            if mine >> body.slim(m) & 1 == 1 {
+              let s: f64 = strength(e, k, array.get(dabs, m), p, fade)
+              if s > best {
+                best = s
+                by = m
+              }
+            }
+            m += 1
+          }
+          if best > 0.0 { lay(e, k, array.get(dabs, by), body.at32(which, by), by, x, y, p, best) }
+        }
+        x += 1
+      }
+      y += 1
+    }
+  }
+}
+fn strength(e: ref<easel.Easel>, k: ref<Stroke>, d: Dab, p: surface.Point, fade: f64) -> f64 effects {} {
+  let q: space.Vec = space.minus(p.at, d.at)
+  let x: f64 = space.dot(q, d.x) / d.a
+  let y: f64 = space.dot(q, d.y) / d.b
+  let z: f64 = space.dot(q, d.n) / k.brush.radius
+  let far: f64 = fl.sqrt(x * x + y * y + z * z)
+  if far >= 1.0 { return 0.0 }
+  var out: f64 = d.flow * space.smooth(space.clamp((1.0 - far) / fade, 0.0, 1.0)) * faced(k, array.get(e.floor.flat, p.tri), d.n)
+  if out <= 0.0 { return 0.0 }
+  if (k.tip != body.NONE) { out = out * tip_at(e, k, d, p).opacity }
+  if (k.stencil != body.NONE) {
+    let s: space.Vec = space.point(k.back, p.at)
+    let level: u64 = picture.level_for(struct.borrow(e, field=pictures), body.wide(k.stencil), k.wide * e.floor.per_metre)
+    let seen: sheet.Dab = picture.at(struct.borrow(e, field=pictures), body.wide(k.stencil), level, s.x / k.wide + 0.5, 0.5 - s.y / k.high, k.repeat)
+    let light: f64 = sheet.to_screen(space.clamp(0.2126 * seen.tone.r + 0.7152 * seen.tone.g + 0.0722 * seen.tone.b, 0.0, 1.0)) * seen.opacity
+    out = out * (if k.inverted { 1.0 - light } else { light })
+  }
+  out
+}
+fn tip_at(e: ref<easel.Easel>, k: ref<Stroke>, d: Dab, p: surface.Point) -> sheet.Dab effects {} {
+  let q: space.Vec = space.minus(p.at, d.at)
+  let level: u64 = picture.level_for(struct.borrow(e, field=pictures), body.wide(k.tip), 2.0 * d.a * e.floor.per_metre)
+  picture.at(struct.borrow(e, field=pictures), body.wide(k.tip), level, space.dot(q, d.x) / d.a * 0.5 + 0.5, 0.5 - space.dot(q, d.y) / d.b * 0.5, false)
+}
+// The tile as it was before the stroke, kept the first time it is touched. Which of `was` it is.
+fn was_of(e: ref<easel.Easel>, k: ref<Stroke>, c: u64, tile: u64) -> u64 effects {alloc} {
+  let key: u64 = tile * 8 + c
+  match body.find_key(struct.borrow(k, field=held), key) {
+    some(i) => i,
+    none => {
+      let i: u64 = array.len(k.was)
+      let data: array<u32> = sheet.copy_tile(easel.sheet_of(e, k.layer, c), tile)
+      array.push(k.was, easel.Was {layer: k.layer, sheet: c, tile: tile, data: data})
+      body.put_key(struct.borrow(k, field=held), key, i)
+      i },
+  }
+}
+fn old_texel(k: ref<Stroke>, which: u64, i: u64) -> u32 effects {} {
+  let w: ref<easel.Was> = array.borrow(k.was, which)
+  if array.len(w.data) == 0 { 0 } else { array.get(w.data, i) }
+}
+// One texel with paint of `cover` over it. new: a texel whose own opacity counts as well.
+pub fn over(curve: ref<sheet.Curve>, colour: bool, old: u32, new: u32, cover: f64) -> u32 effects {} {
+  if cover <= 0.0 { return old }
+  if colour {
+    let a: f64 = sheet.opacity_of_ink(old)
+    let b: f64 = sheet.opacity_of_ink(new) * cover
+    if b <= 0.0 { return old }
+    if b >= 1.0 { return new }
+    let whole: f64 = b + a * (1.0 - b)
+    let tone: sheet.Tone = if old >> 24 == 0 { sheet.light_of(curve, new) } else { sheet.mix_tone(sheet.light_of(curve, old), sheet.light_of(curve, new), b / whole) }
+    return sheet.ink_with(curve, tone, whole)
+  }
+  let a: f64 = sheet.opacity_of(old)
+  let b: f64 = sheet.opacity_of(new) * cover
+  if b <= 0.0 { return old }
+  if b >= 1.0 { return new }
+  let whole: f64 = b + a * (1.0 - b)
+  sheet.number_with(space.mix(if old >> 16 == 0 { sheet.value_of(new) } else { sheet.value_of(old) }, sheet.value_of(new), b / whole), whole)
+}
+pub fn erased(colour: bool, old: u32, cover: f64) -> u32 effects {} {
+  if colour {
+    let a: u8 = cast.sat(sheet.opacity_of_ink(old) * (1.0 - cover) * 255.0 + 0.5)
+    let wide: u32 = cast.wrap(a)
+    return if wide == 0 { 0 } else { (wide << 24) | (old & 16777215) }
+  }
+  sheet.number_with(sheet.value_of(old), sheet.opacity_of(old) * (1.0 - cover))
+}
+// Between two texels, opacity and all: what smudging and softening do.
+fn blended(curve: ref<sheet.Curve>, colour: bool, old: u32, d: sheet.Dab, t: f64) -> u32 effects {} {
+  let a: f64 = if colour { sheet.opacity_of_ink(old) } else { sheet.opacity_of(old) }
+  let whole: f64 = a + (d.opacity - a) * t
+  if whole <= 0.0 { return 0 }
+  let tone: sheet.Tone = if colour { sheet.light_of(curve, old) } else { sheet.Tone {r: sheet.value_of(old), g: 0.0, b: 0.0} }
+  let made: sheet.Tone = sheet.mix_tone(tone, d.tone, d.opacity * t / whole)
+  if colour { sheet.ink_with(curve, made, whole) } else { sheet.number_with(made.r, whole) }
+}
+fn put(e: ref<easel.Easel>, k: ref<Stroke>, c: u64, tile: u64, i: u64, value: u32) -> unit effects {alloc} {
+  let to_sheet: ref<sheet.Sheet> = easel.sheet_of(e, k.layer, c)
+  if value != 0 or sheet.has(to_sheet, tile) { sheet.set(to_sheet, tile, i, value) }
+}
+fn lay(e: ref<easel.Easel>, k: ref<Stroke>, d: Dab, image: u64, m: u64, x: u64, y: u64, p: surface.Point, much: f64) -> unit effects {alloc} {
+  let tile: u64 = surface.tile_of(struct.borrow(e, field=floor), x, y)
+  let i: u64 = surface.in_tile(x, y)
+  easel.mark(e, tile)
+  if (k.brush.mode == SMUDGE) {
+    var c: u64 = 0
+    loop {
+      if (c > layers.CHANNELS) { break }
+      if smudges(e, k, c) {
+        let _ = was_of(e, k, c, tile)
+        let old: u32 = sheet.get(easel.sheet_of(e, k.layer, c), tile, i)
+        let d2: sheet.Dab = carried_at(k, image, c, space.dot(space.minus(p.at, d.at), d.x) / d.a, space.dot(space.minus(p.at, d.at), d.y) / d.b)
+        let made: u32 = blended(struct.borrow(e, field=curve), layers.is_colour(c), old, d2, much * k.brush.opacity)
+        put(e, k, c, tile, i, made)
+      }
+      c += 1
+    }
+    return ()
+  }
+  let had: f64 = cast.float(sheet.get(struct.borrow(k, field=cover), tile, i))
+  let cover: f64 = had / 4294967295.0
+  let now: f64 = cover + (1.0 - cover) * much
+  sheet.set(struct.borrow(k, field=cover), tile, i, cast.sat(now * 4294967295.0))
+  var c: u64 = 0
+  loop {
+    if (c > layers.CHANNELS) { break }
+    if (k.brush.mode == PAINT) {
+      if paints(k.load, k.onto_mask, c) {
+        var new: u32 = loaded(k.load, c)
+        if k.tip_colours and (c == layers.COLOUR) {
+          let seen: sheet.Tone = tip_at(e, k, d, p).tone
+          let before: u32 = sheet.get(array.borrow(struct.borrow(k, field=stain), c), tile, i)
+          let tone: sheet.Tone = if before == 0 { seen } else { sheet.mix_tone(sheet.light_of(struct.borrow(e, field=curve), before), seen, much / body.greater(now, 1.0e-9)) }
+          new = 4278190080 | sheet.ink_of(struct.borrow(e, field=curve), tone)
+          sheet.set(array.borrow(struct.borrow(k, field=stain), c), tile, i, new)
+        }
+        let which: u64 = was_of(e, k, c, tile)
+        let made: u32 = over(struct.borrow(e, field=curve), layers.is_colour(c), old_texel(k, which, i), new, now * k.brush.opacity)
+        put(e, k, c, tile, i, made)
+      }
+    } else if smudges(e, k, c) {
+      let which: u64 = was_of(e, k, c, tile)
+      let old: u32 = old_texel(k, which, i)
+      if (k.brush.mode == ERASE) { put(e, k, c, tile, i, erased(layers.is_colour(c), old, now * k.brush.opacity)) } else {
+        // What is to come here was looked up when the stroke first came by, from the picture as it was then.
+        if had == 0.0 { look_up(e, k, c, tile, i, x, y, m, p) }
+        let new: u32 = sheet.get(array.borrow(struct.borrow(k, field=stain), c), tile, i)
+        let d2: sheet.Dab = if layers.is_colour(c) { sheet.Dab {tone: sheet.light_of(struct.borrow(e, field=curve), new), opacity: sheet.opacity_of_ink(new)} } else { sheet.Dab {tone: sheet.Tone {r: sheet.value_of(new), g: 0.0, b: 0.0}, opacity: sheet.opacity_of(new)} }
+        let made: u32 = blended(struct.borrow(e, field=curve), layers.is_colour(c), old, d2, now * k.brush.opacity)
+        put(e, k, c, tile, i, made)
+      }
+    }
+    c += 1
+  }
+}
+// Brushes without a load work on every channel the layer has anything in.
+fn smudges(e: ref<easel.Easel>, k: ref<Stroke>, c: u64) -> bool effects {} {
+  if k.onto_mask { return c == layers.MASK }
+  if (c == layers.MASK) { return false }
+  sheet.held(easel.sheet_of(e, k.layer, c)) > 0
+}
+// A place on the picture as it was before the stroke.
+fn before_at(e: ref<easel.Easel>, k: ref<Stroke>, c: u64, x: f64, y: f64) -> sheet.Dab effects {} {
+  let colour: bool = layers.is_colour(c)
+  let fx: f64 = fl.floor(x - 0.5)
+  let fy: f64 = fl.floor(y - 0.5)
+  var sum: sheet.Tone = sheet.Tone {r: 0.0, g: 0.0, b: 0.0}
+  var a: f64 = 0.0
+  var whole: f64 = 0.0
+  var j: u64 = 0
+  loop {
+    if j == 4 { break }
+    let qx: f64 = fx + body.count_f(j % 2)
+    let qy: f64 = fy + body.count_f(j / 2)
+    let part: f64 = (1.0 - fl.abs(x - 0.5 - qx)) * (1.0 - fl.abs(y - 0.5 - qy))
+    j += 1
+    if qx < 0.0 or qy < 0.0 or part <= 0.0 { continue }
+    let ix: u64 = cast.sat(qx)
+    let iy: u64 = cast.sat(qy)
+    if (surface.owner_of(struct.borrow(e, field=floor), ix, iy) == surface.NONE) { continue }
+    let tile: u64 = surface.tile_of(struct.borrow(e, field=floor), ix, iy)
+    let i: u64 = surface.in_tile(ix, iy)
+    let v: u32 = match body.find_key(struct.borrow(k, field=held), tile * 8 + c) { some(which) => old_texel(k, which, i), none => sheet.get(easel.sheet_of(e, k.layer, c), tile, i), }
+    let opacity: f64 = if colour { sheet.opacity_of_ink(v) } else { sheet.opacity_of(v) }
+    let tone: sheet.Tone = if colour { sheet.light_of(struct.borrow(e, field=curve), v) } else { sheet.Tone {r: sheet.value_of(v), g: 0.0, b: 0.0} }
+    let w: f64 = part * opacity
+    sum = sheet.Tone {r: sum.r + tone.r * w, g: sum.g + tone.g * w, b: sum.b + tone.b * w}
+    a += w
+    whole += part
+  }
+  if a <= 0.0 { return sheet.Dab {tone: sum, opacity: 0.0} }
+  sheet.Dab {tone: sheet.Tone {r: sum.r / a, g: sum.g / a, b: sum.b / a}, opacity: a / whole}
+}
+// Where on the picture a place near a texel is: straight on over the picture when that comes out right, else by looking for it.
+fn beside_it(e: ref<easel.Easel>, p: surface.Point, x: f64, y: f64, by: space.Vec) -> option<surface.Spot> effects {alloc} {
+  let to_place: space.Vec = space.plus(p.at, by)
+  let s: surface.Slope = surface.slope(struct.borrow(e, field=floor), p.tri)
+  let qx: f64 = x + space.dot(s.x, by)
+  let qy: f64 = y + space.dot(s.y, by)
+  if qx >= 0.0 and qy >= 0.0 {
+    let there: surface.Point = surface.point(struct.borrow(e, field=floor), cast.sat(qx), cast.sat(qy))
+    if there.there { if space.distance(there.at, to_place) < space.length(by) * 0.2 + 1.5 / e.floor.per_metre and there.share.far == 0.0 { return option.some(surface.Spot {x: qx, y: qy}) } }
+  }
+  match near(e, to_place, p.normal, space.length(by) * 2.0) { some(hit) => option.some(surface.spot(struct.borrow(e, field=floor), hit.tri, hit.share)), none => option.none(), }
+}
+fn look_up(e: ref<easel.Easel>, k: ref<Stroke>, c: u64, tile: u64, i: u64, x: u64, y: u64, m: u64, p: surface.Point) -> unit effects {alloc} {
+  var found: sheet.Dab = sheet.Dab {tone: sheet.Tone {r: 0.0, g: 0.0, b: 0.0}, opacity: 0.0}
+  if (k.brush.mode == CLONE) {
+    // From the frame of the first touch into that of the source.
+    let from_dab: Dab = array.get(k.start, if m < array.len(k.start) { m } else { 0 })
+    let f: flatten.Frame = flatten.frame_of(k.source_n)
+    let g: flatten.Frame = flatten.frame_of(from_dab.n)
+    let q: space.Vec = space.minus(p.at, from_dab.at)
+    let there: space.Vec = space.plus(k.source, space.plus(space.plus(space.times(f.x, space.dot(q, g.x)), space.times(f.y, space.dot(q, g.y))), space.times(k.source_n, space.dot(q, from_dab.n))))
+    match near(e, there, space.zero(), k.brush.radius) {
+      some(hit) => {
+        let s: surface.Spot = surface.spot(struct.borrow(e, field=floor), hit.tri, hit.share)
+        found = before_at(e, k, c, s.x, s.y) },
+      none => {},
+    }
+  } else {
+    // The mean of a ring and the middle, a quarter of the radius wide.
+    let f: flatten.Frame = flatten.frame_of(p.normal)
+    let wide: f64 = k.brush.radius * 0.25
+    var sum: sheet.Tone = sheet.Tone {r: 0.0, g: 0.0, b: 0.0}
+    var a: f64 = 0.0
+    var many: f64 = 0.0
+    var j: u64 = 0
+    loop {
+      if j == 13 { break }
+      let round: f64 = (body.count_f(j) + 0.5) * space.pi() / 6.0
+      let far: f64 = if j == 12 { 0.0 } else if j % 2 == 0 { wide } else { wide * 0.55 }
+      let by: space.Vec = space.plus(space.times(f.x, far * fl.cos(round)), space.times(f.y, far * fl.sin(round)))
+      let spot: option<surface.Spot> = if j == 12 { option.some(surface.Spot {x: body.count_f(x) + 0.5, y: body.count_f(y) + 0.5}) } else { beside_it(e, p, body.count_f(x) + 0.5, body.count_f(y) + 0.5, by) }
+      match spot {
+        some(s) => {
+          let d: sheet.Dab = before_at(e, k, c, s.x, s.y)
+          sum = sheet.Tone {r: sum.r + d.tone.r * d.opacity, g: sum.g + d.tone.g * d.opacity, b: sum.b + d.tone.b * d.opacity}
+          a += d.opacity
+          many += 1.0 },
+        none => {},
+      }
+      j += 1
+    }
+    if a > 0.0 { found = sheet.Dab {tone: sheet.Tone {r: sum.r / a, g: sum.g / a, b: sum.b / a}, opacity: a / many} }
+  }
+  let v: u32 = if layers.is_colour(c) { sheet.ink_with(struct.borrow(e, field=curve), found.tone, found.opacity) } else { sheet.number_with(found.tone.r, found.opacity) }
+  sheet.set(array.borrow(struct.borrow(k, field=stain), c), tile, i, v)
+}
+
+// ---------------------------------------------------------------- smudging
+fn carried_place(image: u64, c: u64, x: u64, y: u64) -> u64 effects {} { (((image * 6 + c) * TURN + y) * TURN + x) * 4 }
+fn pick_up(e: ref<easel.Easel>, k: ref<Stroke>, d: Dab, image: u64) -> unit effects {alloc} {
+  var y: u64 = 0
+  loop {
+    if y == TURN { break }
+    var x: u64 = 0
+    loop {
+      if x == TURN { break }
+      let lx: f64 = body.count_f(x) / body.count_f(TURN - 1) * 2.0 - 1.0
+      let ly: f64 = body.count_f(y) / body.count_f(TURN - 1) * 2.0 - 1.0
+      let found: option<surface.Hit> = if lx * lx + ly * ly < 1.3 { near(e, space.plus(d.at, space.plus(space.times(d.x, lx * d.a), space.times(d.y, ly * d.b))), d.n, d.a) } else { option.none() }
+      var c: u64 = 0
+      loop {
+        if (c > layers.CHANNELS) { break }
+        if smudges(e, k, c) {
+          let to_place: u64 = carried_place(image, c, x, y)
+          let seen: sheet.Dab = match found {
+            some(hit) => {
+              let s: surface.Spot = surface.spot(struct.borrow(e, field=floor), hit.tri, hit.share)
+              sheet.between(easel.sheet_of(e, k.layer, c), struct.borrow(e, field=floor), struct.borrow(e, field=curve), layers.is_colour(c), s.x, s.y) },
+            none => sheet.Dab {tone: sheet.Tone {r: 0.0, g: 0.0, b: 0.0}, opacity: -1.0},
+          }
+          array.set(k.carried, to_place, seen.tone.r)
+          array.set(k.carried, to_place + 1, seen.tone.g)
+          array.set(k.carried, to_place + 2, seen.tone.b)
+          array.set(k.carried, to_place + 3, seen.opacity)
+        }
+        c += 1
+      }
+      x += 1
+    }
+    y += 1
+  }
+}
+fn carried_at(k: ref<Stroke>, image: u64, c: u64, lx: f64, ly: f64) -> sheet.Dab effects {} {
+  let side: f64 = body.count_f(TURN - 1)
+  let x: f64 = space.clamp((lx + 1.0) * 0.5 * side, 0.0, side - 0.0001)
+  let y: f64 = space.clamp((ly + 1.0) * 0.5 * side, 0.0, side - 0.0001)
+  let ix: u64 = cast.sat(x)
+  let iy: u64 = cast.sat(y)
+  let tx: f64 = x - body.count_f(ix)
+  let ty: f64 = y - body.count_f(iy)
+  var sum: sheet.Tone = sheet.Tone {r: 0.0, g: 0.0, b: 0.0}
+  var a: f64 = 0.0
+  var whole: f64 = 0.0
+  var j: u64 = 0
+  loop {
+    if j == 4 { break }
+    let i: u64 = carried_place(image, c, ix + j % 2, iy + j / 2)
+    let part: f64 = (if j % 2 == 0 { 1.0 - tx } else { tx }) * (if j < 2 { 1.0 - ty } else { ty })
+    let opacity: f64 = array.get(k.carried, i + 3)
+    // Below 0: there was no surface.
+    if opacity >= 0.0 {
+      let w: f64 = part * opacity
+      sum = sheet.Tone {r: sum.r + array.get(k.carried, i) * w, g: sum.g + array.get(k.carried, i + 1) * w, b: sum.b + array.get(k.carried, i + 2) * w}
+      a += w
+      whole += part
+    }
+    j += 1
+  }
+  if a <= 0.0 or whole <= 0.0 { return sheet.Dab {tone: sum, opacity: 0.0} }
+  sheet.Dab {tone: sheet.Tone {r: sum.r / a, g: sum.g / a, b: sum.b / a}, opacity: a / whole}
+}
+
+// ---------------------------------------------------------------- the end of a stroke
+// One step of undo. False when nothing changed.
+pub fn finish(e: ref<easel.Easel>, k: ref<Stroke>, what: str) -> bool effects {alloc} {
+  var s: easel.Step = easel.step(what)
+  loop {
+    var one: easel.Was = match array.pop(k.was) { some(value) => value, none => { break }, }
+    if differs(e, one) { array.push(s.tiles, one) }
+  }
+  k.held = body.pairs(16)
+  k.any = false
+  if array.len(s.tiles) == 0 { return false }
+  easel.keep(e, s)
+  true
+}
+pub fn differs(e: ref<easel.Easel>, w: ref<easel.Was>) -> bool effects {} {
+  let now: ref<sheet.Sheet> = easel.sheet_of(e, w.layer, w.sheet)
+  let none_then: bool = array.len(w.data) == 0
+  var i: u64 = 0
+  loop {
+    if (i == sheet.TEXELS) { return false }
+    if sheet.get(now, w.tile, i) != (if none_then { 0 } else { array.get(w.data, i) }) { return true }
+    i += 1
+  }
+  false
+}
+// Everything as it was before the stroke.
+pub fn cancel(e: ref<easel.Easel>, k: ref<Stroke>) -> unit effects {alloc} {
+  loop {
+    var one: easel.Was = match array.pop(k.was) { some(value) => value, none => { break }, }
+    sheet.put_tile(easel.sheet_of(e, one.layer, one.sheet), one.tile, struct.borrow(one, field=data))
+    easel.mark(e, one.tile)
+  }
+  k.held = body.pairs(16)
+  k.any = false
+}

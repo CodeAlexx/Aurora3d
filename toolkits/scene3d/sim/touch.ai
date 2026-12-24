@@ -1,0 +1,904 @@
+// Cloth against cloth, its own folds as well as other pieces: all cloth of a scene lies on one heap here.
+//
+// Each small step keeps points off triangles and sides off sides, on the side they were on when they came near (after
+// R. Bridson et al., "Robust treatment of collisions, contact and friction for cloth animation", 2002). Where two sheets
+// have gone through each other all the same, that memory is wrong and would hold them there. So crossings are looked for in
+// every step, what takes part in one is let go of, and it is moved the way that makes the line in which the two sheets cut
+// each other shorter, until it is gone (P. Volino and N. Magnenat-Thalmann, "Resolving surface collisions through
+// intersection contour minimization", 2006).
+//
+// A closed piece, a cushion, has an inside, and no other cloth belongs there. For it nothing has to be remembered or guessed: what is
+// found within it is brought out by the nearest way.
+module toolkit.scene3d.sim.touch
+import "../space.ai" as space
+import "bump.ai" as bump
+import "collide.ai" as collide
+import std.float as fl
+
+pub const NONE: u64 = 18446744073709551615
+// Two pieces of cloth near each other: a point and a triangle, or two sides.
+type Close = struct { a: u64, b: u64, c: u64, d: u64, sides: bool, way: space.Vec }
+// A side that goes through a triangle: at which share of it, and the weights of the triangle's corners there.
+pub type Cross = struct { side: u64, tri: u64, t: f64, u: f64, v: f64 }
+// One numbering for the points of all pieces; piece p has the points firsts[p] up to firsts[p + 1]. rests: what lies on something firm in this small step. yields: light, but much less for a point that lies on
+// something that cannot give way: the cloth above it has to move, not the one below. half: how far a point keeps from
+// other cloth, half of the gap between two. wings: for each side the corners that face it in its two triangles, NONE at
+// a hem. loose: pieces that may pass through themselves. full: closed ones; outward: for the points of those the way out of them; within: points of
+// others found inside one. tangled: points that take part in a crossing just now; knotted: a
+// crossing has lasted, and in this step what takes part in it is laid out anew. crossed:
+// which pairs of points stand on the two sides of one, sorted.
+pub type Heap = struct { x: array<space.Vec>, was: array<space.Vec>, v: array<space.Vec>, light: array<f64>, yields: array<f64>, rests: array<bool>, half: array<f64>, rough: array<f64>, piece: array<u64>,
+  firsts: array<u64>, loose: array<bool>, full: array<bool>, within: array<bool>, outward: array<space.Vec>, tris: array<u64>, sides: array<u64>, wings: array<u64>, narrow: f64, spacing: f64, near: array<Close>, table: array<u64>, listed: array<u64>,
+  sorted: array<space.Vec>, tangled: array<bool>, crossed: array<u64>, crossings: array<Cross>, any: bool, knotted: bool }
+pub fn heap() -> Heap effects {alloc} {
+  Heap {x: array.new(), was: array.new(), v: array.new(), light: array.new(), yields: array.new(), rests: array.new(), half: array.new(), rough: array.new(), piece: array.new(), firsts: array.new(), loose: array.new(), full: array.new(), within: array.new(), outward: array.new(), tris: array.new(),
+    sides: array.new(), wings: array.new(), narrow: 0.0, spacing: 0.0, near: array.new(), table: array.new(), listed: array.new(), sorted: array.new(), tangled: array.new(), crossed: array.new(), crossings: array.new(), any: false, knotted: false}
+}
+fn clear<T>(list: ref<array<T>>) -> unit effects {} {
+  loop { match array.pop(list) { some(_) => {}, none => { break }, } }
+  ()
+}
+// Start a heap anew; `lay` puts the pieces on it one after the other.
+pub fn empty(c: ref<Heap>) -> unit effects {alloc} {
+  clear(struct.borrow(c, field=x))
+  clear(struct.borrow(c, field=was))
+  clear(struct.borrow(c, field=v))
+  clear(struct.borrow(c, field=light))
+  clear(struct.borrow(c, field=half))
+  clear(struct.borrow(c, field=yields))
+  clear(struct.borrow(c, field=rests))
+  clear(struct.borrow(c, field=within))
+  clear(struct.borrow(c, field=outward))
+  clear(struct.borrow(c, field=rough))
+  clear(struct.borrow(c, field=piece))
+  clear(struct.borrow(c, field=firsts))
+  clear(struct.borrow(c, field=loose))
+  clear(struct.borrow(c, field=full))
+  clear(struct.borrow(c, field=tris))
+  clear(struct.borrow(c, field=sides))
+  clear(struct.borrow(c, field=wings))
+  clear(struct.borrow(c, field=near))
+  clear(struct.borrow(c, field=crossings))
+  c.narrow = 1.0e300
+  c.spacing = 0.0
+  c.any = false
+  array.push(struct.borrow(c, field=firsts), 0)
+}
+// thickness and spacing of the piece; apart: it does not pass through itself; full: it is closed, its triangles look outwards.
+pub fn lay(c: ref<Heap>, x: ref<array<space.Vec>>, light: ref<array<f64>>, tris: ref<array<u64>>, sides: ref<array<u64>>, wings: ref<array<u64>>, thickness: f64, spacing: f64, rough: f64, apart: bool, full: bool) -> unit effects {alloc} {
+  let first: u64 = array.len(struct.borrow(c, field=x))
+  let number: u64 = array.len(struct.borrow(c, field=loose))
+  // Points of a flat cloth must not push each other.
+  let half: f64 = 0.5 * (if thickness < 0.6 * spacing { thickness } else { 0.6 * spacing })
+  var i: u64 = 0
+  loop {
+    if i == array.len(x) { break }
+    array.push(struct.borrow(c, field=x), array.get(x, i))
+    array.push(struct.borrow(c, field=was), array.get(x, i))
+    array.push(struct.borrow(c, field=v), space.zero())
+    array.push(struct.borrow(c, field=light), array.get(light, i))
+    array.push(struct.borrow(c, field=half), half)
+    array.push(struct.borrow(c, field=yields), array.get(light, i))
+    array.push(struct.borrow(c, field=rests), false)
+    array.push(struct.borrow(c, field=within), false)
+    array.push(struct.borrow(c, field=outward), space.zero())
+    array.push(struct.borrow(c, field=rough), rough)
+    array.push(struct.borrow(c, field=piece), number)
+    i = i + 1
+  }
+  shifted(struct.borrow(c, field=tris), tris, first)
+  shifted(struct.borrow(c, field=sides), sides, first)
+  shifted(struct.borrow(c, field=wings), wings, first)
+  array.push(struct.borrow(c, field=loose), not apart)
+  array.push(struct.borrow(c, field=full), full)
+  array.push(struct.borrow(c, field=firsts), first + array.len(x))
+  if spacing < c.narrow { c.narrow = spacing }
+  if spacing > c.spacing { c.spacing = spacing }
+  if apart or number > 0 { c.any = true }
+}
+fn shifted(out: ref<array<u64>>, list: ref<array<u64>>, by: u64) -> unit effects {alloc} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { break }
+    let n: u64 = array.get(list, i)
+    array.push(out, if n == NONE { NONE } else { n + by })
+    i = i + 1
+  }
+  ()
+}
+// Carry a piece's points in from its own list, or back.
+pub fn take(c: ref<Heap>, piece: u64, x: ref<array<space.Vec>>, was: ref<array<space.Vec>>, v: ref<array<space.Vec>>, rests: ref<array<bool>>) -> unit effects {} {
+  let first: u64 = array.get(struct.borrow(c, field=firsts), piece)
+  var i: u64 = 0
+  loop {
+    if i == array.len(x) { break }
+    array.set(struct.borrow(c, field=x), first + i, array.get(x, i))
+    array.set(struct.borrow(c, field=was), first + i, array.get(was, i))
+    array.set(struct.borrow(c, field=v), first + i, array.get(v, i))
+    let its: f64 = array.get(struct.borrow(c, field=light), first + i)
+    array.set(struct.borrow(c, field=yields), first + i, if array.get(rests, i) { 0.02 * its } else { its })
+    array.set(struct.borrow(c, field=rests), first + i, false)
+    i = i + 1
+  }
+  ()
+}
+pub fn give(c: ref<Heap>, piece: u64, x: ref<array<space.Vec>>, was: ref<array<space.Vec>>, rests: ref<array<bool>>) -> unit effects {} {
+  let first: u64 = array.get(struct.borrow(c, field=firsts), piece)
+  var i: u64 = 0
+  loop {
+    if i == array.len(x) { break }
+    array.set(x, i, array.get(struct.borrow(c, field=x), first + i))
+    array.set(was, i, array.get(struct.borrow(c, field=was), first + i))
+    array.set(rests, i, array.get(struct.borrow(c, field=rests), first + i))
+    i = i + 1
+  }
+  ()
+}
+// Only the places, for when nothing but they have changed.
+pub fn back(c: ref<Heap>, piece: u64, x: ref<array<space.Vec>>) -> unit effects {} {
+  let first: u64 = array.get(struct.borrow(c, field=firsts), piece)
+  var i: u64 = 0
+  loop {
+    if i == array.len(x) { break }
+    array.set(x, i, array.get(struct.borrow(c, field=x), first + i))
+    i = i + 1
+  }
+  ()
+}
+pub fn count(c: ref<Heap>) -> u64 effects {} { array.len(struct.borrow(c, field=x)) }
+fn go(c: ref<Heap>, i: u64, by: space.Vec) -> unit effects {} {
+  let at: space.Vec = array.get(struct.borrow(c, field=x), i)
+  array.set(struct.borrow(c, field=x), i, space.plus(at, by))
+}
+fn start_from(c: ref<Heap>, i: u64, by: space.Vec) -> unit effects {} {
+  let was: space.Vec = array.get(struct.borrow(c, field=was), i)
+  array.set(struct.borrow(c, field=was), i, space.plus(was, by))
+}
+fn inv_of(c: ref<Heap>, i: u64) -> f64 effects {} { array.get(struct.borrow(c, field=light), i) }
+fn least_of(a: f64, b: f64) -> f64 effects {} { if a < b { a } else { b } }
+fn most_of(a: f64, b: f64) -> f64 effects {} { if a > b { a } else { b } }
+fn came_in(gone: space.Vec, way: space.Vec, deep: f64) -> f64 effects {} { space.clamp(-space.dot(gone, way), 0.0, deep) }
+// How fast cloth that is too close to other cloth moves off, in metres a second.
+const OUT: f64 = 0.5
+fn may_touch(c: ref<Heap>, a: u64, b: u64) -> bool effects {} {
+  let p: u64 = array.get(struct.borrow(c, field=piece), a)
+  p != array.get(struct.borrow(c, field=piece), b) or not array.get(struct.borrow(c, field=loose), p)
+}
+fn gap_of(c: ref<Heap>, a: u64, b: u64) -> f64 effects {} { array.get(struct.borrow(c, field=half), a) + array.get(struct.borrow(c, field=half), b) }
+
+// ---------------------------------------------------------------- what is near
+fn cell(v: f64, size: f64) -> i64 effects {} { cast.trunc(fl.floor(v / size)) }
+fn bucket(x: i64, y: i64, z: i64, mask: u64) -> u64 effects {} {
+  let a: u64 = cast.bits(x)
+  let b: u64 = cast.bits(y)
+  let c: u64 = cast.bits(z)
+  let mixed: u64 = mul.wrap(a, 0x9E3779B97F4A7C15) ^ mul.wrap(b, 0xC2B2AE3D27D4EB4F) ^ mul.wrap(c, 0x165667B19E3779F9)
+  (mixed ^ (mixed >> 29)) & mask
+}
+// Put items into a table by the cell they lie in: table[s] .. table[s + 1] is the part of `listed` for slot s.
+fn enter(c: ref<Heap>, at: ref<array<space.Vec>>, size: f64, mask: u64) -> unit effects {alloc} {
+  clear(struct.borrow(c, field=table))
+  clear(struct.borrow(c, field=listed))
+  let table: ref<array<u64>> = struct.borrow(c, field=table)
+  var i: u64 = 0
+  loop {
+    if i == mask + 2 { break }
+    array.push(table, 0)
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == array.len(at) { break }
+    let p: space.Vec = array.get(at, i)
+    let s: u64 = bucket(cell(p.x, size), cell(p.y, size), cell(p.z, size), mask)
+    array.set(table, s, array.get(table, s) + 1)
+    i = i + 1
+  }
+  var sum: u64 = 0
+  i = 0
+  loop {
+    if i == mask + 2 { break }
+    sum = sum + array.get(table, i)
+    array.set(table, i, sum)
+    i = i + 1
+  }
+  let listed: ref<array<u64>> = struct.borrow(c, field=listed)
+  i = 0
+  loop {
+    if i == array.len(at) { break }
+    array.push(listed, 0)
+    i = i + 1
+  }
+  // From the last to the first, so that each slot lists its items in their order.
+  loop {
+    if i == 0 { break }
+    i = i - 1
+    let p: space.Vec = array.get(at, i)
+    let s: u64 = bucket(cell(p.x, size), cell(p.y, size), cell(p.z, size), mask)
+    let place: u64 = array.get(table, s) - 1
+    array.set(table, s, place)
+    array.set(listed, place, i)
+  }
+  // The places themselves in that order, so that a cell is read in one go.
+  clear(struct.borrow(c, field=sorted))
+  let sorted: ref<array<space.Vec>> = struct.borrow(c, field=sorted)
+  loop {
+    if i == array.len(at) { break }
+    array.push(sorted, array.get(at, array.get(listed, i)))
+    i = i + 1
+  }
+  ()
+}
+// List what may come close in the next small steps, with the side each is on. The answer is for how many of them, at
+// most `most_steps`, the list is good.
+pub fn look_close(c: ref<Heap>, h: f64, most_steps: u64) -> u64 effects {alloc} {
+  clear(struct.borrow(c, field=near))
+  let points: u64 = count(c)
+  // How fast parts move against each other, the motion of the whole left out.
+  let n: f64 = cast.float(points)
+  var mean: space.Vec = space.zero()
+  var i: u64 = 0
+  loop {
+    if i == points { break }
+    mean = space.plus(mean, array.get(struct.borrow(c, field=v), i))
+    i = i + 1
+  }
+  mean = space.times(mean, 1.0 / n)
+  var usual: f64 = 0.0
+  i = 0
+  loop {
+    if i == points { break }
+    usual = usual + space.distance(array.get(struct.borrow(c, field=v), i), mean) / n
+    i = i + 1
+  }
+  // The widest gap any two may want, and a little to spare.
+  var gap: f64 = 0.0
+  i = 0
+  loop {
+    if i + 1 >= array.len(struct.borrow(c, field=firsts)) { break }
+    let first: u64 = array.get(struct.borrow(c, field=firsts), i)
+    if first < points and 2.0 * array.get(struct.borrow(c, field=half), first) > gap { gap = 2.0 * array.get(struct.borrow(c, field=half), first) }
+    i = i + 1
+  }
+  let spare: f64 = gap + 0.15 * c.narrow
+  var steps: u64 = most_steps
+  loop {
+    let ahead: f64 = cast.float(steps)
+    if steps == 1 or 2.0 * usual * ahead * h <= 0.5 * c.narrow { break }
+    steps = steps / 2
+  }
+  let ahead: f64 = cast.float(steps)
+  let dt: f64 = ahead * h
+  var mask: u64 = 1023
+  loop {
+    if mask + 1 >= points { break }
+    mask = mask * 2 + 1
+  }
+  // Every piece gets a ball around all it can reach meanwhile; only pieces whose balls meet are looked at closely. First points
+  // against triangles. The few points that are much faster than most are held against every triangle.
+  let small: f64 = 0.5 * spare + usual * dt
+  let size: f64 = 1.5 * c.spacing + small
+  var spots: array<space.Vec> = array.new()
+  var wild: array<u64> = array.new()
+  i = 0
+  loop {
+    if i == points { break }
+    let go_on: space.Vec = space.times(space.minus(array.get(struct.borrow(c, field=v), i), mean), 0.5 * dt)
+    if space.length(go_on) + 0.5 * spare > small { array.push(wild, i) }
+    array.push(spots, array.get(struct.borrow(c, field=x), i))
+    i = i + 1
+  }
+  enter(c, spots, size, mask)
+  var t: u64 = 0
+  loop {
+    if t == array.len(struct.borrow(c, field=tris)) { break }
+    let a: u64 = array.get(struct.borrow(c, field=tris), t)
+    let b: u64 = array.get(struct.borrow(c, field=tris), t + 1)
+    let d: u64 = array.get(struct.borrow(c, field=tris), t + 2)
+    t = t + 3
+    let pa: space.Vec = array.get(struct.borrow(c, field=x), a)
+    let pb: space.Vec = array.get(struct.borrow(c, field=x), b)
+    let pd: space.Vec = array.get(struct.borrow(c, field=x), d)
+    let speed: space.Vec = space.times(space.plus(space.plus(array.get(struct.borrow(c, field=v), a), array.get(struct.borrow(c, field=v), b)), array.get(struct.borrow(c, field=v), d)), 1.0 / 3.0)
+    let go_on: f64 = space.length(space.minus(speed, mean)) * dt
+    let reach: f64 = 0.5 * spare + go_on + small
+    let low: space.Vec = space.vec(least(pa.x, pb.x, pd.x) - reach, least(pa.y, pb.y, pd.y) - reach, least(pa.z, pb.z, pd.z) - reach)
+    let high: space.Vec = space.vec(-least(-pa.x, -pb.x, -pd.x) + reach, -least(-pa.y, -pb.y, -pd.y) + reach, -least(-pa.z, -pb.z, -pd.z) + reach)
+    let x1: i64 = cell(high.x, size)
+    let y1: i64 = cell(high.y, size)
+    let z1: i64 = cell(high.z, size)
+    var x: i64 = cell(low.x, size)
+    loop {
+      if x > x1 { break }
+      var y: i64 = cell(low.y, size)
+      loop {
+        if y > y1 { break }
+        var z: i64 = cell(low.z, size)
+        loop {
+          if z > z1 { break }
+          let s: u64 = bucket(x, y, z, mask)
+          var k: u64 = array.get(struct.borrow(c, field=table), s)
+          let end: u64 = array.get(struct.borrow(c, field=table), s + 1)
+          loop {
+            if k == end { break }
+            let at: space.Vec = array.get(struct.borrow(c, field=sorted), k)
+            let p: u64 = array.get(struct.borrow(c, field=listed), k)
+            k = k + 1
+            if at.x < low.x or at.x > high.x or at.y < low.y or at.y > high.y or at.z < low.z or at.z > high.z { continue }
+            // Two cells may share a slot; only the point's own cell counts.
+            if cell(at.x, size) != x or cell(at.y, size) != y or cell(at.z, size) != z { continue }
+            if space.distance(array.get(struct.borrow(c, field=v), p), mean) * 0.5 * dt + 0.5 * spare > small { continue }
+            point_near(c, p, a, b, d, speed, spare, dt)
+          }
+          z = z + 1
+        }
+        y = y + 1
+      }
+      x = x + 1
+    }
+    i = 0
+    loop {
+      if i == array.len(wild) { break }
+      let p: u64 = array.get(wild, i)
+      let past: space.Vec = space.minus(array.get(struct.borrow(c, field=v), p), speed)
+      let far: f64 = spare + 1.5 * dt * space.length(past)
+      let at: space.Vec = array.get(struct.borrow(c, field=x), p)
+      if at.x >= least(pa.x, pb.x, pd.x) - far and at.x <= far - least(-pa.x, -pb.x, -pd.x) and at.y >= least(pa.y, pb.y, pd.y) - far and at.y <= far - least(-pa.y, -pb.y, -pd.y) and
+        at.z >= least(pa.z, pb.z, pd.z) - far and at.z <= far - least(-pa.z, -pb.z, -pd.z) { point_near(c, p, a, b, d, speed, spare, dt) }
+      i = i + 1
+    }
+  }
+  // Sides against sides. Each looks for those with a smaller ball than its own, as far as that takes.
+  let lines: u64 = array.len(struct.borrow(c, field=sides)) / 2
+  clear(spots)
+  var balls: array<f64> = array.new()
+  var ball: f64 = 0.0
+  let many: f64 = cast.float(lines)
+  i = 0
+  loop {
+    if i == lines { break }
+    let a: u64 = array.get(struct.borrow(c, field=sides), 2 * i)
+    let b: u64 = array.get(struct.borrow(c, field=sides), 2 * i + 1)
+    let p: space.Vec = array.get(struct.borrow(c, field=x), a)
+    let q: space.Vec = array.get(struct.borrow(c, field=x), b)
+    let speed: space.Vec = space.minus(space.times(space.plus(array.get(struct.borrow(c, field=v), a), array.get(struct.borrow(c, field=v), b)), 0.5), mean)
+    array.push(spots, space.between(p, q, 0.5))
+    let its: f64 = 0.5 * space.distance(p, q) + 0.5 * spare + 1.5 * dt * space.length(speed)
+    array.push(balls, its)
+    ball = ball + its / many
+    i = i + 1
+  }
+  loop {
+    if mask + 1 >= lines { break }
+    mask = mask * 2 + 1
+  }
+  let wide: f64 = 2.2 * ball
+  enter(c, spots, wide, mask)
+  i = 0
+  loop {
+    if i == lines { break }
+    let a: u64 = array.get(struct.borrow(c, field=sides), 2 * i)
+    let b: u64 = array.get(struct.borrow(c, field=sides), 2 * i + 1)
+    let p: space.Vec = array.get(struct.borrow(c, field=x), a)
+    let e: space.Vec = space.minus(array.get(struct.borrow(c, field=x), b), p)
+    let middle: space.Vec = array.get(spots, i)
+    let mine: f64 = array.get(balls, i)
+    let x1: i64 = cell(middle.x + 2.0 * mine, wide)
+    let y1: i64 = cell(middle.y + 2.0 * mine, wide)
+    let z1: i64 = cell(middle.z + 2.0 * mine, wide)
+    var x: i64 = cell(middle.x - 2.0 * mine, wide)
+    loop {
+      if x > x1 { break }
+      var y: i64 = cell(middle.y - 2.0 * mine, wide)
+      loop {
+        if y > y1 { break }
+        var z: i64 = cell(middle.z - 2.0 * mine, wide)
+        loop {
+          if z > z1 { break }
+          let s: u64 = bucket(x, y, z, mask)
+          var m: u64 = array.get(struct.borrow(c, field=table), s)
+          let end: u64 = array.get(struct.borrow(c, field=table), s + 1)
+          loop {
+            if m == end { break }
+            let away: space.Vec = space.minus(array.get(struct.borrow(c, field=sorted), m), middle)
+            let j: u64 = array.get(struct.borrow(c, field=listed), m)
+            m = m + 1
+            let its: f64 = array.get(balls, j)
+            if space.dot(away, away) > (mine + its) * (mine + its) or its > mine or (its == mine and j >= i) { continue }
+            let other: space.Vec = array.get(spots, j)
+            if cell(other.x, wide) != x or cell(other.y, wide) != y or cell(other.z, wide) != z { continue }
+            let g: u64 = array.get(struct.borrow(c, field=sides), 2 * j)
+            let k: u64 = array.get(struct.borrow(c, field=sides), 2 * j + 1)
+            if g == a or g == b or k == a or k == b or not may_touch(c, a, g) { continue }
+            let q: space.Vec = array.get(struct.borrow(c, field=x), g)
+            let f: space.Vec = space.minus(array.get(struct.borrow(c, field=x), k), q)
+            let near: bump.Closest = bump.stretches(p, e, q, f)
+            let off: space.Vec = space.minus(near.b, near.a)
+            let far: f64 = space.length(off)
+            let past: space.Vec = space.minus(space.plus(array.get(struct.borrow(c, field=v), a), array.get(struct.borrow(c, field=v), b)), space.plus(array.get(struct.borrow(c, field=v), g), array.get(struct.borrow(c, field=v), k)))
+            if far > spare + 0.75 * dt * space.length(past) or far < 1.0e-9 { continue }
+            let turned: f64 = if is_wrong_way(c, a, b, g, k, off) { -1.0 / far } else { 1.0 / far }
+            array.push(struct.borrow(c, field=near), Close {a: a, b: b, c: g, d: k, sides: true, way: space.times(off, turned)})
+          }
+          z = z + 1
+        }
+        y = y + 1
+      }
+      x = x + 1
+    }
+    i = i + 1
+  }
+  steps
+}
+fn is_full(c: ref<Heap>, i: u64) -> bool effects {} { array.get(struct.borrow(c, field=full), array.get(struct.borrow(c, field=piece), i)) }
+// Is `at` a point of a closed piece that `p` is no part of?
+fn is_other_full(c: ref<Heap>, p: u64, at: u64) -> bool effects {} { is_full(c, at) and array.get(struct.borrow(c, field=piece), p) != array.get(struct.borrow(c, field=piece), at) }
+// Two sides a-b and g-k of which one is a closed piece's: the way from the first to the second has to go into that, or out of the first.
+fn is_wrong_way(c: ref<Heap>, a: u64, b: u64, g: u64, k: u64, off: space.Vec) -> bool effects {} {
+  if array.get(struct.borrow(c, field=piece), a) == array.get(struct.borrow(c, field=piece), g) or not (is_full(c, a) or is_full(c, g)) { return false }
+  // Only where something is wrong: at the thin rim of a cushion that lies right, in and out are hard to tell.
+  if not (is_tangled(c, a) or is_tangled(c, b) or is_tangled(c, g) or is_tangled(c, k)) { return false }
+  let ways: ref<array<space.Vec>> = struct.borrow(c, field=outward)
+  let out: space.Vec = space.minus(space.plus(array.get(ways, a), array.get(ways, b)), space.plus(array.get(ways, g), array.get(ways, k)))
+  space.dot(out, off) < -0.3 * space.length(out) * space.length(off)
+}
+// The directions the closed pieces look in at their points.
+fn look_out(c: ref<Heap>) -> unit effects {alloc} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(c, field=tris)) { break }
+    let a: u64 = array.get(struct.borrow(c, field=tris), i)
+    if is_full(c, a) {
+      let pa: space.Vec = array.get(struct.borrow(c, field=x), a)
+      let way: space.Vec = space.unit_or(space.cross(space.minus(array.get(struct.borrow(c, field=x), array.get(struct.borrow(c, field=tris), i + 1)), pa), space.minus(array.get(struct.borrow(c, field=x), array.get(struct.borrow(c, field=tris), i + 2)), pa)), space.zero())
+      var k: u64 = 0
+      loop {
+        if k == 3 { break }
+        let p: u64 = array.get(struct.borrow(c, field=tris), i + k)
+        let held: space.Vec = array.get(struct.borrow(c, field=outward), p)
+        array.set(struct.borrow(c, field=outward), p, space.plus(held, way))
+        k = k + 1
+      }
+    }
+    i = i + 3
+  }
+  ()
+}
+// Bring points of other pieces that are within a closed one out of it, by up to `far` metres. The answer is how many there were.
+pub fn bring_out(c: ref<Heap>, far: f64) -> u64 effects {alloc} {
+  look_out(c)
+  var found: u64 = 0
+  var piece: u64 = 0
+  var first_tri: u64 = 0
+  loop {
+    if piece == array.len(struct.borrow(c, field=full)) { break }
+    let first: u64 = array.get(struct.borrow(c, field=firsts), piece)
+    let end: u64 = array.get(struct.borrow(c, field=firsts), piece + 1)
+    // Its triangles lie together in the list, in the order of the pieces.
+    let from_tri: u64 = first_tri
+    loop {
+      if first_tri == array.len(struct.borrow(c, field=tris)) { break }
+      if array.get(struct.borrow(c, field=tris), first_tri) >= end { break }
+      first_tri = first_tri + 3
+    }
+    if array.get(struct.borrow(c, field=full), piece) {
+      var low: space.Vec = space.vec(1.0e300, 1.0e300, 1.0e300)
+      var high: space.Vec = space.vec(-1.0e300, -1.0e300, -1.0e300)
+      var i: u64 = first
+      loop {
+        if i == end { break }
+        let p: space.Vec = array.get(struct.borrow(c, field=x), i)
+        low = space.vec(least_of(low.x, p.x), least_of(low.y, p.y), least_of(low.z, p.z))
+        high = space.vec(most_of(high.x, p.x), most_of(high.y, p.y), most_of(high.z, p.z))
+        i = i + 1
+      }
+      i = 0
+      loop {
+        if i == count(c) { break }
+        let p: space.Vec = array.get(struct.borrow(c, field=x), i)
+        if (i < first or i >= end) and p.x > low.x and p.x < high.x and p.y > low.y and p.y < high.y and p.z > low.z and p.z < high.z and inv_of(c, i) > 0.0 {
+          let out: space.Vec = way_out(c, p, from_tri, first_tri)
+          let long: f64 = space.length(out)
+          if long > 0.0 {
+            found = found + 1
+            array.set(struct.borrow(c, field=within), i, true)
+            let by: space.Vec = space.times(out, least_of(long + gap_of(c, i, first), far) / long)
+            go(c, i, by)
+            start_from(c, i, by)
+          }
+        }
+        i = i + 1
+      }
+    }
+    piece = piece + 1
+  }
+  found
+}
+// The way from a point to the nearest place on a closed net when it is within it, else nothing. It is within when the net goes round it
+// once: the angles its triangles are seen under add up to a whole ball.
+fn way_out(c: ref<Heap>, p: space.Vec, first: u64, end: u64) -> space.Vec effects {} {
+  var best: f64 = 1.0e300
+  var out: space.Vec = space.zero()
+  var round: f64 = 0.0
+  var t: u64 = first
+  loop {
+    if t == end { break }
+    let a: space.Vec = space.minus(array.get(struct.borrow(c, field=x), array.get(struct.borrow(c, field=tris), t)), p)
+    let b: space.Vec = space.minus(array.get(struct.borrow(c, field=x), array.get(struct.borrow(c, field=tris), t + 1)), p)
+    let d: space.Vec = space.minus(array.get(struct.borrow(c, field=x), array.get(struct.borrow(c, field=tris), t + 2)), p)
+    t = t + 3
+    let la: f64 = space.length(a)
+    let lb: f64 = space.length(b)
+    let ld: f64 = space.length(d)
+    // A. van Oosterom and J. Strackee, "The solid angle of a plane triangle", 1983.
+    round = round + 2.0 * fl.atan2(space.dot(a, space.cross(b, d)), la * lb * ld + space.dot(a, b) * ld + space.dot(b, d) * la + space.dot(d, a) * lb)
+    // The nearest corner says whether the triangle can be nearer than the best so far.
+    if least(la, lb, ld) - 1.5 * c.spacing > best { continue }
+    let near: collide.Three = collide.on_triangle(a, b, d)
+    let far: f64 = space.length(near.at)
+    if far < best {
+      best = far
+      out = near.at
+    }
+  }
+  if round > 2.0 * space.pi() { out } else { space.zero() }
+}
+// Take a point and a triangle on the list if they are near enough for how fast they go against each other.
+fn point_near(c: ref<Heap>, p: u64, a: u64, b: u64, d: u64, speed: space.Vec, spare: f64, dt: f64) -> unit effects {alloc} {
+  if p == a or p == b or p == d or not may_touch(c, p, a) { return () }
+  let at: space.Vec = array.get(struct.borrow(c, field=x), p)
+  let pa: space.Vec = space.minus(array.get(struct.borrow(c, field=x), a), at)
+  let pb: space.Vec = space.minus(array.get(struct.borrow(c, field=x), b), at)
+  let pd: space.Vec = space.minus(array.get(struct.borrow(c, field=x), d), at)
+  let past: space.Vec = space.minus(array.get(struct.borrow(c, field=v), p), speed)
+  let far: f64 = spare + 1.5 * dt * space.length(past)
+  let nearest: collide.Three = collide.on_triangle(pa, pb, pd)
+  if space.dot(nearest.at, nearest.at) > far * far { return () }
+  let above: bool = (array.get(struct.borrow(c, field=within), p) and is_other_full(c, p, a)) or space.dot(space.cross(space.minus(pb, pa), space.minus(pd, pa)), pa) <= 0.0
+  array.push(struct.borrow(c, field=near), Close {a: p, b: a, c: b, d: d, sides: false, way: if above { space.vec(1.0, 0.0, 0.0) } else { space.vec(-1.0, 0.0, 0.0) }})
+  ()
+}
+fn least(a: f64, b: f64, c: f64) -> f64 effects {} {
+  let d: f64 = if a < b { a } else { b }
+  if d < c { d } else { c }
+}
+pub fn stay_apart(c: ref<Heap>, h: f64) -> unit effects {} {
+  let caught: bool = array.len(struct.borrow(c, field=crossings)) > 0
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(c, field=near)) { break }
+    let n: Close = array.get(struct.borrow(c, field=near), i)
+    i = i + 1
+    // Which side is right is not known where these very two are in each other. All others hold on: without them more
+    // cloth would go through while this is put right.
+    if caught { if contradicts(c, n) { continue } }
+    let gap: f64 = gap_of(c, n.a, n.d)
+    let rough: f64 = fl.sqrt(array.get(struct.borrow(c, field=rough), n.a) * array.get(struct.borrow(c, field=rough), n.d))
+    let pa: space.Vec = array.get(struct.borrow(c, field=x), n.a)
+    let pb: space.Vec = array.get(struct.borrow(c, field=x), n.b)
+    let pc: space.Vec = array.get(struct.borrow(c, field=x), n.c)
+    let pd: space.Vec = array.get(struct.borrow(c, field=x), n.d)
+    // Weights of the four points, positive on one side of the gap and negative on the other.
+    var ka: f64 = 1.0
+    var kb: f64 = 0.0
+    var kc: f64 = 0.0
+    var kd: f64 = 0.0
+    var way: space.Vec = space.zero()
+    var far: f64 = 0.0
+    if n.sides {
+      let near: bump.Closest = bump.stretches(pa, space.minus(pb, pa), pc, space.minus(pd, pc))
+      // Past an end there is no other side to be on, only too near.
+      let ends: bool = near.s <= 0.0 or near.s >= 1.0 or near.t <= 0.0 or near.t >= 1.0
+      let off: space.Vec = space.minus(near.a, near.b)
+      far = space.length(off)
+      way = if far > 1.0e-9 { space.times(off, 1.0 / far) } else { space.times(n.way, -1.0) }
+      // It started on the side n.way says; past that, the way back is the other way round.
+      if ends and far <= 1.0e-9 { continue }
+      if space.dot(way, n.way) > 0.0 and not ends {
+        way = space.times(way, -1.0)
+        far = -far
+      }
+      ka = 1.0 - near.s
+      kb = near.s
+      kc = near.t - 1.0
+      kd = -near.t
+    } else {
+      let e: space.Vec = space.minus(pc, pb)
+      let f: space.Vec = space.minus(pd, pb)
+      let across: space.Vec = space.cross(e, f)
+      let size: f64 = space.dot(across, across)
+      if size < 1.0e-24 { continue }
+      let off: space.Vec = space.minus(pa, pb)
+      way = space.times(across, n.way.x / fl.sqrt(size))
+      far = space.dot(way, off)
+      if far >= gap or far < -2.0 * gap - c.spacing { continue }
+      let v: f64 = space.dot(space.cross(off, f), across) / size
+      let u: f64 = space.dot(space.cross(e, off), across) / size
+      if u < -0.001 or v < -0.001 or u + v > 1.001 { continue }
+      kb = u + v - 1.0
+      kc = -v
+      kd = -u
+    }
+    if far >= gap { continue }
+    let wa: f64 = array.get(struct.borrow(c, field=yields), n.a)
+    let wb: f64 = array.get(struct.borrow(c, field=yields), n.b)
+    let wc: f64 = array.get(struct.borrow(c, field=yields), n.c)
+    let wd: f64 = array.get(struct.borrow(c, field=yields), n.d)
+    let sum: f64 = most_of(wa * ka * ka + wb * kb * kb + wc * kc * kc + wd * kd * kd, 0.05 * (wa + wb + wc + wd))
+    if sum <= 0.0 { continue }
+    // How the two sides slid along each other in this small step.
+    let slid: space.Vec = space.plus(space.plus(space.times(space.minus(pa, array.get(struct.borrow(c, field=was), n.a)), ka), space.times(space.minus(pb, array.get(struct.borrow(c, field=was), n.b)), kb)),
+      space.plus(space.times(space.minus(pc, array.get(struct.borrow(c, field=was), n.c)), kc), space.times(space.minus(pd, array.get(struct.borrow(c, field=was), n.d)), kd)))
+    let came: f64 = came_in(slid, way, gap - far)
+    let deep: f64 = came + least_of(gap - far - came, OUT * h)
+    let by: space.Vec = space.times(space.plus(space.times(way, deep), bump.rub(slid, way, came, rough)), 1.0 / sum)
+    let lift: space.Vec = space.times(way, (deep - came) / sum)
+    start_from(c, n.a, space.times(lift, wa * ka))
+    start_from(c, n.b, space.times(lift, wb * kb))
+    start_from(c, n.c, space.times(lift, wc * kc))
+    start_from(c, n.d, space.times(lift, wd * kd))
+    go(c, n.a, space.times(by, wa * ka))
+    go(c, n.b, space.times(by, wb * kb))
+    go(c, n.c, space.times(by, wc * kc))
+    go(c, n.d, space.times(by, wd * kd))
+  }
+  ()
+}
+
+// ---------------------------------------------------------------- crossings
+fn pair_key(a: u64, b: u64) -> u64 effects {} { if a < b { a << 32 | b } else { b << 32 | a } }
+fn is_crossed(c: ref<Heap>, a: u64, b: u64) -> bool effects {} {
+  if not (is_tangled(c, a) and is_tangled(c, b)) { return false }
+  let key: u64 = pair_key(a, b)
+  var low: u64 = 0
+  var high: u64 = array.len(struct.borrow(c, field=crossed))
+  loop {
+    if low >= high { break }
+    let middle: u64 = (low + high) / 2
+    let held: u64 = array.get(struct.borrow(c, field=crossed), middle)
+    if held == key { return true }
+    if held < key { low = middle + 1 } else { high = middle }
+  }
+  false
+}
+fn contradicts(c: ref<Heap>, n: Close) -> bool effects {} {
+  // Of a closed piece the right side is known.
+  if not n.sides and is_other_full(c, n.a, n.d) { return false }
+  if is_crossed(c, n.a, n.c) or is_crossed(c, n.a, n.d) or (not n.sides and is_crossed(c, n.a, n.b)) { return true }
+  n.sides and (is_crossed(c, n.b, n.c) or is_crossed(c, n.b, n.d))
+}
+fn is_tangled(c: ref<Heap>, i: u64) -> bool effects {} { array.get(struct.borrow(c, field=tangled), i) }
+// List every side that goes through a triangle, of the same piece or another.
+pub fn find_crossings(c: ref<Heap>) -> u64 effects {alloc} {
+  clear(struct.borrow(c, field=crossings))
+  let lines: u64 = array.len(struct.borrow(c, field=sides)) / 2
+  var spots: array<space.Vec> = array.new()
+  var longest: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == lines { break }
+    let p: space.Vec = array.get(struct.borrow(c, field=x), array.get(struct.borrow(c, field=sides), 2 * i))
+    let q: space.Vec = array.get(struct.borrow(c, field=x), array.get(struct.borrow(c, field=sides), 2 * i + 1))
+    array.push(spots, space.between(p, q, 0.5))
+    if space.distance(p, q) > longest { longest = space.distance(p, q) }
+    i = i + 1
+  }
+  if lines == 0 or longest <= 0.0 { return 0 }
+  var mask: u64 = 1023
+  loop {
+    if mask + 1 >= lines { break }
+    mask = mask * 2 + 1
+  }
+  let size: f64 = longest
+  enter(c, spots, size, mask)
+  let half: f64 = 0.5 * longest
+  var t: u64 = 0
+  loop {
+    if t == array.len(struct.borrow(c, field=tris)) { break }
+    let a: u64 = array.get(struct.borrow(c, field=tris), t)
+    let b: u64 = array.get(struct.borrow(c, field=tris), t + 1)
+    let d: u64 = array.get(struct.borrow(c, field=tris), t + 2)
+    let number: u64 = t / 3
+    t = t + 3
+    let pa: space.Vec = array.get(struct.borrow(c, field=x), a)
+    let pb: space.Vec = array.get(struct.borrow(c, field=x), b)
+    let pd: space.Vec = array.get(struct.borrow(c, field=x), d)
+    let low: space.Vec = space.vec(least(pa.x, pb.x, pd.x) - half, least(pa.y, pb.y, pd.y) - half, least(pa.z, pb.z, pd.z) - half)
+    let high: space.Vec = space.vec(half - least(-pa.x, -pb.x, -pd.x), half - least(-pa.y, -pb.y, -pd.y), half - least(-pa.z, -pb.z, -pd.z))
+    let e: space.Vec = space.minus(pb, pa)
+    let f: space.Vec = space.minus(pd, pa)
+    let across: space.Vec = space.cross(e, f)
+    let square: f64 = space.dot(across, across)
+    if square < 1.0e-24 { continue }
+    let x1: i64 = cell(high.x, size)
+    let y1: i64 = cell(high.y, size)
+    let z1: i64 = cell(high.z, size)
+    var x: i64 = cell(low.x, size)
+    loop {
+      if x > x1 { break }
+      var y: i64 = cell(low.y, size)
+      loop {
+        if y > y1 { break }
+        var z: i64 = cell(low.z, size)
+        loop {
+          if z > z1 { break }
+          let s: u64 = bucket(x, y, z, mask)
+          var n: u64 = array.get(struct.borrow(c, field=table), s)
+          let end: u64 = array.get(struct.borrow(c, field=table), s + 1)
+          loop {
+            if n == end { break }
+            let at: space.Vec = array.get(struct.borrow(c, field=sorted), n)
+            let j: u64 = array.get(struct.borrow(c, field=listed), n)
+            n = n + 1
+            if at.x < low.x or at.x > high.x or at.y < low.y or at.y > high.y or at.z < low.z or at.z > high.z { continue }
+            if cell(at.x, size) != x or cell(at.y, size) != y or cell(at.z, size) != z { continue }
+            let g: u64 = array.get(struct.borrow(c, field=sides), 2 * j)
+            let k: u64 = array.get(struct.borrow(c, field=sides), 2 * j + 1)
+            if g == a or g == b or g == d or k == a or k == b or k == d or not may_touch(c, g, a) { continue }
+            let p: space.Vec = space.minus(array.get(struct.borrow(c, field=x), g), pa)
+            let q: space.Vec = space.minus(array.get(struct.borrow(c, field=x), k), pa)
+            let dp: f64 = space.dot(p, across)
+            let dq: f64 = space.dot(q, across)
+            // Lying in the plane is no crossing; coming from one side to the other is.
+            if dp * dq >= 0.0 { continue }
+            let share: f64 = dp / (dp - dq)
+            let on: space.Vec = space.between(p, q, share)
+            let u: f64 = space.dot(space.cross(on, f), across) / square
+            let v: f64 = space.dot(space.cross(e, on), across) / square
+            if u < 0.0 or v < 0.0 or u + v > 1.0 { continue }
+            array.push(struct.borrow(c, field=crossings), Cross {side: j, tri: number, t: share, u: u, v: v})
+          }
+          z = z + 1
+        }
+        y = y + 1
+      }
+      x = x + 1
+    }
+  }
+  array.len(struct.borrow(c, field=crossings))
+}
+// A small fold crushed into itself is a knot that no pulling along its cuts undoes: all its threads are as long as they want to
+// be, so it springs back. Its points are laid evenly between the untangled ones around them, once, and the threads take it
+// from there.
+fn lay_out(c: ref<Heap>) -> unit effects {alloc} {
+  let points: u64 = count(c)
+  var round: u64 = 0
+  loop {
+    if round == 30 { break }
+    var sums: array<space.Vec> = array.repeat(space.zero(), points)
+    var times: array<f64> = array.repeat(0.0, points)
+    var i: u64 = 0
+    loop {
+      if i + 1 >= array.len(struct.borrow(c, field=sides)) { break }
+      let a: u64 = array.get(struct.borrow(c, field=sides), i)
+      let b: u64 = array.get(struct.borrow(c, field=sides), i + 1)
+      i = i + 2
+      if not (is_tangled(c, a) or is_tangled(c, b)) { continue }
+      let one: space.Vec = array.get(sums, a)
+      array.set(sums, a, space.plus(one, array.get(struct.borrow(c, field=x), b)))
+      let two: space.Vec = array.get(sums, b)
+      array.set(sums, b, space.plus(two, array.get(struct.borrow(c, field=x), a)))
+      let na: f64 = array.get(times, a)
+      array.set(times, a, na + 1.0)
+      let nb: f64 = array.get(times, b)
+      array.set(times, b, nb + 1.0)
+    }
+    i = 0
+    loop {
+      if i == points { break }
+      if is_tangled(c, i) and array.get(times, i) > 0.0 and inv_of(c, i) > 0.0 {
+        let by: space.Vec = space.minus(space.times(array.get(sums, i), 1.0 / array.get(times, i)), array.get(struct.borrow(c, field=x), i))
+        go(c, i, by)
+        start_from(c, i, by)
+      }
+      i = i + 1
+    }
+    round = round + 1
+  }
+  ()
+}
+// Find crossings and move what takes part in them by up to `far` metres the way that shortens the cut. It changes places,
+// not speeds. The answer is how many there were.
+pub fn untangle(c: ref<Heap>, far: f64) -> u64 effects {alloc} {
+  let points: u64 = count(c)
+  clear(struct.borrow(c, field=tangled))
+  var i: u64 = 0
+  loop {
+    if i == points { break }
+    array.push(struct.borrow(c, field=tangled), false)
+    i = i + 1
+  }
+  clear(struct.borrow(c, field=crossed))
+  let found: u64 = find_crossings(c)
+  if found == 0 { return 0 }
+  var moves: array<space.Vec> = array.repeat(space.zero(), points)
+  var times: array<f64> = array.repeat(0.0, points)
+  i = 0
+  loop {
+    if i == found { break }
+    let k: Cross = array.get(struct.borrow(c, field=crossings), i)
+    i = i + 1
+    let p: u64 = array.get(struct.borrow(c, field=sides), 2 * k.side)
+    let q: u64 = array.get(struct.borrow(c, field=sides), 2 * k.side + 1)
+    let a: u64 = array.get(struct.borrow(c, field=tris), 3 * k.tri)
+    let b: u64 = array.get(struct.borrow(c, field=tris), 3 * k.tri + 1)
+    let d: u64 = array.get(struct.borrow(c, field=tris), 3 * k.tri + 2)
+    var who: array<u64> = [p, q, a, b, d]
+    var share: array<f64> = [1.0 - k.t, k.t, k.u + k.v - 1.0, -k.u, -k.v]
+    var m: u64 = 2
+    loop {
+      if m == 5 { break }
+      let corner: u64 = array.get(who, m)
+      array.push(struct.borrow(c, field=crossed), pair_key(p, corner))
+      array.push(struct.borrow(c, field=crossed), pair_key(q, corner))
+      m = m + 1
+    }
+    let pp: space.Vec = array.get(struct.borrow(c, field=x), p)
+    let e: space.Vec = space.unit_or(space.minus(array.get(struct.borrow(c, field=x), q), pp), space.zero())
+    let pa: space.Vec = array.get(struct.borrow(c, field=x), a)
+    let n: space.Vec = space.unit_or(space.cross(space.minus(array.get(struct.borrow(c, field=x), b), pa), space.minus(array.get(struct.borrow(c, field=x), d), pa)), space.zero())
+    let through: f64 = space.dot(e, n)
+    var way: space.Vec = space.zero()
+    var wing: u64 = 0
+    loop {
+      if wing == 2 { break }
+      let r: u64 = array.get(struct.borrow(c, field=wings), 2 * k.side + wing)
+      wing = wing + 1
+      if r == NONE { continue }
+      // Where the face beside the side meets the triangle's plane, going away from the side.
+      let to: space.Vec = space.minus(array.get(struct.borrow(c, field=x), r), pp)
+      let into: space.Vec = space.minus(to, space.times(e, space.dot(to, e)))
+      let face: space.Vec = space.unit_or(space.cross(e, into), space.zero())
+      var line: space.Vec = space.unit_or(space.cross(n, face), space.zero())
+      if space.dot(line, into) < 0.0 { line = space.times(line, -1.0) }
+      // The side slides along that line, and with it the crossing along the side itself.
+      let slant: f64 = if fl.abs(through) > 0.05 { through } else if through < 0.0 { -0.05 } else { 0.05 }
+      way = space.plus(way, space.minus(line, space.times(n, 2.0 * space.dot(e, line) / slant)))
+    }
+    let size: f64 = space.length(way)
+    // Straight for the longest cuts, gently where the two faces beside the side pull nearly against each other.
+    let step: space.Vec = if size > 1.0e-9 { space.times(way, far / fl.sqrt(size * size + 0.04)) } else { space.zero() }
+    var sum: f64 = 0.0
+    var all: f64 = 0.0
+    var j: u64 = 0
+    loop {
+      if j == 5 { break }
+      let w: f64 = inv_of(c, array.get(who, j))
+      sum = sum + w * array.get(share, j) * array.get(share, j)
+      all = all + w
+      array.set(struct.borrow(c, field=tangled), array.get(who, j), true)
+      j = j + 1
+    }
+    sum = most_of(sum, 0.05 * all)
+    // What crosses a closed piece is not to be drawn to where the cut is short, but out.
+    if sum <= 0.0 or is_other_full(c, p, a) or is_other_full(c, a, p) { continue }
+    j = 0
+    loop {
+      if j == 5 { break }
+      let m: u64 = array.get(who, j)
+      let held: space.Vec = array.get(moves, m)
+      array.set(moves, m, space.plus(held, space.times(step, inv_of(c, m) * array.get(share, j) / sum)))
+      let before: f64 = array.get(times, m)
+      array.set(times, m, before + 1.0)
+      j = j + 1
+    }
+  }
+  collide.sort_numbers(struct.borrow(c, field=crossed))
+  // Large tangles would only be pressed flat by this; the pull along their cuts has more to go by.
+  if c.knotted and found <= 60 { lay_out(c) }
+  i = 0
+  loop {
+    if i == points { break }
+    let n: f64 = array.get(times, i)
+    if n > 0.0 {
+      // The mean of what its crossings ask for, no farther than one of them may go.
+      var by: space.Vec = space.times(array.get(moves, i), 1.0 / n)
+      let long: f64 = space.length(by)
+      if long > far { by = space.times(by, far / long) }
+      go(c, i, by)
+      start_from(c, i, by)
+    }
+    i = i + 1
+  }
+  found
+}

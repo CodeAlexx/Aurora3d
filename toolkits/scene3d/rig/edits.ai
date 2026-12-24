@@ -1,0 +1,668 @@
+// Changing a character: edits that keep everything that belongs together together (skin, poses, movements and rules
+// follow the bones), and a document that can undo them exactly. No windows here.
+//
+// An edit takes a character and either does all of it or answers with a sentence and leaves it as it was, when it is
+// done through `change`. Called on a bare character, a refused edit may leave it half done.
+module toolkit.scene3d.rig.edits
+import "../space.ai" as space
+import "skeleton.ai" as skeleton
+import "pose.ai" as pose
+import "skin.ai" as skin
+import "mesh.ai" as mesh
+import "weigh.ai" as weigh
+import "clip.ai" as clip
+import "solve.ai" as solve
+import "character.ai" as character
+import "fit.ai" as fit
+import "people.ai" as people
+import "retarget.ai" as retarget
+import std.float as fl
+
+fn no(words: str) -> result<unit, string> effects {alloc} { result.err(string.copy(words)) }
+fn slot_for(c: ref<character.Character>, id: u64) -> result<u64, string> effects {alloc} {
+  match skeleton.slot_of(struct.borrow(c, field=bones), id) { some(slot) => result.ok(slot), none => result.err(string.copy("There is no such bone.")), }
+}
+
+// ---------------------------------------------------------------- bones
+// After bones changed how they rest while the surfaces stayed where they are: bind them to the new rest, and keep
+// what poses and movements do as a difference from it. `old` is the skeleton from before, with the same bones.
+fn follow_rest(c: ref<character.Character>, old: ref<skeleton.Skeleton>) -> result<unit, string> effects {alloc} {
+  let bones: ref<skeleton.Skeleton> = struct.borrow(c, field=bones)
+  var before: array<space.Place> = skeleton.rest_places(old)
+  var after: array<space.Place> = skeleton.rest_places(bones)
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(c, field=surfaces)) { break }
+    let s: ref<skin.Surface> = array.borrow(struct.borrow(c, field=surfaces), i)
+    var j: u64 = 0
+    loop {
+      if j == array.len(struct.borrow(s, field=bones)) { break }
+      let id: u64 = array.get(struct.borrow(s, field=bones), j)
+      let was: u64 = option.unwrap(skeleton.slot_of(old, id))
+      let now: u64 = option.unwrap(skeleton.slot_of(bones, id))
+      let a: space.Place = array.get(before, was)
+      let b: space.Place = array.get(after, now)
+      if apart(a, b) > 1.0e-12 {
+        let undo: space.Place = match space.inverse(b) { some(m) => m, none => { return no("A bone would be squeezed flat.") }, }
+        let held: space.Place = array.get(struct.borrow(s, field=inverse), j)
+        array.set(struct.borrow(s, field=inverse), j, space.inside(space.inside(undo, a), held))
+      }
+      j = j + 1
+    }
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(c, field=poses)) { break }
+    let k: ref<pose.Kept> = array.borrow(struct.borrow(c, field=poses), i)
+    var j: u64 = 0
+    loop {
+      if j == array.len(struct.borrow(k, field=bones)) { break }
+      let id: u64 = array.get(struct.borrow(k, field=bones), j)
+      match skeleton.slot_of(old, id) {
+        some(was) => {
+          let a: ref<skeleton.Bone> = array.borrow(struct.borrow(old, field=bones), was)
+          let b: ref<skeleton.Bone> = array.borrow(struct.borrow(bones, field=bones), option.unwrap(skeleton.slot_of(bones, id)))
+          let p: ref<pose.Pose> = struct.borrow(k, field=pose)
+          if space.distance(a.at, b.at) > 0.0 { pose.set_at(p, j, space.plus(pose.at_of(p, j), space.minus(b.at, a.at))) }
+          if space.apart(a.turn, b.turn) > 1.0e-9 { pose.set_turn(p, j, space.quat_unit(space.then_by(b.turn, space.then_by(space.back(a.turn), pose.turn_of(p, j))))) } },
+        none => {},
+      }
+      j = j + 1
+    }
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(c, field=clips)) { break }
+    let k: ref<clip.Clip> = array.borrow(struct.borrow(c, field=clips), i)
+    var j: u64 = 0
+    loop {
+      if j == array.len(struct.borrow(k, field=channels)) { break }
+      let ch: ref<clip.Channel> = array.borrow(struct.borrow(k, field=channels), j)
+      j = j + 1
+      if ch.path > 1 { continue }
+      let was: u64 = match skeleton.slot_of(old, ch.bone) { some(slot) => slot, none => { continue }, }
+      let a: ref<skeleton.Bone> = array.borrow(struct.borrow(old, field=bones), was)
+      let b: ref<skeleton.Bone> = array.borrow(struct.borrow(bones, field=bones), option.unwrap(skeleton.slot_of(bones, ch.bone)))
+      if ch.path == 0 { move_keys(ch, space.minus(b.at, a.at), space.still()) }
+      if ch.path == 1 { turn_keys(ch, space.then_by(b.turn, space.back(a.turn)), space.still()) }
+    }
+    i = i + 1
+  }
+  result.ok(())
+}
+fn apart(a: space.Place, b: space.Place) -> f64 effects {} { space.distance(a.x, b.x) + space.distance(a.y, b.y) + space.distance(a.z, b.z) + space.distance(a.at, b.at) }
+// Every key turned by `by` and then moved; slopes of cubic keys are only turned.
+fn move_keys(ch: ref<clip.Channel>, more: space.Vec, by: space.Quat) -> unit effects {} {
+  let turned: bool = space.apart(by, space.still()) > 1.0e-9
+  if not turned and space.length(more) == 0.0 { return () }
+  let cubic: bool = ch.way == 2
+  let values: ref<array<f32>> = struct.borrow(ch, field=values)
+  var i: u64 = 0
+  loop {
+    if i * 3 == array.len(values) { break }
+    var v: space.Vec = skin.point_at(values, i)
+    if turned { v = space.turned(by, v) }
+    if not cubic or i % 3 == 1 { v = space.plus(v, more) }
+    array.set(values, i * 3, cast.float(v.x))
+    array.set(values, i * 3 + 1, cast.float(v.y))
+    array.set(values, i * 3 + 2, cast.float(v.z))
+    i = i + 1
+  }
+  ()
+}
+// Every key q becomes first * q * last. Slopes go the same way, for the product is even in q.
+fn turn_keys(ch: ref<clip.Channel>, first: space.Quat, last: space.Quat) -> unit effects {} {
+  if space.apart(first, space.still()) < 1.0e-9 and space.apart(last, space.still()) < 1.0e-9 { return () }
+  let values: ref<array<f32>> = struct.borrow(ch, field=values)
+  var i: u64 = 0
+  loop {
+    if i == array.len(values) { break }
+    let x: f64 = cast.float(array.get(values, i))
+    let y: f64 = cast.float(array.get(values, i + 1))
+    let z: f64 = cast.float(array.get(values, i + 2))
+    let w: f64 = cast.float(array.get(values, i + 3))
+    let q: space.Quat = space.then_by(space.then_by(first, space.quat(x, y, z, w)), last)
+    array.set(values, i, cast.float(q.x))
+    array.set(values, i + 1, cast.float(q.y))
+    array.set(values, i + 2, cast.float(q.z))
+    array.set(values, i + 3, cast.float(q.w))
+    i = i + 4
+  }
+  ()
+}
+// Add a bone on another (0: on nothing) from one point of the character at rest to another, along the axes of a limb: -Y goes
+// along it, +Z to the front. The answer is its id.
+pub fn add_bone(c: ref<character.Character>, parent: u64, name: str, from: space.Vec, to: space.Vec) -> result<u64, string> effects {alloc} {
+  let bones: ref<skeleton.Skeleton> = struct.borrow(c, field=bones)
+  if not space.finite(from) or not space.finite(to) or space.distance(from, to) < 1.0e-6 { return result.err(string.copy("A bone needs two different ends.")) }
+  if str.len(name) == 0 { return result.err(string.copy("A bone needs a name.")) }
+  let along: space.Vec = space.unit_or(space.minus(to, from), space.vec(0.0, -1.0, 0.0))
+  var turn: space.Quat = skeleton.from_to(space.vec(0.0, -1.0, 0.0), along)
+  var at: space.Vec = from
+  var on: u64 = skeleton.NONE
+  if parent != 0 {
+    on = match skeleton.slot_of(bones, parent) { some(slot) => slot, none => { return result.err(string.copy("There is no such bone to hang it on.")) }, }
+    var places: array<space.Place> = skeleton.rest_places(bones)
+    var turns: array<space.Quat> = skeleton.rest_turns(bones)
+    at = match space.inverse(array.get(places, on)) { some(m) => space.point(m, from), none => { return result.err(string.copy("The bone it hangs on is squeezed flat.")) }, }
+    turn = space.quat_unit(space.then_by(space.back(array.get(turns, on)), turn))
+  }
+  let slot: u64 = skeleton.add(bones, on, skeleton.bone(name, at, turn, space.vec(0.0, -space.distance(from, to), 0.0)))
+  result.ok(array.borrow(struct.borrow(bones, field=bones), slot).id)
+}
+// Take a bone out. What hung on it hangs on its parent and stays where it was; what it held of the surfaces its
+// parent holds, or its first child when it had none; its keys and the rules about it go.
+pub fn remove_bone(c: ref<character.Character>, id: u64) -> result<unit, string> effects {alloc} {
+  let slot: u64 = try slot_for(c, id)
+  let bones: ref<skeleton.Skeleton> = struct.borrow(c, field=bones)
+  let gone: skeleton.Bone = skeleton.copy_bone(array.borrow(struct.borrow(bones, field=bones), slot))
+  let parent: u64 = gone.parent
+  let here: space.Place = skeleton.resting(gone)
+  var heir: u64 = if (parent == skeleton.NONE) { 0 } else { array.borrow(struct.borrow(bones, field=bones), parent).id }
+  var left: array<skeleton.Bone> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == skeleton.count(bones) { break }
+    if i != slot {
+      var b: skeleton.Bone = skeleton.copy_bone(array.borrow(struct.borrow(bones, field=bones), i))
+      if b.parent == slot {
+        if heir == 0 { heir = b.id }
+        b.at = space.point(here, b.at)
+        b.turn = space.quat_unit(space.then_by(gone.turn, b.turn))
+        b.zero = space.quat_unit(space.then_by(gone.turn, b.zero))
+        b.parent = parent
+      } else if (b.parent != skeleton.NONE) and b.parent > slot { b.parent = b.parent - 1 }
+      array.push(left, b)
+    }
+    i = i + 1
+  }
+  if heir == 0 and array.len(struct.borrow(c, field=surfaces)) > 0 { return no("This is the last bone, and surfaces hang on it.") }
+  let _ = struct.replace(bones, left, field=bones)
+  var places: array<space.Place> = skeleton.rest_places(struct.borrow(c, field=bones))
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(c, field=surfaces)) { break }
+    let s: ref<skin.Surface> = array.borrow(struct.borrow(c, field=surfaces), i)
+    var j: u64 = 0
+    var mine: option<u64> = option.none()
+    var other: option<u64> = option.none()
+    loop {
+      if j == array.len(struct.borrow(s, field=bones)) { break }
+      if array.get(struct.borrow(s, field=bones), j) == id { mine = option.some(j) }
+      if array.get(struct.borrow(s, field=bones), j) == heir { other = option.some(j) }
+      j = j + 1
+    }
+    match mine {
+      some(old) => {
+        let undo: space.Place = match space.inverse(array.get(places, option.unwrap(skeleton.slot_of(struct.borrow(c, field=bones), heir)))) { some(m) => m, none => { return no("The next bone is squeezed flat.") }, }
+        match other {
+          none => {
+            array.set(struct.borrow(s, field=bones), old, heir)
+            array.set(struct.borrow(s, field=inverse), old, undo) },
+          some(to) => {
+            // Both were there: its number goes over to the heir's, and the last in the list takes its place.
+            let last: u64 = array.len(struct.borrow(s, field=bones)) - 1
+            let a: u32 = cast.wrap(old)
+            let b: u32 = cast.wrap(to)
+            let z: u32 = cast.wrap(last)
+            j = 0
+            loop {
+              if j == array.len(struct.borrow(s, field=joints)) { break }
+              var n: u32 = array.get(struct.borrow(s, field=joints), j)
+              if n == a { n = b }
+              if n == z { n = a }
+              array.set(struct.borrow(s, field=joints), j, n)
+              j = j + 1
+            }
+            let last_id: u64 = option.unwrap(array.pop(struct.borrow(s, field=bones)))
+            let last_place: space.Place = option.unwrap(array.pop(struct.borrow(s, field=inverse)))
+            if old != last {
+              array.set(struct.borrow(s, field=bones), old, last_id)
+              array.set(struct.borrow(s, field=inverse), old, last_place)
+            }
+            weigh.normalise(s) },
+        } },
+      none => {},
+    }
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(c, field=clips)) { break }
+    let k: ref<clip.Clip> = array.borrow(struct.borrow(c, field=clips), i)
+    var kept: array<clip.Channel> = array.new()
+    var j: u64 = 0
+    loop {
+      if j == array.len(struct.borrow(k, field=channels)) { break }
+      let ch: ref<clip.Channel> = array.borrow(struct.borrow(k, field=channels), j)
+      if ch.bone != id or ch.path == 3 or ch.path > 5 { array.push(kept, clip.copy_channel(ch)) }
+      j = j + 1
+    }
+    let _ = struct.replace(k, kept, field=channels)
+    if k.traveller == id { k.traveller = 0 }
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(c, field=layers)) { break }
+    let l: ref<clip.Layer> = array.borrow(struct.borrow(c, field=layers), i)
+    if l.under == id { l.under = heir }
+    i = i + 1
+  }
+  var rules: array<solve.Rule> = array.new()
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(c, field=rules)) { break }
+    let r: ref<solve.Rule> = array.borrow(struct.borrow(c, field=rules), i)
+    var about: bool = r.bone == id or r.target == id or r.pole_bone == id
+    var j: u64 = 0
+    loop {
+      if j == array.len(struct.borrow(r, field=switches)) { break }
+      if array.get(struct.borrow(r, field=switches), j).parent == id { about = true }
+      j = j + 1
+    }
+    if not about { array.push(rules, solve.copy_rule(r)) }
+    i = i + 1
+  }
+  let _ = struct.replace(c, rules, field=rules)
+  result.ok(())
+}
+// Move a joint of the resting skeleton to another point. Nothing else moves: the bones on it stay where they are, a
+// parent that ended there ends there again, the surfaces stay. For fitting a skeleton into a surface.
+pub fn move_joint(c: ref<character.Character>, id: u64, to: space.Vec) -> result<unit, string> effects {alloc} {
+  let slot: u64 = try slot_for(c, id)
+  if not space.finite(to) { return no("That is no place.") }
+  let old: skeleton.Skeleton = skeleton.copy(struct.borrow(c, field=bones))
+  var before: skeleton.Skeleton = old
+  let bones: ref<skeleton.Skeleton> = struct.borrow(c, field=bones)
+  var places: array<space.Place> = skeleton.rest_places(bones)
+  let here: space.Place = array.get(places, slot)
+  let b: ref<skeleton.Bone> = array.borrow(struct.borrow(bones, field=bones), slot)
+  let parent: u64 = b.parent
+  let end: space.Vec = space.point(here, b.tail)
+  var at: space.Vec = to
+  if (parent != skeleton.NONE) {
+    let above: space.Place = array.get(places, parent)
+    let undo: space.Place = match space.inverse(above) { some(m) => m, none => { return no("The bone it hangs on is squeezed flat.") }, }
+    at = space.point(undo, to)
+    let p: ref<skeleton.Bone> = array.borrow(struct.borrow(bones, field=bones), parent)
+    let size: f64 = space.length(p.tail)
+    if space.distance(space.point(above, p.tail), here.at) < 0.001 * size + 1.0e-9 { p.tail = at }
+  }
+  let child: ref<skeleton.Bone> = array.borrow(struct.borrow(bones, field=bones), slot)
+  child.at = at
+  let moved: space.Place = space.Place {x: here.x, y: here.y, z: here.z, at: to}
+  let undo: space.Place = match space.inverse(moved) { some(m) => m, none => { return no("The bone is squeezed flat.") }, }
+  child.tail = space.point(undo, end)
+  var i: u64 = slot + 1
+  loop {
+    if i == skeleton.count(bones) { break }
+    let one: ref<skeleton.Bone> = array.borrow(struct.borrow(bones, field=bones), i)
+    if one.parent == slot { one.at = space.point(undo, array.get(places, i).at) }
+    i = i + 1
+  }
+  follow_rest(c, before)
+}
+// Turn a bone's own axes about its length, to a roll in degrees (skeleton.roll). Nothing moves, at rest or in motion.
+pub fn set_roll(c: ref<character.Character>, id: u64, degrees: f64) -> result<unit, string> effects {alloc} {
+  let slot: u64 = try slot_for(c, id)
+  if not fl.is_finite(degrees) { return no("A roll is an angle in degrees.") }
+  let bones: ref<skeleton.Skeleton> = struct.borrow(c, field=bones)
+  let by: space.Quat = space.about(skeleton.way(array.borrow(struct.borrow(bones, field=bones), slot)), space.radians(degrees - skeleton.roll(bones, slot)))
+  let undo: space.Quat = space.back(by)
+  skeleton.turn_axes(bones, slot, by)
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(c, field=surfaces)) { break }
+    let s: ref<skin.Surface> = array.borrow(struct.borrow(c, field=surfaces), i)
+    var j: u64 = 0
+    loop {
+      if j == array.len(struct.borrow(s, field=bones)) { break }
+      if array.get(struct.borrow(s, field=bones), j) == id {
+        let held: space.Place = array.get(struct.borrow(s, field=inverse), j)
+        array.set(struct.borrow(s, field=inverse), j, space.inside(space.place(undo, space.zero()), held))
+      }
+      j = j + 1
+    }
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(c, field=poses)) { break }
+    let k: ref<pose.Kept> = array.borrow(struct.borrow(c, field=poses), i)
+    var j: u64 = 0
+    loop {
+      if j == array.len(struct.borrow(k, field=bones)) { break }
+      let one: u64 = array.get(struct.borrow(k, field=bones), j)
+      let p: ref<pose.Pose> = struct.borrow(k, field=pose)
+      if one == id { pose.set_turn(p, j, space.quat_unit(space.then_by(pose.turn_of(p, j), by))) } else if hangs_on(struct.borrow(c, field=bones), one, slot) {
+        pose.set_turn(p, j, space.quat_unit(space.then_by(undo, pose.turn_of(p, j))))
+        pose.set_at(p, j, space.turned(undo, pose.at_of(p, j)))
+      }
+      j = j + 1
+    }
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(c, field=clips)) { break }
+    let k: ref<clip.Clip> = array.borrow(struct.borrow(c, field=clips), i)
+    var j: u64 = 0
+    loop {
+      if j == array.len(struct.borrow(k, field=channels)) { break }
+      let ch: ref<clip.Channel> = array.borrow(struct.borrow(k, field=channels), j)
+      if ch.bone == id and ch.path == 1 { turn_keys(ch, space.still(), by) }
+      if ch.path < 2 and hangs_on(struct.borrow(c, field=bones), ch.bone, slot) { if ch.path == 1 { turn_keys(ch, undo, space.still()) } else { move_keys(ch, space.zero(), undo) } }
+      j = j + 1
+    }
+    i = i + 1
+  }
+  // What rules say in the bone's own axes.
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(c, field=rules)) { break }
+    let r: ref<solve.Rule> = array.borrow(struct.borrow(c, field=rules), i)
+    if r.bone == id {
+      r.tip = space.turned(undo, r.tip)
+      r.aim = space.turned(undo, r.aim)
+      r.up = space.turned(undo, r.up)
+      if r.kind == 2 or r.kind == 5 { return no("A rule copies or carries this bone's turn; take it out first.") }
+      if r.kind == 7 {
+        var j: u64 = 0
+        loop {
+          if j == array.len(struct.borrow(r, field=points)) { break }
+          let held: space.Vec = array.get(struct.borrow(r, field=points), j)
+          array.set(struct.borrow(r, field=points), j, space.turned(undo, held))
+          j = j + 1
+        }
+      }
+    }
+    if r.target == id { r.at = space.turned(undo, r.at) }
+    if r.pole_bone == id { r.pole = space.turned(undo, r.pole) }
+    i = i + 1
+  }
+  result.ok(())
+}
+fn hangs_on(s: ref<skeleton.Skeleton>, id: u64, slot: u64) -> bool effects {} {
+  match skeleton.slot_of(s, id) { some(one) => array.borrow(struct.borrow(s, field=bones), one).parent == slot, none => false, }
+}
+// Limits of a joint in degrees, seen from its zero (skeleton.Bone); wanted false takes them away.
+pub fn set_limits(c: ref<character.Character>, id: u64, wanted: bool, low: space.Turn, high: space.Turn) -> result<unit, string> effects {alloc} {
+  let slot: u64 = try slot_for(c, id)
+  let b: ref<skeleton.Bone> = array.borrow(struct.borrow(struct.borrow(c, field=bones), field=bones), slot)
+  b.limited = wanted
+  if wanted {
+    b.low = low
+    b.high = high
+  }
+  result.ok(())
+}
+pub fn set_stretch(c: ref<character.Character>, id: u64, shortest: f64, longest: f64) -> result<unit, string> effects {alloc} {
+  let slot: u64 = try slot_for(c, id)
+  let b: ref<skeleton.Bone> = array.borrow(struct.borrow(struct.borrow(c, field=bones), field=bones), slot)
+  b.shortest = shortest
+  b.longest = longest
+  result.ok(())
+}
+pub fn rename_bone(c: ref<character.Character>, id: u64, name: str) -> result<unit, string> effects {alloc} {
+  let slot: u64 = try slot_for(c, id)
+  if str.len(name) == 0 { return no("A bone needs a name.") }
+  match skeleton.named(struct.borrow(c, field=bones), name) { some(other) => { if other != slot { return no("Another bone has that name.") } }, none => {}, }
+  let b: ref<skeleton.Bone> = array.borrow(struct.borrow(struct.borrow(c, field=bones), field=bones), slot)
+  let _ = struct.replace(b, string.copy(name), field=name)
+  result.ok(())
+}
+
+// ---------------------------------------------------------------- weights
+// New weights for all surfaces from the skeleton at rest. Surfaces that were bound to another rest are taken as they
+// stand now.
+pub fn weigh_all(c: ref<character.Character>, how: weigh.Settings) -> result<u64, string> effects {alloc} {
+  let bones: skeleton.Skeleton = skeleton.copy(struct.borrow(c, field=bones))
+  var held: skeleton.Skeleton = bones
+  var everybody: array<u64> = array.new()
+  weigh.automatic(struct.borrow(c, field=surfaces), held, everybody, how)
+}
+fn surface_slot(c: ref<character.Character>, id: u64) -> result<u64, string> effects {alloc} {
+  match character.surface_by(c, id) { some(slot) => result.ok(slot), none => result.err(string.copy("There is no such surface.")), }
+}
+pub fn smooth_weights(c: ref<character.Character>, surface: u64, rounds: u64) -> result<unit, string> effects {alloc} {
+  let slot: u64 = try surface_slot(c, surface)
+  if rounds == 0 or rounds > 1000 { return no("Weights are evened out 1 to 1000 times.") }
+  weigh.smooth(array.borrow(struct.borrow(c, field=surfaces), slot), rounds, 0.5)
+  result.ok(())
+}
+pub fn mirror_weights(c: ref<character.Character>, surface: u64, from_left: bool) -> result<unit, string> effects {alloc} {
+  let slot: u64 = try surface_slot(c, surface)
+  var bones: skeleton.Skeleton = skeleton.copy(struct.borrow(c, field=bones))
+  if not weigh.mirror(array.borrow(struct.borrow(c, field=surfaces), slot), bones, from_left) { return no("This surface has no weights to mirror.") }
+  result.ok(())
+}
+// Paint with a bone given by its id; stroke.joint is filled in.
+pub fn paint_weights(c: ref<character.Character>, surface: u64, bone: u64, stroke: ref<weigh.Stroke>) -> result<u64, string> effects {alloc} {
+  let slot: u64 = try surface_slot(c, surface)
+  var bones: skeleton.Skeleton = skeleton.copy(struct.borrow(c, field=bones))
+  let s: ref<skin.Surface> = array.borrow(struct.borrow(c, field=surfaces), slot)
+  if s.holds == 0 { return result.err(string.copy("This surface has no weights yet; weigh it first.")) }
+  stroke.joint = match weigh.joint_for(s, bones, bone) { some(j) => j, none => { return result.err(string.copy("There is no such bone.")) }, }
+  result.ok(weigh.paint(s, stroke))
+}
+// Give one surface the weights another has at the same places.
+pub fn copy_weights(c: ref<character.Character>, from: u64, to: u64) -> result<unit, string> effects {alloc} {
+  let a: u64 = try surface_slot(c, from)
+  let b: u64 = try surface_slot(c, to)
+  if a == b { return no("A surface has its own weights already.") }
+  var source: skin.Surface = skin.copy(array.borrow(struct.borrow(c, field=surfaces), a))
+  if not weigh.transfer(source, array.borrow(struct.borrow(c, field=surfaces), b)) { return no("There are no weights to copy.") }
+  result.ok(())
+}
+// Find a human skeleton in the surfaces and hang them on it. What the character had of bones, poses, movements and
+// rules goes: they belonged to other bones. The answer is what was found; look at its doubts.
+pub fn fit_human(c: ref<character.Character>, guides: ref<array<fit.Guide>>) -> result<fit.Found, string> effects {alloc} {
+  var found: fit.Found = try fit.human(struct.borrow(c, field=surfaces), guides)
+  let bones: skeleton.Skeleton = fit.bones(found)
+  let _ = struct.replace(c, array.new(), field=poses)
+  let _ = struct.replace(c, array.new(), field=clips)
+  let _ = struct.replace(c, array.new(), field=layers)
+  let _ = struct.replace(c, array.new(), field=rules)
+  let _ = struct.replace(c, bones, field=bones)
+  let _ = try weigh_all(c, weigh.usual())
+  result.ok(found)
+}
+
+// ---------------------------------------------------------------- poses and movements
+// Keep the pose of a moment under a name.
+pub fn keep_moment(c: ref<character.Character>, name: str, time: f64) -> result<u64, string> effects {alloc} {
+  if str.len(name) == 0 { return result.err(string.copy("A pose needs a name.")) }
+  var m: character.Moment = character.at(c, time)
+  result.ok(character.keep_pose(c, name, struct.borrow(m, field=pose)))
+}
+pub fn mirror_pose(c: ref<character.Character>, name: str, new_name: str) -> result<u64, string> effects {alloc} {
+  let slot: u64 = match character.pose_named(c, name) { some(value) => value, none => { return result.err(string.copy("There is no pose of that name.")) }, }
+  var p: pose.Pose = pose.taken_out(struct.borrow(c, field=bones), array.borrow(struct.borrow(c, field=poses), slot))
+  var over: pose.Pose = pose.mirrored(struct.borrow(c, field=bones), p)
+  result.ok(character.keep_pose(c, new_name, over))
+}
+// One of the movements that come along (people.clip_names), for a character with a human skeleton.
+pub fn add_movement(c: ref<character.Character>, name: str, height: f64) -> result<u64, string> effects {alloc} {
+  if not option.is_some(skeleton.named(struct.borrow(c, field=bones), "hips")) or not option.is_some(skeleton.named(struct.borrow(c, field=bones), "left_foot")) { return result.err(string.copy("These movements need the bones of a person made or fitted here.")) }
+  if not (height >= 0.1 and height <= 100.0) { return result.err(string.copy("The height is in metres.")) }
+  match people.movement(struct.borrow(c, field=bones), name, height) {
+    some(made) => result.ok(character.add_clip(c, made)),
+    none => result.err(string.copy("There is no such movement.")),
+  }
+}
+// Learn a movement from somebody else.
+pub fn learn(c: ref<character.Character>, movement: ref<clip.Clip>, teacher: ref<skeleton.Skeleton>, rate: f64, feet: bool) -> result<u64, string> effects {alloc} {
+  var list: array<retarget.Match> = retarget.matches(teacher, struct.borrow(c, field=bones))
+  match retarget.taught(movement, teacher, struct.borrow(c, field=bones), list, rate, feet) {
+    some(made) => result.ok(character.add_clip(c, made)),
+    none => result.err(string.copy("The two skeletons have no bones in common that could be told by their names.")),
+  }
+}
+// Take out a surface, pose, movement, layer or rule by its id. A movement takes its layers along.
+pub fn remove(c: ref<character.Character>, id: u64) -> result<unit, string> effects {alloc} {
+  var found: bool = false
+  var surfaces: array<skin.Surface> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(c, field=surfaces)) { break }
+    let s: ref<skin.Surface> = array.borrow(struct.borrow(c, field=surfaces), i)
+    if s.id == id { found = true } else { array.push(surfaces, skin.copy(s)) }
+    i = i + 1
+  }
+  if found {
+    let _ = struct.replace(c, surfaces, field=surfaces)
+    return result.ok(())
+  }
+  var poses: array<pose.Kept> = array.new()
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(c, field=poses)) { break }
+    let k: ref<pose.Kept> = array.borrow(struct.borrow(c, field=poses), i)
+    if k.id == id { found = true } else { array.push(poses, pose.copy_kept(k)) }
+    i = i + 1
+  }
+  var clips: array<clip.Clip> = array.new()
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(c, field=clips)) { break }
+    let k: ref<clip.Clip> = array.borrow(struct.borrow(c, field=clips), i)
+    if k.id == id { found = true } else { array.push(clips, clip.copy(k)) }
+    i = i + 1
+  }
+  var layers: array<clip.Layer> = array.new()
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(c, field=layers)) { break }
+    let l: ref<clip.Layer> = array.borrow(struct.borrow(c, field=layers), i)
+    if l.id == id or l.clip == id { found = true } else { array.push(layers, clip.copy_layer(l)) }
+    i = i + 1
+  }
+  var rules: array<solve.Rule> = array.new()
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(c, field=rules)) { break }
+    let r: ref<solve.Rule> = array.borrow(struct.borrow(c, field=rules), i)
+    if r.id == id { found = true } else { array.push(rules, solve.copy_rule(r)) }
+    i = i + 1
+  }
+  if not found { return no("There is nothing with that id.") }
+  let _ = struct.replace(c, poses, field=poses)
+  let _ = struct.replace(c, clips, field=clips)
+  let _ = struct.replace(c, layers, field=layers)
+  let _ = struct.replace(c, rules, field=rules)
+  result.ok(())
+}
+
+// ---------------------------------------------------------------- undo
+// One thing that was done: the character from before it (in past) or after it (in future). Surfaces are large, so
+// they are only kept when the edit was to change them.
+pub type Step = struct { was: character.Character, surfaces: bool, what: string, mark: u64 }
+// join: changes with the same join text one after the other are one step, until `settle`.
+pub type Document = struct { now: character.Character, past: array<Step>, future: array<Step>, mark: u64, saved: u64, next_mark: u64, join: string }
+pub fn document(c: character.Character own) -> Document effects {alloc} {
+  Document {now: c, past: array.new(), future: array.new(), mark: 1, saved: 1, next_mark: 2, join: string.new()}
+}
+fn part_of(c: ref<character.Character>, surfaces: bool) -> character.Character effects {alloc} {
+  if surfaces { return character.copy(c) }
+  let held: array<skin.Surface> = struct.replace(c, array.new(), field=surfaces)
+  let out: character.Character = character.copy(c)
+  let _ = struct.replace(c, held, field=surfaces)
+  out
+}
+// Put a step's character in place of the one that is there; what was there comes back in the step's own form.
+fn exchange(doc: ref<Document>, other: character.Character own, surfaces: bool) -> character.Character effects {alloc} {
+  var next: character.Character = other
+  if not surfaces {
+    let held: array<skin.Surface> = struct.replace(struct.borrow(doc, field=now), array.new(), field=surfaces)
+    let _ = struct.replace(next, held, field=surfaces)
+  }
+  struct.replace(doc, next, field=now)
+}
+// Do an edit as one step. surfaces: whether it may change surfaces (weights, bind places); when in doubt say true. An
+// edit that says false and changes them anyway is refused. With an error the character is exactly as before.
+pub fn change<S>(doc: ref<Document>, what: str, join: str, surfaces: bool, state: ref<S>, edit: fn(ref<character.Character>, ref<S>) -> result<unit, string> effects {alloc}) -> result<unit, string> effects {alloc} {
+  let before: character.Character = part_of(struct.borrow(doc, field=now), surfaces)
+  let shape: u64 = if surfaces { 0 } else { print_of(struct.borrow(doc, field=now)) }
+  var outcome: result<unit, string> = edit(struct.borrow(doc, field=now), state)
+  match outcome {
+    err(words) => {
+      let _ = exchange(doc, before, surfaces)
+      return result.err(words) },
+    ok(_) => {},
+  }
+  if not surfaces and print_of(struct.borrow(doc, field=now)) != shape { panic "an edit changed surfaces without saying so" }
+  match character.problem(struct.borrow(doc, field=now)) {
+    some(words) => {
+      let _ = exchange(doc, before, surfaces)
+      return result.err(words) },
+    none => {},
+  }
+  // A joined step only stays one when the step it joins keeps as much.
+  var joined: bool = false
+  let count: u64 = array.len(struct.borrow(doc, field=past))
+  if str.len(join) > 0 and str.eq(str.view(struct.borrow(doc, field=join)), join) and count > 0 {
+    let last: ref<Step> = array.borrow(struct.borrow(doc, field=past), count - 1)
+    joined = last.surfaces or not surfaces
+  }
+  if not joined { array.push(struct.borrow(doc, field=past), Step {was: before, surfaces: surfaces, what: string.copy(what), mark: doc.mark}) }
+  let _ = struct.replace(doc, string.copy(join), field=join)
+  let _ = struct.replace(doc, array.new(), field=future)
+  doc.mark = doc.next_mark
+  doc.next_mark = doc.next_mark + 1
+  result.ok(())
+}
+// A number that changes when surfaces do, for catching an edit that did not say so.
+fn print_of(c: ref<character.Character>) -> u64 effects {} {
+  var h: u64 = array.len(struct.borrow(c, field=surfaces))
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(c, field=surfaces)) { return h }
+    let s: ref<skin.Surface> = array.borrow(struct.borrow(c, field=surfaces), i)
+    h = mul.wrap(h ^ s.id, 0x9E3779B97F4A7C15)
+    let size: u64 = array.len(struct.borrow(s, field=weights))
+    var j: u64 = 0
+    loop {
+      if j == size { break }
+      let w: u32 = cast.bits(array.get(struct.borrow(s, field=weights), j))
+      let n: u32 = array.get(struct.borrow(s, field=joints), j)
+      h = mul.wrap((h ^ (h >> 29)) ^ cast.wrap(w ^ (n << 20)), 0xBF58476D1CE4E5B9)
+      j = j + 1
+    }
+    j = 0
+    loop {
+      if j == array.len(struct.borrow(s, field=inverse)) { break }
+      let m: space.Place = array.get(struct.borrow(s, field=inverse), j)
+      let x: u64 = cast.bits(m.at.x + m.at.y * 3.0 + m.at.z * 7.0)
+      let y: u64 = cast.bits(m.x.x + m.y.y * 3.0 + m.x.y * 7.0)
+      h = mul.wrap((h ^ (h >> 31)) ^ x ^ (y >> 1), 0x94D049BB133111EB)
+      j = j + 1
+    }
+    i = i + 1
+  }
+  h
+}
+pub fn settle(doc: ref<Document>) -> unit effects {alloc} {
+  let _ = struct.replace(doc, string.new(), field=join)
+  ()
+}
+// What was undone, or none when there is nothing left to undo.
+pub fn undo(doc: ref<Document>) -> option<string> effects {alloc} { travel(doc, true) }
+pub fn redo(doc: ref<Document>) -> option<string> effects {alloc} { travel(doc, false) }
+fn travel(doc: ref<Document>, back: bool) -> option<string> effects {alloc} {
+  settle(doc)
+  let taken: option<Step> = if back { array.pop(struct.borrow(doc, field=past)) } else { array.pop(struct.borrow(doc, field=future)) }
+  var step: Step = match taken { some(value) => value, none => { return option.none() }, }
+  let what: string = string.copy(str.view(struct.borrow(step, field=what)))
+  let surfaces: bool = step.surfaces
+  let mark: u64 = step.mark
+  let there: character.Character = struct.replace(step, character.create(""), field=was)
+  let here: character.Character = exchange(doc, there, surfaces)
+  let kept: Step = Step {was: here, surfaces: surfaces, what: string.copy(what), mark: doc.mark}
+  if back { array.push(struct.borrow(doc, field=future), kept) } else { array.push(struct.borrow(doc, field=past), kept) }
+  doc.mark = mark
+  option.some(what)
+}
+pub fn unsaved(doc: ref<Document>) -> bool effects {} { doc.mark != doc.saved }

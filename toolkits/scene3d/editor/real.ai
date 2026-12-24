@@ -1,0 +1,359 @@
+// The realistic picture of the view: it begins small and rough, so that it follows every movement, and gets
+// finer and cleaner in short pieces of work while nothing changes. Any change begins it again.
+//
+//   real.show(r, context, picture, ready, wide, high)     a new or unchanged picture is wanted; quick
+//   real.work(r, context, budget_ns)                      true: `shown` is a better picture than before
+//
+// The editor's lines and names are not part of it; stage.ai lays them over.
+module toolkit.scene3d.editor.real
+import "../scene.ai" as scene
+import "../rig/shine.ai" as shine
+import "../rig/crowd.ai" as crowd
+import "../frame.ai" as frame
+import "../studio/look.ai" as look
+import "../fluids/show.ai" as smoking
+import "../sim/shared.ai" as shared
+import "../studio/live.ai" as live
+import "../studio/studio.ai" as studio
+import "looks.ai" as looks
+import std.draw as draw
+
+// More than this is for the Render panel: the view is for judging, not for keeping.
+pub const MOST: u64 = 256
+// Rough pictures have this many samples, and are cleaned.
+const ROUGH: u64 = 4
+const PIECE_NS: u64 = 14000000
+
+// start_ns, sample_ns, develop_ns, read_ns: how long the last begin, rough samples, cleaning and reading took.
+// key: what the picture was made of; eyeless: the same without the camera. coarse: one picture dot is this many
+// view pixels wide. samples: of the picture being made; seen: how many `shown` has. dot_ns: measured time for one
+// sample of a million dots; clean_ns: for cleaning a million dots. since: when the last change came.
+pub type Real = struct { studio: option<studio.Studio>, key: u64, eyeless: u64, wide: u32, high: u32, coarse: u32, samples: u64, seen: u64, seen_coarse: u32,
+  shown: option<draw.Surface>, dot_ns: f64, since: u64, pictures: u64, restarts: u64, slowest_ns: u64, start_ns: u64, sample_ns: u64,
+  develop_ns: u64, read_ns: u64, clean_ns: f64, cleaning: bool, smoky: bool, opened: u64, readying: bool }
+
+// compile: false when another renderer lends its kernels (studio.lend).
+pub fn open(context: ref<GpuContext>, compile: bool) -> result<Real, string> effects {alloc, gpu} {
+  let made: studio.Studio = if compile { try studio.open(context) } else { try studio.open_beside(context) }
+  result.ok(Real {studio: option.some(made), key: 0, eyeless: 0, wide: 0, high: 0, coarse: 1, samples: 0, seen: 0, seen_coarse: 1, shown: option.none(), dot_ns: 40000000.0,
+    since: 0, pictures: 0, restarts: 0, slowest_ns: 0, start_ns: 0, sample_ns: 0, develop_ns: 0, read_ns: 0, clean_ns: 80000000.0, cleaning: false, smoky: false, opened: 0, readying: true})
+}
+pub fn close(r: Real own) -> unit effects {alloc, gpu} {
+  var old: Real = r
+  match struct.replace(old, option.none(), field=studio) { some(held) => { let _ = studio.close(held) }, none => {}, }
+  ()
+}
+
+// ---------------------------------------------------------------- has anything changed?
+const PRIME: u64 = 2147483647
+fn mix(hash: u64, value: u64) -> u64 effects {} { (hash * 48271 + value % PRIME + 1) % PRIME }
+fn mix_f32(hash: u64, value: f32) -> u64 effects {} {
+  let bits: u32 = cast.bits(value)
+  mix(hash, cast.wrap(bits))
+}
+fn mix_all(hash: u64, list: ref<array<f32>>) -> u64 effects {} {
+  var out: u64 = mix(hash, array.len(list))
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { break }
+    out = mix_f32(out, array.get(list, i))
+    i = i + 1
+  }
+  out
+}
+fn mix_words(hash: u64, words: str) -> u64 effects {} {
+  let raw: view<byte> = str.bytes(words)
+  var out: u64 = hash
+  var i: u64 = 0
+  loop {
+    if i == view.len(raw) { break }
+    let one: u8 = cast.bits(view.get(raw, i))
+    out = mix(out, cast.wrap(one))
+    i = i + 1
+  }
+  out
+}
+// Everything drawn, without the camera.
+fn things_key(picture: ref<frame.Frame>, ready: ref<looks.Ready>) -> u64 effects {alloc} {
+  var out: u64 = 7
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(picture, field=meshes)) { break }
+    let one: ref<frame.Mesh> = array.borrow(struct.borrow(picture, field=meshes), i)
+    out = mix(mix(mix(out, one.key), one.version), array.len(struct.borrow(one, field=indices)))
+    // A mesh without a key is told by its numbers.
+    if one.key == 0 { out = mix_all(out, struct.borrow(one, field=positions)) }
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(picture, field=instances)) { break }
+    let one: ref<frame.Instance> = array.borrow(struct.borrow(picture, field=instances), i)
+    out = mix_all(out, struct.borrow(one, field=model))
+    out = mix(mix(mix(mix(mix(out, cast.wrap(one.mesh)), cast.wrap(one.object_id)), cast.wrap(one.r)), cast.wrap(one.g)), cast.wrap(one.b))
+    i = i + 1
+  }
+  let light: frame.Light = picture.light
+  out = mix_f32(mix_f32(mix_f32(out, light.x), light.y), light.z)
+  out = match look.Look_encode(struct.borrow(ready, field=look)) { ok(words) => mix_words(out, words), err(_) => out, }
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(ready, field=windows)) { break }
+    out = mix(out, array.get(struct.borrow(ready, field=windows), i))
+    i = i + 1
+  }
+  out
+}
+fn eye_key(picture: ref<frame.Frame>, wide: u32, high: u32) -> u64 effects {} {
+  let eye: ref<frame.Camera> = struct.borrow(picture, field=camera)
+  var out: u64 = mix_all(11, struct.borrow(eye, field=view))
+  out = mix_f32(mix_f32(mix_f32(mix_f32(out, eye.fov_y), eye.near), eye.far), eye.flat_height)
+  mix(mix(out, cast.wrap(wide)), cast.wrap(high))
+}
+
+// ---------------------------------------------------------------- the picture
+fn begin(r: ref<Real>, context: ref<GpuContext>, picture: ref<frame.Frame>, ready: ref<looks.Ready>, coarse: u32, afresh: bool) -> result<unit, string> effects {alloc, fs.read, gpu, thread, time} {
+  let s: ref<studio.Studio> = match struct.borrow(r, field=studio) { some(value) => value, none => { return result.err("the realistic view is closed.") }, }
+  let quality: option<look.Quality> = look.quality("Preview")
+  var bounces: u32 = 10
+  var clamp: f64 = 8.0
+  match quality { some(q) => {
+      bounces = cast.sat(q.bounces)
+      clamp = q.clamp }, none => {}, }
+  let wide: u32 = (r.wide + coarse - 1) / coarse
+  let high: u32 = (r.high + coarse - 1) / coarse
+  // Another scene or light is measured anew; a moving camera keeps its exposure, or the picture would pump.
+  if afresh { studio.forget_exposure(s) }
+  r.coarse = coarse
+  r.samples = 0
+  r.cleaning = false
+  let began: u64 = time.monotonic_ns()
+  try studio.start(context, s, picture, picture, struct.borrow(ready, field=look), array.view(struct.borrow(ready, field=windows)),
+    studio.Settings {width: wide, height: high, bounces: bounces, clamp: clamp})
+  r.start_ns = time.monotonic_ns() - began
+  result.ok(())
+}
+fn dots(r: ref<Real>) -> f64 effects {} {
+  let wide: f64 = cast.float((r.wide + r.coarse - 1) / r.coarse)
+  let high: f64 = cast.float((r.high + r.coarse - 1) / r.coarse)
+  wide * high / 1000000.0
+}
+fn sample(r: ref<Real>, context: ref<GpuContext>) -> result<unit, string> effects {alloc, gpu, time} {
+  let s: ref<studio.Studio> = match struct.borrow(r, field=studio) { some(value) => value, none => { return result.err("the realistic view is closed.") }, }
+  let start: u64 = time.monotonic_ns()
+  try studio.add_samples(context, s, 1)
+  let took: u64 = time.monotonic_ns() - start
+  r.samples = r.samples + 1
+  if took > r.slowest_ns { r.slowest_ns = took }
+  let one: f64 = cast.float(took)
+  let share: f64 = one / dots(r)
+  // The first sample of a run also waits for uploads; a slow mean follows real changes soon enough.
+  r.dot_ns = r.dot_ns * 0.8 + share * 0.2
+  result.ok(())
+}
+fn take(r: ref<Real>, context: ref<GpuContext>) -> result<unit, string> effects {alloc, gpu, time} {
+  let s: ref<studio.Studio> = match struct.borrow(r, field=studio) { some(value) => value, none => { return result.err("the realistic view is closed.") }, }
+  let began: u64 = time.monotonic_ns()
+  if not r.cleaning { let _ = try studio.develop(context, s, true) }
+  r.cleaning = false
+  let between: u64 = time.monotonic_ns()
+  let fresh: draw.Surface = try studio.surface(context, s)
+  // Only rough pictures are cleaned in one go.
+  if r.coarse != 1 {
+    r.develop_ns = between - began
+    let cleaned: f64 = cast.float(r.develop_ns)
+    r.clean_ns = r.clean_ns * 0.5 + cleaned / dots(r) * 0.5
+  }
+  r.read_ns = time.monotonic_ns() - between
+  let _ = struct.replace(r, option.some(fresh), field=shown)
+  r.seen = r.samples
+  r.seen_coarse = r.coarse
+  r.pictures = r.pictures + 1
+  result.ok(())
+}
+// How coarse a picture has to be so that its samples fit in one piece of work.
+fn rough_enough(r: ref<Real>) -> u32 effects {} {
+  let across: f64 = cast.float(r.wide)
+  let down: f64 = cast.float(r.high)
+  let whole: f64 = across * down / 1000000.0 * (r.dot_ns * cast.float(ROUGH) + r.clean_ns)
+  var coarse: u32 = 2
+  loop {
+    let share: f64 = cast.float(coarse * coarse)
+    if coarse >= 8 or whole / share <= cast.float(PIECE_NS) { break }
+    coarse = coarse + 1
+  }
+  coarse
+}
+// The smoke and fire of the scene at a time (fluids/), before `show`. The picture begins again when they are others than those it has.
+pub fn smoke(r: ref<Real>, context: ref<GpuContext>, air: ref<option<smoking.Show>>, time: f64) -> result<unit, string> effects {alloc, fs.read, gpu} {
+  let had: bool = r.smoky
+  let s: ref<studio.Studio> = match struct.borrow(r, field=studio) { some(value) => value, none => { return result.ok(()) }, }
+  match air {
+    some(a) => {
+      // A renderer that has none needs them even when they were sent before, to another one.
+      // Smoke takes several times as long, so the first picture with it is a coarser one.
+      if not had {
+        smoking.again(a)
+        r.dot_ns = r.dot_ns * 6.0
+      }
+      if try smoking.to_studio_if(context, s, a, time) { r.key = 0 }
+      r.smoky = true
+    },
+    none => { if had {
+      var none_: array<shared.Volume> = array.new()
+      try studio.set_smoke(context, s, none_, 0.9)
+      r.smoky = false
+      r.key = 0
+    } },
+  }
+  result.ok(())
+}
+// What the people of the scene are made of, skin and cloth and hair, for this look; call it before `show` and `work`.
+pub fn wear(r: ref<Real>, ready: ref<looks.Ready>, people: ref<crowd.Crowd>, world: ref<scene.Scene>) -> unit effects {alloc} {
+  match struct.borrow(r, field=studio) { some(s) => { let _ = shine.wear(s, struct.borrow(ready, field=look), people, world) }, none => {}, }
+}
+// Before `show`: the first picture of a scene in pieces of about 60 ms. true: it can be shown now. opened: which scene that was for.
+const AHEAD_NS: u64 = 60000000
+pub fn ahead(r: ref<Real>, context: ref<GpuContext>, picture: ref<frame.Frame>, ready: ref<looks.Ready>, docs: u64) -> result<bool, string> effects {alloc, fs.read, gpu, thread, time} {
+  if r.opened == docs and not r.readying { return result.ok(true) }
+  let s: ref<studio.Studio> = match struct.borrow(r, field=studio) { some(value) => value, none => { return result.ok(true) }, }
+  r.opened = docs
+  let began: u64 = time.monotonic_ns()
+  let done: bool = try studio.ahead(context, s, picture, struct.borrow(ready, field=look), false, AHEAD_NS)
+  r.readying = not done
+  // After a long piece the picture itself is left for the next step.
+  result.ok(done and time.monotonic_ns() - began < AHEAD_NS / 2)
+}
+// A picture of this is wanted. When it is another than before, a rough one is made at once.
+// unseen: things that light meets and the eye does not, such as a wall in the camera's way.
+pub fn show(r: ref<Real>, context: ref<GpuContext>, picture: ref<frame.Frame>, ready: ref<looks.Ready>, unseen: array<u64> own, wide: u32, high: u32) -> result<unit, string>
+    effects {alloc, fs.read, gpu, thread, time} {
+  var things: u64 = things_key(picture, ready)
+  let away: array<u64> = unseen
+  var n: u64 = 0
+  loop {
+    if n == array.len(away) { break }
+    things = mix(things, array.get(away, n))
+    n = n + 1
+  }
+  let key: u64 = mix(things, eye_key(picture, wide, high))
+  if key == r.key and r.seen > 0 { return result.ok(()) }
+  let afresh: bool = things != r.eyeless
+  r.key = key
+  r.eyeless = things
+  r.wide = wide
+  r.high = high
+  r.restarts = r.restarts + 1
+  r.since = time.monotonic_ns()
+  match struct.borrow(r, field=studio) { some(one) => { studio.unseen(one, away) }, none => {}, }
+  try begin(r, context, picture, ready, rough_enough(r), afresh)
+  let sampling: u64 = time.monotonic_ns()
+  var i: u64 = 0
+  loop {
+    if (i == ROUGH) { break }
+    try sample(r, context)
+    i = i + 1
+  }
+  r.sample_ns = time.monotonic_ns() - sampling
+  take(r, context)
+}
+// See studio.trade_ready.
+pub fn trade_ready(r: ref<Real>, others: ref<array<live.Ready>>) -> unit effects {alloc} {
+  match struct.borrow(r, field=studio) { some(one) => { studio.trade_ready(one, others) }, none => {}, }
+  ()
+}
+// After an error, or when the renderer was used for something else: begin again at the next `show`.
+pub fn forget(r: ref<Real>) -> unit effects {} {
+  r.key = 0
+  r.seen = 0
+}
+pub fn done(r: ref<Real>) -> bool effects {} { (r.seen >= MOST) and r.seen_coarse == 1 }
+// Go on for about this long. The fine picture begins when nothing has changed for a moment, and is shown from its
+// fourth sample on, then each time it has twice as many.
+pub fn work(r: ref<Real>, context: ref<GpuContext>, picture: ref<frame.Frame>, ready: ref<looks.Ready>, budget_ns: u64) -> result<bool, string>
+    effects {alloc, fs.read, gpu, thread, time} {
+  if r.key == 0 or done(r) { return result.ok(false) }
+  let start: u64 = time.monotonic_ns()
+  if r.coarse != 1 {
+    if start - r.since < 120000000 { return result.ok(false) }
+    let _ = try begin(r, context, picture, ready, 1, true)
+  }
+  let due: u64 = if r.seen_coarse != 1 { ROUGH } else if r.seen * 2 > MOST { MOST } else { r.seen * 2 }
+  let s: ref<studio.Studio> = match struct.borrow(r, field=studio) { some(value) => value, none => { return result.ok(false) }, }
+  if not r.cleaning {
+    r.samples = cast.wrap(try studio.work(context, s, budget_ns / 1000000, cast.sat(due)))
+    if r.samples >= due { r.cleaning = true }
+  } else if try studio.develop_work(context, s, true, budget_ns / 1000000) {
+    try take(r, context)
+    let took: u64 = time.monotonic_ns() - start
+    if took > r.slowest_ns { r.slowest_ns = took }
+    return result.ok(true)
+  }
+  let took: u64 = time.monotonic_ns() - start
+  if took > r.slowest_ns { r.slowest_ns = took }
+  result.ok(false)
+}
+// The last picture at the size of the view; a coarse one has large dots, smoothed between their middles.
+pub fn copy(r: ref<Real>) -> option<draw.Surface> effects {alloc} {
+  let source: ref<draw.Surface> = match struct.borrow(r, field=shown) { some(value) => value, none => { return option.none() }, }
+  if r.seen_coarse == 1 { return option.some(draw.Surface {width: source.width, height: source.height, pixels: array.copy(array.view(struct.borrow(source, field=pixels)))}) }
+  let wide: u64 = cast.wrap(r.wide)
+  let high: u64 = cast.wrap(r.high)
+  let from_wide: u64 = cast.wrap(source.width)
+  let from_high: u64 = cast.wrap(source.height)
+  let step: u64 = cast.wrap(r.seen_coarse)
+  let from: view<byte> = array.view(struct.borrow(source, field=pixels))
+  // Red and blue travel together in one number, green in another; shares are of 256.
+  var red_blue: array<u32> = array.repeat(0, from_wide)
+  var green: array<u32> = array.repeat(0, from_wide)
+  var out: array<u32> = array.new()
+  array.reserve(out, wide * high)
+  // Which dots a column lies between, and how far along: the same for every row.
+  var left: array<u32> = array.new()
+  var right: array<u32> = array.new()
+  var shares: array<u32> = array.new()
+  var n: u64 = 0
+  loop {
+    if n == wide { break }
+    let tx: u64 = 2 * n + 1 + step
+    let x1: u64 = least(tx / (2 * step), from_wide - 1)
+    let x0: u64 = if tx / (2 * step) == 0 { 0 } else { least(tx / (2 * step) - 1, from_wide - 1) }
+    array.push(left, cast.wrap(x0))
+    array.push(right, cast.wrap(x1))
+    array.push(shares, cast.wrap(tx % (2 * step) * 256 / (2 * step)))
+    n = n + 1
+  }
+  var y: u64 = 0
+  loop {
+    if y == high { break }
+    // Twice the distance from the middle of the dot above, in view pixels.
+    let ty: u64 = 2 * y + 1 + step
+    let y1: u64 = least(ty / (2 * step), from_high - 1)
+    let y0: u64 = if ty / (2 * step) == 0 { 0 } else { least(ty / (2 * step) - 1, from_high - 1) }
+    let down: u32 = cast.wrap(ty % (2 * step) * 256 / (2 * step))
+    var u: u64 = 0
+    loop {
+      if u == from_wide { break }
+      let a: u32 = view.read_u32_le(from, (y0 * from_wide + u) * 4)
+      let b: u32 = view.read_u32_le(from, (y1 * from_wide + u) * 4)
+      array.set(red_blue, u, (((a & 16711935) * (256 - down) + (b & 16711935) * down) >> 8) & 16711935)
+      array.set(green, u, (((a >> 8) & 255) * (256 - down) + ((b >> 8) & 255) * down) >> 8)
+      u = u + 1
+    }
+    var x: u64 = 0
+    loop {
+      if x == wide { break }
+      let x0: u64 = cast.wrap(array.get(left, x))
+      let x1: u64 = cast.wrap(array.get(right, x))
+      let along: u32 = array.get(shares, x)
+      let rb: u32 = ((array.get(red_blue, x0) * (256 - along) + array.get(red_blue, x1) * along) >> 8) & 16711935
+      let g: u32 = (array.get(green, x0) * (256 - along) + array.get(green, x1) * along) >> 8
+      array.push(out, 4278190080 | rb | (g << 8))
+      x = x + 1
+    }
+    y = y + 1
+  }
+  match as_bytes(array.view(out)) { some(data) => option.some(draw.Surface {width: r.wide, height: r.high, pixels: array.copy(data)}), none => option.none(), }
+}
+fn least(a: u64, b: u64) -> u64 effects {} { if a < b { a } else { b } }
+fn as_bytes(values: view<u32>) -> option<view<byte>> from values effects {} { view.cast(values) }

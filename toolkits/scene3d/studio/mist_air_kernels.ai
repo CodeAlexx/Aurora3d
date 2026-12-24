@@ -1,0 +1,185 @@
+// Smoke and fire in the paths of the studio. Between finding the nearest surface and shading it, `drift` (path_air_kernels.ai) asks for every path whether it meets
+// smoke first; those that do shine, scatter and go on from there, all others are handed on unchanged. `dim` takes from every ray toward a
+// light what the smoke on its way holds back. A picture without smoke runs neither.
+//
+// Where a ray meets something is found by going in steps that would be right for the thickest smoke around, and counting each stop by how
+// thick it really is there (Woodcock and others, 1965); how much gets through, by the product of what each stop leaves (Novak and others,
+// "Residual ratio tracking for estimating attenuation in participating media", 2014). Neither has an error that depends on a step size.
+// How smoke shines and scatters is the same as in the shaded view (shaded_air_kernels.smoke).
+module toolkit.scene3d.studio.mist_air_kernels
+import "vector_air_kernels.ai" as v
+
+// clouds, 4 f32x4 each: the lowest corner in the world, the cell's side; cells along x, y, z and the first in `cells`; blocks of 8 cells along
+// x, y, z and the first in `tops`; 1 when it burns, how dense flames count at least, the share of light it sends on, 0. cells: density and
+// heat. tops: the most a block holds back per metre, its neighbours' nearest cells counted. home: what places are counted from.
+pub type Air = struct { volumes: u32, seed: u32, sample: u32, home_x: f64, home_y: f64, home_z: f64 }
+
+device fn over(x: f32) -> f32 effects {gpu} { select(fabs(x) < 0.00000000000000000001, copysign(100000000000000000000.0, x), 1.0 / x) }
+// What the smoke holds back per metre at a place in metres from the cloud's corner, and how hot it is there.
+device fn thick(c: cptr<f32x4>, cells: cptr<f32x2>, x: f32, y: f32, z: f32) -> f32x2 effects {gpu} {
+  let size: f32x4 = c[1]
+  let nx: i32 = i32(f32_bits(size.x))
+  let ny: i32 = i32(f32_bits(size.y))
+  let nz: i32 = i32(f32_bits(size.z))
+  let gx: f32 = x / c[0].w - 0.5
+  let gy: f32 = y / c[0].w - 0.5
+  let gz: f32 = z / c[0].w - 0.5
+  if not (gx > -1.0 and gy > -1.0 and gz > -1.0 and gx < f32(nx) and gy < f32(ny) and gz < f32(nz)) { return f32x2(0.0, 0.0) }
+  let ix: i32 = i32(floor(gx))
+  let iy: i32 = i32(floor(gy))
+  let iz: i32 = i32(floor(gz))
+  let fx: f32 = gx - f32(ix)
+  let fy: f32 = gy - f32(iy)
+  let fz: f32 = gz - f32(iz)
+  var density: f32 = 0.0
+  var heat: f32 = 0.0
+  comptime for k in range(0, 8) {
+    let px: i32 = ix + i32(k & 1)
+    let py: i32 = iy + i32((k >> 1) & 1)
+    let pz: i32 = iz + i32((k >> 2) & 1)
+    if px >= 0 and py >= 0 and pz >= 0 and px < nx and py < ny and pz < nz {
+      let w: f32 = select((k & 1) != 0, fx, 1.0 - fx) * select((k & 2) != 0, fy, 1.0 - fy) * select((k & 4) != 0, fz, 1.0 - fz)
+      let cell: f32x2 = cells[u64(f32_bits(size.w)) + u64(u32(px)) + u64(u32(nx)) * (u64(u32(py)) + u64(u32(ny)) * u64(u32(pz)))]
+      density += cell.x * w
+      heat += cell.y * w
+    }
+  }
+  // Flames are thin: hot gas counts as a little soot even where there is no smoke yet.
+  if c[3].x > 0.5 and heat > 500.0 { density = fmax(density, c[3].y * v.between(500.0, 900.0, heat)) }
+  f32x2(density, heat)
+}
+pub device fn chance(seed: u32, n: u32) -> f32 effects {gpu} { f32(v.mixed2(seed + n * 2654435769, seed ^ 1779033703) >> 8) / 16777216.0 }
+
+// Along a ray through one cloud, from its start to `last`. meet: where it meets something (x, below 0 for nowhere), how thick it is
+// there and how hot. else: how much light gets through (x).
+pub device fn through(meet: bool, home_x: f64, home_y: f64, home_z: f64, c: cptr<f32x4>, cells: cptr<f32x2>, tops: cptr<f32>, p: f32x4, d: f32x4, last: f32, seed: u32) -> f32x4 effects {gpu} {
+  let nothing: f32x4 = f32x4(select(meet, -1.0, 1.0), 0.0, 0.0, 0.0)
+  let side: f32 = c[0].w
+  // The start from the cloud's corner; f64, because worlds may be wide.
+  let ox: f32 = f32(f64(p.x) + home_x - f64(c[0].x))
+  let oy: f32 = f32(f64(p.y) + home_y - f64(c[0].y))
+  let oz: f32 = f32(f64(p.z) + home_z - f64(c[0].z))
+  let ix: f32 = over(d.x)
+  let iy: f32 = over(d.y)
+  let iz: f32 = over(d.z)
+  let wx: f32 = f32(f32_bits(c[1].x)) * side
+  let wy: f32 = f32(f32_bits(c[1].y)) * side
+  let wz: f32 = f32(f32_bits(c[1].z)) * side
+  let ax: f32 = -ox * ix
+  let ay: f32 = -oy * iy
+  let az: f32 = -oz * iz
+  let bx: f32 = (wx - ox) * ix
+  let by: f32 = (wy - oy) * iy
+  let bz: f32 = (wz - oz) * iz
+  var t: f32 = fmax(fmax(fmin(ax, bx), fmin(ay, by)), fmax(fmin(az, bz), 0.0))
+  let end: f32 = fmin(fmin(fmin(fmax(ax, bx), fmax(ay, by)), fmax(az, bz)), last)
+  if not (t < end) { return nothing }
+  let wide: f32 = side * 8.0
+  let nudge: f32 = side * 0.001
+  let nx: i32 = i32(f32_bits(c[2].x))
+  let ny: i32 = i32(f32_bits(c[2].y))
+  let nz: i32 = i32(f32_bits(c[2].z))
+  var left: f32 = 1.0
+  var n: u32 = 0
+  loop {
+    if t >= end or n >= 20000 { break }
+    // The block just ahead, and where the ray leaves it.
+    let x: f32 = ox + d.x * (t + nudge)
+    let y: f32 = oy + d.y * (t + nudge)
+    let z: f32 = oz + d.z * (t + nudge)
+    let i: i32 = clamp_i(i32(floor(x / wide)), nx)
+    let j: i32 = clamp_i(i32(floor(y / wide)), ny)
+    let k: i32 = clamp_i(i32(floor(z / wide)), nz)
+    let ex: f32 = (f32(i + select(d.x > 0.0, i32(1), i32(0))) * wide - ox) * ix
+    let ey: f32 = (f32(j + select(d.y > 0.0, i32(1), i32(0))) * wide - oy) * iy
+    let ez: f32 = (f32(k + select(d.z > 0.0, i32(1), i32(0))) * wide - oz) * iz
+    let leaves: f32 = fmin(fmax(fmin(ex, fmin(ey, ez)), t + nudge), end)
+    let most: f32 = tops[u64(f32_bits(c[2].w)) + u64(u32(i)) + u64(u32(nx)) * (u64(u32(j)) + u64(u32(ny)) * u64(u32(k)))]
+    if most > 0.0 {
+      loop {
+        if n >= 20000 { break }
+        t += -log(1.0 - chance(seed, n)) / most
+        n += 1
+        if t >= leaves { break }
+        let here: f32x2 = thick(c, cells, ox + d.x * t, oy + d.y * t, oz + d.z * t)
+        if meet {
+          if chance(seed, n) * most < here.x { return f32x4(t, here.x, here.y, 0.0) }
+          n += 1
+        } else {
+          left *= 1.0 - fmin(here.x / most, 1.0)
+          if left <= 0.0 { return f32x4(0.0, 0.0, 0.0, 0.0) }
+          if left < 0.05 {
+            // Little is left: most stop here, the others count for all.
+            if chance(seed, n) >= 0.25 { return f32x4(0.0, 0.0, 0.0, 0.0) }
+            left *= 4.0
+            n += 1
+          }
+        }
+      }
+    }
+    // What was drawn beyond the block does not count: every place is as likely as if the ray began there.
+    t = leaves
+    n += 1
+  }
+  f32x4(select(meet, -1.0, left), 0.0, 0.0, 0.0)
+}
+device fn clamp_i(x: i32, count: i32) -> i32 effects {gpu} { select(x < 0, i32(0), select(x >= count, count - 1, x)) }
+// As in the shaded view: Planck's law for something black, in candela per square metre.
+pub device fn glowing(kelvin: f32) -> f32x4 effects {gpu} {
+  if kelvin < 800.0 { return v.v3(0.0, 0.0, 0.0) }
+  let light: f32 = pow(10.0, 11.17 - 11010.0 / kelvin)
+  let green: f32 = exp(-14388000.0 / kelvin * (1.0 / 550.0 - 1.0 / 610.0)) * 1.68
+  let blue: f32 = exp(-14388000.0 / kelvin * (1.0 / 465.0 - 1.0 / 610.0)) * 3.88
+  let c: f32x4 = v.v3(1.0, green, blue)
+  v.vtimes(c, light / v.light_of(c))
+}
+// Smoke sends light on mostly forward (Henyey and Greenstein 1941), 0.4 on average. c: cosine between the old way and the new.
+pub device fn onward(c: f32) -> f32 effects {gpu} { 0.0795774715 * 0.84 / pow(fmax(1.16 - 0.8 * c, 0.001), 1.5) }
+pub device fn turned(d: f32x4, a: f32, b: f32) -> f32x4 effects {gpu} {
+  let s: f32 = 0.84 / (0.6 + 0.8 * a)
+  let c: f32 = fmin(fmax((1.16 - s * s) / 0.8, -1.0), 1.0)
+  let r: f32 = sqrt(fmax(1.0 - c * c, 0.0))
+  let x: f32x4 = v.side_of(d)
+  let y: f32x4 = v.vcross(d, x)
+  let w: f32 = 6.28318530718 * b
+  v.vunit(v.vadd(v.vadd(v.vtimes(x, r * cos(w)), v.vtimes(y, r * sin(w))), v.vtimes(d, c)))
+}
+
+// The rays toward lights (3 f32x4 each, trace_air_kernels.trace), less what smoke holds back. lamp: 4 f32x4 each; one that stands for a lump of
+// flame has the lump's radius in the w of its second: what is held back inside the lump is taken off its strength already (mist.ai).
+pub kernel fn dim(a: Air, count: u32, clouds: cptr<f32x4>, cells: cptr<f32x2>, tops: cptr<f32>, toward: ptr<f32x4>, lamps: u32, lamp: cptr<f32x4>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  if me >= count { return }
+  let place: u64 = u64(me) * 3
+  let p: f32x4 = toward[place]
+  let d: f32x4 = toward[place + 1]
+  let light: f32x4 = toward[place + 2]
+  // The same ray gets the same numbers wherever it stands in the list, which is in another order every time.
+  let seed: u32 = v.mixed2(v.mixed2(f32_bits(light.w), a.sample ^ a.seed), v.mixed2(f32_bits(p.x) ^ f32_bits(d.y), f32_bits(p.z) ^ f32_bits(d.x)))
+  var far: f32 = fabs(p.w)
+  if far < 1.0e29 {
+    let end: f32x4 = v.vadd(p, v.vtimes(d, far))
+    var k: u32 = 0
+    loop {
+      if k >= lamps { break }
+      let middle: f32x4 = lamp[u64(k) * 4]
+      let radius: f32 = lamp[u64(k) * 4 + 1].w
+      if radius > 0.0 {
+        let line: f32x4 = v.vsub(end, middle)
+        if v.vdot(line, line) <= middle.w * middle.w * 1.01 {
+          far = fmax(far - radius, 0.0)
+          break
+        }
+      }
+      k += 1
+    }
+  }
+  var left: f32 = 1.0
+  var i: u32 = 0
+  loop {
+    if i >= a.volumes or left <= 0.0 { break }
+    left *= through(false, a.home_x, a.home_y, a.home_z, clouds + u64(i) * 4, cells, tops, p, v.v3(d.x, d.y, d.z), far, v.mixed2(seed, i + 31)).x
+    i += 1
+  }
+  toward[place + 2] = f32x4(light.x * left, light.y * left, light.z * left, light.w)
+}

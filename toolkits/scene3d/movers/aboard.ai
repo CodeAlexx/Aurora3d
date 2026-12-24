@@ -1,0 +1,457 @@
+// Whoever gets a place in something that already has its way goes along on it: a car can be driven first and get its driver afterwards.
+module toolkit.scene3d.movers.aboard
+import "../space.ai" as space
+import "../scene.ai" as scene
+import "../motion.ai" as motion
+import "../actor.ai" as actor
+import "../sample.ai" as sample
+import "../place.ai" as rules
+import "../library/use.ai" as use
+import "../file.ai" as file
+import "../library/acts.ai" as acts
+import "drive.ai" as drive
+import "frame.ai" as frame
+import "gaits.ai" as gaits
+import "keys.ai" as keys
+import "riders.ai" as riders
+import "risen.ai" as risen
+import "road.ai" as road
+import "seated.ai" as seated
+import std.codec as codec
+import std.float as fl
+import std.text as text
+
+type Span = struct { from: f64, to: f64 }
+// From its first keyframe to its last, whatever moves it; none for what stands still.
+fn moving(world: ref<scene.Scene>, thing: u64) -> option<Span> effects {} {
+  var out: Span = Span {from: 1.0e300, to: -1.0}
+  var i: u64 = 0
+  loop {
+    if i == array.len(world.tracks) { break }
+    let e: ref<scene.Track> = array.borrow(world.tracks, i)
+    i += 1
+    let channel: str = str.view(struct.borrow(e, field=channel))
+    if e.target != thing or array.len(e.keys) < 2 or not (str.eq(channel, "position") or str.eq(channel, "rotation")) { continue }
+    out.from = road.least(out.from, array.borrow(e.keys, 0).time)
+    out.to = road.most_of(out.to, array.borrow(e.keys, array.len(e.keys) - 1).time)
+  }
+  if out.to > out.from { option.some(out) } else { option.none() }
+}
+fn goes_already(world: ref<scene.Scene>, who: u64, thing: u64, from: f64) -> bool effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(world.walks) { return false }
+    let e: ref<scene.Walk> = array.borrow(world.walks, i)
+    if e.actor == who and e.on == thing and e.start + e.duration > from { return true }
+    i += 1
+  }
+  false
+}
+// Somebody has just sat down or stepped in, and is there at `time`: they go along with what it does from then on. Nothing happens beside things that
+// stand still, or when they ride already. An animal is mounted instead (gaits.mount).
+pub fn join(world: ref<scene.Scene>, who: u64, time: f64) -> result<unit, codec.Error> effects {alloc} {
+  if not option.is_some(scene.slot_of(world, scene.ACTORS, who)) { return result.ok(()) }
+  var i: u64 = 0
+  loop {
+    if i == array.len(world.objects) { return result.ok(()) }
+    let thing: u64 = scene.id_at(world, scene.OBJECTS, i)
+    let parent: u64 = array.borrow(world.objects, i).parent
+    i += 1
+    if parent != 0 and str.len(str.view(scene.note(world, thing, "library"))) == 0 { continue }
+    let span: Span = match moving(world, thing) { some(value) => value, none => { continue }, }
+    if span.to <= time + 0.05 or goes_already(world, who, thing, time) or result.is_ok(gaits.of(world, thing)) { continue }
+    var inside: array<u64> = acts.aboard(world, thing, time)
+    if not is_in(inside, who) { continue }
+    var f: frame.Frame = try frame.of(world, thing)
+    if frame.is_bike(f) { return on_saddle(world, who, f, if time > span.from { time } else { span.from }, span.to) }
+    let from: f64 = road.most_of(time, span.from)
+    let _ = try acts.ride(world, who, thing, from, span.to - from)
+    return result.ok(())
+  }
+  result.ok(())
+}
+fn is_in(list: ref<array<u64>>, id: u64) -> bool effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { return false }
+    if array.get(list, i) == id { return true }
+    i += 1
+  }
+  false
+}
+// On a bicycle or motorbike hands and feet move too: what it did is read back from its keyframes.
+fn on_saddle(world: ref<scene.Scene>, who: u64, f: ref<frame.Frame>, from: f64, to: f64) -> result<unit, codec.Error> effects {alloc} {
+  let slot: u64 = try keys.slot_of(world, f.root)
+  let steps: u64 = cast.sat(road.most_of(1.0, fl.ceil((to - from) * drive.RATE)))
+  if steps > 60000 { return result.err(keys.no("a ride of at most ten minutes", "a longer one")) }
+  var list: array<drive.Moment> = array.new()
+  var i: u64 = 0
+  loop {
+    if i > steps { break }
+    let time: f64 = if i == steps { to } else { from + cast.float(i) / drive.RATE }
+    let here: space.Place = motion.object_place(world, slot, time)
+    let before: space.Place = motion.object_place(world, slot, road.most_of(0.0, time - 0.01))
+    let after: space.Place = motion.object_place(world, slot, time + 0.01)
+    let speed: f64 = space.dot(space.minus(after.at, before.at), here.z) / (time + 0.01 - road.most_of(0.0, time - 0.01))
+    array.push(list, drive.Moment {time: time, at: here.at, way: fl.atan2(here.z.x, here.z.z), pitch: 0.0, roll: 0.0, steer: 0.0, steer_back: 0.0, speed: speed, locked: false})
+    i += 1
+  }
+  riders.on_bike(world, who, f, list)
+}
+// The same after a step that says when it is over.
+pub fn joined(world: ref<scene.Scene>, who: u64, outcome: result<f64, codec.Error> own) -> result<f64, codec.Error> effects {alloc} {
+  let over: f64 = match outcome { ok(time) => time, err(why) => { return result.err(why) }, }
+  try join(world, who, over)
+  result.ok(over)
+}
+// Seated from the start on the first seat of a thing that nobody else has: the driver's, then the one beside.
+pub fn seat_free(world: ref<scene.Scene>, who: u64, thing: u64) -> result<unit, codec.Error> effects {alloc} {
+  var names: array<string> = use.spots(world, thing)
+  var best: string = string.copy("seat")
+  var i: u64 = 0
+  loop {
+    if i == array.len(names) { break }
+    let name: string = string.copy(str.view(array.borrow(names, i)))
+    i += 1
+    if not str.starts_with(str.view(name), "seat") { continue }
+    let spot: rules.Spot = match rules.anchor(world, thing, str.view(name), 0.0) { ok(v) => v, err(_) => { continue }, }
+    var taken: bool = false
+    var k: u64 = 0
+    loop {
+      if k == array.len(world.actors) or taken { break }
+      if scene.id_at(world, scene.ACTORS, k) != who {
+        var figure: motion.Figure = motion.figure_at(world, k, 0.0)
+        taken = space.distance(array.get(figure.places, actor.HIPS).at, spot.at) < 0.32
+      }
+      k += 1
+    }
+    if not taken {
+      best = name
+      break
+    }
+  }
+  placed(world, who, rules.sit_at(world, who, thing, str.view(best)))
+}
+// When something that moves leaves the picture of a shot whose camera stands still, and does not come back; none when it stays in it, was never in it,
+// or the camera goes along.
+pub fn leaves_at(world: ref<scene.Scene>, shot: u64, thing: u64) -> option<f64> effects {alloc} {
+  let e: ref<scene.Shot> = array.borrow(world.shots, shot)
+  let camera: u64 = e.camera
+  let start: f64 = e.start
+  let long: f64 = e.duration
+  let shape: f64 = cast.float(e.width) / cast.float(e.height)
+  if motion.is_animated(world, camera, "position") or motion.is_animated(world, camera, "aim") { return option.none() }
+  let slot: u64 = match scene.slot_of(world, scene.OBJECTS, thing) { some(v) => v, none => { return option.none() }, }
+  let steps: u64 = cast.sat(fl.ceil(long * 10.0))
+  if steps < 2 { return option.none() }
+  var last: option<f64> = option.none()
+  var i: u64 = 0
+  loop {
+    if i > steps { break }
+    let time: f64 = start + long * cast.float(i) / cast.float(steps)
+    i += 1
+    let eye: motion.Eye = sample.eye_at(world, shot, time, false)
+    match space.project(eye.place, eye.fov_y, shape, space.plus(motion.object_place(world, slot, time).at, space.vec(0.0, 0.5, 0.0))) {
+      some(p) => { if p.x > 0.0 and p.x < 1.0 and p.y > 0.0 and p.y < 1.0 { last = option.some(time) } }, none => {}, }
+  }
+  match last { some(time) => { if time < start + long - 0.4 { return option.some(time - start) } }, none => {}, }
+  option.none()
+}
+// Is a vehicle with somebody in it to be seen in this shot, though its roof or its back hides them?
+pub fn drives_past(world: ref<scene.Scene>, shot: u64) -> bool effects {alloc} {
+  let e: ref<scene.Shot> = array.borrow(world.shots, shot)
+  let start: f64 = e.start
+  let long: f64 = e.duration
+  let shape: f64 = cast.float(e.width) / cast.float(e.height)
+  var i: u64 = 0
+  loop {
+    if i == array.len(world.walks) { return false }
+    let w: ref<scene.Walk> = array.borrow(world.walks, i)
+    let on: u64 = w.on
+    let from: f64 = w.start
+    let to: f64 = w.start + w.duration
+    i += 1
+    if on == 0 or to < start or from > start + long { continue }
+    let slot: u64 = match scene.slot_of(world, scene.OBJECTS, on) { some(v) => v, none => { continue }, }
+    if not scene.shows_object(world, option.some(shot), slot) { continue }
+    var k: u64 = 0
+    loop {
+      if k == 9 { break }
+      let time: f64 = start + long * cast.float(k) / 8.0
+      let eye: motion.Eye = sample.eye_at(world, shot, time, true)
+      match space.project(eye.place, eye.fov_y, shape, space.plus(motion.object_place(world, slot, time).at, space.vec(0.0, 0.7, 0.0))) {
+        some(p) => { if p.x > 0.02 and p.x < 0.98 and p.y > 0.02 and p.y < 0.98 { return true } }, none => {}, }
+      k += 1
+    }
+  }
+  false
+}
+// Placed somewhere from the start: they go along with what that is, and no longer with what they were in or on before.
+pub fn placed(world: ref<scene.Scene>, who: u64, outcome: result<unit, codec.Error> own) -> result<unit, codec.Error> effects {alloc} {
+  match outcome { ok(_) => {}, err(why) => { return result.err(why) }, }
+  if not option.is_some(scene.slot_of(world, scene.ACTORS, who)) { return result.ok(()) }
+  dismounted(world, who)
+  // Who sits from the start does not walk off sitting: a walk they never get up for ends here.
+  loop {
+    match seated.glides(world, who, 0.0, 1.0e300) { some(id) => { let _ = try scene.remove(world, id) }, none => { break }, }
+  }
+  var i: u64 = 0
+  loop {
+    if i >= array.len(world.walks) { break }
+    let e: ref<scene.Walk> = array.borrow(world.walks, i)
+    let id: u64 = e.id
+    let on: u64 = e.on
+    let start: f64 = e.start
+    if e.actor != who or on == 0 {
+      i += 1
+      continue
+    }
+    var inside: array<u64> = acts.aboard(world, on, start)
+    if is_in(inside, who) {
+      i += 1
+      continue
+    }
+    let _ = try scene.remove(world, id)
+  }
+  join(world, who, 0.0)
+}
+// ---------------------------------------------------------------- a vehicle that is put somewhere else
+fn same(a: space.Place, b: space.Place) -> bool effects {} {
+  space.distance(a.at, b.at) < 1.0e-6 and space.distance(a.z, b.z) < 1.0e-6 and space.distance(a.y, b.y) < 1.0e-6
+}
+fn moved_by(was: space.Place, now: space.Place, p: space.Vec) -> space.Vec effects {} { match space.inverse(was) { some(undo) => space.point(now, space.point(undo, p)), none => p, } }
+fn turned_by(was: space.Place, now: space.Place) -> f64 effects {} { space.degrees(fl.atan2(now.z.x, now.z.z) - fl.atan2(was.z.x, was.z.z)) }
+fn add_new(list: ref<array<u64>>, id: u64) -> unit effects {alloc} { if not is_in(list, id) { array.push(list, id) } }
+fn same_vec(a: space.Vec, b: space.Vec) -> bool effects {} { a.x == b.x and a.y == b.y and a.z == b.z }
+// The scene was changed: whoever sits in a vehicle or on an animal that now stands elsewhere, or looks another way, is still in it, and whoever gets in
+// later gets in where it is now. Who was moved by the same change stays where that put them.
+pub fn went(world: ref<scene.Scene>, before: ref<scene.Scene>) -> unit effects {alloc} {
+  if array.len(world.actors) == 0 { return () }
+  // And who sat on what this change took away stands up.
+  risen.rise(world, before)
+  var things: array<u64> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(world.objects) or i == array.len(before.objects) { break }
+    let a: ref<scene.Object> = array.borrow(world.objects, i)
+    let b: ref<scene.Object> = array.borrow(before.objects, i)
+    i += 1
+    if a.id != b.id { break }
+    if a.parent != 0 or b.parent != 0 { continue }
+    let p: space.Quat = a.turn
+    let q: space.Quat = b.turn
+    if not same_vec(a.at, b.at) or p.x != q.x or p.y != q.y or p.z != q.z or p.w != q.w { add_new(things, a.id) }
+  }
+  i = 0
+  loop {
+    if i == array.len(world.tracks) { break }
+    let e: ref<scene.Track> = array.borrow(world.tracks, i)
+    let id: u64 = e.target
+    i += 1
+    match scene.slot_of(before, scene.OBJECTS, id) { some(slot) => { if array.borrow(before.objects, slot).parent == 0 { add_new(things, id) } }, none => {}, }
+  }
+  i = 0
+  loop {
+    if i == array.len(things) { return () }
+    let thing: u64 = array.get(things, i)
+    i += 1
+    if str.len(str.view(scene.note(before, thing, "library"))) == 0 { continue }
+    var carries: bool = result.is_ok(gaits.of(before, thing))
+    if not carries { match frame.of(before, thing) { ok(found) => {
+      var f: frame.Frame = found
+      carries = frame.is_vehicle(f) }, err(_) => {}, } }
+    if carries { with_it(world, before, thing) }
+  }
+  ()
+}
+fn with_it(world: ref<scene.Scene>, before: ref<scene.Scene>, thing: u64) -> unit effects {alloc} {
+  let now_slot: u64 = match scene.slot_of(world, scene.OBJECTS, thing) { some(value) => value, none => { return () }, }
+  let old_slot: u64 = match scene.slot_of(before, scene.OBJECTS, thing) { some(value) => value, none => { return () }, }
+  let was: space.Place = motion.object_place(before, old_slot, 0.0)
+  let now: space.Place = motion.object_place(world, now_slot, 0.0)
+  var inside: array<u64> = acts.aboard(before, thing, 0.0)
+  let riders_: string = scene.note(before, thing, "ridden by")
+  var i: u64 = 0
+  loop {
+    if i == array.len(world.actors) { return () }
+    let slot: u64 = i
+    let who: u64 = scene.id_at(world, scene.ACTORS, slot)
+    i += 1
+    let old: u64 = match scene.slot_of(before, scene.ACTORS, who) { some(value) => value, none => { continue }, }
+    if not same_vec(array.borrow(world.actors, slot).at, array.borrow(before.actors, old).at) or array.borrow(world.actors, slot).yaw != array.borrow(before.actors, old).yaw { continue }
+    if str.len(str.view(scene.note(world, who, "background"))) > 0 { continue }
+    if is_in(inside, who) and not same(was, now) {
+      let e: ref<scene.Actor> = array.borrow(world.actors, slot)
+      let at: space.Vec = e.at
+      e.at = moved_by(was, now, at)
+      e.yaw = space.wrap_degrees(e.yaw + turned_by(was, now))
+    }
+    var token: string = string.copy("{")
+    string.append(token, string.from_int(who))
+    string.append(token, "}")
+    if text.contains(str.view(riders_), str.view(token)) { saddle_goes(world, before, who, old_slot, now_slot) }
+    steps_go(world, before, who, thing, old_slot, now_slot)
+  }
+  ()
+}
+// The keyframes that hold a rider on a saddle.
+fn saddle_goes(world: ref<scene.Scene>, before: ref<scene.Scene>, who: u64, old_slot: u64, now_slot: u64) -> unit effects {alloc} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(world.tracks) { return () }
+    let e: ref<scene.Track> = array.borrow(world.tracks, i)
+    i += 1
+    let place: bool = str.eq(str.view(struct.borrow(e, field=channel)), "position")
+    if e.target != who or not (place or str.eq(str.view(struct.borrow(e, field=channel)), "yaw")) { continue }
+    let count: u64 = array.len(e.keys)
+    var k: u64 = 0
+    loop {
+      if k == count { break }
+      let time: f64 = array.borrow(array.borrow(world.tracks, i - 1).keys, k).time
+      let was: space.Place = motion.object_place(before, old_slot, time)
+      let now: space.Place = motion.object_place(world, now_slot, time)
+      if not same(was, now) {
+        let v: ref<array<f64>> = struct.borrow(array.borrow(struct.borrow(array.borrow(struct.borrow(world, field=tracks), i - 1), field=keys), k), field=value)
+        if place and array.len(v) == 3 {
+          let p: space.Vec = moved_by(was, now, space.vec(array.get(v, 0), array.get(v, 1), array.get(v, 2)))
+          array.set(v, 0, p.x)
+          array.set(v, 1, p.y)
+          array.set(v, 2, p.z)
+        } else if not place and array.len(v) == 1 {
+          let turned: f64 = array.get(v, 0) + turned_by(was, now)
+          array.set(v, 0, turned)
+        }
+      }
+      k += 1
+    }
+  }
+  ()
+}
+// Their steps to its door, in and out.
+fn steps_go(world: ref<scene.Scene>, before: ref<scene.Scene>, who: u64, thing: u64, old_slot: u64, now_slot: u64) -> unit effects {alloc} {
+  var done: array<u64> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(before.walks) { return () }
+    let e: ref<scene.Walk> = array.borrow(before.walks, i)
+    let id: u64 = e.id
+    let from: f64 = e.start
+    let to: f64 = e.start + e.duration
+    let mine: bool = e.actor == who and e.on == 0 and array.len(e.path) >= 2
+    i += 1
+    if not mine { continue }
+    var at_end: array<u64> = acts.aboard(before, thing, to)
+    var at_start: array<u64> = acts.aboard(before, thing, from)
+    let goes_in: bool = is_in(at_end, who)
+    if not goes_in and not is_in(at_start, who) { continue }
+    let time: f64 = if goes_in { to } else { from }
+    let was: space.Place = motion.object_place(before, old_slot, time)
+    let now: space.Place = motion.object_place(world, now_slot, time)
+    if same(was, now) { continue }
+    if not is_in(done, id) { end_goes(world, id, was, now) }
+    array.push(done, id)
+    if not goes_in or is_in(at_start, who) { continue }
+    // The walk before it led to the door.
+    var k: u64 = 0
+    loop {
+      if k == array.len(before.walks) { break }
+      let b: ref<scene.Walk> = array.borrow(before.walks, k)
+      let door: u64 = b.id
+      let leads: bool = b.actor == who and b.on == 0 and fl.abs(b.start + b.duration - from) < 0.01
+      k += 1
+      if leads and not is_in(done, door) {
+        end_goes(world, door, was, now)
+        array.push(done, door)
+      }
+    }
+  }
+  ()
+}
+fn end_goes(world: ref<scene.Scene>, walk: u64, was: space.Place, now: space.Place) -> unit effects {alloc} {
+  let slot: u64 = match scene.slot_of(world, scene.WALKS, walk) { some(value) => value, none => { return () }, }
+  let e: ref<scene.Walk> = array.borrow(world.walks, slot)
+  let many: u64 = array.len(e.path)
+  if many < 2 { return () }
+  let p: space.Vec = moved_by(was, now, space.vec(array.get(e.path, many - 2), was.at.y, array.get(e.path, many - 1)))
+  array.set(e.path, many - 2, p.x)
+  array.set(e.path, many - 1, p.z)
+  match e.face { some(yaw) => { e.face = option.some(space.wrap_degrees(yaw + turned_by(was, now))) }, none => {}, }
+  ()
+}
+
+// Something is about to be taken out of the scene: whoever rides on it or sits in it is set down where they are at the beginning, on their own
+// feet, instead of going on in the empty air.
+pub fn leaving(world: ref<scene.Scene>, thing: u64) -> unit effects {alloc} {
+  let slot: u64 = match scene.slot_of(world, scene.OBJECTS, thing) { some(value) => value, none => { return () }, }
+  let ground: f64 = motion.object_place(world, slot, 0.0).at.y
+  var token: string = string.new()
+  let riders_: string = scene.note(world, thing, "ridden by")
+  var goes: bool = option.is_some(moving(world, thing)) or str.len(str.view(riders_)) > 0
+  if not goes { match frame.of(world, thing) { ok(found) => {
+    var f: frame.Frame = found
+    goes = frame.is_vehicle(f) }, err(_) => {}, } }
+  // Chairs, beds and houses: risen.ai, once they are gone.
+  if not goes { return () }
+  var inside: array<u64> = acts.aboard(world, thing, 0.0)
+  var i: u64 = 0
+  loop {
+    if i == array.len(world.actors) { return () }
+    let who: u64 = scene.id_at(world, scene.ACTORS, i)
+    token = string.copy("{")
+    string.append(token, string.from_int(who))
+    string.append(token, "}")
+    let rides: bool = text.contains(str.view(riders_), str.view(token))
+    if rides or is_in(inside, who) {
+      let at: space.Vec = motion.ground_place(world, i, 0.0)
+      dismounted(world, who)
+      let e: ref<scene.Actor> = array.borrow(world.actors, i)
+      e.at = space.vec(at.x, ground, at.z)
+      if str.eq(str.view(struct.borrow(e, field=pose)), "sit") { e.pose = string.copy("stand") }
+    }
+    i += 1
+  }
+  ()
+}
+// What held them on a saddle is taken away: the note on what carried them, and the keyframes of place, direction and joints.
+fn dismounted(world: ref<scene.Scene>, who: u64) -> unit effects {alloc} {
+  var token: string = string.copy("{")
+  string.append(token, string.from_int(who))
+  string.append(token, "}")
+  var held: bool = false
+  var i: u64 = 0
+  loop {
+    if i >= array.len(world.notes) { break }
+    let n: ref<scene.Note> = array.borrow(world.notes, i)
+    let owner: u64 = n.owner
+    let words: string = string.copy(str.view(struct.borrow(n, field=text)))
+    i += 1
+    if not str.eq(str.view(struct.borrow(n, field=name)), "ridden by") or not text.contains(str.view(words), str.view(token)) { continue }
+    held = true
+    var rest: array<string> = array.new()
+    var all: array<string> = text.split(str.view(words), " and ")
+    var k: u64 = 0
+    loop {
+      if k == array.len(all) { break }
+      if not str.eq(str.view(array.borrow(all, k)), str.view(token)) { array.push(rest, string.copy(str.view(array.borrow(all, k)))) }
+      k += 1
+    }
+    if array.len(rest) == 0 { i -= 1 }
+    let _ = scene.set_note(world, owner, "ridden by", str.view(text.join(rest, " and ")))
+  }
+  if not held { return () }
+  i = 0
+  loop {
+    if i >= array.len(world.tracks) { break }
+    let e: ref<scene.Track> = array.borrow(world.tracks, i)
+    let id: u64 = e.id
+    if e.target != who {
+      i += 1
+      continue
+    }
+    let _ = scene.remove(world, id)
+  }
+  // Nor did they get off anywhere.
+  loop {
+    match motion.afoot(world, who, 1.0e9) { some(a) => { let _ = scene.set_note(world, who, str.view(text.concat("own feet ", str.view(file.spelled(a.time)))), "") }, none => { return () }, }
+  }
+}

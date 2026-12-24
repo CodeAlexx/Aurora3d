@@ -1,0 +1,385 @@
+// What colour each triangle of a surface shows, for a renderer that gives a surface one colour: the material's
+// colour, its picture and the colours of its vertices are looked at all over each triangle, and triangles of
+// nearly the same colour come out together as one surface. So a model with a painted picture on it still shows
+// its hair, skin and clothes, only without the detail inside a triangle.
+module toolkit.scene3d.gltf.paint
+import "../space.ai" as space
+import "../scene.ai" as scene
+import "model.ai" as model
+import "geometry.ai" as geometry
+import std.draw as draw
+import std.float as fl
+import std.image.png_tools as png_tools
+import std.jpeg as jpeg
+
+// The most colours one surface is taken apart into.
+pub const MOST_TONES: u64 = 16
+
+pub type Look = struct { triangles: array<u32>, r: u8, g: u8, b: u8 }
+// Pictures that were looked into, by their number in the model; an empty one has no pixels. Large ones are kept
+// smaller. unpacked and held count pixels, so that a small file with a great many pictures cannot take all time
+// and memory.
+pub type Album = struct { opened: array<bool>, pictures: array<draw.Surface>, to_light: array<f64>, unpacked: u64, held: u64 }
+const WIDEST: u64 = 512
+const MOST_UNPACKED: u64 = 170000000
+const MOST_HELD: u64 = 50000000
+
+pub fn to_light(value: f64) -> f64 effects {} { if value <= 0.04045 { value / 12.92 } else { fl.pow((value + 0.055) / 1.055, 2.4) } }
+// A share of light as a byte of a picture.
+pub fn to_byte(light: f64) -> u8 effects {} {
+  let v: f64 = space.clamp(light, 0.0, 1.0)
+  cast.sat(fl.round(255.0 * (if v <= 0.0031308 { v * 12.92 } else { 1.055 * fl.pow(v, 1.0 / 2.4) - 0.055 })))
+}
+pub fn album(m: ref<model.Model>) -> Album effects {alloc} {
+  var out: Album = Album {opened: array.new(), pictures: array.new(), to_light: array.new(), unpacked: 0, held: 0}
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(m, field=images)) { break }
+    array.push(struct.borrow(out, field=opened), false)
+    array.push(struct.borrow(out, field=pictures), draw.empty_surface())
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == 256 { break }
+    let v: f64 = cast.float(i)
+    array.push(struct.borrow(out, field=to_light), to_light(v / 255.0))
+    i = i + 1
+  }
+  out
+}
+fn big(data: view<byte>, at: u64) -> u64 effects {} { cast.wrap(view.read_u32_be(data, at)) }
+fn open_picture(m: ref<model.Model>, book: ref<Album>, which: u64) -> unit effects {alloc} {
+  if array.get(struct.borrow(book, field=opened), which) { return () }
+  array.set(struct.borrow(book, field=opened), which, true)
+  if book.unpacked > MOST_UNPACKED or (book.held > MOST_HELD) {
+    model.note(m, string.copy("Not all pictures were looked into for their colours: there are too many large ones."))
+    return ()
+  }
+  let picture: ref<model.Image> = array.borrow(struct.borrow(m, field=images), which)
+  let name: string = if str.len(str.view(struct.borrow(picture, field=name))) > 0 { string.copy(str.view(struct.borrow(picture, field=name))) } else { string.from_int(which) }
+  let png: bool = str.eq(str.view(struct.borrow(picture, field=kind)), "image/png")
+  let data: view<byte> = bytes.view(struct.borrow(picture, field=data))
+  if view.len(data) == 0 { return () }
+  var made: option<draw.Surface> = option.none()
+  if png {
+    // Its first part says how large it is, before anything is unpacked.
+    if view.len(data) >= 24 {
+      let wide: u64 = big(data, 16)
+      let high: u64 = big(data, 20)
+      if (wide * high <= model.MOST_PIXELS) { match png_tools.decode_png(data) {
+        ok(value) => {
+          var opened: png_tools.Decoded = value
+          made = option.some(struct.replace(opened, draw.empty_surface(), field=surface)) },
+        err(_) => {}, } }
+    }
+  } else {
+    match jpeg.decode_bounded(data, model.MOST_PIXELS) {
+      ok(value) => { match jpeg.to_surface_bounded(value, model.MOST_PIXELS) { ok(surface) => { made = option.some(surface) }, err(_) => {}, } },
+      err(_) => {},
+    }
+  }
+  let whole: draw.Surface = match made {
+    some(value) => value,
+    none => {
+      model.noted(m, "Not looked into for its colours: the picture ", name, ". It is damaged or larger than 17 million pixels.")
+      return () },
+  }
+  var held: draw.Surface = whole
+  book.unpacked = book.unpacked + array.len(struct.borrow(held, field=pixels)) / 4
+  let small: draw.Surface = shrunk(held, struct.borrow(book, field=to_light))
+  book.held = book.held + cast.wrap(small.width) * cast.wrap(small.height)
+  let _ = ref.swap(array.borrow(struct.borrow(book, field=pictures), which), small)
+  ()
+}
+// At most 512 wide and high, each pixel the mean light of the ones it stands for.
+fn shrunk(from: ref<draw.Surface>, to_light: ref<array<f64>>) -> draw.Surface effects {alloc} {
+  let wide: u64 = cast.wrap(from.width)
+  let high: u64 = cast.wrap(from.height)
+  let by_x: u64 = (wide + WIDEST - 1) / WIDEST
+  let by_y: u64 = (high + WIDEST - 1) / WIDEST
+  if by_x <= 1 and by_y <= 1 { return ref.swap(from, draw.empty_surface()) }
+  let columns: u64 = (wide + by_x - 1) / by_x
+  let rows: u64 = (high + by_y - 1) / by_y
+  var pixels: array<byte> = array.new()
+  array.reserve(pixels, columns * rows * 4)
+  var y: u64 = 0
+  loop {
+    if y == rows { break }
+    var x: u64 = 0
+    loop {
+      if x == columns { break }
+      var sum: Dab = Dab {r: 0.0, g: 0.0, b: 0.0, a: 0.0}
+      var count: f64 = 0.0
+      var j: u64 = y * by_y
+      loop {
+        if j == (y + 1) * by_y or j == high { break }
+        var i: u64 = x * by_x
+        loop {
+          if i == (x + 1) * by_x or i == wide { break }
+          let at: u64 = (j * wide + i) * 4
+          sum = Dab {r: sum.r + light_at(from, to_light, at), g: sum.g + light_at(from, to_light, at + 1), b: sum.b + light_at(from, to_light, at + 2), a: sum.a + share_at(from, at + 3)}
+          count = count + 1.0
+          i = i + 1
+        }
+        j = j + 1
+      }
+      array.push(pixels, cast.bits(to_byte(sum.r / count)))
+      array.push(pixels, cast.bits(to_byte(sum.g / count)))
+      array.push(pixels, cast.bits(to_byte(sum.b / count)))
+      let clear: u8 = cast.sat(fl.round(255.0 * sum.a / count))
+      array.push(pixels, cast.bits(clear))
+      x = x + 1
+    }
+    y = y + 1
+  }
+  draw.Surface {width: cast.wrap(columns), height: cast.wrap(rows), pixels: pixels}
+}
+fn light_at(from: ref<draw.Surface>, to_light: ref<array<f64>>, at: u64) -> f64 effects {} {
+  let v: u8 = cast.bits(array.get(struct.borrow(from, field=pixels), at))
+  array.get(to_light, cast.wrap(v))
+}
+fn share_at(from: ref<draw.Surface>, at: u64) -> f64 effects {} {
+  let v: u8 = cast.bits(array.get(struct.borrow(from, field=pixels), at))
+  let wide: f64 = cast.float(v)
+  wide / 255.0
+}
+fn wrapped(value: f64, way: u64) -> f64 effects {} {
+  if way == 33071 { return space.clamp(value, 0.0, 1.0) }
+  let turns: f64 = fl.floor(value)
+  let part: f64 = value - turns
+  if way == 33648 and turns - 2.0 * fl.floor(turns / 2.0) == 1.0 { return 1.0 - part }
+  part
+}
+type Dab = struct { r: f64, g: f64, b: f64, a: f64 }
+fn white() -> Dab effects {} { Dab {r: 1.0, g: 1.0, b: 1.0, a: 1.0} }
+// A place in the picture a material names. u, v: as the surface has them.
+fn look_up(m: ref<model.Model>, book: ref<Album>, p: model.Picture, u: f64, v: f64) -> Dab effects {} {
+  let texture: ref<model.Texture> = array.borrow(struct.borrow(m, field=textures), p.texture)
+  let which: u64 = texture.image
+  if (which == model.NONE) { return white() }
+  let surface: ref<draw.Surface> = array.borrow(struct.borrow(book, field=pictures), which)
+  let wide: u64 = cast.wrap(surface.width)
+  let high: u64 = cast.wrap(surface.height)
+  if wide == 0 or high == 0 { return white() }
+  // Scaled, then turned, then moved.
+  let x: f64 = u * p.scale_x
+  let y: f64 = v * p.scale_y
+  let c: f64 = fl.cos(p.turn)
+  let s: f64 = fl.sin(p.turn)
+  let across: f64 = cast.float(wide)
+  let down: f64 = cast.float(high)
+  let column: u64 = cast.sat(fl.floor(wrapped(c * x + s * y + p.move_x, texture.wrap_x) * across))
+  let row: u64 = cast.sat(fl.floor(wrapped(c * y - s * x + p.move_y, texture.wrap_y) * down))
+  let at: u64 = ((if row >= high { high - 1 } else { row }) * wide + (if column >= wide { wide - 1 } else { column })) * 4
+  let pixels: ref<array<byte>> = struct.borrow(surface, field=pixels)
+  let light: ref<array<f64>> = struct.borrow(book, field=to_light)
+  let r: u8 = cast.bits(array.get(pixels, at))
+  let g: u8 = cast.bits(array.get(pixels, at + 1))
+  let b: u8 = cast.bits(array.get(pixels, at + 2))
+  let a: u8 = cast.bits(array.get(pixels, at + 3))
+  let clear: f64 = cast.float(a)
+  Dab {r: array.get(light, cast.wrap(r)), g: array.get(light, cast.wrap(g)), b: array.get(light, cast.wrap(b)), a: clear / 255.0}
+}
+fn blend3(values: ref<array<f32>>, width: u64, c: ref<array<u64>>, part: u64, x: f64, y: f64, z: f64) -> f64 effects {} {
+  let a: f64 = cast.float(array.get(values, array.get(c, 0) * width + part))
+  let b: f64 = cast.float(array.get(values, array.get(c, 1) * width + part))
+  let d: f64 = cast.float(array.get(values, array.get(c, 2) * width + part))
+  a * x + b * y + d * z
+}
+fn sampled(m: ref<model.Model>, book: ref<Album>, p: ref<model.Part>, picture: model.Picture, c: ref<array<u64>>, x: f64, y: f64, z: f64) -> Dab effects {} {
+  if picture.texture == model.NONE or picture.coords >= array.len(struct.borrow(p, field=coords)) { return white() }
+  let uv: ref<array<f32>> = struct.borrow(array.borrow(struct.borrow(p, field=coords), picture.coords), field=values)
+  look_up(m, book, picture, blend3(uv, 2, c, 0, x, y, z), blend3(uv, 2, c, 1, x, y, z))
+}
+fn wants(m: ref<model.Model>, book: ref<Album>, picture: model.Picture) -> unit effects {alloc} {
+  if (picture.texture == model.NONE) { return () }
+  let which: u64 = array.borrow(struct.borrow(m, field=textures), picture.texture).image
+  if (which != model.NONE) { open_picture(m, book, which) }
+}
+type Paint = struct { r: f64, g: f64, b: f64, a: f64, glow_r: f64, glow_g: f64, glow_b: f64, colour_map: model.Picture, glow_map: model.Picture, cutoff: f64 }
+// The colours a surface shows, and which triangles show them. Triangles that cannot be seen at all, such as the
+// clear part of a leaf, are in none.
+pub fn looks(m: ref<model.Model>, book: ref<Album>, p: ref<model.Part>) -> array<Look> effects {alloc} {
+  // Without a material a surface is white.
+  var paint: Paint = Paint {r: 1.0, g: 1.0, b: 1.0, a: 1.0, glow_r: 0.0, glow_g: 0.0, glow_b: 0.0, colour_map: model.no_picture(), glow_map: model.no_picture(), cutoff: 0.0}
+  if (p.material != model.NONE) {
+    let k: ref<model.Material> = array.borrow(struct.borrow(m, field=materials), p.material)
+    let gain: f64 = k.glow_strength
+    // What is nearly or wholly see-through is not drawn; everything else is drawn solid.
+    let mode: ref<string> = struct.borrow(k, field=see_through)
+    let cutoff: f64 = if str.eq(str.view(mode), "MASK") { k.cutoff } else if str.eq(str.view(mode), "BLEND") { 0.05 } else { 0.0 }
+    paint = Paint {r: k.r, g: k.g, b: k.b, a: k.a, glow_r: k.glow_r * gain, glow_g: k.glow_g * gain, glow_b: k.glow_b * gain, colour_map: k.colour_map, glow_map: k.glow_map, cutoff: cutoff}
+    wants(m, book, paint.colour_map)
+    if paint.glow_r + paint.glow_g + paint.glow_b > 0.0 { wants(m, book, paint.glow_map) }
+  }
+  let count: u64 = model.triangles(p)
+  let has_colours: bool = array.len(struct.borrow(p, field=colours)) > 0
+  let has_map: bool = paint.colour_map.texture != model.NONE or paint.glow_map.texture != model.NONE
+  let glows: bool = paint.glow_r + paint.glow_g + paint.glow_b > 0.0
+  // Sixteen places spread evenly over a triangle, or four when there are very many triangles.
+  let split: u64 = if not has_map { 1 } else if count > 200000 { 2 } else { 4 }
+  // Colours of a kind share a bin: 16 steps each of red, green and blue.
+  var bin_of: array<u32> = array.new()
+  var area: array<f64> = array.repeat(0.0, 4096)
+  var red: array<f64> = array.repeat(0.0, 4096)
+  var green: array<f64> = array.repeat(0.0, 4096)
+  var blue: array<f64> = array.repeat(0.0, 4096)
+  var corners: array<u64> = [0, 0, 0]
+  let unseen: u32 = 4096
+  array.reserve(bin_of, count)
+  var i: u64 = 0
+  loop {
+    if i == count { break }
+    array.set(corners, 0, geometry.corner(p, i * 3))
+    array.set(corners, 1, geometry.corner(p, i * 3 + 1))
+    array.set(corners, 2, geometry.corner(p, i * 3 + 2))
+    var sum: Dab = Dab {r: 0.0, g: 0.0, b: 0.0, a: 0.0}
+    var clear: f64 = 0.0
+    var taken: f64 = 0.0
+    let steps: f64 = cast.float(split)
+    var row: u64 = 0
+    loop {
+      if row == split { break }
+      var k: u64 = 0
+      loop {
+        if k == 2 * (split - row) - 1 { break }
+        // The middles of the small triangles of a triangle cut `split` times each way.
+        let turned: bool = k % 2 == 1
+        let add_on: f64 = if turned { 2.0 / 3.0 } else { 1.0 / 3.0 }
+        let along: f64 = cast.float(k / 2)
+        let up: f64 = cast.float(row)
+        let x: f64 = (along + add_on) / steps
+        let y: f64 = (up + add_on) / steps
+        let z: f64 = 1.0 - x - y
+        var c: Dab = Dab {r: paint.r, g: paint.g, b: paint.b, a: paint.a}
+        if has_map {
+          let t: Dab = sampled(m, book, p, paint.colour_map, corners, z, x, y)
+          c = Dab {r: c.r * t.r, g: c.g * t.g, b: c.b * t.b, a: c.a * t.a}
+        }
+        if has_colours {
+          let v: ref<array<f32>> = struct.borrow(p, field=colours)
+          c = Dab {r: c.r * blend3(v, 4, corners, 0, z, x, y), g: c.g * blend3(v, 4, corners, 1, z, x, y), b: c.b * blend3(v, 4, corners, 2, z, x, y), a: c.a * blend3(v, 4, corners, 3, z, x, y)}
+        }
+        // Clear places give no colour, only their share of how clear the whole is.
+        clear = clear + c.a
+        let share: f64 = if c.a >= paint.cutoff { 1.0 } else { 0.000001 }
+        taken = taken + share
+        var glow: Dab = Dab {r: 0.0, g: 0.0, b: 0.0, a: 0.0}
+        if glows {
+          let t: Dab = sampled(m, book, p, paint.glow_map, corners, z, x, y)
+          glow = Dab {r: paint.glow_r * t.r, g: paint.glow_g * t.g, b: paint.glow_b * t.b, a: 0.0}
+        }
+        sum = Dab {r: sum.r + share * space.clamp(c.r + glow.r, 0.0, 1.0), g: sum.g + share * space.clamp(c.g + glow.g, 0.0, 1.0), b: sum.b + share * space.clamp(c.b + glow.b, 0.0, 1.0), a: 0.0}
+        k = k + 1
+      }
+      row = row + 1
+    }
+    if clear / (steps * steps) < paint.cutoff { array.push(bin_of, unseen) } else {
+      let r: f64 = sum.r / taken
+      let g: f64 = sum.g / taken
+      let b: f64 = sum.b / taken
+      let bin: u64 = step(r) * 256 + step(g) * 16 + step(b)
+      let size: f64 = space.length(geometry.facing(struct.borrow(p, field=positions), array.get(corners, 0), array.get(corners, 1), array.get(corners, 2)))
+      // A triangle without area still belongs somewhere.
+      let weight: f64 = if size > 1.0e-30 and size < 1.0e30 { size } else { 1.0e-30 }
+      array.set(area, bin, array.get(area, bin) + weight)
+      array.set(red, bin, array.get(red, bin) + weight * r)
+      array.set(green, bin, array.get(green, bin) + weight * g)
+      array.set(blue, bin, array.get(blue, bin) + weight * b)
+      array.push(bin_of, cast.wrap(bin))
+    }
+    i = i + 1
+  }
+  // The largest bins become the colours, unless one is close to a larger one; every other bin joins the nearest.
+  var chosen: array<u64> = array.new()
+  var left: array<f64> = array.copy(array.view(area))
+  loop {
+    if (array.len(chosen) == MOST_TONES) { break }
+    var best: u64 = 4096
+    var most: f64 = 0.0
+    i = 0
+    loop {
+      if i == 4096 { break }
+      if array.get(left, i) > most {
+        most = array.get(left, i)
+        best = i
+      }
+      i = i + 1
+    }
+    if best == 4096 { break }
+    array.set(left, best, 0.0)
+    if array.len(chosen) == 0 or apart(best, nearest(chosen, best)) > 5 { array.push(chosen, best) }
+  }
+  var out: array<Look> = array.new()
+  var goes: array<u64> = array.repeat(0, 4096)
+  i = 0
+  loop {
+    if i == array.len(chosen) { break }
+    array.push(out, Look {triangles: array.new(), r: 0, g: 0, b: 0})
+    i = i + 1
+  }
+  var sums: array<f64> = array.repeat(0.0, array.len(chosen) * 4)
+  i = 0
+  loop {
+    if i == 4096 { break }
+    if array.get(area, i) > 0.0 {
+      let near: u64 = nearest(chosen, i)
+      var j: u64 = 0
+      loop {
+        if array.get(chosen, j) == near { break }
+        j = j + 1
+      }
+      array.set(goes, i, j)
+      array.set(sums, j * 4, array.get(sums, j * 4) + array.get(red, i))
+      array.set(sums, j * 4 + 1, array.get(sums, j * 4 + 1) + array.get(green, i))
+      array.set(sums, j * 4 + 2, array.get(sums, j * 4 + 2) + array.get(blue, i))
+      array.set(sums, j * 4 + 3, array.get(sums, j * 4 + 3) + array.get(area, i))
+    }
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == array.len(out) { break }
+    let whole: f64 = array.get(sums, i * 4 + 3)
+    let one: ref<Look> = array.borrow(out, i)
+    one.r = to_byte(array.get(sums, i * 4) / whole)
+    one.g = to_byte(array.get(sums, i * 4 + 1) / whole)
+    one.b = to_byte(array.get(sums, i * 4 + 2) / whole)
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == count { break }
+    let bin: u32 = array.get(bin_of, i)
+    if bin != unseen { array.push(struct.borrow(array.borrow(out, array.get(goes, cast.wrap(bin))), field=triangles), cast.wrap(i)) }
+    i = i + 1
+  }
+  out
+}
+fn step(light: f64) -> u64 effects {} {
+  let b: u8 = to_byte(light)
+  cast.wrap(b / 16)
+}
+fn gap(a: u64, b: u64) -> u64 effects {} { if a > b { (a - b) * (a - b) } else { (b - a) * (b - a) } }
+fn apart(a: u64, b: u64) -> u64 effects {} { gap(a / 256, b / 256) + gap(a / 16 % 16, b / 16 % 16) + gap(a % 16, b % 16) }
+fn nearest(chosen: ref<array<u64>>, bin: u64) -> u64 effects {} {
+  var best: u64 = array.get(chosen, 0)
+  var i: u64 = 1
+  loop {
+    if i >= array.len(chosen) { break }
+    if apart(array.get(chosen, i), bin) < apart(best, bin) { best = array.get(chosen, i) }
+    i = i + 1
+  }
+  best
+}
+// A colour times another, both as bytes of a picture; white changes nothing.
+pub fn tinted(tone: scene.Tone, by: scene.Tone) -> scene.Tone effects {} {
+  if by.r == 255 and by.g == 255 and by.b == 255 { return tone }
+  scene.Tone {r: times(tone.r, by.r), g: times(tone.g, by.g), b: times(tone.b, by.b)}
+}
+fn times(a: u8, b: u8) -> u8 effects {} {
+  let x: f64 = cast.float(a)
+  let y: f64 = cast.float(b)
+  to_byte(to_light(x / 255.0) * to_light(y / 255.0))
+}

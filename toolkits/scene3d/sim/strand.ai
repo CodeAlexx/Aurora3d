@@ -1,0 +1,816 @@
+// Hair and rope: rows of points that keep their length, resist bending toward the shape they were given, are dragged by
+// the air, and slide over solid things.
+//
+// Length is kept by solving each row as a whole (thread.ai). Bending is a spring on the second difference of three
+// neighbours, energy EI kappa^2 / 2 per metre, toward the rest shape carried along the strand by the smallest turns from the root
+// (as in M. Bergou et al., "Discrete elastic rods", 2008, without twist of its own).
+module toolkit.scene3d.sim.strand
+import "../space.ai" as space
+import "../frame.ai" as frame
+import "shared.ai" as shared
+import "air.ai" as air
+import "bump.ai" as bump
+import "rigid.ai" as rigid
+import "collide.ai" as collide
+import "thread.ai" as thread
+import "veil.ai" as veil
+import "press.ai" as press
+import "cloth.ai" as cloth
+import std.float as fl
+
+// weight: kilograms per metre. bend: EI in newton square metres. radius: how far the middle keeps from things. drag: how
+// quickly the air takes it along, per second; friction as for cloth; damping: share of the speed of bending lost per second.
+pub type Fibre = struct { weight: f64, bend: f64, radius: f64, friction: f64, drag: f64, damping: f64 }
+// A point that is held: at a place that moves, or, when free, by a body of the world with this lightness that it pulls in turn.
+pub type Hold = struct { point: u64, from_at: space.Vec, to_at: space.Vec, body: u64, free: bool }
+// starts: where each row begins, and the end of the last. rest: the length from a point to the next. shape: the second
+// difference of the rest shape at each point, in the root's own directions. roots: how each row's root is turned. press: how the rows keep off each
+// other, if they do. bends, drags: where rows differ in these, one for each row; else empty.
+pub type Lines = struct { id: u64, fibre: Fibre, x: array<space.Vec>, was: array<space.Vec>, v: array<space.Vec>, inv: array<f64>, light: array<f64>, starts: array<u64>,
+  line: array<u64>, rest: array<f64>, give: array<f64>, shape: array<space.Vec>, ways: array<space.Vec>, roots: array<space.Quat>, roots_to: array<space.Quat>, holds: array<Hold>,
+  shaped: bool, room: thread.Room, stack: array<u64>, found: array<u64>, skip: u64, press: press.Press,
+  bends: array<f64>, drags: array<f64> }
+pub const MOST_POINTS: u64 = 400000
+fn told(words: str) -> string effects {alloc} { string.copy(words) }
+
+pub fn create(id: u64, f: Fibre) -> Lines effects {alloc} {
+  Lines {id: id, fibre: f, x: array.new(), was: array.new(), v: array.new(), inv: array.new(), light: array.new(), starts: [0], line: array.new(), rest: array.new(),
+    give: array.new(), shape: array.new(), ways: array.new(), roots: array.new(), roots_to: array.new(), holds: array.new(), shaped: false, room: thread.room(),
+    stack: array.new(), found: array.new(), skip: 0, press: press.none(), bends: array.new(), drags: array.new()}
+}
+pub fn fibre_problem(f: Fibre) -> str effects {} {
+  if not (f.weight >= 1.0e-7 and f.weight <= 100.0) { return "weight must be 0.0000001 to 100 kg per metre" }
+  if not (f.bend >= 0.0 and f.bend <= 1000.0) { return "bend must be 0 to 1000 newton square metres" }
+  if not (f.radius >= 0.0 and f.radius <= 0.5) { return "radius must be 0 to 0.5 metres" }
+  if not (f.friction >= 0.0 and f.friction <= 5.0) { return "friction must be 0 to 5" }
+  if not (f.drag >= 0.0 and f.drag <= 1000.0) { return "drag must be 0 to 1000 per second" }
+  if not (f.damping >= 0.0 and f.damping <= 1000.0) { return "damping must be 0 to 1000 per second" }
+  ""
+}
+// Add a row through `points` as they lie in the rest shape, seen from its root's own directions; `at` places the root and its
+// directions in the world. held: how many points from the root on are held (1 for a rope's end, 2 to give a hair its direction).
+pub fn add(l: ref<Lines>, points: view<space.Vec>, at: space.Place, held: u64) -> result<u64, string> effects {alloc} {
+  let count: u64 = view.len(points)
+  if count < 2 or count > 4096 { return result.err(told("a strand needs 2 to 4096 points")) }
+  if array.len(struct.borrow(l, field=x)) + count > MOST_POINTS { return result.err(told("more than 400000 points in one thing's strands")) }
+  let first: u64 = array.len(struct.borrow(l, field=x))
+  var i: u64 = 0
+  loop {
+    if i == count { break }
+    let p: space.Vec = view.get(points, i)
+    let world: space.Vec = space.point(at, p)
+    if not space.finite(world) { return result.err(told("a strand's point is not a finite number")) }
+    let before: f64 = if i > 0 { space.distance(p, view.get(points, i - 1)) } else { 0.0 }
+    let after: f64 = if i + 1 < count { space.distance(p, view.get(points, i + 1)) } else { 0.0 }
+    if i + 1 < count and after < 1.0e-6 { return result.err(told("two points of a strand lie on each other")) }
+    array.push(struct.borrow(l, field=x), world)
+    array.push(struct.borrow(l, field=was), world)
+    array.push(struct.borrow(l, field=v), space.zero())
+    array.push(struct.borrow(l, field=inv), 1.0 / (l.fibre.weight * 0.5 * (before + after)))
+    array.push(struct.borrow(l, field=line), first + i)
+    array.push(struct.borrow(l, field=rest), after)
+    array.push(struct.borrow(l, field=give), 0.0)
+    let bent: space.Vec = if i > 0 and i + 1 < count { space.minus(space.plus(view.get(points, i - 1), view.get(points, i + 1)), space.times(p, 2.0)) } else { space.zero() }
+    if space.length(bent) > 1.0e-9 { l.shaped = true }
+    array.push(struct.borrow(l, field=shape), bent)
+    array.push(struct.borrow(l, field=ways), if i + 1 < count { space.unit_or(space.minus(view.get(points, i + 1), p), space.vec(0.0, 1.0, 0.0)) } else { space.zero() })
+    if i < held { array.push(struct.borrow(l, field=holds), Hold {point: first + i, from_at: world, to_at: world, body: 0, free: false}) }
+    i = i + 1
+  }
+  array.push(struct.borrow(l, field=starts), first + count)
+  array.push(struct.borrow(l, field=roots), space.rotation(at))
+  array.push(struct.borrow(l, field=roots_to), space.rotation(at))
+  result.ok(array.len(struct.borrow(l, field=roots)) - 1)
+}
+pub fn hold(l: ref<Lines>, point: u64, at: space.Vec) -> u64 effects {alloc} {
+  array.push(struct.borrow(l, field=holds), Hold {point: point, from_at: at, to_at: at, body: 0, free: false})
+  array.len(struct.borrow(l, field=holds)) - 1
+}
+pub fn hold_body(l: ref<Lines>, point: u64, body: u64) -> u64 effects {alloc} {
+  let at: space.Vec = array.get(struct.borrow(l, field=x), point)
+  array.push(struct.borrow(l, field=holds), Hold {point: point, from_at: at, to_at: at, body: body, free: true})
+  array.len(struct.borrow(l, field=holds)) - 1
+}
+// Where a held point is to be at the end of the next step.
+pub fn lead(l: ref<Lines>, n: u64, at: space.Vec) -> unit effects {} {
+  let h: ref<Hold> = array.borrow(struct.borrow(l, field=holds), n)
+  h.to_at = at
+}
+pub fn turn_root(l: ref<Lines>, row: u64, turn: space.Quat) -> unit effects {} { array.set(struct.borrow(l, field=roots_to), row, turn) }
+pub fn count(l: ref<Lines>) -> u64 effects {} { array.len(struct.borrow(l, field=x)) }
+pub fn rows(l: ref<Lines>) -> u64 effects {} { array.len(struct.borrow(l, field=roots)) }
+
+// The smallest turn that takes direction a to direction b.
+fn between(a: space.Vec, b: space.Vec) -> space.Quat effects {} {
+  let c: space.Vec = space.cross(a, b)
+  let w: f64 = 1.0 + space.dot(a, b)
+  if w < 1.0e-9 {
+    let side: space.Vec = space.unit_or(space.cross(a, if fl.abs(a.x) < 0.9 { space.vec(1.0, 0.0, 0.0) } else { space.vec(0.0, 1.0, 0.0) }), space.vec(0.0, 0.0, 1.0))
+    return space.quat(side.x, side.y, side.z, 0.0)
+  }
+  space.quat_unit(space.quat(c.x, c.y, c.z, w))
+}
+// A row that a heavy thing hangs on is pulled so tight that very light points would shake sideways faster than the small
+// steps can follow. They are made as heavy as that takes, a small share of the load.
+fn carry(l: ref<Lines>, point: u64, load: f64, gravity: f64, h: f64) -> unit effects {} {
+  var row: u64 = 0
+  loop {
+    if array.get(struct.borrow(l, field=starts), row + 1) > point { break }
+    row = row + 1
+  }
+  var i: u64 = array.get(struct.borrow(l, field=starts), row)
+  loop {
+    if i + 1 >= array.get(struct.borrow(l, field=starts), row + 1) { break }
+    let least: f64 = 10.0 * load * gravity * h * h / array.get(struct.borrow(l, field=rest), i)
+    let its: f64 = array.get(struct.borrow(l, field=light), i)
+    if its * least > 1.0 { array.set(struct.borrow(l, field=light), i, 1.0 / least) }
+    i = i + 1
+  }
+  ()
+}
+fn unbend(l: ref<Lines>, row: u64, turn: space.Quat, per: f64) -> unit effects {} {
+  let first: u64 = array.get(struct.borrow(l, field=starts), row)
+  let last: u64 = array.get(struct.borrow(l, field=starts), row + 1)
+  let bend: f64 = if array.len(struct.borrow(l, field=bends)) > 0 { array.get(struct.borrow(l, field=bends), row) } else { l.fibre.bend }
+  if bend <= 0.0 or last - first < 3 { return () }
+  var carried: space.Quat = turn
+  var i: u64 = first + 1
+  loop {
+    if i + 1 >= last { break }
+    let a: space.Vec = array.get(struct.borrow(l, field=x), i - 1)
+    let b: space.Vec = array.get(struct.borrow(l, field=x), i)
+    let c: space.Vec = array.get(struct.borrow(l, field=x), i + 1)
+    var want: space.Vec = space.zero()
+    if l.shaped {
+      // The rest shape turned along with the piece before this point.
+      let rest_way: space.Vec = space.turned(carried, array.get(struct.borrow(l, field=ways), i - 1))
+      carried = space.then_by(between(rest_way, space.unit_or(space.minus(b, a), rest_way)), carried)
+      want = space.turned(carried, array.get(struct.borrow(l, field=shape), i))
+    }
+    let long: f64 = 0.5 * (array.get(struct.borrow(l, field=rest), i - 1) + array.get(struct.borrow(l, field=rest), i))
+    let wa: f64 = array.get(struct.borrow(l, field=light), i - 1)
+    let wb: f64 = array.get(struct.borrow(l, field=light), i)
+    let wc: f64 = array.get(struct.borrow(l, field=light), i + 1)
+    let sum: f64 = wa + 4.0 * wb + wc + long * long * long / bend * per
+    let off: space.Vec = space.minus(space.minus(space.plus(a, c), space.times(b, 2.0)), want)
+    let push: space.Vec = space.times(off, -1.0 / sum)
+    array.set(struct.borrow(l, field=x), i - 1, space.plus(a, space.times(push, wa)))
+    array.set(struct.borrow(l, field=x), i, space.minus(b, space.times(push, 2.0 * wb)))
+    array.set(struct.borrow(l, field=x), i + 1, space.plus(c, space.times(push, wc)))
+    i = i + 1
+  }
+  ()
+}
+fn calm(l: ref<Lines>, h: f64) -> unit effects {} {
+  let share: f64 = 1.0 - fl.exp(-l.fibre.damping * h)
+  if share <= 0.0 { return () }
+  var row: u64 = 0
+  loop {
+    if row == rows(l) { break }
+    let last: u64 = array.get(struct.borrow(l, field=starts), row + 1)
+    var i: u64 = array.get(struct.borrow(l, field=starts), row) + 1
+    loop {
+      if i + 1 >= last { break }
+      let a: space.Vec = array.get(struct.borrow(l, field=v), i - 1)
+      let b: space.Vec = array.get(struct.borrow(l, field=v), i)
+      let c: space.Vec = array.get(struct.borrow(l, field=v), i + 1)
+      let wa: f64 = array.get(struct.borrow(l, field=light), i - 1)
+      let wb: f64 = array.get(struct.borrow(l, field=light), i)
+      let wc: f64 = array.get(struct.borrow(l, field=light), i + 1)
+      let sum: f64 = wa + 4.0 * wb + wc
+      if sum > 0.0 {
+        let push: space.Vec = space.times(space.minus(space.plus(a, c), space.times(b, 2.0)), -share / sum)
+        array.set(struct.borrow(l, field=v), i - 1, space.plus(a, space.times(push, wa)))
+        array.set(struct.borrow(l, field=v), i, space.minus(b, space.times(push, 2.0 * wb)))
+        array.set(struct.borrow(l, field=v), i + 1, space.plus(c, space.times(push, wc)))
+      }
+      i = i + 1
+    }
+    row = row + 1
+  }
+  ()
+}
+fn pull_tight(l: ref<Lines>, per: f64) -> unit effects {alloc} {
+  var row: u64 = 0
+  loop {
+    if row == rows(l) { break }
+    let first: u64 = array.get(struct.borrow(l, field=starts), row)
+    let long: u64 = array.get(struct.borrow(l, field=starts), row + 1) - first
+    thread.tighten(struct.borrow(l, field=x), struct.borrow(l, field=light), struct.borrow(l, field=line), struct.borrow(l, field=rest), struct.borrow(l, field=give), first, long, per, struct.borrow(l, field=room))
+    row = row + 1
+  }
+  ()
+}
+// Move on by dt in `small` small steps, after the world has made the same step. veils: surfaces
+// that move as they are told, people and cloth among them. pushes gets what free bodies that hold an
+// end are pulled with. skip: solids are not looked at for the first `skip` points of each row, which grow out of one.
+pub fn step(l: ref<Lines>, w: ref<rigid.World>, veils: ref<array<veil.Veil>>, s: cloth.Setting, dt: f64, small: u64, pushes: ref<array<cloth.Push>>) -> result<unit, string> effects {alloc} {
+  let points: u64 = count(l)
+  if points == 0 { return result.ok(()) }
+  let all: f64 = cast.float(small)
+  let h: f64 = dt / all
+  let per: f64 = 1.0 / (h * h)
+  let r: f64 = l.fibre.radius
+  loop { match array.pop(struct.borrow(l, field=light)) { some(_) => {}, none => { break }, } }
+  var low: space.Vec = array.get(struct.borrow(l, field=x), 0)
+  var high: space.Vec = low
+  var fast: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == points { break }
+    let its: f64 = array.get(struct.borrow(l, field=inv), i)
+    array.push(struct.borrow(l, field=light), its)
+    let p: space.Vec = array.get(struct.borrow(l, field=x), i)
+    let v: space.Vec = array.get(struct.borrow(l, field=v), i)
+    if not (space.dot(p, p) < 1.0e14 and space.dot(v, v) < 1.0e10) { return result.err(told("its numbers ran away; something pulls it impossibly hard")) }
+    if p.x < low.x { low.x = p.x }
+    if p.y < low.y { low.y = p.y }
+    if p.z < low.z { low.z = p.z }
+    if p.x > high.x { high.x = p.x }
+    if p.y > high.y { high.y = p.y }
+    if p.z > high.z { high.z = p.z }
+    if space.length(v) > fast { fast = space.length(v) }
+    i = i + 1
+  }
+  var start_speeds: array<space.Vec> = array.new()
+  var yielding: array<f64> = array.new()
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(l, field=holds)) { break }
+    var k: Hold = array.get(struct.borrow(l, field=holds), i)
+    if k.free {
+      // The end has the body's own weight. It makes the step the body has just made once more, now with the row pulling.
+      let path: collide.Path = rigid.went(w, k.body)
+      k.from_at = space.point(collide.path_place(path, 0.0), space.point(space.view_of(collide.path_place(path, 1.0)), k.to_at))
+      array.set(struct.borrow(l, field=holds), i, k)
+      let speed: space.Vec = rigid.speed_at(w, k.body, k.to_at)
+      carry(l, k.point, 1.0 / rigid.lightness(w, k.body), space.length(s.gravity), h)
+      // Along the row the point yields as the body does there: it moves and it turns.
+      let beside: u64 = if k.point > 0 and array.get(struct.borrow(l, field=rest), k.point) == 0.0 { k.point - 1 } else { k.point + 1 }
+      let way: space.Vec = space.unit_or(space.minus(array.get(struct.borrow(l, field=x), beside), k.to_at), space.vec(0.0, 1.0, 0.0))
+      let yields: f64 = rigid.yields(w, k.body, k.to_at, way)
+      array.set(struct.borrow(l, field=light), k.point, yields)
+      array.push(yielding, yields)
+      array.set(struct.borrow(l, field=x), k.point, k.from_at)
+      array.set(struct.borrow(l, field=v), k.point, space.minus(speed, space.times(s.gravity, dt)))
+      array.push(start_speeds, speed)
+    } else {
+      array.set(struct.borrow(l, field=light), k.point, 0.0)
+      array.push(start_speeds, space.zero())
+      array.push(yielding, 0.0)
+      let quick: f64 = space.distance(k.from_at, k.to_at) / dt
+      if quick > fast { fast = quick }
+    }
+    i = i + 1
+  }
+  let more: f64 = r + dt * (fast + dt * space.length(s.gravity)) + 0.02
+  let extra: space.Vec = space.vec(more, more, more)
+  var solids: array<bump.Solid> = bump.near(w, space.minus(low, extra), space.plus(high, extra))
+  let keep: f64 = fl.exp(-l.fibre.drag * h)
+  var keeps: array<f64> = array.new()
+  // The first points of a row grow out of something and need not look.
+  var quiet: array<bool> = array.new()
+  var rests: array<bool> = array.repeat(false, points)
+  var watched: bool = false
+  i = 0
+  loop {
+    if i == rows(l) { break }
+    let first: u64 = array.get(struct.borrow(l, field=starts), i)
+    var k: u64 = first
+    loop {
+      if k == array.get(struct.borrow(l, field=starts), i + 1) { break }
+      array.push(quiet, k < first + l.skip)
+      array.push(keeps, if array.len(struct.borrow(l, field=drags)) > 0 { fl.exp(-array.get(struct.borrow(l, field=drags), i) * h) } else { keep })
+      k = k + 1
+    }
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == array.len(veils) { break }
+    veil.look(array.borrow(veils, i), struct.borrow(l, field=x), struct.borrow(l, field=v), quiet, r, dt)
+    if not veil.is_empty(array.borrow(veils, i)) { watched = true }
+    i = i + 1
+  }
+  if press.is_on(struct.borrow(l, field=press)) { press.look(struct.borrow(l, field=press), struct.borrow(l, field=x), struct.borrow(l, field=v), struct.borrow(l, field=starts), l.skip, dt) }
+  var turn: u64 = 0
+  loop {
+    if turn == small { break }
+    let done: f64 = cast.float(turn + 1)
+    let share: f64 = done / all
+    i = 0
+    loop {
+      if i == points { break }
+      let at: space.Vec = array.get(struct.borrow(l, field=x), i)
+      array.set(struct.borrow(l, field=was), i, at)
+      if array.get(struct.borrow(l, field=light), i) > 0.0 {
+        var v: space.Vec = array.get(struct.borrow(l, field=v), i)
+        let keep: f64 = array.get(keeps, i)
+        if keep < 1.0 and array.get(struct.borrow(l, field=light), i) >= 0.0001 * array.get(struct.borrow(l, field=inv), i) { v = space.between(air.wind_at(s.air, at, s.time + h * done), v, keep) }
+        v = space.plus(v, space.times(s.gravity, h))
+        array.set(struct.borrow(l, field=x), i, space.plus(at, space.times(v, h)))
+      }
+      i = i + 1
+    }
+    i = 0
+    loop {
+      if i == array.len(struct.borrow(l, field=holds)) { break }
+      let k: Hold = array.get(struct.borrow(l, field=holds), i)
+      if not k.free { array.set(struct.borrow(l, field=x), k.point, space.between(k.from_at, k.to_at, share)) }
+      i = i + 1
+    }
+    bump.advance(solids, share)
+    var row: u64 = 0
+    loop {
+      if row == rows(l) { break }
+      unbend(l, row, space.slerp(array.get(struct.borrow(l, field=roots), row), array.get(struct.borrow(l, field=roots_to), row), share), per)
+      row = row + 1
+    }
+    // Lengths, solids, lengths: the last word is that no strand gets longer.
+    pull_tight(l, per)
+    if array.len(solids) > 0 or watched or press.is_on(struct.borrow(l, field=press)) {
+      i = 0
+      loop {
+        if i == array.len(veils) { break }
+        let one: ref<veil.Veil> = array.borrow(veils, i)
+        veil.advance(one, share)
+        veil.keep_off(one, struct.borrow(l, field=x), struct.borrow(l, field=was), struct.borrow(l, field=light), rests, r, l.fibre.friction, h)
+        i = i + 1
+      }
+      var turns: u64 = 0
+      loop {
+        if turns == press.TURNS or not press.is_on(struct.borrow(l, field=press)) { break }
+        press.apart(struct.borrow(l, field=press), struct.borrow(l, field=x), struct.borrow(l, field=was), struct.borrow(l, field=light), h, turns > 0)
+        turns = turns + 1
+        if not struct.borrow(l, field=press).hard { break }
+        if (turns < press.TURNS) { pull_tight(l, per) }
+      }
+      keep_out(l, w, solids, r)
+      pull_tight(l, per)
+    }
+    i = 0
+    loop {
+      if i == points { break }
+      array.set(struct.borrow(l, field=v), i, space.times(space.minus(array.get(struct.borrow(l, field=x), i), array.get(struct.borrow(l, field=was), i)), 1.0 / h))
+      i = i + 1
+    }
+    calm(l, h)
+    if press.is_on(struct.borrow(l, field=press)) {
+      press.along(struct.borrow(l, field=press), struct.borrow(l, field=v), struct.borrow(l, field=light), h)
+      press.out(struct.borrow(l, field=press), struct.borrow(l, field=x), struct.borrow(l, field=light), h)
+      pull_tight(l, per)
+    }
+    turn = turn + 1
+  }
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(l, field=holds)) { break }
+    var k: Hold = array.get(struct.borrow(l, field=holds), i)
+    if k.free {
+      // What the row changed about it.
+      let m: f64 = 1.0 / array.get(yielding, i)
+      let now: space.Vec = array.get(struct.borrow(l, field=v), k.point)
+      let push: space.Vec = space.times(space.minus(now, array.get(start_speeds, i)), m)
+      // The same push, counted over the time since, has moved and turned the body already.
+      let far: space.Vec = space.times(space.minus(array.get(struct.borrow(l, field=x), k.point), k.to_at), m)
+      let lever: space.Vec = space.minus(k.to_at, rigid.middle_of(w, k.body))
+      array.push(pushes, cloth.Push {body: k.body, push: push, twist: space.cross(lever, push), shift: space.times(far, rigid.lightness(w, k.body)), tilt: rigid.turned_by(w, k.body, space.cross(lever, far))})
+    }
+    k.from_at = k.to_at
+    array.set(struct.borrow(l, field=holds), i, k)
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == rows(l) { break }
+    let to: space.Quat = array.get(struct.borrow(l, field=roots_to), i)
+    array.set(struct.borrow(l, field=roots), i, to)
+    i = i + 1
+  }
+  result.ok(())
+}
+fn keep_out(l: ref<Lines>, w: ref<rigid.World>, solids: ref<array<bump.Solid>>, r: f64) -> unit effects {alloc} {
+  if array.len(solids) == 0 { return () }
+  var stack: array<u64> = ref.swap(struct.borrow(l, field=stack), array.new())
+  var found: array<u64> = ref.swap(struct.borrow(l, field=found), array.new())
+  var i: u64 = 0
+  loop {
+    if i == array.len(solids) { break }
+    let solid: bump.Solid = array.get(solids, i)
+    let shape_of: u64 = solid.shape
+    let rough: f64 = fl.sqrt(l.fibre.friction * solid.friction)
+    let near: f64 = r + 0.001
+    let low: space.Vec = space.minus(solid.low, space.vec(near, near, near))
+    let high: space.Vec = space.plus(solid.high, space.vec(near, near, near))
+    var row: u64 = 0
+    loop {
+      if row == rows(l) { break }
+      let last: u64 = array.get(struct.borrow(l, field=starts), row + 1)
+      var k: u64 = array.get(struct.borrow(l, field=starts), row) + l.skip
+      row = row + 1
+      loop {
+        if k >= last { break }
+        let which: u64 = k
+        k = k + 1
+        let p: space.Vec = array.get(struct.borrow(l, field=x), which)
+        let old: space.Vec = array.get(struct.borrow(l, field=was), which)
+        if (p.x < low.x and old.x < low.x) or (p.x > high.x and old.x > high.x) or (p.y < low.y and old.y < low.y) or (p.y > high.y and old.y > high.y) or
+          (p.z < low.z and old.z < low.z) or (p.z > high.z and old.z > high.z) or array.get(struct.borrow(l, field=light), which) == 0.0 { continue }
+        let was: space.Vec = space.point(solid.undo_before, old)
+        let now: space.Vec = space.point(solid.undo, p)
+        let hit: bump.Hit = bump.point(array.borrow(struct.borrow(w, field=shapes), shape_of), was, now, r, stack, found)
+        if hit.yes {
+          let came: f64 = space.clamp(-space.dot(space.minus(now, was), hit.way), 0.0, hit.deep)
+          let to: space.Vec = space.plus(hit.at, bump.rub(space.minus(hit.at, was), hit.way, came, rough))
+          array.set(struct.borrow(l, field=x), which, space.point(solid.now, to))
+          // Being let out of something it started in gives it no speed.
+          array.set(struct.borrow(l, field=was), which, space.plus(old, space.times(space.along(solid.now, hit.way), hit.deep - came)))
+        }
+      }
+    }
+    i = i + 1
+  }
+  let _ = ref.swap(struct.borrow(l, field=stack), stack)
+  let _ = ref.swap(struct.borrow(l, field=found), found)
+  ()
+}
+// Rows of another thing added at the end, with everything they are doing, and taken back after some steps by `part`. Hair only: nobody's end may
+// hang on a free body, and fibres may differ in bend and drag alone. A part says where in the whole the next rows to take back begin.
+pub type Part = struct { point: u64, row: u64, hold: u64 }
+fn more<T>(to: ref<array<T>>, from_here: ref<array<T>>) -> unit effects {alloc} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(from_here) { break }
+    array.push(to, array.get(from_here, i))
+    i = i + 1
+  }
+  ()
+}
+pub fn join(all: ref<Lines>, l: ref<Lines>) -> unit effects {alloc} {
+  let base: u64 = count(all)
+  more(struct.borrow(all, field=x), struct.borrow(l, field=x))
+  more(struct.borrow(all, field=was), struct.borrow(l, field=was))
+  more(struct.borrow(all, field=v), struct.borrow(l, field=v))
+  more(struct.borrow(all, field=inv), struct.borrow(l, field=inv))
+  more(struct.borrow(all, field=rest), struct.borrow(l, field=rest))
+  more(struct.borrow(all, field=give), struct.borrow(l, field=give))
+  more(struct.borrow(all, field=shape), struct.borrow(l, field=shape))
+  more(struct.borrow(all, field=ways), struct.borrow(l, field=ways))
+  more(struct.borrow(all, field=roots), struct.borrow(l, field=roots))
+  more(struct.borrow(all, field=roots_to), struct.borrow(l, field=roots_to))
+  if l.shaped { all.shaped = true }
+  var i: u64 = 0
+  loop {
+    if i == count(l) { break }
+    array.push(struct.borrow(all, field=line), base + array.get(struct.borrow(l, field=line), i))
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == rows(l) { break }
+    array.push(struct.borrow(all, field=starts), base + array.get(struct.borrow(l, field=starts), i + 1))
+    array.push(struct.borrow(all, field=bends), l.fibre.bend)
+    array.push(struct.borrow(struct.borrow(all, field=press), field=rooms), array.get(struct.borrow(struct.borrow(l, field=press), field=rooms), i))
+    array.push(struct.borrow(struct.borrow(all, field=press), field=drags), array.get(struct.borrow(struct.borrow(l, field=press), field=drags), i))
+    array.push(struct.borrow(all, field=drags), l.fibre.drag)
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(l, field=holds)) { break }
+    var k: Hold = array.get(struct.borrow(l, field=holds), i)
+    k.point = base + k.point
+    array.push(struct.borrow(all, field=holds), k)
+    i = i + 1
+  }
+  ()
+}
+pub fn part(all: ref<Lines>, at: Part, l: ref<Lines>) -> Part effects {} {
+  var i: u64 = 0
+  loop {
+    if i == count(l) { break }
+    array.set(struct.borrow(l, field=x), i, array.get(struct.borrow(all, field=x), at.point + i))
+    array.set(struct.borrow(l, field=was), i, array.get(struct.borrow(all, field=was), at.point + i))
+    array.set(struct.borrow(l, field=v), i, array.get(struct.borrow(all, field=v), at.point + i))
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == rows(l) { break }
+    array.set(struct.borrow(l, field=roots), i, array.get(struct.borrow(all, field=roots), at.row + i))
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(l, field=holds)) { break }
+    var k: Hold = array.get(struct.borrow(all, field=holds), at.hold + i)
+    k.point = k.point - at.point
+    array.set(struct.borrow(l, field=holds), i, k)
+    i = i + 1
+  }
+  Part {point: at.point + count(l), row: at.row + rows(l), hold: at.hold + array.len(struct.borrow(l, field=holds))}
+}
+// The most any piece differs from its length, as a share of it.
+pub fn stretched(l: ref<Lines>) -> f64 effects {} {
+  var most: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i + 1 >= count(l) { break }
+    let rest: f64 = array.get(struct.borrow(l, field=rest), i)
+    if rest > 0.0 {
+      let off: f64 = fl.abs(space.distance(array.get(struct.borrow(l, field=x), i), array.get(struct.borrow(l, field=x), i + 1)) / rest - 1.0)
+      if off > most { most = off }
+    }
+    i = i + 1
+  }
+  most
+}
+pub fn pack(l: ref<Lines>, out: ref<array<f64>>) -> unit effects {alloc} {
+  array.push(out, cast.float(count(l)))
+  var i: u64 = 0
+  loop {
+    if i == count(l) { break }
+    let p: space.Vec = array.get(struct.borrow(l, field=x), i)
+    let v: space.Vec = array.get(struct.borrow(l, field=v), i)
+    array.push(out, p.x)
+    array.push(out, p.y)
+    array.push(out, p.z)
+    array.push(out, v.x)
+    array.push(out, v.y)
+    array.push(out, v.z)
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(l, field=holds)) { break }
+    let k: Hold = array.get(struct.borrow(l, field=holds), i)
+    array.push(out, k.from_at.x)
+    array.push(out, k.from_at.y)
+    array.push(out, k.from_at.z)
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == rows(l) { break }
+    let q: space.Quat = array.get(struct.borrow(l, field=roots), i)
+    array.push(out, q.x)
+    array.push(out, q.y)
+    array.push(out, q.z)
+    array.push(out, q.w)
+    i = i + 1
+  }
+  ()
+}
+pub fn unpack(l: ref<Lines>, values: view<f64>, r: ref<rigid.Reader>) -> bool effects {} {
+  if rigid.next_count(values, r, MOST_POINTS) != count(l) { return false }
+  var i: u64 = 0
+  loop {
+    if i == count(l) or not r.good { break }
+    let at: space.Vec = rigid.next_vec(values, r)
+    let v: space.Vec = rigid.next_vec(values, r)
+    array.set(struct.borrow(l, field=x), i, at)
+    array.set(struct.borrow(l, field=was), i, at)
+    array.set(struct.borrow(l, field=v), i, v)
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(l, field=holds)) or not r.good { break }
+    let at: space.Vec = rigid.next_vec(values, r)
+    let k: ref<Hold> = array.borrow(struct.borrow(l, field=holds), i)
+    k.from_at = at
+    k.to_at = at
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == rows(l) or not r.good { break }
+    let axis: space.Vec = rigid.next_vec(values, r)
+    let q: space.Quat = space.quat(axis.x, axis.y, axis.z, rigid.next_number(values, r))
+    if fl.abs(space.quat_length(q) - 1.0) > 0.000001 { return false }
+    array.set(struct.borrow(l, field=roots), i, q)
+    array.set(struct.borrow(l, field=roots_to), i, q)
+    i = i + 1
+  }
+  r.good
+}
+
+// ---------------------------------------------------------------- a head of hair
+// Where hair grows: the part of an ellipsoid (half sizes `half` around `middle`, in the owner's space) within `cap` degrees
+// of `up`. The k-th root of n, spread evenly (a spiral of golden angles); shake moves each a little by the seed.
+pub fn root_at(k: u64, n: u64, half: space.Vec, middle: space.Vec, up: space.Vec, cap: f64, seed: u64) -> space.Place effects {} {
+  let i: f64 = cast.float(k)
+  let all: f64 = cast.float(n)
+  let low: f64 = fl.cos(space.radians(cap))
+  let high: f64 = 1.0 - (i + 0.2 + 0.6 * air.number(seed, 2 * k)) / all * (1.0 - low)
+  let round: f64 = 2.399963229728653 * i + 0.5 * air.number(seed, 2 * k + 1)
+  let out: f64 = fl.sqrt(if high < 1.0 { 1.0 - high * high } else { 0.0 })
+  let u: space.Vec = space.unit_or(up, space.vec(0.0, 1.0, 0.0))
+  let turn: space.Quat = between(space.vec(0.0, 1.0, 0.0), u)
+  let way: space.Vec = space.turned(turn, space.vec(out * fl.cos(round), high, out * fl.sin(round)))
+  let at: space.Vec = space.plus(middle, space.vec(way.x * half.x, way.y * half.y, way.z * half.z))
+  let normal: space.Vec = space.unit_or(space.vec(way.x / half.x, way.y / half.y, way.z / half.z), u)
+  space.place(between(space.vec(0.0, 1.0, 0.0), normal), at)
+}
+// A root on a head turned so that its hair leaves toward the back and its own side, `much` from 0 (straight out) to 1 (close to the
+// head). The face is on the +Z side.
+pub fn combed(root: space.Place, much: f64) -> space.Place effects {} {
+  if much <= 0.0 { return root }
+  let out: space.Vec = root.y
+  let side: f64 = if root.at.x >= 0.0 { 1.0 } else { -1.0 }
+  let wish: space.Vec = space.vec(0.55 * side, 0.0, -1.0)
+  let along: space.Vec = space.unit_or(space.minus(wish, space.times(out, space.dot(wish, out))), out)
+  let way: space.Vec = space.unit_or(space.plus(space.times(out, 1.0 - 0.75 * much), space.times(along, much)), out)
+  space.place(space.then_by(between(out, way), space.rotation(root)), root.at)
+}
+// The rest shape of a hair in its root's directions (it grows along +Y): straight, or a coil of radius `curl` with a full turn
+// every `coil` metres, opening up over the first fifth.
+pub fn hair_shape(length: f64, points: u64, curl: f64, coil: f64, phase: f64) -> array<space.Vec> effects {alloc} {
+  var out: array<space.Vec> = array.new()
+  let pieces: f64 = cast.float(points - 1)
+  var i: u64 = 0
+  loop {
+    if i == points { break }
+    let n: f64 = cast.float(i)
+    let t: f64 = n / pieces
+    let wide: f64 = curl * space.smooth(5.0 * t)
+    let angle: f64 = phase + 2.0 * space.pi() * t * length / coil
+    array.push(out, if curl > 0.0 { space.vec(wide * (fl.cos(angle) - fl.cos(phase)), length * t, wide * (fl.sin(angle) - fl.sin(phase))) } else { space.vec(0.0, length * t, 0.0) })
+    i = i + 1
+  }
+  out
+}
+// flat: it grows on a flat rectangle and not on a head.
+// How the many drawn hairs follow the few that were worked out. Each has its own root and up to three guides near it; toward
+// the tip it gathers to its nearest guide by `clump` (0 to 1), and strays from it by `stray` metres.
+pub type Fill = struct { count: u64, clump: f64, stray: f64, seed: u64, flat: bool, half: space.Vec, middle: space.Vec, up: space.Vec, cap: f64, root_radius: f64, tip_radius: f64 }
+// The k-th of n roots: on a head, or for flat ones on a rectangle of half size `half` in X and Z, spread evenly but in no rows,
+// each leaning its own way by up to `cap` degrees.
+pub fn root_on(f: Fill, k: u64, n: u64, seed: u64) -> space.Place effects {} {
+  if not f.flat { return root_at(k, n, f.half, f.middle, f.up, f.cap, seed) }
+  let i: f64 = cast.float(k)
+  let u: f64 = i * 0.7548776662466927 + air.number(seed, 1000003)
+  let v: f64 = i * 0.5698402909980532 + air.number(seed, 1000004)
+  let round: f64 = 2.0 * space.pi() * air.number(seed, 2 * k)
+  let lean: f64 = space.radians(f.cap) * air.number(seed, 2 * k + 1)
+  let axis: space.Vec = space.vec(fl.cos(round), 0.0, fl.sin(round))
+  space.place(space.about(axis, lean), space.plus(f.middle, space.vec((2.0 * (u - fl.floor(u)) - 1.0) * f.half.x, 0.0, (2.0 * (v - fl.floor(v)) - 1.0) * f.half.z)))
+}
+type Follow = struct { root: space.Vec, a: u64, b: u64, c: u64, ka: f64, kb: f64, kc: f64, off: space.Vec }
+pub type Filler = struct { follows: array<Follow>, roots: array<space.Vec>, per: u64, fill: Fill }
+pub fn filler(f: Fill, guides: u64, per: u64, guide_seed: u64) -> Filler effects {alloc} {
+  var out: Filler = Filler {follows: array.new(), roots: array.new(), per: per, fill: f}
+  var g: u64 = 0
+  loop {
+    if g == guides { break }
+    array.push(struct.borrow(out, field=roots), root_on(f, g, guides, guide_seed).at)
+    g = g + 1
+  }
+  var i: u64 = 0
+  loop {
+    if i == f.count { break }
+    let root: space.Vec = root_on(f, i, f.count, f.seed + 77).at
+    var best: array<u64> = [0, 0, 0]
+    var far: array<f64> = [1.0e300, 1.0e300, 1.0e300]
+    g = 0
+    loop {
+      if g == guides { break }
+      let d: f64 = space.distance(root, array.get(struct.borrow(out, field=roots), g))
+      var place: u64 = 3
+      loop {
+        if place == 0 { break }
+        if d >= array.get(far, place - 1) { break }
+        if place < 3 {
+          let old: f64 = array.get(far, place - 1)
+          let who: u64 = array.get(best, place - 1)
+          array.set(far, place, old)
+          array.set(best, place, who)
+        }
+        place = place - 1
+      }
+      if place < 3 {
+        array.set(far, place, d)
+        array.set(best, place, g)
+      }
+      g = g + 1
+    }
+    let ka: f64 = 1.0 / (array.get(far, 0) + 0.002)
+    let kb: f64 = if guides > 1 { 1.0 / (array.get(far, 1) + 0.002) } else { 0.0 }
+    let kc: f64 = if guides > 2 { 1.0 / (array.get(far, 2) + 0.002) } else { 0.0 }
+    let sum: f64 = ka + kb + kc
+    let off: space.Vec = space.vec(2.0 * air.number(f.seed, 3 * i) - 1.0, 2.0 * air.number(f.seed, 3 * i + 1) - 1.0, 2.0 * air.number(f.seed, 3 * i + 2) - 1.0)
+    array.push(struct.borrow(out, field=follows), Follow {root: root, a: array.get(best, 0), b: array.get(best, 1), c: array.get(best, 2), ka: ka / sum, kb: kb / sum, kc: kc / sum, off: space.times(off, f.stray)})
+    i = i + 1
+  }
+  out
+}
+// All drawn hairs at a moment, from the guides' points (row after row, `per` each) and where the owner stands.
+pub fn fill(f: ref<Filler>, guides: view<space.Vec>, owner: space.Place) -> array<space.Vec> effects {alloc} {
+  var out: array<space.Vec> = array.new()
+  let per: u64 = f.per
+  let clump: f64 = struct.borrow(f, field=fill).clump
+  array.reserve(out, array.len(struct.borrow(f, field=follows)) * per)
+  let pieces: f64 = cast.float(per - 1)
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(f, field=follows)) { break }
+    let k: Follow = array.get(struct.borrow(f, field=follows), i)
+    let root: space.Vec = space.point(owner, k.root)
+    let a: space.Vec = view.get(guides, k.a * per)
+    let b: space.Vec = view.get(guides, k.b * per)
+    let c: space.Vec = view.get(guides, k.c * per)
+    let off: space.Vec = space.along(owner, k.off)
+    var n: u64 = 0
+    loop {
+      if n == per { break }
+      let step: f64 = cast.float(n)
+      let t: f64 = step / pieces
+      let pa: space.Vec = view.get(guides, k.a * per + n)
+      let mix: space.Vec = space.plus(space.plus(space.times(space.minus(pa, a), k.ka), space.times(space.minus(view.get(guides, k.b * per + n), b), k.kb)), space.times(space.minus(view.get(guides, k.c * per + n), c), k.kc))
+      let loose: space.Vec = space.plus(root, mix)
+      array.push(out, space.plus(space.between(loose, pa, clump * t * t), space.times(off, fl.sqrt(t))))
+      n = n + 1
+    }
+    i = i + 1
+  }
+  out
+}
+// Rows of points as the record a renderer of strands takes.
+pub fn strands(points: view<space.Vec>, starts: view<u64>, root_radius: f64, tip_radius: f64, object_id: u64, r: u8, g: u8, b: u8) -> shared.Strands effects {alloc} {
+  var out: shared.Strands = shared.Strands {points: array.new(), starts: array.new(), root_radius: cast.float(root_radius), tip_radius: cast.float(tip_radius), object_id: cast.wrap(object_id),
+    r: r, g: g, b: b, key: 0, version: 0}
+  var i: u64 = 0
+  loop {
+    if i == view.len(points) { break }
+    let p: space.Vec = view.get(points, i)
+    array.push(struct.borrow(out, field=points), cast.float(p.x))
+    array.push(struct.borrow(out, field=points), cast.float(p.y))
+    array.push(struct.borrow(out, field=points), cast.float(p.z))
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == view.len(starts) { break }
+    array.push(struct.borrow(out, field=starts), cast.wrap(view.get(starts, i)))
+    i = i + 1
+  }
+  out
+}
+// Strands as thin tubes of `sides` sides, for a renderer that draws triangles only.
+pub fn tubes(points: view<space.Vec>, starts: view<u64>, root_radius: f64, tip_radius: f64, sides: u64) -> frame.Mesh effects {alloc} {
+  var out: frame.Mesh = frame.mesh(array.new(), array.new(), array.new())
+  let round: f64 = cast.float(sides)
+  var row: u64 = 0
+  loop {
+    if row + 1 >= view.len(starts) { break }
+    let first: u64 = view.get(starts, row)
+    let last: u64 = view.get(starts, row + 1)
+    row = row + 1
+    if last < first + 2 { continue }
+    let pieces: f64 = cast.float(last - first - 1)
+    var side: space.Vec = space.zero()
+    var i: u64 = first
+    loop {
+      if i == last { break }
+      let ahead: space.Vec = view.get(points, if i + 1 < last { i + 1 } else { i })
+      let behind: space.Vec = view.get(points, if i > first { i - 1 } else { i })
+      let way: space.Vec = space.unit_or(space.minus(ahead, behind), space.vec(0.0, 1.0, 0.0))
+      let start: space.Vec = if fl.abs(way.x) < 0.9 { space.vec(1.0, 0.0, 0.0) } else { space.vec(0.0, 0.0, 1.0) }
+      side = space.unit_or(space.minus(side, space.times(way, space.dot(side, way))), space.unit_or(space.cross(way, start), start))
+      let over: space.Vec = space.cross(way, side)
+      let n: f64 = cast.float(i - first)
+      let r: f64 = space.mix(root_radius, tip_radius, n / pieces)
+      let base: u64 = array.len(struct.borrow(out, field=positions)) / 3
+      var k: u64 = 0
+      loop {
+        if k == sides { break }
+        let step: f64 = cast.float(k)
+        let angle: f64 = 2.0 * space.pi() * step / round
+        let normal: space.Vec = space.plus(space.times(side, fl.cos(angle)), space.times(over, fl.sin(angle)))
+        let at: space.Vec = space.plus(view.get(points, i), space.times(normal, r))
+        array.push(struct.borrow(out, field=positions), cast.float(at.x))
+        array.push(struct.borrow(out, field=positions), cast.float(at.y))
+        array.push(struct.borrow(out, field=positions), cast.float(at.z))
+        array.push(struct.borrow(out, field=normals), cast.float(normal.x))
+        array.push(struct.borrow(out, field=normals), cast.float(normal.y))
+        array.push(struct.borrow(out, field=normals), cast.float(normal.z))
+        if i + 1 < last {
+          let next: u64 = (k + 1) % sides
+          corner(out, base + k)
+          corner(out, base + next)
+          corner(out, base + sides + next)
+          corner(out, base + k)
+          corner(out, base + sides + next)
+          corner(out, base + sides + k)
+        }
+        k = k + 1
+      }
+      i = i + 1
+    }
+  }
+  out
+}
+fn corner(m: ref<frame.Mesh>, i: u64) -> unit effects {alloc} {
+  array.push(struct.borrow(m, field=indices), cast.wrap(i))
+  ()
+}

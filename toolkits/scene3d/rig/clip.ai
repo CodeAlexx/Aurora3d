@@ -1,0 +1,748 @@
+// Movements: keys over time for bones, and layers of them laid over each other. A channel is a glTF channel
+// (gltf/model.ai): times rise, values hold `width` numbers a key, cubic ones three times that. What a moment looks
+// like depends on that moment only.
+module toolkit.scene3d.rig.clip
+import "../space.ai" as space
+import "skeleton.ai" as skeleton
+import "pose.ai" as pose
+import std.float as fl
+
+pub const MOVE: u64 = 0
+pub const TURN: u64 = 1
+pub const SCALE: u64 = 2
+pub const WEIGHTS: u64 = 3   // `bone` is the id of a surface; as many numbers as it has targets
+// 4 is a camera's lens in glTF files and nothing here.
+pub const STRETCH: u64 = 5   // one number
+pub const AMOUNT: u64 = 6    // `bone` is the id of a rule: how strongly it holds
+pub const GOAL: u64 = 7      // `bone` is the id of a rule: its point `at`
+pub const STEP: u64 = 0
+pub const LINEAR: u64 = 1
+pub const CUBIC: u64 = 2
+pub const MOST_KEYS: u64 = 4000000
+
+pub type Channel = struct { bone: u64, path: u64, way: u64, width: u64, times: array<f32>, values: array<f32> }
+// traveller: the bone, by id, whose way over the ground is the character's own way (usually the hips); 0 for none.
+pub type Clip = struct { id: u64, name: string, seconds: f64, channels: array<Channel>, loops: bool, traveller: u64 }
+
+pub fn create(name: str, seconds: f64) -> Clip effects {alloc} {
+  Clip {id: 0, name: string.copy(name), seconds: seconds, channels: array.new(), loops: false, traveller: 0}
+}
+pub fn copy_channel(c: ref<Channel>) -> Channel effects {alloc} {
+  Channel {bone: c.bone, path: c.path, way: c.way, width: c.width, times: array.copy(array.view(struct.borrow(c, field=times))), values: array.copy(array.view(struct.borrow(c, field=values)))}
+}
+pub fn copy(c: ref<Clip>) -> Clip effects {alloc} {
+  var out: Clip = Clip {id: c.id, name: string.copy(str.view(struct.borrow(c, field=name))), seconds: c.seconds, channels: array.new(), loops: c.loops, traveller: c.traveller}
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(c, field=channels)) { break }
+    array.push(struct.borrow(out, field=channels), copy_channel(array.borrow(struct.borrow(c, field=channels), i)))
+    i = i + 1
+  }
+  out
+}
+pub fn width_of(path: u64) -> u64 effects {} {
+  if path == 0 or path == 2 or path == 7 { return 3 }
+  if path == 1 { return 4 }
+  1
+}
+// What is wrong with a clip; empty when nothing is. Bones and rules it names may be missing: those keys do nothing.
+pub fn problem(c: ref<Clip>) -> str effects {} {
+  if not (c.seconds >= 0.0 and c.seconds < 1.0e7) { return "needs a length in seconds" }
+  var total: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(c, field=channels)) { break }
+    let ch: ref<Channel> = array.borrow(struct.borrow(c, field=channels), i)
+    let count: u64 = array.len(struct.borrow(ch, field=times))
+    if ch.path > 7 or ch.path == 4 or ch.way > 2 { return "animates something unknown" }
+    if count == 0 { return "has a channel without keys" }
+    if ch.width == 0 or ch.width > 4096 or (ch.path != 3 and ch.width != width_of(ch.path)) { return "has keys of the wrong width" }
+    if count > MOST_KEYS { return "has more than four million keys" }
+    if array.len(struct.borrow(ch, field=values)) != count * ch.width * (if ch.way == 2 { 3 } else { 1 }) { return "has more or fewer values than keys" }
+    var k: u64 = 0
+    loop {
+      if k == count { break }
+      let time: f32 = array.get(struct.borrow(ch, field=times), k)
+      if not fl.is_finite(time) or time < 0.0 { return "has a key at no sensible time" }
+      if k > 0 and not (time > array.get(struct.borrow(ch, field=times), k - 1)) { return "has keys out of order" }
+      k = k + 1
+    }
+    k = 0
+    loop {
+      if k == array.len(struct.borrow(ch, field=values)) { break }
+      if not fl.is_finite(array.get(struct.borrow(ch, field=values), k)) { return "has a value that is not a number" }
+      k = k + 1
+    }
+    if ch.path == 1 {
+      k = 0
+      loop {
+        if k == count { break }
+        if space.quat_length(raw_quat(ch, k)) < 0.0001 { return "has a turn that is not a rotation" }
+        k = k + 1
+      }
+    }
+    total = total + count
+    i = i + 1
+  }
+  ""
+}
+
+// ---------------------------------------------------------------- reading a channel
+fn number(ch: ref<Channel>, i: u64) -> f64 effects {} { cast.float(array.get(struct.borrow(ch, field=values), i)) }
+fn first_of(ch: ref<Channel>, key: u64) -> u64 effects {} { if ch.way == 2 { key * ch.width * 3 + ch.width } else { key * ch.width } }
+fn raw_quat(ch: ref<Channel>, key: u64) -> space.Quat effects {} {
+  let i: u64 = first_of(ch, key)
+  space.quat(number(ch, i), number(ch, i + 1), number(ch, i + 2), number(ch, i + 3))
+}
+pub fn keys(ch: ref<Channel>) -> u64 effects {} { array.len(struct.borrow(ch, field=times)) }
+pub fn time_of(ch: ref<Channel>, key: u64) -> f64 effects {} { cast.float(array.get(struct.borrow(ch, field=times), key)) }
+type Span = struct { low: u64, high: u64, part: f64, long: f64 }
+fn span_at(ch: ref<Channel>, time: f64) -> Span effects {} {
+  let count: u64 = keys(ch)
+  var low: u64 = 0
+  var high: u64 = count
+  loop {
+    if low >= high { break }
+    let middle: u64 = (low + high) / 2
+    if time_of(ch, middle) > time { high = middle } else { low = middle + 1 }
+  }
+  if low == 0 { return Span {low: 0, high: 0, part: 0.0, long: 0.0} }
+  if low == count or ch.way == 0 { return Span {low: low - 1, high: low - 1, part: 0.0, long: 0.0} }
+  let a: f64 = time_of(ch, low - 1)
+  let b: f64 = time_of(ch, low)
+  Span {low: low - 1, high: low, part: (time - a) / (b - a), long: b - a}
+}
+fn value_in(ch: ref<Channel>, s: Span, i: u64) -> f64 effects {} {
+  let a: f64 = number(ch, first_of(ch, s.low) + i)
+  if s.low == s.high { return a }
+  let b: f64 = number(ch, first_of(ch, s.high) + i)
+  if ch.way == 1 { return space.mix(a, b, s.part) }
+  let leaving: f64 = number(ch, first_of(ch, s.low) + ch.width + i)
+  let arriving: f64 = number(ch, first_of(ch, s.high) - ch.width + i)
+  let t: f64 = s.part
+  let t2: f64 = t * t
+  let t3: f64 = t2 * t
+  (2.0 * t3 - 3.0 * t2 + 1.0) * a + s.long * (t3 - 2.0 * t2 + t) * leaving + (3.0 * t2 - 2.0 * t3) * b + s.long * (t3 - t2) * arriving
+}
+pub fn quat_at(ch: ref<Channel>, time: f64) -> space.Quat effects {} {
+  let s: Span = span_at(ch, time)
+  if ch.way == 2 and s.low != s.high { return space.quat_unit(space.quat(value_in(ch, s, 0), value_in(ch, s, 1), value_in(ch, s, 2), value_in(ch, s, 3))) }
+  let a: space.Quat = space.quat_unit(raw_quat(ch, s.low))
+  if s.low == s.high { return a }
+  space.slerp(a, space.quat_unit(raw_quat(ch, s.high)), s.part)
+}
+pub fn vec_at(ch: ref<Channel>, time: f64) -> space.Vec effects {} {
+  let s: Span = span_at(ch, time)
+  space.vec(value_in(ch, s, 0), value_in(ch, s, 1), value_in(ch, s, 2))
+}
+pub fn number_at(ch: ref<Channel>, time: f64, i: u64) -> f64 effects {} { value_in(ch, span_at(ch, time), i) }
+pub fn channel_of(c: ref<Clip>, bone: u64, path: u64) -> option<u64> effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(c, field=channels)) { return option.none() }
+    let ch: ref<Channel> = array.borrow(struct.borrow(c, field=channels), i)
+    if ch.bone == bone and ch.path == path { return option.some(i) }
+    i = i + 1
+  }
+  option.none()
+}
+// The time inside a clip: round and round when it loops, held at its ends when not.
+pub fn inside(c: ref<Clip>, time: f64, loops: bool) -> f64 effects {} {
+  if not loops or c.seconds <= 0.0 { return space.clamp(time, 0.0, c.seconds) }
+  time - c.seconds * fl.floor(time / c.seconds)
+}
+
+// Put what a clip says at a time into a pose. Bones it does not animate are left alone. `share`, when it is not empty
+// (one number a bone), gets 1 for each bone that is animated.
+pub fn put(c: ref<Clip>, s: ref<skeleton.Skeleton>, time: f64, p: ref<pose.Pose>, share: ref<array<f64>>) -> unit effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(c, field=channels)) { break }
+    let ch: ref<Channel> = array.borrow(struct.borrow(c, field=channels), i)
+    i = i + 1
+    if ch.path == 3 or ch.path > 5 { continue }
+    let slot: u64 = match skeleton.slot_of(s, ch.bone) { some(value) => value, none => { continue }, }
+    if array.len(share) > 0 { array.set(share, slot, 1.0) }
+    if ch.path == 0 { pose.set_at(p, slot, vec_at(ch, time)) }
+    if ch.path == 1 { pose.set_turn(p, slot, quat_at(ch, time)) }
+    if ch.path == 2 { pose.set_scale(p, slot, vec_at(ch, time)) }
+    if ch.path == 5 { pose.set_stretch(p, slot, space.clamp(number_at(ch, time, 0), 0.000001, 1000000.0)) }
+  }
+  ()
+}
+pub fn at(c: ref<Clip>, s: ref<skeleton.Skeleton>, time: f64) -> pose.Pose effects {alloc} {
+  var out: pose.Pose = pose.rest(s)
+  var nobody: array<f64> = array.new()
+  put(c, s, time, out, nobody)
+  out
+}
+
+// ---------------------------------------------------------------- writing keys
+// Set a key; a channel is made when there is none. A key at the same moment is replaced. Values go in with one number
+// after another; for a cubic channel the slopes are 0 until set otherwise.
+pub fn set_key(c: ref<Clip>, bone: u64, path: u64, time: f64, values: ref<array<f64>>) -> bool effects {alloc} {
+  if not (time >= 0.0 and time < 1.0e7) or array.len(values) == 0 or (path != 3 and array.len(values) != width_of(path)) or path > 7 or path == 4 { return false }
+  var slot: u64 = match channel_of(c, bone, path) { some(value) => value, none => {
+    array.push(struct.borrow(c, field=channels), Channel {bone: bone, path: path, way: 1, width: array.len(values), times: array.new(), values: array.new()})
+    array.len(struct.borrow(c, field=channels)) - 1 }, }
+  let ch: ref<Channel> = array.borrow(struct.borrow(c, field=channels), slot)
+  if ch.width != array.len(values) { return false }
+  let when: f32 = cast.float(time)
+  let each: u64 = if ch.way == 2 { ch.width * 3 } else { ch.width }
+  var times: array<f32> = array.new()
+  var all: array<f32> = array.new()
+  var placed: bool = false
+  var k: u64 = 0
+  let count: u64 = keys(ch)
+  loop {
+    let there: f32 = if k < count { array.get(struct.borrow(ch, field=times), k) } else { when }
+    if not placed and (k == count or there >= when) {
+      placed = true
+      array.push(times, when)
+      var j: u64 = 0
+      loop {
+        if j == each { break }
+        let inner: bool = ch.way != 2 or (j >= ch.width and j < ch.width * 2)
+        array.push(all, if inner { cast.float(array.get(values, j % ch.width)) } else { 0.0 })
+        j = j + 1
+      }
+    }
+    if k == count { break }
+    if there != when {
+      array.push(times, there)
+      var j: u64 = 0
+      loop {
+        if j == each { break }
+        array.push(all, array.get(struct.borrow(ch, field=values), k * each + j))
+        j = j + 1
+      }
+    }
+    k = k + 1
+  }
+  ch.times = times
+  ch.values = all
+  if time > c.seconds { c.seconds = time }
+  true
+}
+pub fn set_turn_key(c: ref<Clip>, bone: u64, time: f64, q: space.Quat) -> bool effects {alloc} {
+  var values: array<f64> = [q.x, q.y, q.z, q.w]
+  set_key(c, bone, 1, time, values)
+}
+pub fn set_vec_key(c: ref<Clip>, bone: u64, path: u64, time: f64, v: space.Vec) -> bool effects {alloc} {
+  var values: array<f64> = [v.x, v.y, v.z]
+  set_key(c, bone, path, time, values)
+}
+// Take out the key nearest to a time, when it is within a thousandth of a second. An empty channel goes away.
+pub fn remove_key(c: ref<Clip>, bone: u64, path: u64, time: f64) -> bool effects {alloc} {
+  let slot: u64 = match channel_of(c, bone, path) { some(value) => value, none => { return false }, }
+  let ch: ref<Channel> = array.borrow(struct.borrow(c, field=channels), slot)
+  let each: u64 = if ch.way == 2 { ch.width * 3 } else { ch.width }
+  var times: array<f32> = array.new()
+  var all: array<f32> = array.new()
+  var gone: bool = false
+  var k: u64 = 0
+  loop {
+    if k == keys(ch) { break }
+    if not gone and fl.abs(time_of(ch, k) - time) <= 0.001 { gone = true } else {
+      array.push(times, array.get(struct.borrow(ch, field=times), k))
+      var j: u64 = 0
+      loop {
+        if j == each { break }
+        array.push(all, array.get(struct.borrow(ch, field=values), k * each + j))
+        j = j + 1
+      }
+    }
+    k = k + 1
+  }
+  let empty: bool = array.len(times) == 0
+  ch.times = times
+  ch.values = all
+  if empty {
+    // Without changing the order of the others.
+    var left: array<Channel> = array.new()
+    var i: u64 = 0
+    loop {
+      if i == array.len(struct.borrow(c, field=channels)) { break }
+      if i != slot { array.push(left, copy_channel(array.borrow(struct.borrow(c, field=channels), i))) }
+      i = i + 1
+    }
+    let _ = struct.replace(c, left, field=channels)
+  }
+  gone
+}
+// A clip from poses at an even rate. Bones that never leave their rest get no channel.
+pub fn from_poses(name: str, s: ref<skeleton.Skeleton>, poses: ref<array<pose.Pose>>, rate: f64) -> Clip effects {alloc} {
+  let count: u64 = array.len(poses)
+  let steps: f64 = cast.float(if count > 0 { count - 1 } else { 0 })
+  var out: Clip = create(name, steps / rate)
+  var slot: u64 = 0
+  loop {
+    if slot == skeleton.count(s) or count == 0 { break }
+    let b: ref<skeleton.Bone> = array.borrow(struct.borrow(s, field=bones), slot)
+    let id: u64 = b.id
+    var moves: bool = false
+    var turns: bool = false
+    var grows: bool = false
+    var pulls: bool = false
+    var k: u64 = 0
+    loop {
+      if k == count { break }
+      let p: ref<pose.Pose> = array.borrow(poses, k)
+      if space.distance(pose.at_of(p, slot), b.at) > 1.0e-9 { moves = true }
+      if space.apart(pose.turn_of(p, slot), b.turn) > 1.0e-6 { turns = true }
+      if space.distance(pose.scale_of(p, slot), b.scale) > 1.0e-9 { grows = true }
+      if fl.abs(pose.stretch_of(p, slot) - 1.0) > 1.0e-9 { pulls = true }
+      k = k + 1
+    }
+    var path: u64 = 0
+    loop {
+      if path == 6 { break }
+      if (path == 0 and moves) or (path == 1 and turns) or (path == 2 and grows) or (path == 5 and pulls) {
+        var ch: Channel = Channel {bone: id, path: path, way: 1, width: width_of(path), times: array.new(), values: array.new()}
+        var before: space.Quat = space.still()
+        k = 0
+        loop {
+          if k == count { break }
+          let n: f64 = cast.float(k)
+          let p: ref<pose.Pose> = array.borrow(poses, k)
+          array.push(struct.borrow(ch, field=times), cast.float(n / rate))
+          let values: ref<array<f32>> = struct.borrow(ch, field=values)
+          if path == 1 {
+            var q: space.Quat = pose.turn_of(p, slot)
+            // Always on the same side as the key before, so other programs that mix numbers go the short way too.
+            if q.x * before.x + q.y * before.y + q.z * before.z + q.w * before.w < 0.0 { q = space.quat(-q.x, -q.y, -q.z, -q.w) }
+            before = q
+            array.push(values, cast.float(q.x))
+            array.push(values, cast.float(q.y))
+            array.push(values, cast.float(q.z))
+            array.push(values, cast.float(q.w))
+          } else if path == 5 { array.push(values, cast.float(pose.stretch_of(p, slot))) } else {
+            let v: space.Vec = if path == 0 { pose.at_of(p, slot) } else { pose.scale_of(p, slot) }
+            array.push(values, cast.float(v.x))
+            array.push(values, cast.float(v.y))
+            array.push(values, cast.float(v.z))
+          }
+          k = k + 1
+        }
+        array.push(struct.borrow(out, field=channels), ch)
+      }
+      path = path + 1
+    }
+    slot = slot + 1
+  }
+  out
+}
+
+// ---------------------------------------------------------------- travelling
+// A character's way over the ground as its clip has it: where the travelling bone is and which way it faces, both only
+// over the ground, measured from the clip's first moment.
+fn ground_of(s: ref<skeleton.Skeleton>, p: ref<pose.Pose>, slot: u64) -> space.Place effects {alloc} {
+  var places: array<space.Place> = pose.places(s, p, space.here())
+  var resting: array<space.Quat> = skeleton.rest_turns(s)
+  var turns: array<space.Quat> = pose.turns(s, p, space.still())
+  let away: space.Quat = space.then_by(array.get(turns, slot), space.back(array.get(resting, slot)))
+  let front: space.Vec = space.flat(space.turned(away, space.vec(0.0, 0.0, 1.0)))
+  // Lying on its back or face it has no front to speak of; then its head end shows the way.
+  let yaw: f64 = if space.length(front) > 0.1 { fl.atan2(front.x, front.z) } else { 0.0 }
+  space.place(space.about(space.vec(0.0, 1.0, 0.0), yaw), space.flat(array.get(places, slot).at))
+}
+fn undone(m: space.Place) -> space.Place effects {} { match space.inverse(m) { some(value) => value, none => space.here(), } }
+// How far a clip has carried the character since its first moment; round after round adds up.
+pub fn travelled(c: ref<Clip>, s: ref<skeleton.Skeleton>, time: f64, loops: bool) -> space.Place effects {alloc} {
+  let slot: u64 = match skeleton.slot_of(s, c.traveller) { some(value) => value, none => { return space.here() }, }
+  var first: pose.Pose = at(c, s, 0.0)
+  let start: space.Place = undone(ground_of(s, first, slot))
+  var now: pose.Pose = at(c, s, inside(c, time, loops))
+  var out: space.Place = space.inside(ground_of(s, now, slot), start)
+  if loops and c.seconds > 0.0 {
+    var rounds: f64 = fl.floor(time / c.seconds)
+    if rounds != 0.0 {
+      var last: pose.Pose = at(c, s, c.seconds)
+      var each: space.Place = space.inside(ground_of(s, last, slot), start)
+      if rounds < 0.0 {
+        each = undone(each)
+        rounds = -rounds
+      }
+      // Many rounds at once, by doubling.
+      var left: u64 = cast.sat(space.clamp(rounds, 0.0, 1.0e12))
+      var whole: space.Place = space.here()
+      loop {
+        if left == 0 { break }
+        if left % 2 == 1 { whole = space.inside(whole, each) }
+        each = space.inside(each, each)
+        left = left / 2
+      }
+      out = space.inside(whole, out)
+    }
+  }
+  out
+}
+// A pose with its way over the ground taken out: the travelling bone stays over where it was at the clip's start.
+fn in_place(c: ref<Clip>, s: ref<skeleton.Skeleton>, p: ref<pose.Pose>) -> unit effects {alloc} {
+  let slot: u64 = match skeleton.slot_of(s, c.traveller) { some(value) => value, none => { return () }, }
+  var first: pose.Pose = at(c, s, 0.0)
+  let undo: space.Place = undone(space.inside(ground_of(s, p, slot), undone(ground_of(s, first, slot))))
+  // On its parent: the parent of a traveller stands still, so its place at this moment serves.
+  var places: array<space.Place> = pose.places(s, p, space.here())
+  let parent: u64 = array.borrow(struct.borrow(s, field=bones), slot).parent
+  let moved: space.Place = space.inside(undo, array.get(places, slot))
+  let above: space.Place = if (parent == skeleton.NONE) { space.here() } else { array.get(places, parent) }
+  pose.set_at(p, slot, space.point(undone(above), moved.at))
+  let turn: space.Quat = space.then_by(space.rotation(undo), space.then_by(pose.turn_above(s, p, slot, space.still()), pose.turn_of(p, slot)))
+  pose.set_turn(p, slot, space.quat_unit(space.then_by(space.back(pose.turn_above(s, p, slot, space.still())), turn)))
+}
+
+// ---------------------------------------------------------------- layers
+// A change of speed: from `time` (on the character's clock) on, going over evenly from the speed before to `speed`
+// during `over` seconds.
+pub type Pace = struct { time: f64, over: f64, speed: f64 }
+// A clip as it is used: from `start` to `end` (0 or less: for ever) on the character's clock, beginning `skip` seconds into the
+// clip. Fades in and out. over: laid over what is below as a difference from its first moment, instead of taking its
+// place. under: only this bone and what hangs on it, by id; 0 for all. travels: its way over the ground moves the
+// character itself.
+pub type Layer = struct { id: u64, clip: u64, start: f64, end: f64, skip: f64, speed: f64, paces: array<Pace>, amount: f64, fade_in: f64, fade_out: f64,
+  loops: bool, over: bool, under: u64, travels: bool, on: bool }
+pub fn layer(clip: u64, start: f64) -> Layer effects {alloc} {
+  Layer {id: 0, clip: clip, start: start, end: 0.0, skip: 0.0, speed: 1.0, paces: array.new(), amount: 1.0, fade_in: 0.0, fade_out: 0.0,
+    loops: false, over: false, under: 0, travels: false, on: true}
+}
+pub fn copy_layer(l: ref<Layer>) -> Layer effects {alloc} {
+  Layer {id: l.id, clip: l.clip, start: l.start, end: l.end, skip: l.skip, speed: l.speed, paces: array.copy(array.view(struct.borrow(l, field=paces))), amount: l.amount,
+    fade_in: l.fade_in, fade_out: l.fade_out, loops: l.loops, over: l.over, under: l.under, travels: l.travels, on: l.on}
+}
+pub fn layer_problem(l: ref<Layer>) -> str effects {} {
+  if not fl.is_finite(l.start) or not fl.is_finite(l.end) or not fl.is_finite(l.skip) or fl.abs(l.start) > 1.0e7 { return "is at no sensible time" }
+  if not (fl.abs(l.speed) <= 1000.0) { return "needs a speed from -1000 to 1000" }
+  if not (l.amount >= 0.0 and l.amount <= 1.0) { return "needs an amount from 0 to 1" }
+  if not (l.fade_in >= 0.0 and l.fade_in < 1.0e7) or not (l.fade_out >= 0.0 and l.fade_out < 1.0e7) { return "fades for no sensible time" }
+  var before: f64 = -1.0e300
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(l, field=paces)) { break }
+    let p: Pace = array.get(struct.borrow(l, field=paces), i)
+    if not fl.is_finite(p.time) or not (p.over >= 0.0 and p.over < 1.0e7) or not (fl.abs(p.speed) <= 1000.0) or p.time < before { return "changes its speed at no sensible time, or out of order" }
+    before = p.time + p.over
+    i = i + 1
+  }
+  ""
+}
+// Seconds of the clip gone by at a moment: the speed added up since the layer's start.
+pub fn clip_time(l: ref<Layer>, time: f64) -> f64 effects {} {
+  var sum: f64 = l.skip
+  var at_time: f64 = l.start
+  var speed: f64 = l.speed
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(l, field=paces)) { break }
+    let p: Pace = array.get(struct.borrow(l, field=paces), i)
+    if p.time >= time { break }
+    if p.time > at_time {
+      sum = sum + speed * (p.time - at_time)
+      at_time = p.time
+    }
+    let end: f64 = p.time + p.over
+    if end > at_time {
+      let to: f64 = if end < time { end } else { time }
+      let a: f64 = space.mix(speed, p.speed, (at_time - p.time) / p.over)
+      let b: f64 = space.mix(speed, p.speed, (to - p.time) / p.over)
+      sum = sum + (a + b) * 0.5 * (to - at_time)
+      at_time = to
+    }
+    speed = p.speed
+    if end > time { return sum }
+    i = i + 1
+  }
+  sum + speed * (time - at_time)
+}
+// How much of a layer is there at a moment, its fades included.
+pub fn amount_at(l: ref<Layer>, time: f64) -> f64 effects {} {
+  if not l.on or time < l.start or (l.end > l.start and time > l.end) { return 0.0 }
+  var out: f64 = l.amount
+  if l.fade_in > 0.0 { out = out * space.smooth((time - l.start) / l.fade_in) }
+  if l.fade_out > 0.0 and l.end > l.start { out = out * space.smooth((l.end - time) / l.fade_out) }
+  out
+}
+// Lay all layers on a pose, the first at the bottom. The answer is how far they have carried the character. While
+// two travelling layers cross, the way is mixed as the poses are.
+pub fn mix(layers: ref<array<Layer>>, clips: ref<array<Clip>>, s: ref<skeleton.Skeleton>, time: f64, p: ref<pose.Pose>) -> space.Place effects {alloc} {
+  var gone: space.Place = space.here()
+  var i: u64 = 0
+  loop {
+    if i == array.len(layers) { break }
+    let l: ref<Layer> = array.borrow(layers, i)
+    i = i + 1
+    if time < l.start or not l.on { continue }
+    let which: u64 = match clip_by(clips, l.clip) { some(slot) => slot, none => { continue }, }
+    let c: ref<Clip> = array.borrow(clips, which)
+    let now: f64 = clip_time(l, if l.end > l.start and time > l.end { l.end } else { time })
+    let amount: f64 = amount_at(l, time)
+    if l.travels and c.traveller != 0 {
+      gone = space.inside(gone, way_of(l, c, s, time))
+    }
+    if amount <= 0.0 { continue }
+    var share: array<f64> = array.repeat(0.0, pose.size(p))
+    var here: pose.Pose = pose.copy(p)
+    if l.over {
+      var from: pose.Pose = pose.rest(s)
+      put(c, s, 0.0, from, share)
+      here = pose.rest(s)
+      put(c, s, inside(c, now, l.loops), here, share)
+      only(s, share, l.under)
+      pose.lay_over(p, from, here, amount, share)
+    } else {
+      put(c, s, inside(c, now, l.loops), here, share)
+      if l.travels { in_place(c, s, here) }
+      only(s, share, l.under)
+      let mixed: pose.Pose = pose.blend(p, here, amount, share)
+      let _ = ref.swap(p, mixed)
+    }
+  }
+  gone
+}
+// How far one layer has carried the character: each moment's step counted by how much of the layer was there. While it is wholly there that
+// is simply the clip's way.
+fn way_of(l: ref<Layer>, c: ref<Clip>, s: ref<skeleton.Skeleton>, time: f64) -> space.Place effects {alloc} {
+  let end: f64 = if l.end > l.start and time > l.end { l.end } else { time }
+  let begin: space.Place = undone(travelled(c, s, clip_time(l, l.start), l.loops))
+  if l.fade_in <= 0.0 and l.fade_out <= 0.0 and l.amount >= 1.0 { return space.inside(begin, travelled(c, s, clip_time(l, end), l.loops)) }
+  // In steps of a hundredth of a second counted from the start, so that every moment adds up the same steps.
+  var out: space.Place = space.here()
+  var at_time: f64 = l.start
+  var before: space.Place = space.inside(begin, travelled(c, s, clip_time(l, at_time), l.loops))
+  var step: f64 = 0.0
+  loop {
+    if at_time >= end { break }
+    let whole: bool = amount_at(l, at_time) >= 1.0 and (l.end <= l.start or end <= l.end - l.fade_out)
+    step = step + 1.0
+    let next: f64 = if whole or l.start + step * 0.01 > end { end } else { l.start + step * 0.01 }
+    let there: space.Place = space.inside(begin, travelled(c, s, clip_time(l, next), l.loops))
+    let moved: space.Place = space.inside(undone(before), there)
+    let part: f64 = amount_at(l, (at_time + next) * 0.5)
+    out = space.inside(out, space.place(space.slerp(space.still(), space.rotation(moved), part), space.times(moved.at, part)))
+    before = there
+    at_time = next
+  }
+  out
+}
+fn only(s: ref<skeleton.Skeleton>, share: ref<array<f64>>, under: u64) -> unit effects {} {
+  if under == 0 { return () }
+  let top: option<u64> = skeleton.slot_of(s, under)
+  var i: u64 = 0
+  loop {
+    if i == array.len(share) { break }
+    let inner: bool = match top { some(slot) => skeleton.is_under(s, i, slot), none => false, }
+    if not inner { array.set(share, i, 0.0) }
+    i = i + 1
+  }
+  ()
+}
+pub fn clip_by(clips: ref<array<Clip>>, id: u64) -> option<u64> effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(clips) { return option.none() }
+    if array.borrow(clips, i).id == id { return option.some(i) }
+    i = i + 1
+  }
+  option.none()
+}
+// A number the layers give a surface or a rule at a moment (paths WEIGHTS, AMOUNT and GOAL), number `index` of it; `otherwise` when none
+// says anything.
+pub fn number_from(layers: ref<array<Layer>>, clips: ref<array<Clip>>, time: f64, owner: u64, path: u64, index: u64, otherwise: f64) -> f64 effects {} {
+  var out: f64 = otherwise
+  var i: u64 = 0
+  loop {
+    if i == array.len(layers) { break }
+    let l: ref<Layer> = array.borrow(layers, i)
+    i = i + 1
+    let amount: f64 = amount_at(l, time)
+    if amount <= 0.0 { continue }
+    let which: u64 = match clip_by(clips, l.clip) { some(slot) => slot, none => { continue }, }
+    let c: ref<Clip> = array.borrow(clips, which)
+    let found: u64 = match channel_of(c, owner, path) { some(slot) => slot, none => { continue }, }
+    let ch: ref<Channel> = array.borrow(struct.borrow(c, field=channels), found)
+    if index >= ch.width { continue }
+    let value: f64 = number_at(ch, inside(c, clip_time(l, time), l.loops), index)
+    out = if l.over { out + (value - number_at(ch, 0.0, index)) * amount } else { space.mix(out, value, amount) }
+  }
+  out
+}
+
+// ---------------------------------------------------------------- making a clip lighter or calmer
+fn gap_of(ch: ref<Channel>, a: u64, b: u64, k: u64) -> f64 effects {} {
+  let ta: f64 = time_of(ch, a)
+  let part: f64 = (time_of(ch, k) - ta) / (time_of(ch, b) - ta)
+  if ch.path == 1 { return space.apart(space.slerp(space.quat_unit(raw_quat(ch, a)), space.quat_unit(raw_quat(ch, b)), part), space.quat_unit(raw_quat(ch, k))) }
+  var sum: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == ch.width { break }
+    let d: f64 = space.mix(number(ch, a * ch.width + i), number(ch, b * ch.width + i), part) - number(ch, k * ch.width + i)
+    sum = sum + d * d
+    i = i + 1
+  }
+  fl.sqrt(sum)
+}
+// Leave out keys that the others already say: afterwards no old key is further off than `degrees` for a turn or
+// `metres` for anything else (Douglas and Peucker 1973). Cubic and stepping channels are left alone. The answer is
+// how many keys went.
+pub fn reduce(c: ref<Clip>, degrees: f64, metres: f64) -> u64 effects {alloc} {
+  var gone: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(c, field=channels)) { break }
+    let ch: ref<Channel> = array.borrow(struct.borrow(c, field=channels), i)
+    i = i + 1
+    let count: u64 = keys(ch)
+    if ch.way != 1 or count < 2 { continue }
+    let slack: f64 = if ch.path == 1 { degrees } else { metres }
+    var keep: array<bool> = array.repeat(false, count)
+    array.set(keep, 0, true)
+    array.set(keep, count - 1, true)
+    var open: array<u64> = [0, count - 1]
+    loop {
+      let b: u64 = match array.pop(open) { some(value) => value, none => { break }, }
+      let a: u64 = option.unwrap(array.pop(open))
+      var worst: f64 = slack
+      var which: u64 = 0
+      var k: u64 = a + 1
+      loop {
+        if k >= b { break }
+        let gap: f64 = gap_of(ch, a, b, k)
+        if gap > worst {
+          worst = gap
+          which = k
+        }
+        k = k + 1
+      }
+      if which > 0 {
+        array.set(keep, which, true)
+        array.push(open, a)
+        array.push(open, which)
+        array.push(open, which)
+        array.push(open, b)
+      }
+    }
+    // A channel that says one thing all the time needs one key.
+    if count >= 2 and gap_to_first(ch) <= slack * 0.5 {
+      var k: u64 = 1
+      loop {
+        if k == count { break }
+        array.set(keep, k, false)
+        k = k + 1
+      }
+    }
+    var times: array<f32> = array.new()
+    var values: array<f32> = array.new()
+    var k: u64 = 0
+    loop {
+      if k == count { break }
+      if array.get(keep, k) {
+        array.push(times, array.get(struct.borrow(ch, field=times), k))
+        var j: u64 = 0
+        loop {
+          if j == ch.width { break }
+          array.push(values, array.get(struct.borrow(ch, field=values), k * ch.width + j))
+          j = j + 1
+        }
+      } else { gone = gone + 1 }
+      k = k + 1
+    }
+    ch.times = times
+    ch.values = values
+  }
+  gone
+}
+fn gap_to_first(ch: ref<Channel>) -> f64 effects {} {
+  var most: f64 = 0.0
+  var k: u64 = 1
+  loop {
+    if k == keys(ch) { break }
+    var gap: f64 = 0.0
+    if ch.path == 1 { gap = space.apart(space.quat_unit(raw_quat(ch, 0)), space.quat_unit(raw_quat(ch, k))) } else {
+      var j: u64 = 0
+      loop {
+        if j == ch.width { break }
+        let d: f64 = fl.abs(number(ch, k * ch.width + j) - number(ch, j))
+        if d > gap { gap = d }
+        j = j + 1
+      }
+    }
+    if gap > most { most = gap }
+    k = k + 1
+  }
+  most
+}
+// Take the tremble out: every key becomes a mean of what the channel says around it, weighed by a bell `seconds`
+// wide (its standard deviation). The first and last keys keep their values, unless the clip loops. Linear channels only.
+pub fn smooth(c: ref<Clip>, seconds: f64) -> unit effects {alloc} {
+  if not (seconds > 0.0) { return () }
+  let loops: bool = c.loops
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(c, field=channels)) { break }
+    let old: Channel = copy_channel(array.borrow(struct.borrow(c, field=channels), i))
+    var from: Channel = old
+    let ch: ref<Channel> = array.borrow(struct.borrow(c, field=channels), i)
+    i = i + 1
+    let count: u64 = keys(from)
+    if ch.way != 1 or count < 3 { continue }
+    var k: u64 = 0
+    loop {
+      if k == count { break }
+      if loops or (k > 0 and k + 1 < count) {
+        let here: f64 = time_of(from, k)
+        // Near an end that is held, the bell narrows, so it never leans to one side.
+        var wide: f64 = 3.0 * seconds
+        let start: f64 = time_of(from, 0)
+        let end: f64 = time_of(from, count - 1)
+        if not loops {
+          if here - start < wide { wide = here - start }
+          if end - here < wide { wide = end - here }
+        }
+        var sums: array<f64> = array.repeat(0.0, ch.width)
+        let lead: space.Quat = if ch.path == 1 { raw_quat(from, k) } else { space.still() }
+        var total: f64 = 0.0
+        var step: i64 = -24
+        loop {
+          if step > 24 { break }
+          let n: f64 = cast.float(step)
+          let off: f64 = wide * n / 24.0
+          let u: f64 = off / seconds
+          let w: f64 = fl.exp(-0.5 * u * u)
+          var when: f64 = here + off
+          if loops and end > start { when = start + (when - start) - (end - start) * fl.floor((when - start) / (end - start)) }
+          if ch.path == 1 {
+            var q: space.Quat = quat_at(from, when)
+            if q.x * lead.x + q.y * lead.y + q.z * lead.z + q.w * lead.w < 0.0 { q = space.quat(-q.x, -q.y, -q.z, -q.w) }
+            add_to(sums, 0, q.x * w)
+            add_to(sums, 1, q.y * w)
+            add_to(sums, 2, q.z * w)
+            add_to(sums, 3, q.w * w)
+          } else {
+            var j: u64 = 0
+            loop {
+              if j == ch.width { break }
+              add_to(sums, j, number_at(from, when, j) * w)
+              j = j + 1
+            }
+          }
+          total = total + w
+          step = step + 1
+        }
+        var size: f64 = total
+        if ch.path == 1 { size = space.quat_length(space.quat(array.get(sums, 0), array.get(sums, 1), array.get(sums, 2), array.get(sums, 3))) }
+        if size > 1.0e-12 {
+          var j: u64 = 0
+          loop {
+            if j == ch.width { break }
+            array.set(struct.borrow(ch, field=values), k * ch.width + j, cast.float(array.get(sums, j) / size))
+            j = j + 1
+          }
+        }
+      }
+      k = k + 1
+    }
+  }
+  ()
+}
+fn add_to(sums: ref<array<f64>>, i: u64, v: f64) -> unit effects {} { array.set(sums, i, array.get(sums, i) + v) }

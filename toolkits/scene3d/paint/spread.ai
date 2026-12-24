@@ -1,0 +1,251 @@
+// Paint over whole regions at once: the bucket and gradients. Every call is one step of undo.
+module toolkit.scene3d.paint.spread
+import "../space.ai" as space
+import "../model/body.ai" as body
+import "brush.ai" as brush
+import "easel.ai" as easel
+import "layers.ai" as layers
+import "sheet.ai" as sheet
+import "surface.ai" as surface
+import "unwrap.ai" as unwrap
+import std.float as fl
+
+// Where to: everything; the island of the unwrapping; the part of the body that hangs together; one face of the body; faces from there on that
+// bend no more than `bend` degrees from one to the next; or as far as the shown color stays within `like` (0 to 1) of the one there.
+pub const ALL: u64 = 0
+pub const ISLAND: u64 = 1
+pub const PART: u64 = 2
+pub const FACE: u64 = 3
+pub const FLAT: u64 = 4
+pub const LIKE: u64 = 5
+pub type Region = struct { how: u64 = 0, bend: f64 = 20.0, like: f64 = 0.1 }
+pub fn region_of(name: str) -> option<u64> effects {} {
+  if str.eq(name, "all") { option.some(ALL) } else if str.eq(name, "island") { option.some(ISLAND) } else if str.eq(name, "part") { option.some(PART) } else if str.eq(name, "face") { option.some(FACE) } else if str.eq(name, "flat") { option.some(FLAT) } else if str.eq(name, "like") { option.some(LIKE) } else { option.none() }
+}
+// Triangles of a region that does not depend on colours.
+fn chosen(e: ref<easel.Easel>, r: Region, from_tri: u64) -> array<bool> effects {alloc} {
+  let n: u64 = surface.count(struct.borrow(e, field=floor))
+  if (r.how == ALL) { return array.repeat(true, n) }
+  var out: array<bool> = array.repeat(false, n)
+  var i: u64 = 0
+  if (r.how == FACE) {
+    loop {
+      if i == n { break }
+      if array.get(e.floor.faces, i) == array.get(e.floor.faces, from_tri) { array.set(out, i, true) }
+      i += 1
+    }
+    return out
+  }
+  var list: array<u32> = [body.slim(from_tri)]
+  array.set(out, from_tri, true)
+  let least: f64 = fl.cos(space.radians(r.bend)) - 0.0000001
+  loop {
+    if i == array.len(list) { break }
+    let t: u64 = body.at32(list, i)
+    var k: u64 = 0
+    loop {
+      if k == 3 { break }
+      let other: u32 = array.get(e.floor.beside, t * 3 + k)
+      if (other != surface.NONE) {
+        let o: u64 = body.wide(other) / 3
+        let go: bool = if (r.how == ISLAND) { unwrap.joined(struct.borrow(e, field=floor), t * 3 + k) } else if (r.how == FLAT) { space.dot(array.get(e.floor.flat, t), array.get(e.floor.flat, o)) >= least } else { true }
+        if go and not array.get(out, o) {
+          array.set(out, o, true)
+          array.push(list, body.slim(o))
+        }
+      }
+      k += 1
+    }
+    i += 1
+  }
+  out
+}
+// All texels of these triangles, y << 32 | x.
+fn texels_of(e: ref<easel.Easel>, on: ref<array<bool>>) -> array<u64> effects {alloc} {
+  let f: ref<surface.Surface> = struct.borrow(e, field=floor)
+  var out: array<u64> = array.new()
+  var tile: u64 = 0
+  loop {
+    if tile == array.len(f.tile_at) { break }
+    let slot: u32 = array.get(f.tile_at, tile)
+    if (slot != surface.NONE) {
+      var i: u64 = 0
+      loop {
+        if (i == surface.TEXELS) { break }
+        let t: u32 = array.get(f.owner, body.wide(slot) * surface.TEXELS + i)
+        if (t != surface.NONE) { if array.get(on, body.wide(t)) { array.push(out, ((tile / f.across * surface.TILE + i / surface.TILE) << 32) | (tile % f.across * surface.TILE + i % surface.TILE)) } }
+        i += 1
+      }
+    }
+    tile += 1
+  }
+  out
+}
+// Outward from a texel while the shown colour is alike. On the rim of an island it goes on at the same place of the body on the next one.
+fn alike(e: ref<easel.Easel>, like: f64, x: u64, y: u64) -> array<u64> effects {alloc} {
+  let size: u64 = e.floor.size
+  var seen: sheet.Sheet = sheet.empty(size)
+  var list: array<u64> = [(y << 32) | x]
+  sheet.set(seen, surface.tile_of(struct.borrow(e, field=floor), x, y), surface.in_tile(x, y), 1)
+  let first: u32 = easel.shown(e, layers.COLOUR, x, y)
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { break }
+    let px: u64 = array.get(list, i) & 4294967295
+    let py: u64 = array.get(list, i) >> 32
+    i += 1
+    let here: surface.Point = surface.point(struct.borrow(e, field=floor), px, py)
+    if here.share.far > 0.0 {
+      match beyond(struct.borrow(e, field=floor), here) { some(s) => { try_texel(e, seen, list, first, like, surface.at_least_0(s.x), surface.at_least_0(s.y)) }, none => {}, }
+    }
+    try_texel(e, seen, list, first, like, px + 1, py)
+    try_texel(e, seen, list, first, like, sub.wrap(px, 1), py)
+    try_texel(e, seen, list, first, like, px, py + 1)
+    try_texel(e, seen, list, first, like, px, sub.wrap(py, 1))
+  }
+  list
+}
+fn apart(a: u32, b: u32) -> f64 effects {} {
+  var most: f64 = 0.0
+  var shift: u32 = 0
+  loop {
+    if shift == 24 { break }
+    let p: f64 = cast.float((a >> shift) & 255)
+    let q: f64 = cast.float((b >> shift) & 255)
+    most = body.greater(most, fl.abs(p - q) / 255.0)
+    shift += 8
+  }
+  most
+}
+fn try_texel(e: ref<easel.Easel>, seen: ref<sheet.Sheet>, list: ref<array<u64>>, first: u32, like: f64, x: u64, y: u64) -> unit effects {alloc} {
+  if (surface.owner_of(struct.borrow(e, field=floor), x, y) == surface.NONE) { return () }
+  let tile: u64 = surface.tile_of(struct.borrow(e, field=floor), x, y)
+  let i: u64 = surface.in_tile(x, y)
+  if sheet.get(seen, tile, i) != 0 or apart(easel.shown(e, layers.COLOUR, x, y), first) > like { return () }
+  sheet.set(seen, tile, i, 1)
+  array.push(list, (y << 32) | x)
+}
+// A place on the rim of a triangle, seen from the triangle beyond.
+pub fn beyond(f: ref<surface.Surface>, p: surface.Point) -> option<surface.Spot> effects {} {
+  let w: surface.Share = p.share
+  // The side it is on: the one across from the corner that has no part in it.
+  let k: u64 = if w.c <= 0.0 { 0 } else if w.a <= 0.0 { 1 } else if w.b <= 0.0 { 2 } else { return option.none() }
+  let other: u32 = array.get(f.beside, p.tri * 3 + k)
+  if (other == surface.NONE) { return option.none() }
+  let o: u64 = body.wide(other)
+  let t: f64 = if k == 0 { w.b } else if k == 1 { w.c } else { w.a }
+  // It runs the other way there. A little inward, off the rim.
+  let a: u64 = o
+  let b: u64 = surface.next_of(o)
+  let c: u64 = surface.last_of(o)
+  let x: f64 = array.get(f.px, b) * (1.0 - t) + array.get(f.px, a) * t
+  let y: f64 = array.get(f.py, b) * (1.0 - t) + array.get(f.py, a) * t
+  let mx: f64 = (array.get(f.px, a) + array.get(f.px, b) + array.get(f.px, c)) / 3.0 - x
+  let my: f64 = (array.get(f.py, a) + array.get(f.py, b) + array.get(f.py, c)) / 3.0 - y
+  let long: f64 = fl.hypot(mx, my)
+  let k2: f64 = if long > 0.5 { 0.5 / long } else { 1.0 }
+  option.some(surface.Spot {x: body.greater(x + mx * k2, 0.0), y: body.greater(y + my * k2, 0.0)})
+}
+// Which texels, from a place on the body.
+pub fn region(e: ref<easel.Easel>, r: Region, at: surface.Hit) -> result<array<u64>, string> effects {alloc, thread} {
+  if r.how > LIKE or not (r.bend >= 0.0 and r.bend <= 180.0) or not (r.like >= 0.0 and r.like <= 1.0) { return result.err("the region is out of range: bend 0 to 180 degrees, like 0 to 1") }
+  if at.tri >= surface.count(struct.borrow(e, field=floor)) { return result.err("there is no such place") }
+  if (r.how == LIKE) {
+    let _ = easel.freshen(e)
+    let s: surface.Spot = surface.spot(struct.borrow(e, field=floor), at.tri, at.share)
+    let x: u64 = surface.at_least_0(body.lesser(s.x, body.count_f(e.floor.size - 1)))
+    let y: u64 = surface.at_least_0(body.lesser(s.y, body.count_f(e.floor.size - 1)))
+    if (surface.owner_of(struct.borrow(e, field=floor), x, y) == surface.NONE) { return result.err("this place has no texel of its own; take a larger picture") }
+    return result.ok(alike(e, r.like, x, y))
+  }
+  var on: array<bool> = chosen(e, r, at.tri)
+  result.ok(texels_of(e, on))
+}
+type Work = struct { was: array<easel.Was>, held: body.Pairs }
+fn change(e: ref<easel.Easel>, w: ref<Work>, layer: u64, c: u64, x: u64, y: u64, new: u32, cover: f64, erase: bool) -> unit effects {alloc} {
+  let tile: u64 = surface.tile_of(struct.borrow(e, field=floor), x, y)
+  let i: u64 = surface.in_tile(x, y)
+  let key: u64 = tile * 8 + c
+  if not option.is_some(body.find_key(struct.borrow(w, field=held), key)) {
+    let data: array<u32> = sheet.copy_tile(easel.sheet_of(e, layer, c), tile)
+    array.push(w.was, easel.Was {layer: layer, sheet: c, tile: tile, data: data})
+    body.put_key(struct.borrow(w, field=held), key, 1)
+    easel.mark(e, tile)
+  }
+  let old: u32 = sheet.get(easel.sheet_of(e, layer, c), tile, i)
+  let made: u32 = if erase { brush.erased(layers.is_colour(c), old, cover) } else { brush.over(struct.borrow(e, field=curve), layers.is_colour(c), old, new, cover) }
+  if made != old { sheet.set(easel.sheet_of(e, layer, c), tile, i, made) }
+}
+fn close(e: ref<easel.Easel>, w: Work own, what: str) -> bool effects {alloc} {
+  var held: Work = w
+  var s: easel.Step = easel.step(what)
+  loop {
+    var one: easel.Was = match array.pop(held.was) { some(value) => value, none => { break }, }
+    if brush.differs(e, one) { array.push(s.tiles, one) }
+  }
+  if array.len(s.tiles) == 0 { return false }
+  easel.keep(e, s)
+  true
+}
+// The bucket. erase: takes paint away there instead, from every channel. False when nothing changed.
+pub fn pour(e: ref<easel.Easel>, layer: u64, onto_mask: bool, l: brush.Load, opacity: f64, erase: bool, r: Region, at: surface.Hit) -> result<bool, string> effects {alloc, thread} {
+  try brush.load_fault(l)
+  try brush.target(e, layer, onto_mask)
+  if not (opacity >= 0.0 and opacity <= 1.0) { return result.err("opacity goes from 0 to 1") }
+  var list: array<u64> = try region(e, r, at)
+  var w: Work = Work {was: array.new(), held: body.pairs(256)}
+  var c: u64 = 0
+  loop {
+    if (c > layers.CHANNELS) { break }
+    let on: bool = if erase { (c == layers.MASK) == onto_mask and sheet.held(easel.sheet_of(e, layer, c)) > 0 } else { brush.paints(l, onto_mask, c) }
+    if on {
+      let new: u32 = brush.loaded(l, c)
+      var i: u64 = 0
+      loop {
+        if i == array.len(list) { break }
+        change(e, w, layer, c, array.get(list, i) & 4294967295, array.get(list, i) >> 32, new, opacity, erase)
+        i += 1
+      }
+    }
+    c += 1
+  }
+  result.ok(close(e, w, if erase { "Clear" } else { "Fill" }))
+}
+// From one load at `first` to another at `last`, over a region. round: in balls round `first` instead of straight along. fades: there is
+// no second load, the first runs out toward `last`. smooth: eased at both ends.
+pub type Gradient = struct { first: space.Vec, last: space.Vec, round: bool = false, fades: bool = false, smooth: bool = false }
+pub fn gradient(e: ref<easel.Easel>, layer: u64, onto_mask: bool, one: brush.Load, two: brush.Load, g: Gradient, opacity: f64, r: Region, at: surface.Hit) -> result<bool, string> effects {alloc, thread} {
+  try brush.load_fault(one)
+  try brush.load_fault(two)
+  try brush.target(e, layer, onto_mask)
+  if not (opacity >= 0.0 and opacity <= 1.0) { return result.err("opacity goes from 0 to 1") }
+  let way: space.Vec = space.minus(g.last, g.first)
+  let long: f64 = space.dot(way, way)
+  if not space.finite(g.first) or not space.finite(g.last) or not (long > 0.0) { return result.err("a gradient goes from one place to another") }
+  var list: array<u64> = try region(e, r, at)
+  var w: Work = Work {was: array.new(), held: body.pairs(256)}
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { break }
+    let x: u64 = array.get(list, i) & 4294967295
+    let y: u64 = array.get(list, i) >> 32
+    let p: surface.Point = surface.point(struct.borrow(e, field=floor), x, y)
+    let d: space.Vec = space.minus(p.at, g.first)
+    let far: f64 = space.clamp(if g.round { space.length(d) / fl.sqrt(long) } else { space.dot(d, way) / long }, 0.0, 1.0)
+    let t: f64 = if g.smooth { space.smooth(far) } else { far }
+    var c: u64 = 0
+    loop {
+      if (c > layers.CHANNELS) { break }
+      if brush.paints(one, onto_mask, c) {
+        let a: u32 = brush.loaded(one, c)
+        if g.fades { change(e, w, layer, c, x, y, a, opacity * (1.0 - t), false) } else {
+          let made: u32 = brush.over(struct.borrow(e, field=curve), layers.is_colour(c), a, brush.loaded(two, c), t)
+          change(e, w, layer, c, x, y, made, opacity, false)
+        }
+      }
+      c += 1
+    }
+    i += 1
+  }
+  result.ok(close(e, w, "Gradient"))
+}

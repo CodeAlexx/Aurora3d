@@ -1,0 +1,1423 @@
+// Union, difference and intersection of closed bodies, for any two of them: touching, sharing faces, standing inside each
+// other, crossing themselves. Closed bodies always give a closed body.
+//
+// How: both bodies are put on a grid of whole numbers 2^28 steps wide, finer than drawing can show. From there on nothing
+// is rounded. Every pair of triangles that touch leaves the points and lines where they do in both; each flat piece with such
+// lines is cut along them (flat.ai), triangles that lie on each other together, so that afterwards surfaces only meet at whole
+// edges. Then each connected stretch of surface asks once, along a line, how many times it is wound round by either body on its
+// two sides, and stays where that makes it the border of the result. Being a border is why the result is closed.
+// Vertices that were there keep the exact places they had.
+module toolkit.scene3d.model.solid
+import "../space.ai" as space
+import "body.ai" as body
+import "choose.ai" as choose
+import "exact.ai" as exact
+import "flat.ai" as flat
+import "join.ai" as join
+import "near.ai" as near
+import "points.ai" as points
+import "rings.ai" as rings
+import "show.ai" as show
+import "tree.ai" as tree
+import std.float as fl
+import std.parallel as parallel
+
+pub const UNION: u64 = 0
+pub const DIFFERENCE: u64 = 1
+pub const INTERSECTION: u64 = 2
+
+// A triangle of one of the bodies: its three points, the corners they are of the body, whose it is, and which face.
+type Tri = struct { a: u32, b: u32, c: u32, ca: u32, cb: u32, cc: u32, who: u32, face: u32 }
+// Something a triangle must be cut along: a point (q = NONE) or a line in a plane.
+type Mark = struct { tri: u32, p: u32, q: u32, plane: u32 }
+// A piece of surface after cutting. cover: the triangles that lie on it, in `covers` from first on; the sign says whether each
+// faces the same way.
+type Piece = struct { a: u32, b: u32, c: u32, first: u32, count: u32, jump_a: i32, jump_b: i32, whole: bool }
+type Cover = struct { tri: u32, same: bool }
+type Work = struct { g: points.Points, tris: array<Tri>, normals: array<points.Whole>, planes: array<u32>, marks: array<Mark>, up: array<u32>,
+  grouped: array<bool>, pieces: array<Piece>, covers: array<Cover>, hints: array<body.Hint>, middle: space.Vec, unit: f64 }
+
+fn point_of(t: Tri, i: u64) -> u64 effects {} { body.wide(if i % 3 == 0 { t.a } else if i % 3 == 1 { t.b } else { t.c }) }
+fn corner_of(t: Tri, i: u64) -> u64 effects {} { body.wide(if i % 3 == 0 { t.ca } else if i % 3 == 1 { t.cb } else { t.cc }) }
+fn grid(w: ref<Work>, point: u64) -> points.Whole effects {} { array.get(w.g.grid, point) }
+
+fn open_words(which: str, open: u64) -> string effects {alloc} {
+  var out: string = string.copy(which)
+  string.append(out, " is not closed: ")
+  string.append(out, string.from_int(open))
+  string.append(out, " edges are open; fill the holes first")
+  out
+}
+// `how` applied to a and b. The result keeps the ids of a's vertices, edges and faces that are still there. The edges where the two
+// surfaces met are chosen. An empty result is an empty body.
+pub fn combine(a: ref<body.Body>, b: ref<body.Body>, how: u64) -> result<body.Body, string> effects {alloc} {
+  var r: Ready = try prepare(a, b)
+  find_marks(struct.borrow(r, field=w), struct.borrow(r, field=all))
+  complete(r, a, b, how)
+}
+// The same body to the last bit, found by all cores when there are at least `from_here` triangles; WIDE is where it begins to pay.
+pub const WIDE: u64 = 20000
+pub fn combine_wide(a: ref<body.Body>, b: ref<body.Body>, how: u64, from_here: u64) -> result<body.Body, string> effects {alloc, thread} {
+  var r: Ready = try prepare(a, b)
+  if array.len(r.w.tris) < from_here { find_marks(struct.borrow(r, field=w), struct.borrow(r, field=all)) } else { find_marks_wide(struct.borrow(r, field=w), struct.borrow(r, field=all)) }
+  complete(r, a, b, how)
+}
+type Ready = struct { w: Work, all: tree.Tree, faces_a: array<u32>, faces_b: array<u32>, points_a: array<u32>, points_b: array<u32> }
+fn prepare(a: ref<body.Body>, b: ref<body.Body>) -> result<Ready, string> effects {alloc} {
+  let sa: body.State = body.state(a)
+  let sb: body.State = body.state(b)
+  if sa.unbalanced > 0 { return result.err(open_words("the body", sa.unbalanced)) }
+  if sb.unbalanced > 0 { return result.err(open_words("the body to combine with", sb.unbalanced)) }
+  var w: Work = Work {g: points.points(body.vert_count(a) + body.vert_count(b)), tris: array.new(), normals: array.new(), planes: array.new(), marks: array.new(),
+    up: array.new(), grouped: array.new(), pieces: array.new(), covers: array.new(), hints: array.new(), middle: space.zero(), unit: 1.0}
+  var low: space.Vec = if sa.verts > 0 { sa.low } else { sb.low }
+  var high: space.Vec = if sa.verts > 0 { sa.high } else { sb.high }
+  if sb.verts > 0 {
+    low = body.low_of(low, sb.low)
+    high = body.high_of(high, sb.high)
+  }
+  let size: space.Vec = space.minus(high, low)
+  let half: f64 = body.greater(size.x, body.greater(size.y, size.z)) * 0.5
+  if not (half > 0.0) { return result.err("there is nothing to combine") }
+  // The step is a power of two, so sizes that are neat in metres stay neat on the grid.
+  loop {
+    if (half <= w.unit * points.REACH) { break }
+    w.unit = w.unit * 2.0
+  }
+  loop {
+    if half > w.unit * points.REACH * 0.5 { break }
+    w.unit = w.unit * 0.5
+  }
+  let coarse: f64 = w.unit * 1048576.0
+  let rough: space.Vec = space.between(low, high, 0.5)
+  w.middle = space.vec(fl.round(rough.x / coarse) * coarse, fl.round(rough.y / coarse) * coarse, fl.round(rough.z / coarse) * coarse)
+  // Rounding the middle moves it by at most a hundredth of the reach; one step coarser leaves room for that.
+  w.unit = w.unit * 2.0
+  var faces_a: array<u32> = array.new()
+  var faces_b: array<u32> = array.new()
+  var points_a: array<u32> = take_in(w, a, 0, faces_a)
+  var points_b: array<u32> = take_in(w, b, 1, faces_b)
+  var all: tree.Tree = boxes(w)
+  result.ok(Ready {w: w, all: all, faces_a: faces_a, faces_b: faces_b, points_a: points_a, points_b: points_b})
+}
+fn complete(r: ref<Ready>, a: ref<body.Body>, b: ref<body.Body>, how: u64) -> result<body.Body, string> effects {alloc} {
+  let w: ref<Work> = struct.borrow(r, field=w)
+  cut_all(w)
+  var front_a: array<i32> = array.repeat(0, array.len(w.pieces))
+  var front_b: array<i32> = array.repeat(0, array.len(w.pieces))
+  try wind(w, struct.borrow(r, field=all), front_a, front_b)
+  result.ok(assemble(w, a, b, how, front_a, front_b, struct.borrow(r, field=points_a), struct.borrow(r, field=points_b), struct.borrow(r, field=faces_a), struct.borrow(r, field=faces_b)))
+}
+// A body whose surface crosses itself, made one clean outside.
+pub fn clean(a: ref<body.Body>) -> result<body.Body, string> effects {alloc} {
+  var none: body.Body = body.empty()
+  combine(a, none, UNION)
+}
+
+// ---------------------------------------------------------------- onto the grid
+fn to_grid(w: ref<Work>, p: space.Vec) -> points.Whole effects {} {
+  let q: space.Vec = space.minus(p, w.middle)
+  points.whole(cast.sat(fl.round(q.x / w.unit)), cast.sat(fl.round(q.y / w.unit)), cast.sat(fl.round(q.z / w.unit)))
+}
+// The body's triangles; those without area on the grid are left out, as what they cover the others cover too. Returns the point
+// of each vertex; per_face gets how many triangles each face has, plus 1000000000 when one was left out.
+fn take_in(w: ref<Work>, b: ref<body.Body>, who: u32, per_face: ref<array<u32>>) -> array<u32> effects {alloc} {
+  var out: array<u32> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == body.vert_count(b) { break }
+    let at: points.Whole = to_grid(w, body.where(b, i))
+    array.push(out, body.slim(points.grid_point(struct.borrow(w, field=g), at)))
+    i += 1
+  }
+  var c: show.Cutter = show.cutter()
+  i = 0
+  loop {
+    if i == body.face_count(b) { break }
+    show.cut(b, i, c)
+    let start: u64 = body.first(b, i)
+    var many: u32 = 0
+    var j: u64 = 0
+    loop {
+      if j == array.len(c.out) { break }
+      let ca: u64 = start + body.at32(c.out, j)
+      let cb: u64 = start + body.at32(c.out, j + 1)
+      let cc: u64 = start + body.at32(c.out, j + 2)
+      let pa: u32 = array.get(out, body.vert_of(b, ca))
+      let pb: u32 = array.get(out, body.vert_of(b, cb))
+      let pc: u32 = array.get(out, body.vert_of(b, cc))
+      let at: points.Whole = grid(w, body.wide(pa))
+      let n: points.Whole = points.cross(points.apart(grid(w, body.wide(pb)), at), points.apart(grid(w, body.wide(pc)), at))
+      if points.is_zero(n) { many += 1000000000 } else {
+        many += 1
+        array.push(w.up, body.slim(array.len(w.tris)))
+        array.push(w.tris, Tri {a: pa, b: pb, c: pc, ca: body.slim(ca), cb: body.slim(cb), cc: body.slim(cc), who: who, face: body.slim(i)})
+        array.push(w.normals, n)
+        array.push(w.planes, body.NONE)
+        array.push(w.grouped, false)
+      }
+      if many >= 2000000000 { many = 1000000000 }
+      j += 3
+    }
+    array.push(per_face, many)
+    i += 1
+  }
+  out
+}
+fn plane_of(w: ref<Work>, t: u64) -> u64 effects {alloc} {
+  let held: u32 = array.get(w.planes, t)
+  if (held != body.NONE) { return body.wide(held) }
+  let at: points.Whole = grid(w, point_of(array.get(w.tris, t), 0))
+  let made: u64 = points.plane_through(struct.borrow(w, field=g), at, array.get(w.normals, t))
+  array.set(w.planes, t, body.slim(made))
+  made
+}
+// n . (p - base) to within rounding, and with exactly the right sign.
+fn above(n: points.Whole, base: points.Whole, p: points.Whole) -> f64 effects {} {
+  let d: points.Whole = points.apart(p, base)
+  let high: i64 = (n.x >> 30) * d.x + (n.y >> 30) * d.y + (n.z >> 30) * d.z
+  let low: i64 = (n.x & 1073741823) * d.x + (n.y & 1073741823) * d.y + (n.z & 1073741823) * d.z
+  let top: f64 = cast.float(high + (low >> 30))
+  let rest: f64 = cast.float(low & 1073741823)
+  top * 1073741824.0 + rest
+}
+
+// ---------------------------------------------------------------- where triangles touch
+fn vec_of(p: points.Whole) -> space.Vec effects {} { space.vec(cast.float(p.x), cast.float(p.y), cast.float(p.z)) }
+fn boxes(w: ref<Work>) -> tree.Tree effects {alloc} {
+  var low: array<space.Vec> = array.new()
+  var high: array<space.Vec> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(w.tris) { break }
+    let t: Tri = array.get(w.tris, i)
+    let a: space.Vec = vec_of(grid(w, body.wide(t.a)))
+    let b: space.Vec = vec_of(grid(w, body.wide(t.b)))
+    let c: space.Vec = vec_of(grid(w, body.wide(t.c)))
+    array.push(low, body.low_of(a, body.low_of(b, c)))
+    array.push(high, body.high_of(a, body.high_of(b, c)))
+    i += 1
+  }
+  tree.build(low, high)
+}
+fn find_marks(w: ref<Work>, all: ref<tree.Tree>) -> unit effects {alloc} {
+  var near: array<u64> = array.new()
+  var leaf: u64 = 0
+  loop {
+    if leaf == tree.leaf_count(all) { break }
+    body.shorten(near, 0)
+    tree.pairs_of(all, leaf, near)
+    var i: u64 = 0
+    loop {
+      if i == array.len(near) { break }
+      pair(w, array.get(near, i) >> 32, array.get(near, i) & 4294967295)
+      i += 1
+    }
+    leaf += 1
+  }
+}
+// What tasks read at once.
+type Base = struct { tris: array<Tri>, normals: array<points.Whole>, grid: array<points.Whole>, all: tree.Tree }
+type Stretch = struct { first: u64, last: u64 }
+// Nearly all pairs whose boxes touch do not touch themselves, which ordinary numbers show; every core looks through a stretch of the
+// leaves. What is left is worked out in the same order as by one core, so points and pieces get the same numbers.
+fn find_marks_wide(w: ref<Work>, all: ref<tree.Tree>) -> unit effects {alloc, thread} {
+  let leaves: u64 = tree.leaf_count(all)
+  let parts: u64 = parallel.default_jobs() * 8
+  let base: frozen<Base> = frozen.new(Base {tris: array.copy(array.view(w.tris)), normals: array.copy(array.view(w.normals)), grid: array.copy(array.view(w.g.grid)), all: tree.copy(all)})
+  task.scope {
+    var handles: array<task<array<u64>>> = array.new()
+    var i: u64 = 0
+    loop {
+      if i == parts { break }
+      array.push(handles, task.spawn(frozen.share(base), leaves * i / parts, leaves * (i + 1) / parts, fn=search))
+      i += 1
+    }
+    var done: array<array<u64>> = array.new()
+    loop {
+      match array.pop(handles) { some(one) => { array.push(done, task.join(one)) }, none => { break }, }
+    }
+    loop {
+      let found: array<u64> = match array.pop(done) { some(value) => value, none => { break }, }
+      i = 0
+      loop {
+        if i == array.len(found) { break }
+        pair(w, array.get(found, i) >> 32, array.get(found, i) & 4294967295)
+        i += 1
+      }
+    }
+  }
+}
+fn search(base: frozen<Base> own, first: u64, last: u64) -> array<u64> effects {alloc} {
+  var part: Stretch = Stretch {first: first, last: last}
+  frozen.with(base, part, fn=search_in)
+}
+fn search_in(base: ref<Base>, part: ref<Stretch>) -> array<u64> effects {alloc} {
+  var out: array<u64> = array.new()
+  var near: array<u64> = array.new()
+  var todo: array<u32> = array.new()
+  var leaf: u64 = part.first
+  loop {
+    if leaf == part.last { break }
+    body.shorten(near, 0)
+    tree.pairs_with(struct.borrow(base, field=all), leaf, todo, near)
+    var i: u64 = 0
+    loop {
+      if i == array.len(near) { break }
+      let t: u64 = array.get(near, i)
+      if may_touch(base, array.get(base.tris, t >> 32), array.get(base.normals, t >> 32), array.get(base.tris, t & 4294967295), array.get(base.normals, t & 4294967295)) { array.push(out, t) }
+      i += 1
+    }
+    leaf += 1
+  }
+  out
+}
+// False only where `pair` would do nothing. The tests are those of `pair`.
+fn may_touch(base: ref<Base>, one: Tri, n1: points.Whole, two: Tri, n2: points.Whole) -> bool effects {} {
+  let g: ref<array<points.Whole>> = struct.borrow(base, field=grid)
+  let base1: points.Whole = array.get(g, body.wide(one.a))
+  let has_a: bool = has_point(one, two.a)
+  let has_b: bool = has_point(one, two.b)
+  let has_c: bool = has_point(one, two.c)
+  let shared: u64 = (if has_a { 1 } else { 0 }) + (if has_b { 1 } else { 0 }) + (if has_c { 1 } else { 0 })
+  if shared == 2 { return above(n1, base1, array.get(g, body.wide(if not has_a { two.a } else if not has_b { two.b } else { two.c }))) == 0.0 }
+  let s0: f64 = above(n1, base1, array.get(g, body.wide(two.a)))
+  let s1: f64 = above(n1, base1, array.get(g, body.wide(two.b)))
+  let s2: f64 = above(n1, base1, array.get(g, body.wide(two.c)))
+  if (s0 > 0.0 and s1 > 0.0 and s2 > 0.0) or (s0 < 0.0 and s1 < 0.0 and s2 < 0.0) { return false }
+  if s0 == 0.0 and s1 == 0.0 and s2 == 0.0 { return true }
+  if shared == 1 and only_corner(two, one, s0, s1, s2) { return false }
+  let base2: points.Whole = array.get(g, body.wide(two.a))
+  let r0: f64 = above(n2, base2, array.get(g, body.wide(one.a)))
+  let r1: f64 = above(n2, base2, array.get(g, body.wide(one.b)))
+  let r2: f64 = above(n2, base2, array.get(g, body.wide(one.c)))
+  if (r0 > 0.0 and r1 > 0.0 and r2 > 0.0) or (r0 < 0.0 and r1 < 0.0 and r2 < 0.0) { return false }
+  if shared == 1 and only_corner(one, two, r0, r1, r2) { return false }
+  not clearly_apart(g, one, r0, r1, r2, two, s0, s1, s2)
+}
+fn has_point(t: Tri, p: u32) -> bool effects {} { t.a == p or t.b == p or t.c == p }
+fn pair(w: ref<Work>, t: u64, u: u64) -> unit effects {alloc} {
+  let one: Tri = array.get(w.tris, t)
+  let two: Tri = array.get(w.tris, u)
+  let n1: points.Whole = array.get(w.normals, t)
+  let base1: points.Whole = grid(w, body.wide(one.a))
+  let has_a: bool = has_point(one, two.a)
+  let has_b: bool = has_point(one, two.b)
+  let has_c: bool = has_point(one, two.c)
+  let shared: u64 = (if has_a { 1 } else { 0 }) + (if has_b { 1 } else { 0 }) + (if has_c { 1 } else { 0 })
+  if shared == 2 {
+    // Two triangles in different planes that share an edge touch nowhere else.
+    let third: u32 = if not has_a { two.a } else if not has_b { two.b } else { two.c }
+    if above(n1, base1, grid(w, body.wide(third))) == 0.0 { in_one_plane(w, t, u) }
+    return ()
+  }
+  let s0: f64 = above(n1, base1, grid(w, body.wide(two.a)))
+  let s1: f64 = above(n1, base1, grid(w, body.wide(two.b)))
+  let s2: f64 = above(n1, base1, grid(w, body.wide(two.c)))
+  if (s0 > 0.0 and s1 > 0.0 and s2 > 0.0) or (s0 < 0.0 and s1 < 0.0 and s2 < 0.0) { return () }
+  if s0 == 0.0 and s1 == 0.0 and s2 == 0.0 {
+    in_one_plane(w, t, u)
+    return ()
+  }
+  if shared == 1 and only_corner(two, one, s0, s1, s2) { return () }
+  let n2: points.Whole = array.get(w.normals, u)
+  let base2: points.Whole = grid(w, body.wide(two.a))
+  let r0: f64 = above(n2, base2, grid(w, body.wide(one.a)))
+  let r1: f64 = above(n2, base2, grid(w, body.wide(one.b)))
+  let r2: f64 = above(n2, base2, grid(w, body.wide(one.c)))
+  if (r0 > 0.0 and r1 > 0.0 and r2 > 0.0) or (r0 < 0.0 and r1 < 0.0 and r2 < 0.0) { return () }
+  if shared == 1 and only_corner(one, two, r0, r1, r2) { return () }
+  // Both cross the line where the planes meet, each in a stretch of it. In ordinary numbers first: most pairs miss each other.
+  if clearly_apart(struct.borrow(struct.borrow(w, field=g), field=grid), one, r0, r1, r2, two, s0, s1, s2) { return () }
+  let plane1: u64 = plane_of(w, t)
+  let plane2: u64 = plane_of(w, u)
+  var ends: array<u32> = array.new()
+  stretch(w, one, r0, r1, r2, plane2, ends)
+  let split: u64 = array.len(ends)
+  stretch(w, two, s0, s1, s2, plane1, ends)
+  let g: ref<points.Points> = struct.borrow(w, field=g)
+  let axis: u64 = line_axis(g, ends)
+  let a0: u64 = body.at32(ends, 0)
+  let a1: u64 = body.at32(ends, split - 1)
+  let b0: u64 = body.at32(ends, split)
+  let b1: u64 = body.at32(ends, array.len(ends) - 1)
+  let a_turned: bool = points.order(g, axis, a0, a1) > 0
+  let b_turned: bool = points.order(g, axis, b0, b1) > 0
+  let a_low: u64 = if a_turned { a1 } else { a0 }
+  let a_high: u64 = if a_turned { a0 } else { a1 }
+  let b_low: u64 = if b_turned { b1 } else { b0 }
+  let b_high: u64 = if b_turned { b0 } else { b1 }
+  let low: u64 = if points.order(g, axis, a_low, b_low) >= 0 { a_low } else { b_low }
+  let high: u64 = if points.order(g, axis, a_high, b_high) <= 0 { a_high } else { b_high }
+  if low != high {
+    if points.order(g, axis, low, high) > 0 { return () }
+  }
+  let p: u32 = body.slim(low)
+  let q: u32 = body.slim(high)
+  if p == q {
+    if not has_point(one, p) { array.push(w.marks, Mark {tri: body.slim(t), p: p, q: body.NONE, plane: body.NONE}) }
+    if not has_point(two, p) { array.push(w.marks, Mark {tri: body.slim(u), p: p, q: body.NONE, plane: body.NONE}) }
+    return ()
+  }
+  if not (has_point(one, p) and has_point(one, q)) { array.push(w.marks, Mark {tri: body.slim(t), p: p, q: q, plane: body.slim(plane2)}) }
+  if not (has_point(two, p) and has_point(two, q)) { array.push(w.marks, Mark {tri: body.slim(u), p: p, q: q, plane: body.slim(plane1)}) }
+}
+// Does the triangle touch the other's plane only with the corner the two share?
+fn only_corner(t: Tri, other: Tri, s0: f64, s1: f64, s2: f64) -> bool effects {} {
+  (s0 == 0.0 and s1 * s2 > 0.0 and has_point(other, t.a)) or (s1 == 0.0 and s0 * s2 > 0.0 and has_point(other, t.b)) or
+    (s2 == 0.0 and s0 * s1 > 0.0 and has_point(other, t.c))
+}
+type Ends = struct { low: space.Vec, high: space.Vec }
+fn far_ends() -> Ends effects {} { Ends {low: space.vec(1.0e300, 1.0e300, 1.0e300), high: space.vec(-1.0e300, -1.0e300, -1.0e300)} }
+fn widen(e: Ends, p: space.Vec) -> Ends effects {} { Ends {low: body.low_of(e.low, p), high: body.high_of(e.high, p)} }
+fn rough_stretch(g: ref<array<points.Whole>>, t: Tri, s0: f64, s1: f64, s2: f64) -> Ends effects {} {
+  let a: space.Vec = vec_of(array.get(g, body.wide(t.a)))
+  let b: space.Vec = vec_of(array.get(g, body.wide(t.b)))
+  let c: space.Vec = vec_of(array.get(g, body.wide(t.c)))
+  var e: Ends = far_ends()
+  if s0 == 0.0 { e = widen(e, a) }
+  if s1 == 0.0 { e = widen(e, b) }
+  if s2 == 0.0 { e = widen(e, c) }
+  if (s0 < 0.0 and s1 > 0.0) or (s0 > 0.0 and s1 < 0.0) { e = widen(e, space.between(a, b, s0 / (s0 - s1))) }
+  if (s1 < 0.0 and s2 > 0.0) or (s1 > 0.0 and s2 < 0.0) { e = widen(e, space.between(b, c, s1 / (s1 - s2))) }
+  if (s2 < 0.0 and s0 > 0.0) or (s2 > 0.0 and s0 < 0.0) { e = widen(e, space.between(c, a, s2 / (s2 - s0))) }
+  e
+}
+fn clearly_apart(g: ref<array<points.Whole>>, one: Tri, r0: f64, r1: f64, r2: f64, two: Tri, s0: f64, s1: f64, s2: f64) -> bool effects {} {
+  let a: Ends = rough_stretch(g, one, r0, r1, r2)
+  let b: Ends = rough_stretch(g, two, s0, s1, s2)
+  let room: f64 = 0.0001
+  a.low.x > b.high.x + room or b.low.x > a.high.x + room or a.low.y > b.high.y + room or b.low.y > a.high.y + room or
+    a.low.z > b.high.z + room or b.low.z > a.high.z + room
+}
+// The one or two points where a triangle crosses a plane, from the signs of its corners.
+fn stretch(w: ref<Work>, t: Tri, s0: f64, s1: f64, s2: f64, plane: u64, out: ref<array<u32>>) -> unit effects {alloc} {
+  var i: u64 = 0
+  loop {
+    if i == 3 { break }
+    let p: f64 = if i == 0 { s0 } else if i == 1 { s1 } else { s2 }
+    let q: f64 = if i == 0 { s1 } else if i == 1 { s2 } else { s0 }
+    if p == 0.0 { array.push(out, body.slim(point_of(t, i))) }
+    if (p < 0.0 and q > 0.0) or (p > 0.0 and q < 0.0) {
+      let from_here: points.Whole = grid(w, point_of(t, i))
+      let to: points.Whole = grid(w, point_of(t, i + 1))
+      array.push(out, body.slim(points.edge_meets(struct.borrow(w, field=g), from_here, to, plane)))
+    }
+    i += 1
+  }
+}
+// An axis along which the points of one line come in their order: the one they are spread over most, or when they are too close
+// together to tell, the first on which any two differ.
+fn line_axis(g: ref<points.Points>, ends: ref<array<u32>>) -> u64 effects {alloc} {
+  var e: Ends = far_ends()
+  var i: u64 = 0
+  loop {
+    if i == array.len(ends) { break }
+    e = widen(e, array.get(g.near, body.at32(ends, i)))
+    i += 1
+  }
+  let size: space.Vec = space.minus(e.high, e.low)
+  let axis: u64 = if size.x >= size.y and size.x >= size.z { 0 } else if size.y >= size.z { 1 } else { 2 }
+  if body.axis_of(size, axis) > 0.001 { return axis }
+  var k: u64 = 0
+  loop {
+    if k == 3 { break }
+    i = 1
+    loop {
+      if i == array.len(ends) { break }
+      if points.order(g, k, body.at32(ends, 0), body.at32(ends, i)) != 0 { return k }
+      i += 1
+    }
+    k += 1
+  }
+  axis
+}
+// Two triangles in the same plane. Lying on each other they are cut together; otherwise each learns which corners of the other
+// stand on its rim.
+fn in_one_plane(w: ref<Work>, t: u64, u: u64) -> unit effects {alloc} {
+  let one: Tri = array.get(w.tris, t)
+  let two: Tri = array.get(w.tris, u)
+  let v: points.View = points.view_of(array.get(w.normals, t))
+  let turned: bool = (points.along(array.get(w.normals, u), v.axis) > 0) == v.back
+  if not beside(w, v, one, two, false) and not beside(w, v, two, one, turned) {
+    choose.unite(w.up, t, u)
+    array.set(w.grouped, t, true)
+    array.set(w.grouped, u, true)
+    return ()
+  }
+  on_rim(w, v, t, one, two, false)
+  on_rim(w, v, u, two, one, turned)
+}
+// Is there an edge of `one` with all of `two` on its other side? turned: `one` turns clockwise in the view.
+fn beside(w: ref<Work>, v: points.View, one: Tri, two: Tri, turned: bool) -> bool effects {} {
+  var i: u64 = 0
+  loop {
+    if i == 3 { break }
+    let a: points.Whole = grid(w, point_of(one, i))
+    let b: points.Whole = grid(w, point_of(one, i + 1))
+    var out: bool = true
+    var j: u64 = 0
+    loop {
+      if j == 3 { break }
+      let way: i32 = points.turn_whole(v, a, b, grid(w, point_of(two, j)))
+      if (if turned { -way } else { way }) > 0 { out = false }
+      j += 1
+    }
+    if out { return true }
+    i += 1
+  }
+  false
+}
+fn on_rim(w: ref<Work>, v: points.View, t: u64, one: Tri, two: Tri, turned: bool) -> unit effects {alloc} {
+  var j: u64 = 0
+  loop {
+    if j == 3 { break }
+    let p: u64 = point_of(two, j)
+    if not has_point(one, body.slim(p)) {
+      var inside: bool = true
+      var i: u64 = 0
+      loop {
+        if i == 3 { break }
+        let way: i32 = points.turn_whole(v, grid(w, point_of(one, i)), grid(w, point_of(one, i + 1)), grid(w, p))
+        if (if turned { -way } else { way }) < 0 { inside = false }
+        i += 1
+      }
+      if inside { array.push(w.marks, Mark {tri: body.slim(t), p: body.slim(p), q: body.NONE, plane: body.NONE}) }
+    }
+    j += 1
+  }
+}
+
+// ---------------------------------------------------------------- cutting
+fn cut_all(w: ref<Work>) -> unit effects {alloc} {
+  let n: u64 = array.len(w.tris)
+  // The marks of each triangle in a row, and the triangles of each group.
+  var first: array<u32> = array.repeat(0, n + 2)
+  var i: u64 = 0
+  loop {
+    if i == array.len(w.marks) { break }
+    let t: u64 = body.wide(array.get(w.marks, i).tri) + 2
+    array.set(first, t, array.get(first, t) + 1)
+    i += 1
+  }
+  i = 1
+  loop {
+    if i == n + 2 { break }
+    array.set(first, i, array.get(first, i) + array.get(first, i - 1))
+    i += 1
+  }
+  var order: array<u32> = array.repeat(0, array.len(w.marks))
+  i = 0
+  loop {
+    if i == array.len(w.marks) { break }
+    let t: u64 = body.wide(array.get(w.marks, i).tri) + 1
+    let to: u32 = array.get(first, t)
+    array.set(order, body.wide(to), body.slim(i))
+    array.set(first, t, to + 1)
+    i += 1
+  }
+  var next: array<u32> = array.repeat(body.NONE, n)
+  i = n
+  loop {
+    if i == 0 { break }
+    i -= 1
+    if array.get(w.grouped, i) {
+      let top: u64 = choose.top(w.up, i)
+      if top != i {
+        array.set(next, i, array.get(next, top))
+        array.set(next, top, body.slim(i))
+      }
+    }
+  }
+  i = 0
+  loop {
+    if i == n { break }
+    let marked: bool = array.get(first, i + 1) != array.get(first, i)
+    if array.get(w.grouped, i) {
+      if choose.top(w.up, i) == i { cut_group(w, i, next, first, order) }
+    } else if marked { cut_one(w, i, first, order) } else {
+      let t: Tri = array.get(w.tris, i)
+      let jump: i32 = 1
+      array.push(w.pieces, Piece {a: t.a, b: t.b, c: t.c, first: body.slim(array.len(w.covers)), count: 1, jump_a: if t.who == 0 { jump } else { 0 },
+        jump_b: if t.who == 1 { jump } else { 0 }, whole: true})
+      array.push(w.covers, Cover {tri: body.slim(i), same: true})
+    }
+    i += 1
+  }
+}
+fn draw_marks(w: ref<Work>, f: ref<flat.Flat>, t: u64, first: ref<array<u32>>, order: ref<array<u32>>) -> unit effects {alloc} {
+  // All points first, then the lines between them.
+  var pass: u64 = 0
+  loop {
+    if pass == 2 { break }
+    var i: u64 = body.at32(first, t)
+    let stop: u64 = body.at32(first, t + 1)
+    loop {
+      if i == stop { break }
+      let m: Mark = array.get(w.marks, body.at32(order, i))
+      let g: ref<points.Points> = struct.borrow(w, field=g)
+      if pass == 0 {
+        let _ = flat.insert(g, f, body.wide(m.p))
+        if (m.q != body.NONE) { let _ = flat.insert(g, f, body.wide(m.q)) }
+      } else if (m.q != body.NONE) {
+        match flat.insert(g, f, body.wide(m.p)) {
+          some(p) => { match flat.insert(g, f, body.wide(m.q)) { some(q) => { let _ = flat.draw(g, f, p, q, body.wide(m.plane)) }, none => {}, } },
+          none => {},
+        }
+      }
+      i += 1
+    }
+    pass += 1
+  }
+}
+fn cut_one(w: ref<Work>, t: u64, first: ref<array<u32>>, order: ref<array<u32>>) -> unit effects {alloc} {
+  let one: Tri = array.get(w.tris, t)
+  let plane: u64 = plane_of(w, t)
+  let v: points.View = points.view_of(array.get(w.normals, t))
+  var f: flat.Flat = flat.begin(v, plane, body.wide(one.a), body.wide(one.b), body.wide(one.c))
+  draw_marks(w, f, t, first, order)
+  var i: u64 = 0
+  loop {
+    if i == flat.tri_count(f) { break }
+    array.push(w.pieces, Piece {a: body.slim(flat.point_at(f, i, 0)), b: body.slim(flat.point_at(f, i, 1)), c: body.slim(flat.point_at(f, i, 2)),
+      first: body.slim(array.len(w.covers)), count: 1, jump_a: if one.who == 0 { 1 } else { 0 }, jump_b: if one.who == 1 { 1 } else { 0 }, whole: false})
+    array.push(w.covers, Cover {tri: body.slim(t), same: true})
+    i += 1
+  }
+}
+fn cut_group(w: ref<Work>, top: u64, next: ref<array<u32>>, first: ref<array<u32>>, order: ref<array<u32>>) -> unit effects {alloc} {
+  let plane: u64 = plane_of(w, top)
+  let n: points.Whole = array.get(w.normals, top)
+  let v: points.View = points.view_of(n)
+  // Begin with one triangle far round everything on the grid.
+  let far: i64 = 268435456
+  var outer: array<u32> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == 3 { break }
+    let p: i64 = if i == 1 { 3 * far } else { -far }
+    let q: i64 = if i == 2 { 3 * far } else { -far }
+    let r: i64 = if v.back { q } else { p }
+    let s: i64 = if v.back { p } else { q }
+    let at: points.Whole = if v.axis == 0 { points.whole(0, r, s) } else if v.axis == 1 { points.whole(s, 0, r) } else { points.whole(r, s, 0) }
+    array.push(outer, body.slim(points.grid_point(struct.borrow(w, field=g), at)))
+    i += 1
+  }
+  var f: flat.Flat = flat.begin(v, plane, body.at32(outer, 0), body.at32(outer, 1), body.at32(outer, 2))
+  var members: array<u32> = array.new()
+  var m: u32 = body.slim(top)
+  loop {
+    if (m == body.NONE) { break }
+    array.push(members, m)
+    m = array.get(next, body.wide(m))
+  }
+  i = 0
+  loop {
+    if i == array.len(members) { break }
+    let t: Tri = array.get(w.tris, body.at32(members, i))
+    var k: u64 = 0
+    loop {
+      if k == 3 { break }
+      let _ = flat.insert(struct.borrow(w, field=g), f, point_of(t, k))
+      k += 1
+    }
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == array.len(members) { break }
+    let at: u64 = body.at32(members, i)
+    let t: Tri = array.get(w.tris, at)
+    draw_marks(w, f, at, first, order)
+    var k: u64 = 0
+    loop {
+      if k == 3 { break }
+      // The plane that stands on the edge along the line of sight.
+      let p: points.Whole = grid(w, point_of(t, k))
+      let d: points.Whole = points.apart(grid(w, point_of(t, k + 1)), p)
+      let stand: points.Whole = if v.axis == 0 { points.whole(0, d.z, -d.y) } else if v.axis == 1 { points.whole(-d.z, 0, d.x) } else { points.whole(d.y, -d.x, 0) }
+      let g: ref<points.Points> = struct.borrow(w, field=g)
+      let along_edge: u64 = points.plane_through(g, p, stand)
+      match flat.insert(g, f, point_of(t, k)) {
+        some(a) => { match flat.insert(g, f, point_of(t, k + 1)) { some(b) => { let _ = flat.draw(g, f, a, b, along_edge) }, none => {}, } },
+        none => {},
+      }
+      k += 1
+    }
+    i += 1
+  }
+  // Which members lie on each new triangle: all its corners are on the inner side of the member's edges, rim included.
+  let many: u64 = flat.tri_count(f)
+  var low: array<space.Vec> = array.new()
+  var high: array<space.Vec> = array.new()
+  i = 0
+  loop {
+    if i == many { break }
+    var e: Ends = far_ends()
+    var k: u64 = 0
+    loop {
+      if k == 3 { break }
+      e = widen(e, array.get(w.g.near, flat.point_at(f, i, k)))
+      k += 1
+    }
+    array.push(low, e.low)
+    array.push(high, e.high)
+    i += 1
+  }
+  var all: tree.Tree = tree.build(low, high)
+  var on: array<u64> = array.new()
+  var near: array<u32> = array.new()
+  i = 0
+  loop {
+    if i == array.len(members) { break }
+    let t: Tri = array.get(w.tris, body.at32(members, i))
+    let turned: bool = (points.along(array.get(w.normals, body.at32(members, i)), v.axis) > 0) == v.back
+    let e: Ends = widen(widen(widen(far_ends(), vec_of(grid(w, point_of(t, 0)))), vec_of(grid(w, point_of(t, 1)))), vec_of(grid(w, point_of(t, 2))))
+    let room: space.Vec = space.vec(0.001, 0.001, 0.001)
+    body.shorten(near, 0)
+    tree.touching(all, space.minus(e.low, room), space.plus(e.high, room), near)
+    var j: u64 = 0
+    loop {
+      if j == array.len(near) { break }
+      let piece: u64 = body.at32(near, j)
+      if lies_on(w, v, f, piece, t, turned) { array.push(on, (piece << 32) | (i << 1) | (if turned { 0 } else { 1 })) }
+      j += 1
+    }
+    i += 1
+  }
+  var spare: array<u32> = array.repeat(0, array.len(on))
+  tree.sort(on, spare)
+  i = 0
+  loop {
+    if i == array.len(on) { break }
+    let piece: u64 = array.get(on, i) >> 32
+    let start: u64 = array.len(w.covers)
+    var ja: i32 = 0
+    var jb: i32 = 0
+    loop {
+      if i == array.len(on) { break }
+      let entry: u64 = array.get(on, i)
+      if entry >> 32 != piece { break }
+      let same: bool = entry & 1 == 1
+      let t: u64 = body.at32(members, (entry & 4294967295) >> 1)
+      let one: i32 = if same { 1 } else { -1 }
+      if array.get(w.tris, t).who == 0 { ja += one } else { jb += one }
+      array.push(w.covers, Cover {tri: body.slim(t), same: same})
+      i += 1
+    }
+    array.push(w.pieces, Piece {a: body.slim(flat.point_at(f, piece, 0)), b: body.slim(flat.point_at(f, piece, 1)), c: body.slim(flat.point_at(f, piece, 2)),
+      first: body.slim(start), count: body.slim(array.len(w.covers) - start), jump_a: ja, jump_b: jb, whole: false})
+  }
+}
+fn lies_on(w: ref<Work>, v: points.View, f: ref<flat.Flat>, piece: u64, t: Tri, turned: bool) -> bool effects {alloc} {
+  var i: u64 = 0
+  loop {
+    if i == 3 { break }
+    var k: u64 = 0
+    loop {
+      if k == 3 { break }
+      let way: i32 = points.turn(struct.borrow(w, field=g), v, point_of(t, i), point_of(t, i + 1), flat.point_at(f, piece, k))
+      if (if turned { -way } else { way }) < 0 { return false }
+      k += 1
+    }
+    i += 1
+  }
+  true
+}
+
+// ---------------------------------------------------------------- inside or outside
+fn piece_point(p: Piece, i: u64) -> u64 effects {} { body.wide(if i % 3 == 0 { p.a } else if i % 3 == 1 { p.b } else { p.c }) }
+type Side = struct { side: u32, other: u32 }
+fn least(a: u64, b: u64) -> u64 effects {} { if a < b { a } else { b } }
+// How often each body winds round the space on the front of every piece. Behind it that is `jump` more.
+fn wind(w: ref<Work>, all: ref<tree.Tree>, front_a: ref<array<i32>>, front_b: ref<array<i32>>) -> result<unit, string> effects {alloc} {
+  let n: u64 = array.len(w.pieces)
+  // The sides of pieces, listed by the lower of their two points: sides[first[p] ..] with the other point of each.
+  var first: array<u32> = array.repeat(0, points.count(w.g) + 2)
+  var i: u64 = 0
+  loop {
+    if i == n { break }
+    let p: Piece = array.get(w.pieces, i)
+    var k: u64 = 0
+    loop {
+      if k == 3 { break }
+      let low: u64 = least(piece_point(p, k), piece_point(p, k + 1)) + 2
+      array.set(first, low, array.get(first, low) + 1)
+      k += 1
+    }
+    i += 1
+  }
+  i = 2
+  loop {
+    if i == array.len(first) { break }
+    array.set(first, i, array.get(first, i) + array.get(first, i - 1))
+    i += 1
+  }
+  var sides: array<Side> = array.repeat(Side {side: 0, other: 0}, n * 3)
+  i = 0
+  loop {
+    if i == n { break }
+    let p: Piece = array.get(w.pieces, i)
+    var k: u64 = 0
+    loop {
+      if k == 3 { break }
+      let x: u64 = piece_point(p, k)
+      let y: u64 = piece_point(p, k + 1)
+      let low: u64 = least(x, y) + 1
+      let slot: u32 = array.get(first, low)
+      array.set(sides, body.wide(slot), Side {side: body.slim(i * 3 + k), other: body.slim(if x < y { y } else { x })})
+      array.set(first, low, slot + 1)
+      k += 1
+    }
+    i += 1
+  }
+  // 0 not seen, 1 as the first piece of its stretch, 2 turned over against it.
+  var seen: array<u8> = array.repeat(0, n)
+  var stretch_of: array<u32> = array.new()
+  var start: u64 = 0
+  loop {
+    if start == n { break }
+    if array.get(seen, start) == 0 {
+      body.shorten(stretch_of, 0)
+      array.push(stretch_of, body.slim(start))
+      array.set(seen, start, 1)
+      var best: u64 = start
+      var most: f64 = -1.0
+      var at: u64 = 0
+      loop {
+        if at == array.len(stretch_of) { break }
+        let here: u64 = body.at32(stretch_of, at)
+        let p: Piece = array.get(w.pieces, here)
+        let area: f64 = rough_area(w, p) * (if p.whole { 1000.0 } else { 1.0 })
+        if area > most {
+          most = area
+          best = here
+        }
+        var k: u64 = 0
+        loop {
+          if k == 3 { break }
+          // The other side at this edge, when there is exactly one.
+          let x: u64 = piece_point(p, k)
+          let y: u64 = piece_point(p, k + 1)
+          let other: u32 = body.slim(if x < y { y } else { x })
+          var many: u64 = 0
+          var side: u64 = 0
+          var j: u64 = body.at32(first, least(x, y))
+          let stop: u64 = body.at32(first, least(x, y) + 1)
+          loop {
+            if j == stop { break }
+            let s: Side = array.get(sides, j)
+            if s.other == other {
+              many += 1
+              if body.wide(s.side) != here * 3 + k { side = body.wide(s.side) }
+            }
+            j += 1
+          }
+          if many == 2 {
+            let there: u64 = side / 3
+            let q: Piece = array.get(w.pieces, there)
+            let turned: bool = piece_point(q, side % 3) == piece_point(p, k)
+            let fits: bool = if turned { q.jump_a == -p.jump_a and q.jump_b == -p.jump_b } else { q.jump_a == p.jump_a and q.jump_b == p.jump_b }
+            if array.get(seen, there) == 0 and fits and there != here {
+              let mine: u8 = array.get(seen, here)
+              array.set(seen, there, if turned { 3 - mine } else { mine })
+              array.push(stretch_of, body.slim(there))
+            }
+          }
+          k += 1
+        }
+        at += 1
+      }
+      let round: Winding = look(w, all, best)
+      let p: Piece = array.get(w.pieces, best)
+      // What the front of the first piece sees.
+      let flipped: bool = array.get(seen, best) == 2
+      let fa: i32 = if flipped { round.a + p.jump_a } else { round.a }
+      let fb: i32 = if flipped { round.b + p.jump_b } else { round.b }
+      at = 0
+      loop {
+        if at == array.len(stretch_of) { break }
+        let here: u64 = body.at32(stretch_of, at)
+        let q: Piece = array.get(w.pieces, here)
+        // Turned over, its front is the other side, where the count is less by its own jump.
+        let over: bool = array.get(seen, here) == 2
+        array.set(front_a, here, if over { fa - q.jump_a } else { fa })
+        array.set(front_b, here, if over { fb - q.jump_b } else { fb })
+        at += 1
+      }
+    }
+    start += 1
+  }
+  result.ok(())
+}
+fn rough_area(w: ref<Work>, p: Piece) -> f64 effects {} {
+  let a: space.Vec = array.get(w.g.near, body.wide(p.a))
+  let b: space.Vec = array.get(w.g.near, body.wide(p.b))
+  let c: space.Vec = array.get(w.g.near, body.wide(p.c))
+  space.length(space.cross(space.minus(b, a), space.minus(c, a)))
+}
+type Winding = struct { a: i32, b: i32 }
+// From the middle of a piece straight along an axis: every triangle passed on the way out adds or takes one round. A line that
+// would run into an edge is meant to pass a hair beside it, the same hair for all.
+fn look(w: ref<Work>, all: ref<tree.Tree>, piece: u64) -> Winding effects {alloc} {
+  let p: Piece = array.get(w.pieces, piece)
+  let own_tri: Cover = array.get(w.covers, body.wide(p.first))
+  let n: points.Whole = array.get(w.normals, body.wide(own_tri.tri))
+  let axis: u64 = points.main_axis(n)
+  let v: points.View = points.View {axis: axis, back: false}
+  let from_here: u64 = points.middle(struct.borrow(w, field=g), body.wide(p.a), body.wide(p.b), body.wide(p.c))
+  let near: space.Vec = array.get(w.g.near, from_here)
+  let far: f64 = 1.0e18
+  let low: space.Vec = space.vec(if axis == 0 { -far } else { near.x - 1.0 }, if axis == 1 { -far } else { near.y - 1.0 }, if axis == 2 { -far } else { near.z - 1.0 })
+  let high: space.Vec = space.vec(if axis == 0 { far } else { near.x + 1.0 }, if axis == 1 { far } else { near.y + 1.0 }, if axis == 2 { far } else { near.z + 1.0 })
+  var hits: array<u32> = array.new()
+  tree.touching(all, low, high, hits)
+  // Above: toward the far end of the axis. at: in the plane of the piece itself.
+  var above_a: i32 = 0
+  var above_b: i32 = 0
+  var at_a: i32 = 0
+  var at_b: i32 = 0
+  var i: u64 = 0
+  loop {
+    if i == array.len(hits) { break }
+    let t: u64 = body.at32(hits, i)
+    let tri: Tri = array.get(w.tris, t)
+    let m: points.Whole = array.get(w.normals, t)
+    let up: i64 = points.along(m, axis)
+    if up != 0 {
+      let way: i32 = if up > 0 { 1 } else { -1 }
+      if passes(w, v, tri, from_here, way) {
+        let plane: u64 = plane_of(w, t)
+        let side: i32 = side_of(struct.borrow(w, field=g), plane, from_here)
+        if side == 0 { if tri.who == 0 { at_a += way } else { at_b += way } }
+        if side * way < 0 { if tri.who == 0 { above_a += way } else { above_b += way } }
+      }
+    }
+    i += 1
+  }
+  // The front of the piece looks up or down; `same` says whether its triangle faces as the piece does.
+  let faces_up: bool = (points.along(n, axis) > 0) == own_tri.same
+  if faces_up { Winding {a: above_a, b: above_b} } else { Winding {a: above_a + at_a, b: above_b + at_b} }
+}
+fn passes(w: ref<Work>, v: points.View, t: Tri, p: u64, way: i32) -> bool effects {alloc} {
+  var i: u64 = 0
+  loop {
+    if i == 3 { break }
+    let a: u64 = point_of(t, i)
+    let b: u64 = point_of(t, i + 1)
+    var turned: i32 = points.turn(struct.borrow(w, field=g), v, a, b, p)
+    if turned == 0 {
+      // The point is taken to be moved a hair along the view's first axis, and a hair of that hair along its second.
+      let d: points.Whole = points.apart(grid(w, b), grid(w, a))
+      let du: i64 = points.along(d, (v.axis + 1) % 3)
+      let dv: i64 = points.along(d, (v.axis + 2) % 3)
+      turned = if dv != 0 { if dv < 0 { 1 } else { -1 } } else if du > 0 { 1 } else { -1 }
+    }
+    if turned != way { return false }
+    i += 1
+  }
+  true
+}
+fn side_of(g: ref<points.Points>, plane: u64, p: u64) -> i32 effects {alloc} {
+  points.enlarge(g, p)
+  let to: points.Plane = array.get(g.planes, plane)
+  let x: exact.Big = array.get(g.x, p)
+  let y: exact.Big = array.get(g.y, p)
+  let z: exact.Big = array.get(g.z, p)
+  let one: exact.Big = array.get(g.w, p)
+  let s: ref<exact.Store> = struct.borrow(g, field=store)
+  let m: u64 = exact.mark(s)
+  let a: exact.Big = exact.times(s, exact.whole(s, to.n.x), x)
+  let b: exact.Big = exact.times(s, exact.whole(s, to.n.y), y)
+  let c: exact.Big = exact.times(s, exact.whole(s, to.n.z), z)
+  let sum: exact.Big = exact.less(s, exact.plus(s, exact.plus(s, a, b), c), exact.times(s, to.d, one))
+  exact.release(s, m)
+  sum.sign
+}
+
+// ---------------------------------------------------------------- the new body
+fn within(how: u64, a: i32, b: i32) -> bool effects {} {
+  if (how == UNION) { a != 0 or b != 0 } else if (how == DIFFERENCE) { a != 0 and b == 0 } else { a != 0 and b != 0 }
+}
+// A piece that stays: which triangle it is cut from, and whether it (flip) and that triangle's face (over) are to be turned over.
+type Kept = struct { piece: u32, tri: u32, flip: bool }
+// named: faces of a whose id is given to a face of the new body.
+type Made = struct { out: body.Body, slot: array<u32>, whose: body.Pairs, ring: body.Ring, named: array<bool> }
+
+fn assemble(w: ref<Work>, a: ref<body.Body>, b: ref<body.Body>, how: u64, front_a: ref<array<i32>>, front_b: ref<array<i32>>,
+    points_a: ref<array<u32>>, points_b: ref<array<u32>>, faces_a: ref<array<u32>>, faces_b: ref<array<u32>>) -> body.Body effects {alloc} {
+  var kept: array<Kept> = array.new()
+  var keys: array<u64> = array.new()
+  var order: array<u32> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(w.pieces) { break }
+    let p: Piece = array.get(w.pieces, i)
+    let fa: i32 = array.get(front_a, i)
+    let fb: i32 = array.get(front_b, i)
+    let front: bool = within(how, fa, fb)
+    let back: bool = within(how, fa + p.jump_a, fb + p.jump_b)
+    if front != back {
+      // Front inside: the piece faces inward and must be turned over. Take the face of a that looks the right way, if there is one.
+      let flip: bool = front
+      var best: Cover = array.get(w.covers, body.wide(p.first))
+      var worth: u64 = 0
+      var j: u64 = 0
+      loop {
+        if j == body.wide(p.count) { break }
+        let c: Cover = array.get(w.covers, body.wide(p.first) + j)
+        let mine: bool = array.get(w.tris, body.wide(c.tri)).who == 0
+        let right: bool = c.same != flip
+        let score: u64 = (if right { 3 } else { 1 }) + (if mine { 1 } else { 0 })
+        if score > worth {
+          worth = score
+          best = c
+        }
+        j += 1
+      }
+      let t: Tri = array.get(w.tris, body.wide(best.tri))
+      let over: bool = best.same == flip
+      array.push(order, body.slim(array.len(kept)))
+      array.push(keys, (body.wide(t.who) << 40) | (body.wide(t.face) << 1) | (if over { 1 } else { 0 }))
+      array.push(kept, Kept {piece: body.slim(i), tri: best.tri, flip: flip})
+    }
+    i += 1
+  }
+  tree.sort(keys, order)
+  var m: Made = Made {out: body.copy(a), slot: array.repeat(body.NONE, points.count(struct.borrow(w, field=g))), whose: body.pairs(array.len(kept) / 4), ring: body.ring(), named: array.repeat(false, body.face_count(a))}
+  body.choose_nothing(struct.borrow(m, field=out))
+  i = 0
+  loop {
+    if i == body.vert_count(a) { break }
+    let p: u64 = body.at32(points_a, i)
+    if (array.get(m.slot, p) == body.NONE) { array.set(m.slot, p, body.slim(i)) }
+    i += 1
+  }
+  var stay: array<bool> = array.repeat(false, body.face_count(a))
+  i = 0
+  loop {
+    if i == array.len(order) { break }
+    let key: u64 = array.get(keys, i)
+    var stop: u64 = i
+    var whole: u64 = 0
+    loop {
+      if stop == array.len(order) { break }
+      if array.get(keys, stop) != key { break }
+      if array.get(w.pieces, body.wide(array.get(kept, body.at32(order, stop)).piece)).whole { whole += 1 }
+      stop += 1
+    }
+    let of_a: bool = key >> 40 == 0
+    let face: u64 = (key & 1099511627775) >> 1
+    let over: bool = key & 1 == 1
+    let expected: u64 = if of_a { body.at32(faces_a, face) } else { body.at32(faces_b, face) }
+    var done: bool = false
+    if whole == expected and whole == stop - i {
+      if of_a and not over and untouched(m, a, points_a, face) {
+        array.set(stay, face, true)
+        array.set(m.named, face, true)
+        done = true
+      } else { done = if of_a { copy_face(w, m, a, points_a, face, over, 0) } else { copy_face(w, m, b, points_b, face, over, 1) } }
+    }
+    if not done { if of_a { rebuild(w, m, a, kept, order, i, stop, over, 0) } else { rebuild(w, m, b, kept, order, i, stop, over, 1) } }
+    i = stop
+  }
+  i = 0
+  loop {
+    if i == body.face_count(a) { break }
+    if not array.get(stay, i) { body.kill_face(struct.borrow(m, field=out), i) }
+    i += 1
+  }
+  // What marked edges were like, they stay like, whole or in pieces.
+  var hints: array<body.Hint> = body.no_hints()
+  marked_edges(w, m, a, points_a, 0, hints)
+  marked_edges(w, m, b, points_b, 1, hints)
+  // Wires and lone vertices of a are not part of a solid.
+  drop_loose(struct.borrow(m, field=out))
+  body.knit(struct.borrow(m, field=out), hints)
+  seams(m)
+  var out: body.Body = struct.replace(m, body.empty(), field=out)
+  // Where two surfaces cross at a very small angle, or just beside a vertex, there are slivers too thin to be seen or worked on. New
+  // vertices nearer to another than a millionth of the size of it all become one with it.
+  weld(out, a.next_vert, w.unit * points.REACH * 0.000002)
+  straighten(out, a.next_vert)
+  // Straight edges can leave two faces back to back on the same corners.
+  if body.face_count(out) > 0 { join.drop_pairs(out) }
+  out
+}
+fn weld(b: ref<body.Body>, next_vert: u32, within: f64) -> unit effects {alloc} {
+  var on: array<bool> = array.repeat(false, body.vert_count(b))
+  var any: bool = false
+  var i: u64 = 0
+  loop {
+    if i == body.vert_count(b) { break }
+    if array.get(b.verts, i).id >= next_vert {
+      array.set(on, i, true)
+      any = true
+    }
+    i += 1
+  }
+  if not any { return () }
+  i = 0
+  loop {
+    if i == body.edge_count(b) { break }
+    let e: body.Edge = array.get(b.edges, i)
+    let p: u64 = body.wide(e.a)
+    let q: u64 = body.wide(e.b)
+    if array.get(on, p) != array.get(on, q) and (array.get(b.verts, p).id >= next_vert or array.get(b.verts, q).id >= next_vert) {
+      if space.distance(body.where(b, p), body.where(b, q)) <= within {
+        array.set(on, p, true)
+        array.set(on, q, true)
+      }
+    }
+    i += 1
+  }
+  var to: array<u32> = near.together(struct.borrow(b, field=at), on, within)
+  var gone: bool = false
+  i = 0
+  loop {
+    if i == array.len(to) { break }
+    if body.at32(to, i) != i { gone = true }
+    i += 1
+  }
+  if gone { join.collapse(b, to) }
+}
+fn drop_loose(b: ref<body.Body>) -> unit effects {} {
+  var i: u64 = 0
+  loop {
+    if i == body.edge_count(b) { break }
+    let e: ref<body.Edge> = array.borrow(b.edges, i)
+    e.marks &= ~body.WIRE
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == body.vert_count(b) { break }
+    let v: ref<body.Vertex> = array.borrow(b.verts, i)
+    v.marks &= ~body.WIRE
+    i += 1
+  }
+}
+fn untouched(m: ref<Made>, a: ref<body.Body>, points_a: ref<array<u32>>, face: u64) -> bool effects {} {
+  var i: u64 = body.first(a, face)
+  let stop: u64 = i + body.sides(a, face)
+  loop {
+    if i == stop { break }
+    let v: u64 = body.vert_of(a, i)
+    if body.at32(m.slot, body.at32(points_a, v)) != v { return false }
+    i += 1
+  }
+  true
+}
+// The vertex of the new body at a point.
+fn vert_at(w: ref<Work>, m: ref<Made>, point: u64) -> u64 effects {alloc} {
+  let held: u32 = array.get(m.slot, point)
+  if (held != body.NONE) { return body.wide(held) }
+  let p: space.Vec = array.get(w.g.near, point)
+  let made: u64 = body.add_vert(struct.borrow(m, field=out), space.plus(w.middle, space.times(p, w.unit)))
+  array.set(m.slot, point, body.slim(made))
+  made
+}
+// The same for a vertex of a body, which keeps the place it had there.
+fn vert_from(m: ref<Made>, b: ref<body.Body>, v: u64, point: u64) -> u64 effects {alloc} {
+  let held: u32 = array.get(m.slot, point)
+  if (held != body.NONE) { return body.wide(held) }
+  let made: u64 = body.add_vert(struct.borrow(m, field=out), body.where(b, v))
+  array.set(m.slot, point, body.slim(made))
+  made
+}
+fn add_ring(m: ref<Made>, like: body.Face, id: u32, who: u64) -> unit effects {alloc} {
+  let out: ref<body.Body> = struct.borrow(m, field=out)
+  let slot: u64 = body.add_face(out, struct.borrow(m, field=ring), id, like.marks & body.SMOOTH)
+  if slot < body.face_count(out) {
+    let name: u64 = body.wide(array.get(out.faces, slot).id)
+    body.put_key(struct.borrow(m, field=whose), name, who)
+  }
+}
+// The first face made from one of a's keeps its id.
+fn name_for(m: ref<Made>, face: body.Face, slot: u64, who: u64) -> u32 effects {} {
+  if who != 0 or array.get(m.named, slot) { return 0 }
+  array.set(m.named, slot, true)
+  face.id
+}
+// A whole face as it was. False when two of its corners have become one point.
+fn copy_face(w: ref<Work>, m: ref<Made>, b: ref<body.Body>, points_b: ref<array<u32>>, face: u64, over: bool, who: u64) -> bool effects {alloc} {
+  let start: u64 = body.first(b, face)
+  let count: u64 = body.sides(b, face)
+  var i: u64 = 0
+  loop {
+    if i == count { break }
+    var j: u64 = i + 1
+    loop {
+      if j == count { break }
+      if array.get(points_b, body.vert_of(b, start + i)) == array.get(points_b, body.vert_of(b, start + j)) { return false }
+      j += 1
+    }
+    i += 1
+  }
+  body.clear(struct.borrow(m, field=ring))
+  i = 0
+  loop {
+    if i == count { break }
+    let c: u64 = start + (if over { count - 1 - i } else { i })
+    let v: u64 = body.vert_of(b, c)
+    let slot: u64 = vert_from(m, b, v, body.at32(points_b, v))
+    body.put_like(struct.borrow(m, field=ring), b, slot, c)
+    i += 1
+  }
+  let face_was: body.Face = array.get(b.faces, face)
+  add_ring(m, face_was, name_for(m, face_was, face, who), who)
+  true
+}
+
+// ---------------------------------------------------------------- a face from its pieces
+fn rebuild(w: ref<Work>, m: ref<Made>, b: ref<body.Body>, kept: ref<array<Kept>>, order: ref<array<u32>>, start: u64, stop: u64, over: bool, who: u64) -> unit effects {alloc} {
+  var corners: array<u32> = array.new()
+  var i: u64 = start
+  loop {
+    if i == stop { break }
+    let k: Kept = array.get(kept, body.at32(order, i))
+    let p: Piece = array.get(w.pieces, body.wide(k.piece))
+    array.push(corners, p.a)
+    array.push(corners, if k.flip { p.c } else { p.b })
+    array.push(corners, if k.flip { p.b } else { p.c })
+    i += 1
+  }
+  let first: u64 = body.wide(array.get(kept, body.at32(order, start)).tri)
+  let v0: points.View = points.view_of(array.get(w.normals, first))
+  var found: array<u32> = rings.rings(struct.borrow(w, field=g), points.View {axis: v0.axis, back: v0.back != over}, corners)
+  let face_slot: u64 = body.wide(array.get(w.tris, first).face)
+  let face: body.Face = array.get(b.faces, face_slot)
+  i = 0
+  loop {
+    if i == array.len(found) { break }
+    let count: u64 = body.at32(found, i)
+    body.clear(struct.borrow(m, field=ring))
+    var j: u64 = 1
+    loop {
+      if j > count { break }
+      let c: u64 = body.at32(found, i + j)
+      put_point(w, m, b, array.get(kept, body.at32(order, start + c / 3)).tri, body.at32(corners, c))
+      j += 1
+    }
+    add_ring(m, face, name_for(m, face, face_slot, who), who)
+    i += count + 1
+  }
+}
+// A corner of the new face at a point of one of the old triangles, with map place and colour from there.
+fn put_point(w: ref<Work>, m: ref<Made>, b: ref<body.Body>, tri: u32, point: u64) -> unit effects {alloc} {
+  let t: Tri = array.get(w.tris, body.wide(tri))
+  var i: u64 = 0
+  loop {
+    if i == 3 { break }
+    if point_of(t, i) == point {
+      let slot: u64 = vert_from(m, b, body.vert_of(b, corner_of(t, i)), point)
+      body.put_like(struct.borrow(m, field=ring), b, slot, corner_of(t, i))
+      return ()
+    }
+    i += 1
+  }
+  let slot: u64 = vert_at(w, m, point)
+  // How much of each corner there is in the point, by the areas across from them.
+  let v: points.View = points.view_of(array.get(w.normals, body.wide(tri)))
+  let g: ref<points.Points> = struct.borrow(w, field=g)
+  let u0: f64 = points.u_near(g, v, body.wide(t.a))
+  let v0: f64 = points.v_near(g, v, body.wide(t.a))
+  let u1: f64 = points.u_near(g, v, body.wide(t.b)) - u0
+  let v1: f64 = points.v_near(g, v, body.wide(t.b)) - v0
+  let u2: f64 = points.u_near(g, v, body.wide(t.c)) - u0
+  let v2: f64 = points.v_near(g, v, body.wide(t.c)) - v0
+  let pu: f64 = points.u_near(g, v, point) - u0
+  let pv: f64 = points.v_near(g, v, point) - v0
+  let all: f64 = u1 * v2 - v1 * u2
+  let kb: f64 = space.clamp((pu * v2 - pv * u2) / all, 0.0, 1.0)
+  let kc: f64 = space.clamp((u1 * pv - v1 * pu) / all, 0.0, 1.0 - kb)
+  let a: body.Uv = array.get(b.uvs, body.wide(t.ca))
+  let p: body.Uv = array.get(b.uvs, body.wide(t.cb))
+  let q: body.Uv = array.get(b.uvs, body.wide(t.cc))
+  let fb: f32 = cast.float(kb)
+  let fc: f32 = cast.float(kc)
+  let uv: body.Uv = body.Uv {u: a.u + (p.u - a.u) * fb + (q.u - a.u) * fc, v: a.v + (p.v - a.v) * fb + (q.v - a.v) * fc}
+  let two: f64 = 1.0 - kb
+  let ink: u32 = body.mix_ink(body.mix_ink(array.get(b.inks, body.wide(t.ca)), array.get(b.inks, body.wide(t.cc)), if two > 0.0 { kc / two } else { 0.0 }), array.get(b.inks, body.wide(t.cb)), kb)
+  body.put(struct.borrow(m, field=ring), slot, uv, ink)
+}
+
+// ---------------------------------------------------------------- edges
+// Hints for every sharp or creased edge: for all points on it that the new body has, from one to the next.
+fn marked_edges(w: ref<Work>, m: ref<Made>, b: ref<body.Body>, points_b: ref<array<u32>>, who: u64, hints: ref<array<body.Hint>>) -> unit effects {alloc} {
+  var any: array<u32> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == body.edge_count(b) { break }
+    let e: body.Edge = array.get(b.edges, i)
+    if e.marks & body.SHARP != 0 or e.crease > 0.0 { array.push(any, body.slim(i)) }
+    i += 1
+  }
+  if array.len(any) == 0 { return () }
+  // The new points, in a tree, to find those on an edge.
+  let count: u64 = points.count(struct.borrow(w, field=g))
+  var fresh: array<u32> = array.new()
+  var low: array<space.Vec> = array.new()
+  var high: array<space.Vec> = array.new()
+  i = 0
+  loop {
+    if i == count { break }
+    if (array.get(m.slot, i) != body.NONE) {
+      array.push(fresh, body.slim(i))
+      array.push(low, array.get(w.g.near, i))
+      array.push(high, array.get(w.g.near, i))
+    }
+    i += 1
+  }
+  if array.len(fresh) == 0 { return () }
+  var all: tree.Tree = tree.build(low, high)
+  var near: array<u32> = array.new()
+  i = 0
+  loop {
+    if i == array.len(any) { break }
+    let e: body.Edge = array.get(b.edges, body.at32(any, i))
+    let p: space.Vec = array.get(w.g.near, body.at32(points_b, body.wide(e.a)))
+    let q: space.Vec = array.get(w.g.near, body.at32(points_b, body.wide(e.b)))
+    let way: space.Vec = space.minus(q, p)
+    let size: f64 = space.length(way)
+    let room: space.Vec = space.vec(0.01, 0.01, 0.01)
+    body.shorten(near, 0)
+    tree.touching(all, space.minus(body.low_of(p, q), room), space.plus(body.high_of(p, q), room), near)
+    // Keep the ones on the line, in order along it.
+    var keys: array<u64> = array.new()
+    var slots: array<u32> = array.new()
+    var j: u64 = 0
+    loop {
+      if j == array.len(near) { break }
+      let point: u64 = body.at32(fresh, body.at32(near, j))
+      let d: space.Vec = space.minus(array.get(w.g.near, point), p)
+      let t: f64 = if size > 0.0 { space.dot(d, way) / size } else { 0.0 }
+      if space.distance(d, space.times(way, if size > 0.0 { t / size } else { 0.0 })) < 0.01 {
+        array.push(keys, cast.sat((t + 1.0) * 1048576.0))
+        array.push(slots, array.get(m.slot, point))
+      }
+      j += 1
+    }
+    tree.sort(keys, slots)
+    j = 1
+    loop {
+      if j >= array.len(slots) { break }
+      array.push(hints, body.Hint {a: array.get(slots, j - 1), b: array.get(slots, j), marks: e.marks & body.SHARP, crease: e.crease})
+      j += 1
+    }
+    i += 1
+  }
+}
+// The edges where faces of one body now meet faces of the other are chosen, and sharp where both are shaded round.
+fn seams(m: ref<Made>) -> unit effects {alloc} {
+  let b: ref<body.Body> = struct.borrow(m, field=out)
+  var l: body.Links = body.links(b)
+  var i: u64 = 0
+  loop {
+    if i == body.edge_count(b) { break }
+    var a: bool = false
+    var other: bool = false
+    var round: bool = true
+    var j: u64 = 0
+    loop {
+      if j == body.uses(l, i) { break }
+      let f: body.Face = array.get(b.faces, body.face_at(l, body.use_at(l, i, j)))
+      let who: u64 = match body.find_key(m.whose, body.wide(f.id)) { some(value) => value, none => 0, }
+      if who == 0 { a = true } else { other = true }
+      if f.marks & body.SMOOTH == 0 { round = false }
+      j += 1
+    }
+    if a and other {
+      let e: ref<body.Edge> = array.borrow(b.edges, i)
+      e.marks |= body.CHOSEN
+      if round { e.marks |= body.SHARP }
+    }
+    i += 1
+  }
+}
+// Take out new vertices that only divide a straight edge.
+fn straighten(b: ref<body.Body>, next_vert: u32) -> unit effects {alloc} {
+  var l: body.Links = body.links(b)
+  var out: array<bool> = array.repeat(false, body.vert_count(b))
+  var any: bool = false
+  // How many corners each face has left.
+  var left: array<u32> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == body.face_count(b) { break }
+    array.push(left, array.get(b.faces, i).count)
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == body.vert_count(b) { break }
+    if array.get(b.verts, i).id >= next_vert and body.edges_at(l, i) == 2 {
+      let e: body.Edge = array.get(b.edges, body.edge_at(l, i, 0))
+      let d: body.Edge = array.get(b.edges, body.edge_at(l, i, 1))
+      let here: space.Vec = body.where(b, i)
+      let p: space.Vec = body.direction(space.minus(body.where(b, body.other_end(e, i)), here), space.zero())
+      let q: space.Vec = body.direction(space.minus(body.where(b, body.other_end(d, i)), here), space.zero())
+      let straight: bool = space.length(space.plus(p, q)) < 0.000001
+      // Every face here must still have three corners without it, also when neighbours go too.
+      var room: bool = true
+      var j: u64 = 0
+      loop {
+        if j == body.uses(l, body.edge_at(l, i, 0)) { break }
+        if array.get(left, body.face_at(l, body.use_at(l, body.edge_at(l, i, 0), j))) < 4 { room = false }
+        j += 1
+      }
+      let beside_one: bool = array.get(out, body.other_end(e, i)) or array.get(out, body.other_end(d, i))
+      // Joining the two edges must not make a second edge between two vertices.
+      let there: bool = option.is_some(body.edge_between(b, l, body.other_end(e, i), body.other_end(d, i)))
+      if straight and room and not beside_one and not there {
+        array.set(out, i, true)
+        any = true
+        j = 0
+        loop {
+          if j == body.uses(l, body.edge_at(l, i, 0)) { break }
+          let f: u64 = body.face_at(l, body.use_at(l, body.edge_at(l, i, 0), j))
+          array.set(left, f, array.get(left, f) - 1)
+          j += 1
+        }
+      }
+    }
+    i += 1
+  }
+  if not any { return () }
+  var hints: array<body.Hint> = body.no_hints()
+  var r: body.Ring = body.ring()
+  let faces: u64 = body.face_count(b)
+  i = 0
+  loop {
+    if i == faces { break }
+    let face: body.Face = array.get(b.faces, i)
+    let start: u64 = body.wide(face.first)
+    var lost: u64 = 0
+    var j: u64 = 0
+    loop {
+      if j == body.wide(face.count) { break }
+      if array.get(out, body.vert_of(b, start + j)) { lost += 1 }
+      j += 1
+    }
+    if lost > 0 {
+      body.clear(r)
+      j = 0
+      loop {
+        if j == body.wide(face.count) { break }
+        let v: u64 = body.vert_of(b, start + j)
+        if array.get(out, v) {
+          let e: body.Edge = array.get(b.edges, body.edge_of(b, start + j))
+          let d: u64 = body.before(face, start + j)
+          if e.marks != 0 or e.crease > 0.0 {
+            array.push(hints, body.hint(body.vert_of(b, d), body.other_end(e, v), e.marks & ~body.WIRE, e.crease))
+          }
+        } else { body.put_like(r, b, v, start + j) }
+        j += 1
+      }
+      let _ = body.add_face(b, r, face.id, face.marks)
+      body.kill_face(b, i)
+    }
+    i += 1
+  }
+  body.knit(b, hints)
+}

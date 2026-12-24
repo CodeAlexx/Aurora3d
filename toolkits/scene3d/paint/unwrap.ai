@@ -1,0 +1,648 @@
+// Unwrapping: from a body to a place on the picture for each of its corners.
+//
+//     let how: unwrap.How = unwrap.plain(1024)
+//     var done: unwrap.Unwrap = try unwrap.make(b, seams, how)
+//
+// Seams are edges marked by hand, edges that bend more than an angle, or found: faces are gathered round directions so that each piece
+// looks one way within `limit` degrees (after Cohen-Steiner, Alliez, Desbrun, "Variational shape approximation", 2004). Or the places come
+// from a projection: box, cylinder, sphere, view.
+//
+// An unwrapping belongs to how the faces of a body hang together, not to where its points are: a body that is only bent or sculpted
+// keeps it, whatever is painted stays on its faces, and `measure` tells how far it is stretched by then.
+module toolkit.scene3d.paint.unwrap
+import "../space.ai" as space
+import "../model/body.ai" as body
+import "../model/choose.ai" as choose
+import "../model/move.ai" as move
+import "../model/tree.ai" as tree
+import "flatten.ai" as flatten
+import "pack.ai" as pack
+import "surface.ai" as surface
+import std.float as fl
+
+pub const FOUND: u64 = 0
+pub const MARKED: u64 = 1
+pub const BOX: u64 = 2
+pub const CYLINDER: u64 = 3
+pub const SPHERE: u64 = 4
+pub const VIEW: u64 = 5
+// way: one of the above. size: of the picture, in texels. margin: texels between pieces; 0 takes a 256th of the size, at least 2.
+// bend: edges bent more than so many degrees are seams too; 180 is none. limit: for FOUND, how far the faces of a piece may look away
+// from its own direction. frame: where a cylinder or sphere has its middle and axis (y), or from where VIEW looks (along -z).
+// fov_y: the angle of that view in radians, 0 without perspective.
+pub type How = struct { way: u64, size: u64, margin: u64, bend: f64, limit: f64, frame: space.Place, fov_y: f64 }
+pub fn plain(size: u64) -> How effects {} { How {way: FOUND, size: size, margin: 0, bend: 180.0, limit: 60.0, frame: space.here(), fov_y: 0.0} }
+pub fn margin_of(how: How) -> u64 effects {} { if how.margin > 0 { how.margin } else if how.size >= 512 { how.size / 256 } else { 2 } }
+
+// uvs: one for each corner of the body, u right and v up. seams: the ids of the edges marked by hand. shape: `shape_of` the body.
+pub type Unwrap = struct { uvs: array<body.Uv>, seams: array<u32>, shape: string, charts: u64 }
+
+// What an unwrapping depends on: which vertices each face joins, in order, by their ids. Moving vertices changes nothing here.
+pub fn shape_of(b: ref<body.Body>) -> string effects {alloc} {
+  var data: array<byte> = array.new()
+  array.reserve(data, (body.corner_count(b) + body.face_count(b)) * 4 + 8)
+  var f: u64 = 0
+  loop {
+    if f == body.face_count(b) { break }
+    let face: body.Face = array.get(b.faces, f)
+    push32(data, face.count)
+    var c: u64 = body.wide(face.first)
+    let stop: u64 = c + body.wide(face.count)
+    loop {
+      if c == stop { break }
+      push32(data, array.get(b.verts, body.vert_of(b, c)).id)
+      c += 1
+    }
+    f += 1
+  }
+  let digest: bytes = hash.sha256(array.view(data))
+  bytes.hex(view.slice(bytes.view(digest), 0, 16))
+}
+fn push32(out: ref<array<byte>>, value: u32) -> unit effects {alloc} {
+  var shift: u32 = 0
+  loop {
+    if shift == 32 { break }
+    let one: u8 = cast.wrap(value >> shift)
+    array.push(out, cast.bits(one))
+    shift += 8
+  }
+}
+
+pub fn make(b: ref<body.Body>, seams: ref<array<u32>>, how: How) -> result<Unwrap, string> effects {alloc, thread} {
+  try body.problem(b)
+  if body.face_count(b) == 0 { return result.err("there is no surface to unwrap") }
+  if how.way > VIEW { return result.err("unknown way to unwrap") }
+  if not (how.limit >= 5.0 and how.limit <= 85.0) { return result.err("the limit goes from 5 to 85 degrees") }
+  if not (how.bend >= 1.0 and how.bend <= 180.0) { return result.err("the bend goes from 1 to 180 degrees") }
+  if not surface.fits_size(how.size) { return result.err("a picture is 64, 128, 256, 512, 1024, 2048, 4096 or 8192 texels wide") }
+  var seam: array<bool> = array.repeat(false, body.edge_count(b))
+  var kept: array<u32> = array.new()
+  if array.len(seams) > 0 {
+    var held: body.Pairs = body.pairs(array.len(seams))
+    var i: u64 = 0
+    loop {
+      if i == array.len(seams) { break }
+      body.put_key(held, body.at32(seams, i), 1)
+      i += 1
+    }
+    i = 0
+    loop {
+      if i == body.edge_count(b) { break }
+      let id: u32 = array.get(b.edges, i).id
+      if option.is_some(body.find_key(held, body.wide(id))) {
+        array.set(seam, i, true)
+        array.push(kept, id)
+      }
+      i += 1
+    }
+  }
+  if how.bend < 180.0 {
+    var bent: array<bool> = choose.bent(b, how.bend)
+    var i: u64 = 0
+    loop {
+      if i == array.len(bent) { break }
+      if array.get(bent, i) { array.set(seam, i, true) }
+      i += 1
+    }
+  }
+  var none: array<u32> = array.repeat(0, body.face_count(b))
+  var laid: flatten.Flat = if (how.way == MARKED) { flatten.lay(b, seam, none, flatten.ROUGH) } else if (how.way == FOUND) {
+    var chart: array<u32> = gather(b, seam, how.limit)
+    flatten.lay(b, seam, chart, flatten.FINE)
+  } else { try project(b, seam, how) }
+  var done: pack.Packed = try pack.pack(b, laid, how.size, body.count_f(margin_of(how)))
+  result.ok(Unwrap {uvs: struct.replace(done, array.new(), field=uvs), seams: kept, shape: shape_of(b), charts: laid.charts})
+}
+
+// ---------------------------------------------------------------- gathering faces
+type Bag = struct { chart: array<u32>, axis: array<space.Vec>, seed: array<u32> }
+pub fn gather(b: ref<body.Body>, seam: ref<array<bool>>, limit: f64) -> array<u32> effects {alloc} {
+  let n: u64 = body.face_count(b)
+  var l: body.Links = body.links(b)
+  var normal: array<space.Vec> = array.new()
+  var area: array<f64> = array.new()
+  var middle: array<space.Vec> = array.new()
+  var keys: array<u64> = array.new()
+  var order: array<u32> = array.new()
+  var most: f64 = 0.0
+  var whole: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == n { break }
+    let a: space.Vec = body.face_area(b, i)
+    array.push(normal, body.direction(a, space.zero()))
+    array.push(area, space.length(a) * 0.5)
+    array.push(middle, body.face_middle(b, i))
+    most = body.greater(most, space.length(a) * 0.5)
+    whole += space.length(a) * 0.5
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == n { break }
+    array.push(keys, cast.sat((1.0 - (if most > 0.0 { array.get(area, i) / most } else { 0.0 })) * 1.0e9))
+    array.push(order, body.slim(i))
+    i += 1
+  }
+  tree.sort(keys, order)
+  let size: f64 = body.greater(fl.sqrt(whole), 1.0e-300)
+  let tight: f64 = fl.cos(space.radians(limit))
+  var bag: Bag = Bag {chart: array.repeat(body.NONE, n), axis: array.new(), seed: array.new()}
+  grow_fresh(b, l, seam, normal, area, order, tight, bag)
+  // Twice more, all pieces at once, from the face of each that looks its way best: rims get shorter and pieces rounder.
+  var pass: u64 = 0
+  loop {
+    if pass == 2 or array.len(bag.axis) > n / 2 { break }
+    settle(bag, normal, area, middle, size)
+    i = 0
+    loop {
+      if i == n { break }
+      array.set(bag.chart, i, body.NONE)
+      i += 1
+    }
+    grow_all(b, l, seam, normal, middle, size, tight, bag)
+    grow_fresh(b, l, seam, normal, area, order, tight, bag)
+    pass += 1
+  }
+  settle(bag, normal, area, middle, size)
+  swallow(b, l, seam, area, whole, bag)
+  struct.replace(bag, array.new(), field=chart)
+}
+// The mean direction of each piece, and the face in it that stands for it best.
+fn settle(bag: ref<Bag>, normal: ref<array<space.Vec>>, area: ref<array<f64>>, middle: ref<array<space.Vec>>, size: f64) -> unit effects {alloc} {
+  let count: u64 = array.len(bag.axis)
+  var sum: array<space.Vec> = array.repeat(space.zero(), count)
+  var at: array<space.Vec> = array.repeat(space.zero(), count)
+  var weight: array<f64> = array.repeat(0.0, count)
+  var i: u64 = 0
+  loop {
+    if i == array.len(normal) { break }
+    let c: u64 = body.at32(bag.chart, i)
+    let a: f64 = array.get(area, i)
+    array.set(sum, c, space.plus(array.get(sum, c), space.times(array.get(normal, i), a)))
+    array.set(at, c, space.plus(array.get(at, c), space.times(array.get(middle, i), a)))
+    array.set(weight, c, array.get(weight, c) + a)
+    i += 1
+  }
+  var best: array<f64> = array.repeat(1.0e300, count)
+  i = 0
+  loop {
+    if i == count { break }
+    array.set(bag.axis, i, body.direction(array.get(sum, i), array.get(bag.axis, i)))
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == array.len(normal) { break }
+    let c: u64 = body.at32(bag.chart, i)
+    let w: f64 = array.get(weight, c)
+    let far: f64 = if w > 0.0 { space.distance(array.get(middle, i), space.times(array.get(at, c), 1.0 / w)) / size } else { 0.0 }
+    let cost: f64 = 1.0 - space.dot(array.get(normal, i), array.get(bag.axis, c)) + far
+    if cost < array.get(best, c) {
+      array.set(best, c, cost)
+      array.set(bag.seed, c, body.slim(i))
+    }
+    i += 1
+  }
+}
+// From the largest face nobody has yet, outward while faces look along the piece.
+fn grow_fresh(b: ref<body.Body>, l: ref<body.Links>, seam: ref<array<bool>>, normal: ref<array<space.Vec>>, area: ref<array<f64>>, order: ref<array<u32>>, tight: f64, bag: ref<Bag>) -> unit effects {alloc} {
+  var h: move.Heap = move.heap()
+  var i: u64 = 0
+  loop {
+    if i == array.len(order) { break }
+    let start: u64 = body.at32(order, i)
+    i += 1
+    if (array.get(bag.chart, start) != body.NONE) { continue }
+    let name: u32 = body.slim(array.len(bag.axis))
+    var sum: space.Vec = space.zero()
+    move.push(h, 0.0, start)
+    loop {
+      if array.len(h.keys) == 0 { break }
+      let f: u64 = move.pop(h)
+      if (array.get(bag.chart, f) != body.NONE) { continue }
+      let n: space.Vec = array.get(normal, f)
+      let axis: space.Vec = body.direction(sum, n)
+      // A face without area looks nowhere and goes along.
+      if space.dot(n, axis) < tight and space.dot(n, n) > 0.0 { continue }
+      array.set(bag.chart, f, name)
+      sum = space.plus(sum, space.times(n, array.get(area, f)))
+      let now: space.Vec = body.direction(sum, n)
+      var c: u64 = body.first(b, f)
+      let stop: u64 = c + body.sides(b, f)
+      loop {
+        if c == stop { break }
+        if not array.get(seam, body.edge_of(b, c)) { match body.across(b, l, c) {
+          some(q) => {
+            let g: u64 = body.face_at(l, q)
+            if (array.get(bag.chart, g) == body.NONE) { move.push(h, 1.0 - space.dot(array.get(normal, g), now), g) } },
+          none => {},
+        } }
+        c += 1
+      }
+    }
+    array.push(bag.axis, body.direction(sum, array.get(normal, start)))
+    array.push(bag.seed, body.slim(start))
+  }
+}
+fn grow_all(b: ref<body.Body>, l: ref<body.Links>, seam: ref<array<bool>>, normal: ref<array<space.Vec>>, middle: ref<array<space.Vec>>, size: f64, tight: f64, bag: ref<Bag>) -> unit effects {alloc} {
+  // The heap holds face and piece as one number: a place in this list.
+  var faces: array<u32> = array.new()
+  var names: array<u32> = array.new()
+  var costs: array<f64> = array.new()
+  var h: move.Heap = move.heap()
+  var i: u64 = 0
+  loop {
+    if i == array.len(bag.seed) { break }
+    array.push(faces, array.get(bag.seed, i))
+    array.push(names, body.slim(i))
+    array.push(costs, 0.0)
+    move.push(h, 0.0, i)
+    i += 1
+  }
+  loop {
+    if array.len(h.keys) == 0 { break }
+    let k: u64 = move.pop(h)
+    let f: u64 = body.at32(faces, k)
+    if (array.get(bag.chart, f) != body.NONE) { continue }
+    let name: u32 = array.get(names, k)
+    let axis: space.Vec = array.get(bag.axis, body.wide(name))
+    array.set(bag.chart, f, name)
+    var c: u64 = body.first(b, f)
+    let stop: u64 = c + body.sides(b, f)
+    loop {
+      if c == stop { break }
+      if not array.get(seam, body.edge_of(b, c)) { match body.across(b, l, c) {
+        some(q) => {
+          let g: u64 = body.face_at(l, q)
+          let along: f64 = space.dot(array.get(normal, g), axis)
+          if (array.get(bag.chart, g) == body.NONE) and (along >= tight or space.dot(array.get(normal, g), array.get(normal, g)) == 0.0) {
+            let step: f64 = space.distance(array.get(middle, f), array.get(middle, g)) / size
+            let cost: f64 = array.get(costs, k) + step * (0.15 + (1.0 - along) * 4.0)
+            array.push(faces, body.slim(g))
+            array.push(names, name)
+            array.push(costs, cost)
+            move.push(h, cost, array.len(faces) - 1)
+          } },
+        none => {},
+      } }
+      c += 1
+    }
+  }
+}
+// Pieces under a two-hundredth of the area go to the neighbour with the longest rim in common, when that looks at least roughly the same way.
+fn swallow(b: ref<body.Body>, l: ref<body.Links>, seam: ref<array<bool>>, area: ref<array<f64>>, whole: f64, bag: ref<Bag>) -> unit effects {alloc} {
+  let count: u64 = array.len(bag.axis)
+  var size: array<f64> = array.repeat(0.0, count)
+  var faces: array<array<u32>> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == count { break }
+    array.push(faces, array.new())
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == array.len(area) { break }
+    let c: u64 = body.at32(bag.chart, i)
+    array.set(size, c, array.get(size, c) + array.get(area, i))
+    array.push(array.borrow(faces, c), body.slim(i))
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == count { break }
+    let small: u64 = i
+    i += 1
+    if array.get(size, small) > whole * 0.005 { continue }
+    var names: array<u32> = array.new()
+    var rims: array<f64> = array.new()
+    var j: u64 = 0
+    loop {
+      if j == array.len(array.borrow(faces, small)) { break }
+      let f: u64 = body.at32(array.borrow(faces, small), j)
+      var c: u64 = body.first(b, f)
+      let stop: u64 = c + body.sides(b, f)
+      loop {
+        if c == stop { break }
+        if not array.get(seam, body.edge_of(b, c)) { match body.across(b, l, c) {
+          some(q) => {
+            let other: u32 = array.get(bag.chart, body.face_at(l, q))
+            if body.wide(other) != small {
+              let long: f64 = space.distance(body.point_of(b, c), body.point_of(b, q))
+              var k: u64 = 0
+              loop {
+                if k == array.len(names) or array.get(names, k) == other { break }
+                k += 1
+              }
+              if k == array.len(names) {
+                array.push(names, other)
+                array.push(rims, 0.0)
+              }
+              array.set(rims, k, array.get(rims, k) + long)
+            } },
+          none => {},
+        } }
+        c += 1
+      }
+      j += 1
+    }
+    var best: u64 = array.len(names)
+    j = 0
+    loop {
+      if j == array.len(names) { break }
+      if space.dot(array.get(bag.axis, small), array.get(bag.axis, body.at32(names, j))) > 0.17 {
+        if best == array.len(names) { best = j } else if array.get(rims, j) > array.get(rims, best) { best = j }
+      }
+      j += 1
+    }
+    if best < array.len(names) {
+      let to: u64 = body.at32(names, best)
+      var moved: array<u32> = ref.swap(array.borrow(faces, small), array.new())
+      j = 0
+      loop {
+        if j == array.len(moved) { break }
+        array.set(bag.chart, body.at32(moved, j), body.slim(to))
+        array.push(array.borrow(faces, to), array.get(moved, j))
+        j += 1
+      }
+      array.set(size, to, array.get(size, to) + array.get(size, small))
+      array.set(size, small, 0.0)
+    }
+  }
+}
+
+// ---------------------------------------------------------------- projections
+type Seen = struct { u: f64, v: f64 }
+fn project(b: ref<body.Body>, seam: ref<array<bool>>, how: How) -> result<flatten.Flat, string> effects {alloc, thread} {
+  let back: space.Place = match space.inverse(how.frame) { some(value) => value, none => { return result.err("the projection is squashed flat") }, }
+  if not (how.fov_y >= 0.0 and how.fov_y < 3.0) { return result.err("the angle of the view goes from 0 to 170 degrees") }
+  let n: u64 = body.corner_count(b)
+  var u: array<f64> = array.repeat(0.0, n)
+  var v: array<f64> = array.repeat(0.0, n)
+  var chart: array<u32> = array.repeat(0, body.face_count(b))
+  // Round shapes: the mean distance from the axis or the middle makes degrees into metres.
+  var mean: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == body.vert_count(b) { break }
+    let p: space.Vec = space.point(back, body.where(b, i))
+    mean += if (how.way == SPHERE) { space.length(p) } else if (how.way == VIEW) { -p.z } else { fl.hypot(p.x, p.z) }
+    i += 1
+  }
+  mean = mean / body.count_f(body.vert_count(b))
+  i = 0
+  loop {
+    if i == body.face_count(b) { break }
+    let start: u64 = body.first(b, i)
+    let stop: u64 = start + body.sides(b, i)
+    let way: space.Vec = space.along(back, body.face_normal(b, i))
+    let eye: space.Vec = space.point(back, body.face_middle(b, i))
+    let side: u64 = if (how.way == VIEW) and how.fov_y > 0.0 { if space.dot(way, eye) < 0.0 { 0 } else { 1 } } else { side_of(how.way, way) }
+    array.set(chart, i, body.slim(side))
+    var turned: f64 = 0.0
+    var c: u64 = start
+    loop {
+      if c == stop { break }
+      let p: space.Vec = space.point(back, body.point_of(b, c))
+      var at: Seen = Seen {u: 0.0, v: 0.0}
+      if (how.way == VIEW) {
+        let k: f64 = if how.fov_y > 0.0 { mean / body.greater(-p.z, 0.000001) } else { 1.0 }
+        if how.fov_y > 0.0 and -p.z <= 0.000001 { return result.err("part of the body is behind the eye of the projection") }
+        // What looks away is seen from behind, as in a mirror, so that it is not turned over.
+        at = Seen {u: if side == 0 { p.x * k } else { -p.x * k }, v: p.y * k}
+      } else if (how.way == BOX) or side > 0 {
+        // The sides of a box; for the ends of a cylinder the two that look along its axis.
+        let s: u64 = if (how.way == BOX) { side } else { side + 1 }
+        at = if s == 0 { Seen {u: -p.z, v: p.y} } else if s == 1 { Seen {u: p.z, v: p.y} } else if s == 2 { Seen {u: p.x, v: -p.z} } else if s == 3 { Seen {u: p.x, v: p.z} } else if s == 4 { Seen {u: p.x, v: p.y} } else { Seen {u: -p.x, v: p.y} }
+      } else {
+        // Round the axis, 0 at the front (+z), growing toward +x. All corners of a face go on from its first one, so no face spans the whole way back.
+        let away: f64 = fl.hypot(p.x, p.z)
+        var angle: f64 = if away > mean * 1.0e-9 { fl.atan2(p.x, p.z) } else { turned }
+        if c == start { turned = angle_of(b, back, i) }
+        angle = angle - fl.round((angle - turned) / 6.283185307179586) * 6.283185307179586
+        if not (away > mean * 1.0e-9) { angle = turned }
+        at = Seen {u: angle * mean, v: if (how.way == SPHERE) { fl.atan2(p.y, away) * mean } else { p.y }}
+      }
+      array.set(u, c, at.u)
+      array.set(v, c, at.v)
+      c += 1
+    }
+    i += 1
+  }
+  // Where the two faces at an edge do not agree on where it lies the map is cut.
+  var cuts: array<bool> = array.copy(array.view(seam))
+  var l: body.Links = body.links(b)
+  i = 0
+  loop {
+    if i == body.corner_count(b) { break }
+    match body.across(b, l, i) {
+      some(q) => {
+        let next: u64 = body.after(array.get(b.faces, body.face_at(l, i)), i)
+        let other: u64 = body.after(array.get(b.faces, body.face_at(l, q)), q)
+        let room: f64 = body.greater(mean, space.distance(body.point_of(b, i), body.point_of(b, next))) * 0.000001
+        if fl.abs(array.get(u, i) - array.get(u, other)) > room or fl.abs(array.get(v, i) - array.get(v, other)) > room or
+          fl.abs(array.get(u, next) - array.get(u, q)) > room or fl.abs(array.get(v, next) - array.get(v, q)) > room { array.set(cuts, body.edge_of(b, i), true) } },
+      none => {},
+    }
+    i += 1
+  }
+  result.ok(flatten.sort_out(b, cuts, chart, u, v))
+}
+// The angle of the middle of a face, which every corner stays near.
+fn angle_of(b: ref<body.Body>, back: space.Place, f: u64) -> f64 effects {} {
+  let m: space.Vec = space.point(back, body.face_middle(b, f))
+  fl.atan2(m.x, m.z)
+}
+// Which group a face goes to: 0 to 5 for right, left, up, down, front, back; round shapes: 0 the side, 1 and 2 the ends of a cylinder;
+// a view: 0 what looks at the eye, 1 the rest.
+fn side_of(way: u64, n: space.Vec) -> u64 effects {} {
+  let x: f64 = fl.abs(n.x)
+  let y: f64 = fl.abs(n.y)
+  let z: f64 = fl.abs(n.z)
+  if (way == VIEW) { return if n.z > 0.0 { 0 } else { 1 } }
+  if (way == SPHERE) { return 0 }
+  if (way == CYLINDER) { return if y * y > x * x + z * z { if n.y > 0.0 { 1 } else { 2 } } else { 0 } }
+  // Ties go to the side, then up, so that nothing flickers between two.
+  if x >= y and x >= z { if n.x > 0.0 { 0 } else { 1 } } else if y >= z { if n.y > 0.0 { 2 } else { 3 } } else if n.z > 0.0 { 4 } else { 5 }
+}
+
+// ---------------------------------------------------------------- how good it is
+// mean, worst: how many times longer or shorter than the average a metre becomes, over the area and at the worst place (triangles under
+// a millionth of the area are left out); 1 is none. bend: the mean error of angles in degrees. used: the part of the picture inside
+// pieces. overlap: the part of the pieces' area that lies on another, 0 to 1. mirrored: triangles that are turned over. texels: to a metre.
+pub type Measure = struct { charts: u64, mean: f64, worst: f64, bend: f64, used: f64, overlap: f64, mirrored: u64, texels: f64 }
+pub fn measure(s: ref<surface.Surface>) -> Measure effects {alloc} {
+  let n: u64 = surface.count(s)
+  let k: f64 = body.greater(s.per_metre, 1.0e-300)
+  var out: Measure = Measure {charts: charts_of(s), mean: 0.0, worst: 1.0, bend: 0.0, used: 0.0, overlap: 0.0, mirrored: 0, texels: s.per_metre}
+  var low: array<space.Vec> = array.new()
+  var high: array<space.Vec> = array.new()
+  var area: f64 = 0.0
+  var laid: f64 = 0.0
+  var t: u64 = 0
+  loop {
+    if t == n { break }
+    let i: u64 = t * 3
+    let a: space.Vec = array.get(s.at, i)
+    let e: space.Vec = space.minus(array.get(s.at, i + 1), a)
+    let f: space.Vec = space.minus(array.get(s.at, i + 2), a)
+    let long: f64 = space.length(e)
+    let x2: f64 = if long > 0.0 { space.dot(e, f) / long } else { 0.0 }
+    let y2: f64 = fl.sqrt(body.greater(space.dot(f, f) - x2 * x2, 0.0))
+    let here: f64 = long * y2 * 0.5
+    let is: flatten.Stretch = flatten.stretch(long, x2, y2, array.get(s.px, i + 1) - array.get(s.px, i), array.get(s.py, i + 1) - array.get(s.py, i),
+      array.get(s.px, i + 2) - array.get(s.px, i), array.get(s.py, i + 2) - array.get(s.py, i))
+    if here > s.area * 0.000001 / body.greater(1.0, body.count_f(n) / 1000.0) {
+      let least: f64 = body.greater(is.least, k * 1.0e-9)
+      let much: f64 = body.greater(is.most / k, k / least)
+      out.mean += here * much
+      out.worst = body.greater(out.worst, much)
+      // The largest error of an angle when a circle becomes an ellipse: 2 asin((a - b) / (a + b)).
+      out.bend += here * space.degrees(2.0 * fl.asin(space.clamp((is.most - least) / (is.most + least), 0.0, 1.0)))
+      area += here
+    }
+    let turn: f64 = surface.turn_of(s, t)
+    laid += fl.abs(turn) * 0.5
+    // Places are kept to a hundred-thousandth of a texel, so slivers may be turned over by a rounding.
+    if turn < -0.02 { out.mirrored += 1 }
+    let r: surface.Rect = surface.rect_of(s, t)
+    array.push(low, space.vec(r.low_x, r.low_y, 0.0))
+    array.push(high, space.vec(r.high_x, r.high_y, 0.0))
+    t += 1
+  }
+  if area > 0.0 {
+    out.mean = out.mean / area
+    out.bend = out.bend / area
+  }
+  let side: f64 = body.count_f(s.size)
+  out.used = laid / (side * side)
+  var all: tree.Tree = tree.build(low, high)
+  var near: array<u64> = array.new()
+  var shared: f64 = 0.0
+  var leaf: u64 = 0
+  loop {
+    if leaf == tree.leaf_count(all) { break }
+    body.shorten(near, 0)
+    tree.pairs_of(all, leaf, near)
+    var i: u64 = 0
+    loop {
+      if i == array.len(near) { break }
+      shared += common(s, array.get(near, i) >> 32, array.get(near, i) & 4294967295)
+      i += 1
+    }
+    leaf += 1
+  }
+  out.overlap = if laid > 0.0 { shared / laid } else { 0.0 }
+  out
+}
+// The area two triangles share on the picture, by cutting one with the sides of the other (Sutherland and Hodgman, 1974).
+fn common(s: ref<surface.Surface>, one: u64, two: u64) -> f64 effects {alloc} {
+  let way: f64 = surface.turn_of(s, two)
+  if way == 0.0 or surface.turn_of(s, one) == 0.0 { return 0.0 }
+  // Most neighbours are told apart by one side alone, without lists.
+  if apart(s, one, two) or apart(s, two, one) { return 0.0 }
+  var x: array<f64> = [array.get(s.px, one * 3), array.get(s.px, one * 3 + 1), array.get(s.px, one * 3 + 2)]
+  var y: array<f64> = [array.get(s.py, one * 3), array.get(s.py, one * 3 + 1), array.get(s.py, one * 3 + 2)]
+  var k: u64 = 0
+  loop {
+    if k == 3 or array.len(x) == 0 { break }
+    let ax: f64 = array.get(s.px, two * 3 + k)
+    let ay: f64 = array.get(s.py, two * 3 + k)
+    let dx: f64 = array.get(s.px, two * 3 + (k + 1) % 3) - ax
+    let dy: f64 = array.get(s.py, two * 3 + (k + 1) % 3) - ay
+    let sign: f64 = if way > 0.0 { -1.0 } else { 1.0 }
+    var nx: array<f64> = array.new()
+    var ny: array<f64> = array.new()
+    var i: u64 = 0
+    loop {
+      if i == array.len(x) { break }
+      let j: u64 = (i + 1) % array.len(x)
+      let p: f64 = sign * (dx * (array.get(y, i) - ay) - dy * (array.get(x, i) - ax))
+      let q: f64 = sign * (dx * (array.get(y, j) - ay) - dy * (array.get(x, j) - ax))
+      if p >= 0.0 {
+        array.push(nx, array.get(x, i))
+        array.push(ny, array.get(y, i))
+      }
+      if (p > 0.0 and q < 0.0) or (p < 0.0 and q > 0.0) {
+        let t: f64 = p / (p - q)
+        array.push(nx, array.get(x, i) + t * (array.get(x, j) - array.get(x, i)))
+        array.push(ny, array.get(y, i) + t * (array.get(y, j) - array.get(y, i)))
+      }
+      i += 1
+    }
+    x = nx
+    y = ny
+    k += 1
+  }
+  var twice: f64 = 0.0
+  var i: u64 = 1
+  loop {
+    if i + 1 >= array.len(x) { break }
+    twice += (array.get(x, i) - array.get(x, 0)) * (array.get(y, i + 1) - array.get(y, 0)) - (array.get(x, i + 1) - array.get(x, 0)) * (array.get(y, i) - array.get(y, 0))
+    i += 1
+  }
+  fl.abs(twice) * 0.5
+}
+// Does a side of `one` have all of `two` on its outer side?
+fn apart(s: ref<surface.Surface>, one: u64, two: u64) -> bool effects {} {
+  let sign: f64 = if surface.turn_of(s, one) > 0.0 { -1.0 } else { 1.0 }
+  var k: u64 = 0
+  loop {
+    if k == 3 { return false }
+    let ax: f64 = array.get(s.px, one * 3 + k)
+    let ay: f64 = array.get(s.py, one * 3 + k)
+    let dx: f64 = array.get(s.px, one * 3 + (k + 1) % 3) - ax
+    let dy: f64 = array.get(s.py, one * 3 + (k + 1) % 3) - ay
+    let a: f64 = sign * (dx * (array.get(s.py, two * 3) - ay) - dy * (array.get(s.px, two * 3) - ax))
+    let b: f64 = sign * (dx * (array.get(s.py, two * 3 + 1) - ay) - dy * (array.get(s.px, two * 3 + 1) - ax))
+    let c: f64 = sign * (dx * (array.get(s.py, two * 3 + 2) - ay) - dy * (array.get(s.px, two * 3 + 2) - ax))
+    if a <= 0.0 and b <= 0.0 and c <= 0.0 { return true }
+    k += 1
+  }
+  false
+}
+// True when the picture runs on across a side of a triangle: both triangles have it in the same place.
+pub fn joined(s: ref<surface.Surface>, side: u64) -> bool effects {} {
+  let other: u32 = array.get(s.beside, side)
+  if (other == surface.NONE) { return false }
+  let o: u64 = body.wide(other)
+  let p: u64 = surface.next_of(side)
+  let q: u64 = surface.next_of(o)
+  array.get(s.px, side) == array.get(s.px, q) and array.get(s.py, side) == array.get(s.py, q) and array.get(s.px, p) == array.get(s.px, o) and array.get(s.py, p) == array.get(s.py, o)
+}
+// For each triangle a number of its island, the same for all of them.
+pub fn islands(s: ref<surface.Surface>) -> array<u32> effects {alloc} {
+  var up: array<u32> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == surface.count(s) { break }
+    array.push(up, body.slim(i))
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == array.len(s.beside) { break }
+    if joined(s, i) { choose.unite(up, i / 3, body.at32(s.beside, i) / 3) }
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == array.len(up) { break }
+    let to: u64 = choose.top(up, i)
+    array.set(up, i, body.slim(to))
+    i += 1
+  }
+  up
+}
+fn charts_of(s: ref<surface.Surface>) -> u64 effects {alloc} {
+  var up: array<u32> = islands(s)
+  var count: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i == array.len(up) { break }
+    if body.at32(up, i) == i { count += 1 }
+    i += 1
+  }
+  count
+}

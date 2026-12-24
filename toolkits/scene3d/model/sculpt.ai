@@ -1,0 +1,1272 @@
+// Sculpting: brushes that push the vertices of a body about. Faces and edges stay as they are, so a brush can only shape as finely
+// as there are faces under it (`cut.subdivide`, `smooth` or `cells.remesh` give more).
+//
+// `begin` looks at the whole body once. After that a touch of the brush costs time for what is under it and not for the body, so a
+// body of millions of faces is as quick to work on as a small one:
+//
+//     var clay: sculpt.Clay = sculpt.begin(b)
+//     sculpt.stroke(clay, b, brush, points)                  a whole stroke along points near the surface
+//     sculpt.finish(clay, b, steps, "Draw")                  makes it one step of the ordinary undo history
+//
+// or, live: `pick` where the pointer is, `touch` there as often as wanted (`hold` and `pull` for grabbing), then `finish`.
+//
+// A brush works on the surface that hangs together under it, not on a finger or a wall behind it (`ball` takes all of them). The
+// mask, kept in the body with each vertex, holds parts still: 1 fully, 0 not at all. With mirrors every touch is made on all sides
+// at once, worked out from the same shape before any of them, so what was symmetric stays so.
+module toolkit.scene3d.model.sculpt
+import "../space.ai" as space
+import "../frame.ai" as frame
+import "body.ai" as body
+import "history.ai" as history
+import "move.ai" as move
+import "show.ai" as show
+import "tree.ai" as tree
+import std.float as fl
+
+// by, in metres: DRAW raises along the surface's middle direction, INFLATE each vertex along its own, CREASE cuts a line that deep and
+// pulls its sides together by `pinch`, GRAB is given its way by `pull`. Below 0 the other way. amount, 0 to 1: SMOOTH and FLATTEN
+// how far, MASK how much it holds.
+pub const DRAW: u64 = 0
+pub const SMOOTH: u64 = 1
+pub const GRAB: u64 = 2
+pub const INFLATE: u64 = 3
+pub const CREASE: u64 = 4
+pub const FLATTEN: u64 = 5
+pub const MASK: u64 = 6
+pub const UNMASK: u64 = 7
+pub const KINDS: u64 = 8
+pub fn name_of(kind: u64) -> str effects {} {
+  if kind == 0 { "draw" } else if kind == 1 { "smooth" } else if kind == 2 { "grab" } else if kind == 3 { "inflate" } else if kind == 4 { "crease" } else if kind == 5 { "flatten" }
+  else if kind == 6 { "mask" } else { "unmask" }
+}
+// How a brush fades from its middle to its rim.
+pub const ROUND: u64 = 0
+pub const POINTED: u64 = 1
+pub const EVEN: u64 = 2
+// Mirrors: any of 1 (x to -x), 2 (y), 4 (z), through the origin of the body.
+// even: after each touch the vertices slide along the surface this much towards even distances, which keeps faces from stretching.
+pub type Brush = struct { kind: u64, radius: f64, by: f64 = 0.0, amount: f64 = 0.5, pinch: f64 = 0.5, fades: u64 = 0, mirrors: u64 = 0, ball: bool = false, even: f64 = 0.0 }
+pub fn brush(kind: u64, radius: f64) -> Brush effects {} { Brush {kind: kind, radius: radius, fades: if (kind == CREASE) { POINTED } else { ROUND }} }
+
+// Where the surface was met.
+pub type Hit = struct { face: u64, at: space.Vec, normal: space.Vec, distance: f64 }
+// The bit of a neighbour that sits across an open border.
+const RIM: u32 = 2147483648
+type Grip = struct { vert: u32, mirror: u32, weight: f64 }
+// One mesh to draw: the vertices of the body in it, one for each of the mesh.
+type Piece = struct { verts: array<u32>, ink: u32, version: u64, stale: bool }
+pub type Clay = struct { near_first: array<u32>, near: array<u32>, corner_first: array<u32>, corners: array<u32>, face_of: array<u32>, normals: array<space.Vec>,
+  faces: tree.Tree, mender: tree.Mender, cutter: show.Cutter,
+  seen: array<u32>, turn: u32, found: array<u32>, boxes: array<u32>, seeds: array<u32>,
+  sum: array<space.Vec>, weight: array<f64>, touched: array<u32>, to: array<space.Vec>,
+  face_seen: array<u32>, face_turn: u32, moved_faces: array<u32>,
+  noted: array<u32>, note: u32, slots: array<u32>, was_at: array<space.Vec>, was_marks: array<u32>,
+  grips: array<Grip>, pieces: array<Piece>, piece_of: array<u32>,
+  twins: array<array<u32>>, alike: array<u8>, held_mirrors: u64 }
+
+fn starts(counts: ref<array<u32>>) -> unit effects {} {
+  var sum: u32 = 0
+  var i: u64 = 0
+  loop {
+    if i == array.len(counts) { break }
+    sum += array.get(counts, i)
+    array.set(counts, i, sum)
+    i += 1
+  }
+}
+// Look at the body once; after any change that is not made here, look again.
+pub fn begin(b: ref<body.Body>) -> Clay effects {alloc} {
+  let verts: u64 = body.vert_count(b)
+  let edges: u64 = body.edge_count(b)
+  let corners: u64 = body.corner_count(b)
+  let faces: u64 = body.face_count(b)
+  var uses: array<u8> = array.repeat(0, edges)
+  var corner_first: array<u32> = array.repeat(0, verts + 2)
+  var i: u64 = 0
+  loop {
+    if i == corners { break }
+    let e: u64 = body.edge_of(b, i)
+    let many: u8 = array.get(uses, e)
+    if many < 3 { array.set(uses, e, many + 1) }
+    let v: u64 = body.vert_of(b, i)
+    array.set(corner_first, v + 2, array.get(corner_first, v + 2) + 1)
+    i += 1
+  }
+  starts(corner_first)
+  var at_corner: array<u32> = array.repeat(0, corners)
+  i = 0
+  loop {
+    if i == corners { break }
+    let v: u64 = body.vert_of(b, i) + 1
+    let slot: u32 = array.get(corner_first, v)
+    array.set(at_corner, body.wide(slot), body.slim(i))
+    array.set(corner_first, v, slot + 1)
+    i += 1
+  }
+  var near_first: array<u32> = array.repeat(0, verts + 2)
+  i = 0
+  loop {
+    if i == edges { break }
+    let e: body.Edge = array.get(b.edges, i)
+    let p: u64 = body.wide(e.a) + 2
+    let q: u64 = body.wide(e.b) + 2
+    array.set(near_first, p, array.get(near_first, p) + 1)
+    array.set(near_first, q, array.get(near_first, q) + 1)
+    i += 1
+  }
+  starts(near_first)
+  var near: array<u32> = array.repeat(0, edges * 2)
+  i = 0
+  loop {
+    if i == edges { break }
+    let e: body.Edge = array.get(b.edges, i)
+    let rim: u32 = if array.get(uses, i) == 2 { 0 } else { RIM }
+    let p: u64 = body.wide(e.a) + 1
+    let q: u64 = body.wide(e.b) + 1
+    array.set(near, body.at32(near_first, p), e.b | rim)
+    array.set(near_first, p, array.get(near_first, p) + 1)
+    array.set(near, body.at32(near_first, q), e.a | rim)
+    array.set(near_first, q, array.get(near_first, q) + 1)
+    i += 1
+  }
+  var face_of: array<u32> = array.repeat(0, corners)
+  var lows: array<space.Vec> = array.repeat(space.zero(), faces)
+  var highs: array<space.Vec> = array.repeat(space.zero(), faces)
+  i = 0
+  loop {
+    if i == faces { break }
+    var j: u64 = body.first(b, i)
+    let stop: u64 = j + body.sides(b, i)
+    var low: space.Vec = body.point_of(b, j)
+    var high: space.Vec = low
+    loop {
+      if j == stop { break }
+      let p: space.Vec = body.point_of(b, j)
+      low = body.low_of(low, p)
+      high = body.high_of(high, p)
+      array.set(face_of, j, body.slim(i))
+      j += 1
+    }
+    array.set(lows, i, low)
+    array.set(highs, i, high)
+    i += 1
+  }
+  var t: tree.Tree = tree.build(lows, highs)
+  let m: tree.Mender = tree.mender(t)
+  var c: Clay = Clay {near_first: near_first, near: near, corner_first: corner_first, corners: at_corner, face_of: face_of, normals: array.repeat(space.zero(), verts),
+    faces: t, mender: m, cutter: show.cutter(),
+    seen: array.repeat(0, verts), turn: 0, found: array.new(), boxes: array.new(), seeds: array.new(),
+    sum: array.repeat(space.zero(), verts), weight: array.repeat(0.0, verts), touched: array.new(), to: array.new(),
+    face_seen: array.repeat(0, faces), face_turn: 0, moved_faces: array.new(),
+    noted: array.repeat(0, verts), note: 1, slots: array.new(), was_at: array.new(), was_marks: array.new(),
+    grips: array.new(), pieces: array.new(), piece_of: array.new(),
+    twins: [array.new(), array.new(), array.new()], alike: array.new(), held_mirrors: 0}
+  i = 0
+  loop {
+    if i == verts { break }
+    array.set(c.normals, i, normal_at(c, b, i))
+    i += 1
+  }
+  c
+}
+// Weighed as in show.shading but for slivers beside wide faces, of which a surface to sculpt has none. Zero where the faces are
+// squeezed to nothing or fold back onto each other: what is left then is rounding, and must not decide what a brush does.
+const SURE: f64 = 0.0000001
+fn normal_at(c: ref<Clay>, b: ref<body.Body>, v: u64) -> space.Vec effects {} {
+  let here: space.Vec = body.where(b, v)
+  var sum: space.Vec = space.zero()
+  var all: f64 = 0.0
+  var i: u64 = body.at32(c.corner_first, v)
+  let stop: u64 = body.at32(c.corner_first, v + 1)
+  loop {
+    if i == stop { break }
+    let corner: u64 = body.at32(c.corners, i)
+    let face: body.Face = array.get(b.faces, body.at32(c.face_of, corner))
+    let p: space.Vec = space.minus(body.point_of(b, body.after(face, corner)), here)
+    let q: space.Vec = space.minus(body.point_of(b, body.before(face, corner)), here)
+    let sides: f64 = space.dot(p, p) * space.dot(q, q)
+    if sides > 0.0 {
+      let part: space.Vec = space.times(space.cross(p, q), 1.0 / sides)
+      let size: f64 = space.length(part)
+      if size * size * sides > SURE * SURE {
+        sum = space.plus(sum, part)
+        all += size
+      }
+    }
+    i += 1
+  }
+  if not (space.length(sum) > all * SURE) { return space.zero() }
+  body.direction(sum, space.zero())
+}
+fn next_turn(marks: ref<array<u32>>, turn: u32) -> u32 effects {alloc} {
+  if (turn != body.NONE) { return turn + 1 }
+  let fresh: array<u32> = array.repeat(0, array.len(marks))
+  let _ = ref.swap(marks, fresh)
+  1
+}
+
+// ---------------------------------------------------------------- finding the surface
+// The nearest place on the surface, no farther than `within`.
+pub fn nearest(c: ref<Clay>, b: ref<body.Body>, to: space.Vec, within: f64) -> option<Hit> effects {alloc} {
+  if body.face_count(b) == 0 { return option.none() }
+  var best: f64 = within * within
+  var out: Hit = Hit {face: 0, at: to, normal: space.zero(), distance: -1.0}
+  body.shorten(struct.borrow(c, field=boxes), 0)
+  array.push(c.boxes, 1)
+  loop {
+    let node: u64 = match array.pop(c.boxes) { some(value) => body.wide(value), none => { break }, }
+    if away(c, node, to) > best { continue }
+    if node >= c.faces.leaves {
+      var i: u64 = (node - c.faces.leaves) * tree.HOLD
+      let stop: u64 = if i + tree.HOLD < tree.size(c.faces) { i + tree.HOLD } else { tree.size(c.faces) }
+      loop {
+        if i >= stop { break }
+        let f: u64 = tree.item_at(c.faces, i)
+        let start: u64 = body.first(b, f)
+        show.cut(b, f, c.cutter)
+        var k: u64 = 0
+        loop {
+          if k == array.len(c.cutter.out) { break }
+          let x: space.Vec = body.point_of(b, start + body.at32(c.cutter.out, k))
+          let y: space.Vec = body.point_of(b, start + body.at32(c.cutter.out, k + 1))
+          let z: space.Vec = body.point_of(b, start + body.at32(c.cutter.out, k + 2))
+          let p: space.Vec = move.on_triangle(x, y, z, to)
+          let d: space.Vec = space.minus(p, to)
+          let far: f64 = space.dot(d, d)
+          if far < best or (far == best and out.distance < 0.0) {
+            best = far
+            out = Hit {face: f, at: p, normal: space.cross(space.minus(y, x), space.minus(z, x)), distance: far}
+          }
+          k += 3
+        }
+        i += 1
+      }
+      continue
+    }
+    // The nearer half last, so that it is looked at first.
+    let one: f64 = away(c, node * 2, to)
+    let two: f64 = away(c, node * 2 + 1, to)
+    array.push(c.boxes, body.slim(if one <= two { node * 2 + 1 } else { node * 2 }))
+    array.push(c.boxes, body.slim(if one <= two { node * 2 } else { node * 2 + 1 }))
+  }
+  if out.distance < 0.0 { return option.none() }
+  option.some(Hit {face: out.face, at: out.at, normal: body.direction(out.normal, body.face_normal(b, out.face)), distance: fl.sqrt(out.distance)})
+}
+fn beyond(x: f64, low: f64, high: f64) -> f64 effects {} { if x < low { low - x } else if x > high { x - high } else { 0.0 } }
+// The square of the distance to the box of a node; an empty one is endlessly far.
+fn away(c: ref<Clay>, node: u64, to: space.Vec) -> f64 effects {} {
+  let low: space.Vec = array.get(c.faces.node_low, node)
+  let high: space.Vec = array.get(c.faces.node_high, node)
+  if low.x > high.x { return 1.0e300 }
+  let x: f64 = beyond(to.x, low.x, high.x)
+  let y: f64 = beyond(to.y, low.y, high.y)
+  let z: f64 = beyond(to.z, low.z, high.z)
+  x * x + y * y + z * z
+}
+// Where a line of sight, given in the space of the body, first meets it. distance is in lengths of ray.along.
+pub fn pick(c: ref<Clay>, b: ref<body.Body>, ray: space.Ray) -> option<Hit> effects {alloc} {
+  body.shorten(struct.borrow(c, field=boxes), 0)
+  tree.on_line(c.faces, ray, 0.0, 1.0e300, c.boxes)
+  var out: option<Hit> = option.none()
+  var best: f64 = 1.0e300
+  var i: u64 = 0
+  loop {
+    if i == array.len(c.boxes) { break }
+    let f: u64 = body.at32(c.boxes, i)
+    let start: u64 = body.first(b, f)
+    show.cut(b, f, c.cutter)
+    var k: u64 = 0
+    loop {
+      if k == array.len(c.cutter.out) { break }
+      let x: space.Vec = body.point_of(b, start + body.at32(c.cutter.out, k))
+      let y: space.Vec = body.point_of(b, start + body.at32(c.cutter.out, k + 1))
+      let z: space.Vec = body.point_of(b, start + body.at32(c.cutter.out, k + 2))
+      match space.ray_triangle(ray, x, y, z) {
+        some(t) => {
+          if t < best {
+            best = t
+            out = option.some(Hit {face: f, at: space.plus(ray.from_point, space.times(ray.along, t)), normal: body.face_normal(b, f), distance: t})
+          } },
+        none => {},
+      }
+      k += 3
+    }
+    i += 1
+  }
+  out
+}
+
+// ---------------------------------------------------------------- twins
+fn cell(x: f64, size: f64) -> i64 effects {} { cast.sat(fl.floor(x / size)) }
+fn cell_key(x: i64, y: i64, z: i64) -> u64 effects {} {
+  let a: u64 = cast.wrap(x)
+  let b: u64 = cast.wrap(y)
+  let c: u64 = cast.wrap(z)
+  body.spread(add.wrap(mul.wrap(a, 73856093), add.wrap(mul.wrap(b, 19349663), mul.wrap(c, 83492791)))) >> 1
+}
+// For each vertex the one that stands where its mirror image is, as far as the shape was like that when it was first asked for;
+// NONE for the others. Kept from then on: however the two sides are pressed onto something else later, who belongs to whom stays.
+fn know_twins(c: ref<Clay>, b: ref<body.Body>, mirrors: u64) -> unit effects {alloc} {
+  var axis: u64 = 0
+  loop {
+    if axis == 3 { break }
+    if mirrors & (1 << axis) != 0 and array.len(array.borrow(c.twins, axis)) == 0 {
+      let made: array<u32> = twins_over(c, b, 1 << axis)
+      let _ = ref.swap(array.borrow(c.twins, axis), made)
+    }
+    axis += 1
+  }
+}
+fn twins_over(c: ref<Clay>, b: ref<body.Body>, side: u64) -> array<u32> effects {alloc} {
+  let n: u64 = body.vert_count(b)
+  var most: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == n { break }
+    let p: space.Vec = body.where(b, i)
+    most = body.greater(most, body.greater(fl.abs(p.x), body.greater(fl.abs(p.y), fl.abs(p.z))))
+    i += 1
+  }
+  let near_by: f64 = most * 0.0000001
+  if near_by == 0.0 { return array.repeat(body.NONE, n) }
+  let size: f64 = near_by * 64.0
+  var heads: body.Pairs = body.pairs(n)
+  var chain: array<u32> = array.repeat(body.NONE, n)
+  i = 0
+  loop {
+    if i == n { break }
+    let p: space.Vec = body.where(b, i)
+    let key: u64 = cell_key(cell(p.x, size), cell(p.y, size), cell(p.z, size))
+    match body.find_key(heads, key) { some(head) => { array.set(chain, i, body.slim(head)) }, none => {}, }
+    body.put_key(heads, key, i)
+    i += 1
+  }
+  var out: array<u32> = array.new()
+  array.reserve(out, n)
+  i = 0
+  loop {
+    if i == n { break }
+    let p: space.Vec = flip(body.where(b, i), side)
+    let looks: space.Vec = flip(array.get(c.normals, i), side)
+    var best: f64 = 1.0e300
+    var twin: u32 = body.NONE
+    var corner: u64 = 0
+    var last: u64 = 0
+    // The cells that a box of 2 `near_by` round the place reaches into; nearly always one.
+    loop {
+      if corner == 8 { break }
+      let key: u64 = cell_key(cell(if corner & 1 != 0 { p.x + near_by } else { p.x - near_by }, size), cell(if corner & 2 != 0 { p.y + near_by } else { p.y - near_by }, size),
+        cell(if corner & 4 != 0 { p.z + near_by } else { p.z - near_by }, size))
+      if corner == 0 or key != last {
+        var at: u32 = match body.find_key(heads, key) { some(head) => body.slim(head), none => body.NONE, }
+        loop {
+          if (at == body.NONE) { break }
+          let v: u64 = body.wide(at)
+          let far: f64 = space.distance(body.where(b, v), p)
+          let worth: f64 = far / near_by - 2.0 * space.dot(array.get(c.normals, v), looks)
+          if far < near_by and worth < best {
+            best = worth
+            twin = at
+          }
+          at = array.get(chain, v)
+        }
+      }
+      last = key
+      corner += 1
+    }
+    array.push(out, twin)
+    i += 1
+  }
+  // Only pairs that name each other.
+  i = 0
+  loop {
+    if i == n { break }
+    let twin: u32 = array.get(out, i)
+    if (twin != body.NONE) { if body.at32(out, body.wide(twin)) != i { array.set(out, i, body.NONE) } }
+    i += 1
+  }
+  out
+}
+// The twin over several mirrors, one after the other.
+fn twin_of(c: ref<Clay>, v: u64, side: u64) -> u32 effects {} {
+  var out: u32 = body.slim(v)
+  var axis: u64 = 0
+  loop {
+    if axis == 3 { break }
+    if side & (1 << axis) != 0 {
+      out = array.get(array.borrow(c.twins, axis), body.wide(out))
+      if (out == body.NONE) { return out }
+    }
+    axis += 1
+  }
+  out
+}
+// Before a touch: which of the touched vertices stand across from their twin now, one bit for each axis.
+fn see_alike(c: ref<Clay>, b: ref<body.Body>, mirrors: u64, radius: f64) -> unit effects {alloc} {
+  c.alike = array.new()
+  if mirrors == 0 { return () }
+  var i: u64 = 0
+  loop {
+    if i == array.len(c.touched) { break }
+    let v: u64 = body.at32(c.touched, i)
+    var bits: u8 = 0
+    var axis: u64 = 0
+    loop {
+      if axis == 3 { break }
+      if mirrors & (1 << axis) != 0 {
+        let twin: u32 = array.get(array.borrow(c.twins, axis), v)
+        if (twin != body.NONE) {
+          let bit: u8 = cast.wrap(1 << axis)
+          if space.distance(body.where(b, body.wide(twin)), flip(body.where(b, v), 1 << axis)) <= radius * 0.000001 { bits = bits | bit }
+        }
+      }
+      axis += 1
+    }
+    array.push(c.alike, bits)
+    i += 1
+  }
+}
+// After it: those pairs go to their common mean, so what rounding tears apart cannot grow from touch to touch.
+fn keep_alike(c: ref<Clay>, b: ref<body.Body>, mirrors: u64) -> unit effects {alloc} {
+  if mirrors == 0 { return () }
+  var axis: u64 = 0
+  loop {
+    if axis == 3 { break }
+    let bit: u8 = cast.wrap(1 << axis)
+    if mirrors & (1 << axis) != 0 {
+      var i: u64 = 0
+      loop {
+        if i == array.len(c.touched) { break }
+        if array.get(c.alike, i) & bit != 0 {
+          let v: u64 = body.at32(c.touched, i)
+          let twin: u64 = body.at32(array.borrow(c.twins, axis), v)
+          let mean: space.Vec = space.times(space.plus(body.where(b, v), flip(body.where(b, twin), 1 << axis)), 0.5)
+          note(c, b, twin)
+          if array.get(c.weight, twin) == 0.0 {
+            // Not under the brush itself, by a hair: from here on it is among the touched.
+            array.set(c.weight, twin, 1.0e-300)
+            array.push(c.touched, body.slim(twin))
+            array.push(c.alike, 0)
+          }
+          array.set(b.at, v, mean)
+          array.set(b.at, twin, flip(mean, 1 << axis))
+        }
+        i += 1
+      }
+    }
+    axis += 1
+  }
+}
+
+// ---------------------------------------------------------------- one touch
+fn fade(kind: u64, t: f64) -> f64 effects {} {
+  if t >= 1.0 { return 0.0 }
+  let u: f64 = 1.0 - t
+  if (kind == POINTED) { return u * u * u }
+  if (kind == EVEN) { return if u < 0.2 { u * 5.0 } else { 1.0 } }
+  u * u * (3.0 - 2.0 * u)
+}
+fn flip(p: space.Vec, mirror: u64) -> space.Vec effects {} {
+  space.vec(if mirror & 1 != 0 { -p.x } else { p.x }, if mirror & 2 != 0 { -p.y } else { p.y }, if mirror & 4 != 0 { -p.z } else { p.z })
+}
+// Where a touch sets out from, into c.seeds: the vertices of the face that was hit, and on a mirrored side their twins. Where the
+// body has no twins there it is the nearest face; false when that is out of reach. Twins first: near a border between faces the
+// nearest one is a matter of the last digit, and the two sides would drift apart.
+fn start_from(c: ref<Clay>, b: ref<body.Body>, face: u64, at: space.Vec, side: u64, radius: f64) -> bool effects {alloc} {
+  body.shorten(struct.borrow(c, field=seeds), 0)
+  let slack: f64 = radius * 0.000001
+  let room: space.Vec = space.vec(slack, slack, slack)
+  var i: u64 = body.first(b, face)
+  let stop: u64 = i + body.sides(b, face)
+  loop {
+    if i == stop { return true }
+    if side == 0 { array.push(c.seeds, body.slim(body.vert_of(b, i))) } else {
+      let to: space.Vec = flip(body.point_of(b, i), side)
+      let known: u32 = twin_of(c, body.vert_of(b, i), side)
+      if (known != body.NONE) {
+        if space.distance(body.where(b, body.wide(known)), to) <= slack {
+          array.push(c.seeds, known)
+          i += 1
+          continue
+        }
+      }
+      body.shorten(struct.borrow(c, field=boxes), 0)
+      tree.touching(c.faces, space.minus(to, room), space.plus(to, room), c.boxes)
+      let looks: space.Vec = flip(array.get(c.normals, body.vert_of(b, i)), side)
+      var best: f64 = 1.0e300
+      var twin: u32 = body.NONE
+      var j: u64 = 0
+      loop {
+        if j == array.len(c.boxes) { break }
+        var k: u64 = body.first(b, body.at32(c.boxes, j))
+        let end: u64 = k + body.sides(b, body.at32(c.boxes, j))
+        loop {
+          if k == end { break }
+          // Where a shape is pressed flat two vertices share a place; the twin looks the mirrored way.
+          let far: f64 = space.distance(body.point_of(b, k), to)
+          let worth: f64 = far / slack - 2.0 * space.dot(array.get(c.normals, body.vert_of(b, k)), looks)
+          if far < slack and worth < best {
+            best = worth
+            twin = body.slim(body.vert_of(b, k))
+          }
+          k += 1
+        }
+        j += 1
+      }
+      if (twin == body.NONE) { break }
+      array.push(c.seeds, twin)
+    }
+    i += 1
+  }
+  body.shorten(struct.borrow(c, field=seeds), 0)
+  let there: Hit = match nearest(c, b, at, radius) { some(found) => found, none => { return false }, }
+  i = body.first(b, there.face)
+  let last: u64 = i + body.sides(b, there.face)
+  loop {
+    if i == last { break }
+    array.push(c.seeds, body.slim(body.vert_of(b, i)))
+    i += 1
+  }
+  true
+}
+// The vertices within `radius` of a place into c.found: those that hang together with the seeds, or all of them.
+fn gather(c: ref<Clay>, b: ref<body.Body>, at: space.Vec, radius: f64, ball: bool) -> unit effects {alloc} {
+  let turn: u32 = next_turn(struct.borrow(c, field=seen), c.turn)
+  c.turn = turn
+  body.shorten(struct.borrow(c, field=found), 0)
+  if ball {
+    let reach: space.Vec = space.vec(radius, radius, radius)
+    body.shorten(struct.borrow(c, field=boxes), 0)
+    tree.touching(c.faces, space.minus(at, reach), space.plus(at, reach), c.boxes)
+    var i: u64 = 0
+    loop {
+      if i == array.len(c.boxes) { break }
+      look(c, b, body.at32(c.boxes, i), at, radius, turn)
+      i += 1
+    }
+    return ()
+  }
+  var s: u64 = 0
+  loop {
+    if s == array.len(c.seeds) { break }
+    consider(c, b, body.at32(c.seeds, s), at, radius, turn)
+    s += 1
+  }
+  var next: u64 = 0
+  loop {
+    if next == array.len(c.found) { break }
+    let v: u64 = body.at32(c.found, next)
+    next += 1
+    var j: u64 = body.at32(c.near_first, v)
+    let stop: u64 = body.at32(c.near_first, v + 1)
+    loop {
+      if j == stop { break }
+      let w: u64 = body.wide(array.get(c.near, j) & ~RIM)
+      j += 1
+      consider(c, b, w, at, radius, turn)
+    }
+  }
+}
+fn look(c: ref<Clay>, b: ref<body.Body>, face: u64, at: space.Vec, radius: f64, turn: u32) -> unit effects {alloc} {
+  var i: u64 = body.first(b, face)
+  let stop: u64 = i + body.sides(b, face)
+  loop {
+    if i == stop { break }
+    consider(c, b, body.vert_of(b, i), at, radius, turn)
+    i += 1
+  }
+}
+fn consider(c: ref<Clay>, b: ref<body.Body>, v: u64, at: space.Vec, radius: f64, turn: u32) -> unit effects {alloc} {
+  if (array.get(c.seen, v) == turn) { return () }
+  array.set(c.seen, v, turn)
+  if space.distance(body.where(b, v), at) < radius { array.push(c.found, body.slim(v)) }
+}
+// The middle of a vertex's neighbours. One on an open border keeps to the border.
+fn between_near(c: ref<Clay>, b: ref<body.Body>, v: u64) -> space.Vec effects {} {
+  var sum: space.Vec = space.zero()
+  var many: f64 = 0.0
+  var rim: space.Vec = space.zero()
+  var rims: f64 = 0.0
+  var j: u64 = body.at32(c.near_first, v)
+  let stop: u64 = body.at32(c.near_first, v + 1)
+  loop {
+    if j == stop { break }
+    let w: u32 = array.get(c.near, j)
+    let p: space.Vec = body.where(b, body.wide(w & ~RIM))
+    if w & RIM != 0 {
+      rim = space.plus(rim, p)
+      rims += 1.0
+    } else {
+      sum = space.plus(sum, p)
+      many += 1.0
+    }
+    j += 1
+  }
+  if rims > 0.0 { return space.times(rim, 1.0 / rims) }
+  if many == 0.0 { return body.where(b, v) }
+  space.times(sum, 1.0 / many)
+}
+// Add what one side of a touch wants: a way d for vertex v with weight w. Where sides overlap the ways are weighed against each
+// other, so a middle line is not pushed twice.
+fn want(c: ref<Clay>, v: u64, w: f64, d: space.Vec) -> unit effects {alloc} {
+  if not (w > 0.0) { return () }
+  let had: f64 = array.get(c.weight, v)
+  if had == 0.0 { array.push(c.touched, body.slim(v)) }
+  array.set(c.weight, v, had + w)
+  array.set(c.sum, v, space.plus(array.get(c.sum, v), space.times(d, w * w)))
+}
+// Remember what a vertex was before this stroke.
+fn note(c: ref<Clay>, b: ref<body.Body>, v: u64) -> unit effects {alloc} {
+  if (array.get(c.noted, v) == c.note) { return () }
+  array.set(c.noted, v, c.note)
+  array.push(c.slots, body.slim(v))
+  array.push(c.was_at, body.where(b, v))
+  array.push(c.was_marks, array.get(b.verts, v).marks)
+}
+fn near_enough(p: space.Vec) -> bool effects {} {
+  space.finite(p) and fl.abs(p.x) <= body.FARTHEST and fl.abs(p.y) <= body.FARTHEST and fl.abs(p.z) <= body.FARTHEST
+}
+// Nothing here can refuse half way: numbers that make no sense are refused before the first touch.
+pub fn fault(k: Brush) -> result<unit, string> effects {alloc} {
+  if (k.kind >= KINDS) { return result.err("there is no such brush") }
+  if not (k.radius > 0.0) or not (k.radius <= 10000.0) { return result.err("a brush is more than 0 metres wide and reaches at most 10000") }
+  if not (fl.abs(k.by) <= 10000.0) { return result.err("a brush moves things by at most 10000 metres") }
+  if not (k.amount >= 0.0 and k.amount <= 1.0) { return result.err("the amount goes from 0 to 1") }
+  if not (k.pinch >= 0.0 and k.pinch <= 1.0) { return result.err("the pinch goes from 0 to 1") }
+  if not (k.even >= 0.0 and k.even <= 1.0) { return result.err("even goes from 0 to 1") }
+  if k.mirrors > 7 { return result.err("mirrors are x, y and z") }
+  if k.fades > EVEN { return result.err("a brush fades round, pointed or even") }
+  result.ok(())
+}
+// Touch the surface once at a hit. way: where the stroke goes, for a crease; may be zero. share: how much of the brush's work this
+// touch does; the touches of a long stroke overlap, so each does a part. Gives how many vertices were under the brush.
+pub fn touch(c: ref<Clay>, b: ref<body.Body>, k: Brush, hit: Hit, way: space.Vec, share: f64) -> u64 effects {alloc} {
+  if not result.is_ok(fault(k)) or k.kind == GRAB or hit.face >= body.face_count(b) { return 0 }
+  know_twins(c, b, k.mirrors)
+  body.shorten(struct.borrow(c, field=touched), 0)
+  // How much closer to the end a touch brings something so that all touches of a stroke together bring it by the whole amount.
+  let part: f64 = 1.0 - fl.pow(1.0 - k.amount, share)
+  // Never all the way: faces squeezed to a line would look no way at all.
+  let pull: f64 = 1.0 - fl.pow(1.0 - 0.9 * k.pinch, share)
+  var normal: space.Vec = hit.normal
+  var middle: space.Vec = hit.at
+  var mirror: u64 = 0
+  loop {
+    if mirror == 8 { break }
+    let side: u64 = mirror
+    mirror += 1
+    if side & ~k.mirrors != 0 { continue }
+    let at: space.Vec = flip(hit.at, side)
+    if not start_from(c, b, hit.face, at, side, k.radius) { continue }
+    gather(c, b, at, k.radius, k.ball)
+    let many: u64 = array.len(c.found)
+    if side == 0 {
+      // Which way the surface looks here, and where it is, on the whole.
+      var ways: space.Vec = space.zero()
+      var places: space.Vec = space.zero()
+      var all: f64 = 0.0
+      var i: u64 = 0
+      loop {
+        if i == many { break }
+        let v: u64 = body.at32(c.found, i)
+        let w: f64 = fade(ROUND, space.distance(body.where(b, v), at) / k.radius)
+        let n: space.Vec = array.get(c.normals, v)
+        if space.dot(n, hit.normal) > 0.0 {
+          ways = space.plus(ways, space.times(n, w))
+          places = space.plus(places, space.times(body.where(b, v), w))
+          all += w
+        }
+        i += 1
+      }
+      if all > 0.0 {
+        normal = body.direction(ways, hit.normal)
+        middle = space.times(places, 1.0 / all)
+      }
+    }
+    let up: space.Vec = flip(normal, side)
+    let flat: space.Vec = flip(middle, side)
+    let ahead: space.Vec = space.unit_or(flip(way, side), space.zero())
+    var i: u64 = 0
+    loop {
+      if i == many { break }
+      let v: u64 = body.at32(c.found, i)
+      i += 1
+      let p: space.Vec = body.where(b, v)
+      var w: f64 = fade(k.fades, space.distance(p, at) / k.radius)
+      if (k.kind == MASK or k.kind == UNMASK) {
+        want(c, v, w, space.vec(part, 0.0, 0.0))
+        continue
+      }
+      w *= 1.0 - body.held_still(b, v)
+      let n: space.Vec = array.get(c.normals, v)
+      if (k.kind == DRAW or k.kind == CREASE or k.kind == FLATTEN) {
+        // What looks away is another side of the thing.
+        let facing: f64 = space.dot(n, up)
+        if facing <= 0.0 { continue }
+        if facing < 0.3 { w *= facing / 0.3 }
+      }
+      var d: space.Vec = space.zero()
+      if (k.kind == DRAW) { d = space.times(up, k.by * share) } else if (k.kind == INFLATE) { d = space.times(n, k.by * share) } else if (k.kind == SMOOTH) { d = space.times(space.minus(between_near(c, b, v), p), part) }
+      else if (k.kind == FLATTEN) { d = space.times(up, -space.dot(space.minus(p, flat), up) * part) } else {
+        var in_there: space.Vec = space.minus(at, p)
+        in_there = space.minus(in_there, space.times(up, space.dot(in_there, up)))
+        in_there = space.minus(in_there, space.times(ahead, space.dot(in_there, ahead)))
+        d = space.plus(space.times(up, -k.by * share), space.times(in_there, pull))
+      }
+      want(c, v, w, d)
+    }
+  }
+  let many: u64 = array.len(c.touched)
+  if (k.kind == MASK or k.kind == UNMASK) {
+    var i: u64 = 0
+    loop {
+      if i == many { break }
+      let v: u64 = body.at32(c.touched, i)
+      let step: f64 = array.get(c.sum, v).x / array.get(c.weight, v)
+      forget(c, v)
+      note(c, b, v)
+      let had: f64 = body.held_still(b, v)
+      body.hold_still(b, v, if (k.kind == MASK) { had + (1.0 - had) * step } else { had - had * step })
+      i += 1
+    }
+    return many
+  }
+  see_alike(c, b, k.mirrors, k.radius)
+  land(c, b)
+  if k.even > 0.0 {
+    // Along the surface only. `weight` still says how much each vertex was meant.
+    body.shorten(struct.borrow(c, field=to), 0)
+    var i: u64 = 0
+    loop {
+      if i == many { break }
+      let v: u64 = body.at32(c.touched, i)
+      let p: space.Vec = body.where(b, v)
+      let n: space.Vec = array.get(c.normals, v)
+      let d: space.Vec = space.minus(between_near(c, b, v), p)
+      let much: f64 = body.lesser(array.get(c.weight, v), 1.0) * k.even * share
+      array.push(c.to, space.plus(p, space.times(space.minus(d, space.times(n, space.dot(d, n))), much)))
+      i += 1
+    }
+    i = 0
+    loop {
+      if i == many { break }
+      let v: u64 = body.at32(c.touched, i)
+      if near_enough(array.get(c.to, i)) { array.set(b.at, v, array.get(c.to, i)) }
+      i += 1
+    }
+  }
+  keep_alike(c, b, k.mirrors)
+  var i: u64 = 0
+  loop {
+    if i == array.len(c.touched) { break }
+    forget(c, body.at32(c.touched, i))
+    i += 1
+  }
+  settle(c, b)
+  many
+}
+fn forget(c: ref<Clay>, v: u64) -> unit effects {} {
+  array.set(c.weight, v, 0.0)
+  array.set(c.sum, v, space.zero())
+}
+// Move what is touched. All ways are known before the first vertex moves. 
+fn land(c: ref<Clay>, b: ref<body.Body>) -> unit effects {alloc} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(c.touched) { break }
+    let v: u64 = body.at32(c.touched, i)
+    note(c, b, v)
+    let d: space.Vec = space.times(array.get(c.sum, v), 1.0 / array.get(c.weight, v))
+    let p: space.Vec = space.plus(body.where(b, v), d)
+    if near_enough(p) { array.set(b.at, v, p) }
+    i += 1
+  }
+}
+// After the vertices in c.touched have moved: normals of them and their neighbours, the boxes of their faces, what to draw again.
+fn settle(c: ref<Clay>, b: ref<body.Body>) -> unit effects {alloc} {
+  let turn: u32 = next_turn(struct.borrow(c, field=seen), c.turn)
+  c.turn = turn
+  let face_turn: u32 = next_turn(struct.borrow(c, field=face_seen), c.face_turn)
+  c.face_turn = face_turn
+  body.shorten(struct.borrow(c, field=moved_faces), 0)
+  body.shorten(struct.borrow(c, field=found), 0)
+  var i: u64 = 0
+  loop {
+    if i == array.len(c.touched) { break }
+    let v: u64 = body.at32(c.touched, i)
+    i += 1
+    if array.get(c.seen, v) != turn {
+      array.set(c.seen, v, turn)
+      array.push(c.found, body.slim(v))
+    }
+    var j: u64 = body.at32(c.near_first, v)
+    var stop: u64 = body.at32(c.near_first, v + 1)
+    loop {
+      if j == stop { break }
+      let w: u64 = body.wide(array.get(c.near, j) & ~RIM)
+      if array.get(c.seen, w) != turn {
+        array.set(c.seen, w, turn)
+        array.push(c.found, body.slim(w))
+      }
+      j += 1
+    }
+    j = body.at32(c.corner_first, v)
+    stop = body.at32(c.corner_first, v + 1)
+    loop {
+      if j == stop { break }
+      let f: u64 = body.at32(c.face_of, body.at32(c.corners, j))
+      if array.get(c.face_seen, f) != face_turn {
+        array.set(c.face_seen, f, face_turn)
+        array.push(c.moved_faces, body.slim(f))
+      }
+      j += 1
+    }
+  }
+  i = 0
+  loop {
+    if i == array.len(c.moved_faces) { break }
+    let f: u64 = body.at32(c.moved_faces, i)
+    var j: u64 = body.first(b, f)
+    let stop: u64 = j + body.sides(b, f)
+    var low: space.Vec = body.point_of(b, j)
+    var high: space.Vec = low
+    loop {
+      j += 1
+      if j == stop { break }
+      let p: space.Vec = body.point_of(b, j)
+      low = body.low_of(low, p)
+      high = body.high_of(high, p)
+    }
+    array.set(c.faces.low, f, low)
+    array.set(c.faces.high, f, high)
+    i += 1
+  }
+  tree.mend(c.faces, c.mender, c.moved_faces)
+  let drawing: bool = array.len(c.pieces) > 0
+  i = 0
+  loop {
+    if i == array.len(c.found) { break }
+    let v: u64 = body.at32(c.found, i)
+    array.set(c.normals, v, normal_at(c, b, v))
+    if drawing {
+      var j: u64 = body.at32(c.corner_first, v)
+      let stop: u64 = body.at32(c.corner_first, v + 1)
+      loop {
+        if j == stop { break }
+        let piece: ref<Piece> = array.borrow(c.pieces, body.at32(c.piece_of, body.at32(c.face_of, body.at32(c.corners, j))))
+        piece.stale = true
+        j += 1
+      }
+    }
+    i += 1
+  }
+}
+
+// ---------------------------------------------------------------- grabbing
+// Take hold of the surface round a hit; `pull` then puts what is held `by` from where it was. Gives how many vertices are held.
+pub fn hold(c: ref<Clay>, b: ref<body.Body>, k: Brush, hit: Hit) -> u64 effects {alloc} {
+  know_twins(c, b, k.mirrors)
+  body.shorten(struct.borrow(c, field=touched), 0)
+  c.grips = array.new()
+  if not result.is_ok(fault(k)) or hit.face >= body.face_count(b) { return 0 }
+  var mirror: u64 = 0
+  loop {
+    if mirror == 8 { break }
+    let side: u64 = mirror
+    mirror += 1
+    if side & ~k.mirrors != 0 { continue }
+    let at: space.Vec = flip(hit.at, side)
+    if not start_from(c, b, hit.face, at, side, k.radius) { continue }
+    gather(c, b, at, k.radius, k.ball)
+    var i: u64 = 0
+    loop {
+      if i == array.len(c.found) { break }
+      let v: u64 = body.at32(c.found, i)
+      let w: f64 = fade(k.fades, space.distance(body.where(b, v), at) / k.radius) * (1.0 - body.held_still(b, v))
+      if w > 0.0 { array.push(c.grips, Grip {vert: body.slim(v), mirror: body.slim(side), weight: w}) }
+      i += 1
+    }
+  }
+  // Where each is now, in the order `pull` comes by.
+  body.shorten(struct.borrow(c, field=to), 0)
+  var i: u64 = 0
+  loop {
+    if i == array.len(c.grips) { break }
+    let g: Grip = array.get(c.grips, i)
+    want(c, body.wide(g.vert), g.weight, space.zero())
+    i += 1
+  }
+  see_alike(c, b, k.mirrors, k.radius)
+  c.held_mirrors = k.mirrors
+  i = 0
+  loop {
+    if i == array.len(c.touched) { break }
+    let v: u64 = body.at32(c.touched, i)
+    array.push(c.to, body.where(b, v))
+    forget(c, v)
+    i += 1
+  }
+  array.len(c.to)
+}
+pub fn pull(c: ref<Clay>, b: ref<body.Body>, by: space.Vec) -> unit effects {alloc} {
+  if not space.finite(by) { return () }
+  body.shorten(struct.borrow(c, field=touched), 0)
+  var i: u64 = 0
+  loop {
+    if i == array.len(c.grips) { break }
+    let g: Grip = array.get(c.grips, i)
+    want(c, body.wide(g.vert), g.weight, flip(by, body.wide(g.mirror)))
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == array.len(c.touched) { break }
+    let v: u64 = body.at32(c.touched, i)
+    note(c, b, v)
+    // The grips always come in the same order, so the i-th vertex is the i-th that `hold` saw.
+    let p: space.Vec = space.plus(array.get(c.to, i), space.times(array.get(c.sum, v), 1.0 / array.get(c.weight, v)))
+    if near_enough(p) { array.set(b.at, v, p) }
+    i += 1
+  }
+  if array.len(c.alike) == array.len(c.touched) { keep_alike(c, b, c.held_mirrors) }
+  i = 0
+  loop {
+    if i == array.len(c.touched) { break }
+    forget(c, body.at32(c.touched, i))
+    i += 1
+  }
+  // What a twin added is not there at the next pull.
+  body.shorten(struct.borrow(c, field=alike), array.len(c.to))
+  settle(c, b)
+}
+
+// ---------------------------------------------------------------- whole strokes
+// A place that rides on the surface: three vertices and how much of each.
+type Anchor = struct { face: u32, a: u32, b: u32, c: u32, u: f64, v: f64 }
+fn anchor(b: ref<body.Body>, c: ref<Clay>, hit: Hit) -> Anchor effects {alloc} {
+  let start: u64 = body.first(b, hit.face)
+  show.cut(b, hit.face, c.cutter)
+  var out: Anchor = Anchor {face: body.slim(hit.face), a: 0, b: 0, c: 0, u: 0.0, v: 0.0}
+  var best: f64 = 1.0e300
+  var k: u64 = 0
+  loop {
+    if k == array.len(c.cutter.out) { break }
+    let ia: u64 = body.vert_of(b, start + body.at32(c.cutter.out, k))
+    let ib: u64 = body.vert_of(b, start + body.at32(c.cutter.out, k + 1))
+    let ic: u64 = body.vert_of(b, start + body.at32(c.cutter.out, k + 2))
+    let x: space.Vec = body.where(b, ia)
+    let y: space.Vec = body.where(b, ib)
+    let z: space.Vec = body.where(b, ic)
+    let p: space.Vec = move.on_triangle(x, y, z, hit.at)
+    let far: f64 = space.distance(p, hit.at)
+    if far < best {
+      best = far
+      let n: space.Vec = space.cross(space.minus(y, x), space.minus(z, x))
+      let whole: f64 = space.dot(n, n)
+      let u: f64 = if whole > 0.0 { space.dot(space.cross(space.minus(p, x), space.minus(z, x)), n) / whole } else { 0.0 }
+      let v: f64 = if whole > 0.0 { space.dot(space.cross(space.minus(y, x), space.minus(p, x)), n) / whole } else { 0.0 }
+      out = Anchor {face: body.slim(hit.face), a: body.slim(ia), b: body.slim(ib), c: body.slim(ic), u: u, v: v}
+    }
+    k += 3
+  }
+  out
+}
+fn riding(b: ref<body.Body>, a: Anchor) -> Hit effects {} {
+  let x: space.Vec = body.where(b, body.wide(a.a))
+  let y: space.Vec = space.minus(body.where(b, body.wide(a.b)), x)
+  let z: space.Vec = space.minus(body.where(b, body.wide(a.c)), x)
+  Hit {face: body.wide(a.face), at: space.plus(x, space.plus(space.times(y, a.u), space.times(z, a.v))), normal: body.direction(space.cross(y, z), space.vec(0.0, 1.0, 0.0)), distance: 0.0}
+}
+// Touches of a stroke are this many radii apart.
+const APART: f64 = 0.2
+pub const MOST_TOUCHES: u64 = 100000
+// A whole stroke along points in the space of the body; each goes to the surface nearest to it. The numbers of the brush are what
+// the stroke does in all: drawing by 0.01 leaves a ridge about 0.01 high, however long the stroke, and also when it is one point.
+// GRAB takes hold at the first point and pulls by the way to the last. `times` goes over it that often. Gives how many vertices
+// were under the brush at most at once. Keep the result with `finish`.
+pub fn stroke(c: ref<Clay>, b: ref<body.Body>, k: Brush, points: ref<array<space.Vec>>, times: u64) -> result<u64, string> effects {alloc} {
+  try fault(k)
+  if body.face_count(b) == 0 { return result.err("there is no surface to work on") }
+  if array.len(points) == 0 { return result.err("a stroke needs at least one point") }
+  var whole: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == array.len(points) { break }
+    if not near_enough(array.get(points, i)) { return result.err("a point of the stroke is not a place") }
+    if i > 0 { whole += space.distance(array.get(points, i - 1), array.get(points, i)) }
+    i += 1
+  }
+  if (k.kind == GRAB) {
+    let first: Hit = match nearest(c, b, array.get(points, 0), 1.0e150) { some(hit) => hit, none => { return result.err("there is no surface to work on") }, }
+    let held: u64 = hold(c, b, k, first)
+    if held == 0 { return result.err(nothing(c)) }
+    pull(c, b, space.minus(array.get(points, array.len(points) - 1), array.get(points, 0)))
+    return result.ok(held)
+  }
+  if whole / (k.radius * APART) > body.count_f(MOST_TOUCHES) { return result.err("the stroke is too long for so small a brush") }
+  if times == 0 or times > 1000 { return result.err("a stroke is gone over 1 to 1000 times") }
+  // Where to touch, found before anything moves: afterwards the places ride along with the surface.
+  let gaps: u64 = cast.sat(fl.round(whole / (k.radius * APART)))
+  var spots: array<Anchor> = array.new()
+  var piece: u64 = 0
+  var behind: f64 = 0.0
+  i = 0
+  loop {
+    if i > gaps { break }
+    let far: f64 = if gaps == 0 { 0.0 } else { whole * body.count_f(i) / body.count_f(gaps) }
+    var p: space.Vec = array.get(points, 0)
+    loop {
+      if piece + 1 >= array.len(points) {
+        p = array.get(points, array.len(points) - 1)
+        break
+      }
+      let long: f64 = space.distance(array.get(points, piece), array.get(points, piece + 1))
+      if far <= behind + long and long > 0.0 {
+        p = space.between(array.get(points, piece), array.get(points, piece + 1), (far - behind) / long)
+        break
+      }
+      behind += long
+      piece += 1
+    }
+    match nearest(c, b, p, 1.0e150) { some(hit) => { array.push(spots, anchor(b, c, hit)) }, none => {}, }
+    i += 1
+  }
+  // How often the middle of the stroke is touched, counted by weight.
+  let step: f64 = if gaps == 0 { 0.0 } else { whole / body.count_f(gaps) / k.radius }
+  var over: f64 = 0.0
+  i = 0
+  loop {
+    if i > gaps { break }
+    over += fade(k.fades, fl.abs(body.count_f(i) - body.count_f(gaps / 2)) * step)
+    i += 1
+  }
+  let share: f64 = 1.0 / body.greater(over, 1.0)
+  var most: u64 = 0
+  var time: u64 = 0
+  loop {
+    if time == times { break }
+    i = 0
+    loop {
+      if i == array.len(spots) { break }
+      let here: Hit = riding(b, array.get(spots, i))
+      let from_here: Hit = if i == 0 { here } else { riding(b, array.get(spots, i - 1)) }
+      let to: Hit = if i + 1 == array.len(spots) { here } else { riding(b, array.get(spots, i + 1)) }
+      let many: u64 = touch(c, b, k, here, space.minus(to.at, from_here.at), share)
+      if many > most { most = many }
+      i += 1
+    }
+    time += 1
+  }
+  if most == 0 { return result.err(nothing(c)) }
+  result.ok(most)
+}
+fn nothing(c: ref<Clay>) -> string effects {alloc} {
+  let _ = c
+  string.copy("no vertex under the brush can move: it is smaller than the faces there (subdivide or remesh gives more of them), or all is masked")
+}
+
+// ---------------------------------------------------------------- the mask as a whole
+pub const CLEAR: u64 = 0
+pub const FILL: u64 = 1
+pub const INVERT: u64 = 2
+pub const SOFTEN: u64 = 3
+pub const CHOSEN: u64 = 4
+// CLEAR, FILL, INVERT all of it; SOFTEN its border by one row of vertices; CHOSEN holds what is chosen and nothing else.
+pub fn mask_all(c: ref<Clay>, b: ref<body.Body>, how: u64, chosen: ref<array<bool>>) -> unit effects {alloc} {
+  var next: array<f64> = array.new()
+  var v: u64 = 0
+  loop {
+    if v == body.vert_count(b) { break }
+    let had: f64 = body.held_still(b, v)
+    var to: f64 = 0.0
+    if (how == FILL) { to = 1.0 } else if (how == INVERT) { to = 1.0 - had } else if (how == CHOSEN) { to = if array.get(chosen, v) { 1.0 } else { 0.0 } } else if (how == SOFTEN) {
+      var many: f64 = 1.0
+      to = had
+      var j: u64 = body.at32(c.near_first, v)
+      let stop: u64 = body.at32(c.near_first, v + 1)
+      loop {
+        if j == stop { break }
+        to += body.held_still(b, body.wide(array.get(c.near, j) & ~RIM))
+        many += 1.0
+        j += 1
+      }
+      to = to / many
+    }
+    array.push(next, to)
+    v += 1
+  }
+  v = 0
+  loop {
+    if v == array.len(next) { break }
+    if body.with_hold(array.get(b.verts, v).marks, array.get(next, v)) != array.get(b.verts, v).marks {
+      note(c, b, v)
+      body.hold_still(b, v, array.get(next, v))
+    }
+    v += 1
+  }
+}
+
+// ---------------------------------------------------------------- undo
+// End the stroke and keep it as one step of the history. False when nothing changed.
+pub fn finish(c: ref<Clay>, b: ref<body.Body>, h: ref<history.History>, what: str) -> bool effects {alloc} {
+  let kept: bool = history.finish_few(h, b, c.slots, c.was_at, c.was_marks, what)
+  end_stroke(c)
+  kept
+}
+// Without a history: the next stroke is a new one.
+pub fn end_stroke(c: ref<Clay>) -> unit effects {alloc} {
+  body.shorten(struct.borrow(c, field=slots), 0)
+  body.shorten(struct.borrow(c, field=was_marks), 0)
+  c.was_at = array.new()
+  c.grips = array.new()
+  let next: u32 = next_turn(struct.borrow(c, field=noted), c.note)
+  c.note = next
+}
+// Drop what the stroke has done so far.
+pub fn cancel(c: ref<Clay>, b: ref<body.Body>) -> unit effects {alloc} {
+  body.shorten(struct.borrow(c, field=touched), 0)
+  var i: u64 = 0
+  loop {
+    if i == array.len(c.slots) { break }
+    let v: u64 = body.at32(c.slots, i)
+    array.set(b.at, v, array.get(c.was_at, i))
+    let e: ref<body.Vertex> = array.borrow(b.verts, v)
+    e.marks = array.get(c.was_marks, i)
+    array.push(c.touched, body.slim(v))
+    i += 1
+  }
+  settle(c, b)
+  end_stroke(c)
+}
+// Undo or redo a step of the history while sculpting. After a step that was no stroke the body is looked at again as a whole, and
+// `meshes` must be asked for anew: renewed is true then.
+pub type Turned = struct { what: string, renewed: bool }
+pub fn undo(c: ref<Clay>, b: ref<body.Body>, h: ref<history.History>) -> option<Turned> effects {alloc} { turn_back(c, b, h, true) }
+pub fn redo(c: ref<Clay>, b: ref<body.Body>, h: ref<history.History>) -> option<Turned> effects {alloc} { turn_back(c, b, h, false) }
+fn turn_back(c: ref<Clay>, b: ref<body.Body>, h: ref<history.History>, back: bool) -> option<Turned> effects {alloc} {
+  if array.len(c.slots) > 0 { cancel(c, b) }
+  let few: option<array<u32>> = history.only_few(h, back)
+  let what: string = match if back { history.undo(h, b) } else { history.redo(h, b) } { some(words) => words, none => { return option.none() }, }
+  match few {
+    some(slots) => {
+      body.shorten(struct.borrow(c, field=touched), 0)
+      var i: u64 = 0
+      loop {
+        if i == array.len(slots) { break }
+        array.push(c.touched, array.get(slots, i))
+        i += 1
+      }
+      settle(c, b)
+      option.some(Turned {what: what, renewed: false}) },
+    none => {
+      let _ = ref.swap(c, begin(b))
+      option.some(Turned {what: what, renewed: true}) },
+  }
+}
+
+// ---------------------------------------------------------------- drawing while it is worked on
+// Faces to a mesh, about: few enough that sending one again is quick, enough that a large body is not thousands of things to draw.
+const TOGETHER: u64 = 8192
+pub type Drawn = struct { meshes: array<frame.Mesh>, inks: array<u32> }
+// The body in pieces, each drawn in one colour, shaded round all over. key: a number that is this body's alone among all named meshes,
+// the piece is added to it; the keys key .. key + 1048575 are taken. Afterwards `renew` the meshes after each touch: only pieces
+// under the brush are written and sent again.
+pub fn meshes(c: ref<Clay>, b: ref<body.Body>, key: u64) -> Drawn effects {alloc} {
+  var out: Drawn = Drawn {meshes: array.new(), inks: array.new()}
+  var inks: array<u32> = array.new()
+  var group: array<u32> = show.sort_inks(b, inks)
+  let laid: bool = show.mapped(b)
+  c.pieces = array.new()
+  c.piece_of = array.repeat(0, body.face_count(b))
+  // The piece now open for each colour, and how many faces it has.
+  var open: array<u32> = array.repeat(body.NONE, array.len(inks))
+  var full: array<u64> = array.repeat(0, array.len(inks))
+  // For each vertex what was last written for it: piece, place in the piece, map place, and the one before.
+  var last: array<u32> = array.repeat(body.NONE, body.vert_count(b))
+  var written: array<show.Written> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == tree.size(c.faces) { break }
+    let f: u64 = tree.item_at(c.faces, i)
+    let to: u64 = body.at32(group, f)
+    if ((array.get(open, to) == body.NONE) or array.get(full, to) == TOGETHER) {
+      array.set(open, to, body.slim(array.len(c.pieces)))
+      array.set(full, to, 0)
+      let ink: u32 = array.get(inks, to)
+      array.push(out.meshes, frame.named(frame.mesh(array.new(), array.new(), array.new()), key + array.len(c.pieces), 1))
+      array.push(c.pieces, Piece {verts: array.new(), ink: ink, version: 1, stale: false})
+      array.push(out.inks, ink)
+    }
+    array.set(full, to, array.get(full, to) + 1)
+    let p: u32 = array.get(open, to)
+    array.set(c.piece_of, f, p)
+    let mesh: ref<frame.Mesh> = array.borrow(out.meshes, body.wide(p))
+    let piece: ref<Piece> = array.borrow(c.pieces, body.wide(p))
+    show.cut(b, f, c.cutter)
+    let start: u64 = body.first(b, f)
+    var k: u64 = 0
+    loop {
+      if k == array.len(c.cutter.out) { break }
+      let corner: u64 = start + body.at32(c.cutter.out, k)
+      let v: u64 = body.vert_of(b, corner)
+      let uv: body.Uv = if laid { array.get(b.uvs, corner) } else { body.no_uv() }
+      var had: u32 = array.get(last, v)
+      loop {
+        if (had == body.NONE) { break }
+        let w: show.Written = array.get(written, body.wide(had))
+        if w.mesh == p and body.uv_eq(w.uv, uv) { break }
+        had = w.before
+      }
+      if (had == body.NONE) {
+        had = body.slim(array.len(written))
+        array.push(written, show.Written {mesh: p, at: body.slim(array.len(piece.verts)), uv: uv, ink: 0, before: array.get(last, v)})
+        array.set(last, v, had)
+        array.push(piece.verts, body.slim(v))
+        show.push3(mesh.positions, body.where(b, v))
+        show.push3(mesh.normals, to_draw(array.get(c.normals, v)))
+        if laid {
+          array.push(mesh.uvs, uv.u)
+          array.push(mesh.uvs, uv.v)
+        }
+      }
+      array.push(mesh.indices, array.get(written, body.wide(had)).at)
+      k += 1
+    }
+    i += 1
+  }
+  out
+}
+// Bring meshes made by `meshes` up to date; gives how many were written.
+pub fn renew(c: ref<Clay>, b: ref<body.Body>, drawn: ref<array<frame.Mesh>>) -> u64 effects {} {
+  var many: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i == array.len(c.pieces) or i == array.len(drawn) { break }
+    let piece: ref<Piece> = array.borrow(c.pieces, i)
+    if piece.stale {
+      let mesh: ref<frame.Mesh> = array.borrow(drawn, i)
+      var j: u64 = 0
+      loop {
+        if j == array.len(piece.verts) { break }
+        let v: u64 = body.at32(piece.verts, j)
+        put3(mesh.positions, j, body.where(b, v))
+        put3(mesh.normals, j, to_draw(array.get(c.normals, v)))
+        j += 1
+      }
+      piece.stale = false
+      piece.version += 1
+      mesh.version = piece.version
+      many += 1
+    }
+    i += 1
+  }
+  many
+}
+fn put3(out: ref<array<f32>>, i: u64, v: space.Vec) -> unit effects {} {
+  array.set(out, i * 3, cast.float(v.x))
+  array.set(out, i * 3 + 1, cast.float(v.y))
+  array.set(out, i * 3 + 2, cast.float(v.z))
+}
+// To draw with: always a direction.
+fn to_draw(n: space.Vec) -> space.Vec effects {} { if n.x == 0.0 and n.y == 0.0 and n.z == 0.0 { space.vec(0.0, 1.0, 0.0) } else { n } }
+pub fn normal(c: ref<Clay>, v: u64) -> space.Vec effects {} { to_draw(array.get(c.normals, v)) }

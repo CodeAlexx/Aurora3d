@@ -1,0 +1,964 @@
+// A body: an editable mesh of vertices, edges and faces with any number of sides. Everything an operation needs
+// is here: adding, taking away, connecting (`knit`), looking things up (`Links`) and a full check (`problem`).
+//
+// An element is named two ways. Its slot is its place in the lists; it is quick, and changes whenever something is
+// taken away. Its id never changes and is never given out twice. Faces run counter-clockwise seen from outside.
+// Between two vertices there is at most one edge; any number of faces may use it, and a closed body is one where
+// every edge is run through as often one way as the other.
+//
+// Operations change a body in three steps: kill the faces that go, add the new ones, `knit`. Until `knit` has run
+// the body is not whole. All operations finish with a whole body or refuse and leave the body alone.
+module toolkit.scene3d.model.body
+import "../space.ai" as space
+import std.float as fl
+import std.float_format as float_format
+
+// Marks of an edge, a face and a vertex. A wire edge or a lone vertex is meant to be there without a face.
+pub const CHOSEN: u32 = 1
+pub const SHARP: u32 = 2
+pub const SMOOTH: u32 = 2
+pub const WIRE: u32 = 4
+pub const NONE: u32 = 4294967295
+// The upper half of a vertex's marks: how much it is held still while sculpting, 0 not at all, 65535 fully.
+pub const MASK: u32 = 4294901760
+// How much one body may hold; every slot must fit 32 bits.
+pub const MOST_FACES: u64 = 50000000
+pub const MOST_CORNERS: u64 = 400000000
+pub const FARTHEST: f64 = 1000000.0
+
+pub type Vertex = struct { id: u32, marks: u32 }
+// SHARP breaks round shading. crease 0..1: how much a smooth subdivision keeps the edge.
+pub type Edge = struct { a: u32, b: u32, id: u32, marks: u32, crease: f32 }
+// SMOOTH faces are shaded round.
+pub type Face = struct { first: u32, count: u32, id: u32, marks: u32 }
+// e is the edge from this corner to the next one of its face.
+pub type Corner = struct { v: u32, e: u32 }
+pub type Uv = struct { u: f32, v: f32 }
+// inks: the colour of each corner, 0xFFRRGGBB; 0 is the colour of the object.
+pub type Body = struct { at: array<space.Vec>, verts: array<Vertex>, edges: array<Edge>, faces: array<Face>, corners: array<Corner>,
+  uvs: array<Uv>, inks: array<u32>, next_vert: u32, next_edge: u32, next_face: u32 }
+
+// A face being put together.
+pub type Ring = struct { v: array<u32>, uvs: array<Uv>, inks: array<u32> }
+// What an edge between two vertices is to be like once `knit` has made or found it. marks are added.
+pub type Hint = struct { a: u32, b: u32, marks: u32, crease: f32 }
+
+pub fn empty() -> Body effects {alloc} {
+  Body {at: array.new(), verts: array.new(), edges: array.new(), faces: array.new(), corners: array.new(), uvs: array.new(), inks: array.new(),
+    next_vert: 1, next_edge: 1, next_face: 1}
+}
+pub fn copy(b: ref<Body>) -> Body effects {alloc} {
+  Body {at: array.copy(array.view(b.at)), verts: array.copy(array.view(b.verts)), edges: array.copy(array.view(b.edges)),
+    faces: array.copy(array.view(b.faces)), corners: array.copy(array.view(b.corners)), uvs: array.copy(array.view(b.uvs)),
+    inks: array.copy(array.view(b.inks)), next_vert: b.next_vert, next_edge: b.next_edge, next_face: b.next_face}
+}
+pub fn vert_count(b: ref<Body>) -> u64 effects {} { array.len(b.at) }
+pub fn edge_count(b: ref<Body>) -> u64 effects {} { array.len(b.edges) }
+pub fn face_count(b: ref<Body>) -> u64 effects {} { array.len(b.faces) }
+pub fn corner_count(b: ref<Body>) -> u64 effects {} { array.len(b.corners) }
+
+// ---------------------------------------------------------------- reading
+pub fn wide(x: u32) -> u64 effects {} { cast.wrap(x) }
+pub fn slim(x: u64) -> u32 effects {} { cast.wrap(x) }
+pub fn count_f(x: u64) -> f64 effects {} { cast.float(x) }
+pub fn at32(xs: ref<array<u32>>, i: u64) -> u64 effects {} { cast.wrap(array.get(xs, i)) }
+pub fn lesser(a: f64, b: f64) -> f64 effects {} { if a < b { a } else { b } }
+pub fn greater(a: f64, b: f64) -> f64 effects {} { if a > b { a } else { b } }
+pub fn low_of(a: space.Vec, b: space.Vec) -> space.Vec effects {} { space.vec(lesser(a.x, b.x), lesser(a.y, b.y), lesser(a.z, b.z)) }
+pub fn high_of(a: space.Vec, b: space.Vec) -> space.Vec effects {} { space.vec(greater(a.x, b.x), greater(a.y, b.y), greater(a.z, b.z)) }
+pub fn axis_of(v: space.Vec, axis: u64) -> f64 effects {} { if axis == 0 { v.x } else if axis == 1 { v.y } else { v.z } }
+pub fn where(b: ref<Body>, v: u64) -> space.Vec effects {} { array.get(b.at, v) }
+pub fn sides(b: ref<Body>, f: u64) -> u64 effects {} { wide(array.get(b.faces, f).count) }
+pub fn first(b: ref<Body>, f: u64) -> u64 effects {} { wide(array.get(b.faces, f).first) }
+pub fn vert_of(b: ref<Body>, corner: u64) -> u64 effects {} { wide(array.get(b.corners, corner).v) }
+pub fn edge_of(b: ref<Body>, corner: u64) -> u64 effects {} { wide(array.get(b.corners, corner).e) }
+pub fn point_of(b: ref<Body>, corner: u64) -> space.Vec effects {} { array.get(b.at, vert_of(b, corner)) }
+// The corner after or before one in a face.
+pub fn after(face: Face, corner: u64) -> u64 effects {} {
+  let start: u64 = wide(face.first)
+  let next: u64 = corner + 1
+  if next == start + wide(face.count) { start } else { next }
+}
+pub fn before(face: Face, corner: u64) -> u64 effects {} {
+  let start: u64 = wide(face.first)
+  if corner == start { start + wide(face.count) - 1 } else { corner - 1 }
+}
+pub fn other_end(e: Edge, v: u64) -> u64 effects {} { if wide(e.a) == v { wide(e.b) } else { wide(e.a) } }
+pub fn vert_chosen(b: ref<Body>, v: u64) -> bool effects {} { array.get(b.verts, v).marks & CHOSEN != 0 }
+pub fn edge_chosen(b: ref<Body>, e: u64) -> bool effects {} { array.get(b.edges, e).marks & CHOSEN != 0 }
+pub fn face_chosen(b: ref<Body>, f: u64) -> bool effects {} { array.get(b.faces, f).marks & CHOSEN != 0 }
+pub fn choose_vert(b: ref<Body>, slot: u64, on: bool) -> unit effects {} {
+  let e: ref<Vertex> = array.borrow(b.verts, slot)
+  if on { e.marks |= CHOSEN } else { e.marks &= ~CHOSEN }
+}
+pub fn choose_edge(b: ref<Body>, slot: u64, on: bool) -> unit effects {} {
+  let e: ref<Edge> = array.borrow(b.edges, slot)
+  if on { e.marks |= CHOSEN } else { e.marks &= ~CHOSEN }
+}
+pub fn choose_face(b: ref<Body>, slot: u64, on: bool) -> unit effects {} {
+  let e: ref<Face> = array.borrow(b.faces, slot)
+  if on { e.marks |= CHOSEN } else { e.marks &= ~CHOSEN }
+}
+pub fn choose_nothing(b: ref<Body>) -> unit effects {} {
+  var i: u64 = 0
+  loop {
+    if i == vert_count(b) { break }
+    choose_vert(b, i, false)
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == edge_count(b) { break }
+    choose_edge(b, i, false)
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == face_count(b) { break }
+    choose_face(b, i, false)
+    i += 1
+  }
+}
+pub fn vec_eq(a: space.Vec, b: space.Vec) -> bool effects {} { a.x == b.x and a.y == b.y and a.z == b.z }
+
+// Twice the area of a face as a vector along its normal, for any polygon, bent ones too (Newell's method). Taken
+// about the first corner, so that a small face far from the origin keeps its digits.
+pub fn face_area(b: ref<Body>, f: u64) -> space.Vec effects {} {
+  let face: Face = array.get(b.faces, f)
+  let start: u64 = wide(face.first)
+  let count: u64 = wide(face.count)
+  if count < 3 { return space.zero() }
+  let from_here: space.Vec = point_of(b, start)
+  var sum: space.Vec = space.zero()
+  var last: space.Vec = space.minus(point_of(b, start + 1), from_here)
+  var i: u64 = 2
+  loop {
+    if i == count { break }
+    let here: space.Vec = space.minus(point_of(b, start + i), from_here)
+    sum = space.plus(sum, space.cross(last, here))
+    last = here
+    i += 1
+  }
+  sum
+}
+// Length 1, or `otherwise` for no direction at all. Very short vectors still have one.
+pub fn direction(v: space.Vec, otherwise: space.Vec) -> space.Vec effects {} {
+  let most: f64 = greater(fl.abs(v.x), greater(fl.abs(v.y), fl.abs(v.z)))
+  if not (most > 1.0e-150) or not fl.is_finite(most) { return otherwise }
+  let near_one: space.Vec = space.times(v, 1.0 / most)
+  space.times(near_one, 1.0 / space.length(near_one))
+}
+pub fn face_normal(b: ref<Body>, f: u64) -> space.Vec effects {} { direction(face_area(b, f), space.zero()) }
+pub fn face_middle(b: ref<Body>, f: u64) -> space.Vec effects {} {
+  let face: Face = array.get(b.faces, f)
+  var sum: space.Vec = space.zero()
+  var i: u64 = 0
+  let count: u64 = wide(face.count)
+  loop {
+    if i == count { break }
+    sum = space.plus(sum, point_of(b, wide(face.first) + i))
+    i += 1
+  }
+  space.times(sum, 1.0 / count_f(count))
+}
+
+// ---------------------------------------------------------------- a table of pairs
+// An open-addressed table from a 64-bit key, usually a pair of slots, to a slot.
+pub type Pairs = struct { keys: array<u64>, values: array<u32>, mask: u64, count: u64 }
+const FREE: u64 = 18446744073709551615
+pub fn pairs(expected: u64) -> Pairs effects {alloc} {
+  var size: u64 = 16
+  loop {
+    if size >= expected * 2 { break }
+    size *= 2
+  }
+  Pairs {keys: array.repeat(FREE, size), values: array.repeat(0, size), mask: size - 1, count: 0}
+}
+pub fn spread(key: u64) -> u64 effects {} {
+  let a: u64 = mul.wrap(key ^ (key >> 32), 11400714819323198485)
+  a ^ (a >> 29)
+}
+pub fn key_of(a: u64, b: u64) -> u64 effects {} { if a < b { (a << 32) | b } else { (b << 32) | a } }
+pub fn find_key(t: ref<Pairs>, key: u64) -> option<u64> effects {} {
+  let mask: u64 = t.mask
+  var i: u64 = spread(key) & mask
+  loop {
+    let held: u64 = array.get(t.keys, i)
+    if held == key { return option.some(at32(t.values, i)) }
+    if held == FREE { return option.none() }
+    i = (i + 1) & mask
+  }
+  option.none()
+}
+pub fn put_key(t: ref<Pairs>, key: u64, value: u64) -> unit effects {alloc} {
+  if (t.count + 1) * 4 > (t.mask + 1) * 3 { grow_pairs(t) }
+  let mask: u64 = t.mask
+  var i: u64 = spread(key) & mask
+  loop {
+    let held: u64 = array.get(t.keys, i)
+    if held == key { break }
+    if held == FREE {
+      array.set(t.keys, i, key)
+      t.count += 1
+      break
+    }
+    i = (i + 1) & mask
+  }
+  array.set(t.values, i, slim(value))
+}
+fn grow_pairs(t: ref<Pairs>) -> unit effects {alloc} {
+  let size: u64 = (t.mask + 1) * 2
+  var keys: array<u64> = array.repeat(FREE, size)
+  var values: array<u32> = array.repeat(0, size)
+  var i: u64 = 0
+  loop {
+    if i > t.mask { break }
+    let key: u64 = array.get(t.keys, i)
+    if key != FREE {
+      var j: u64 = spread(key) & (size - 1)
+      loop {
+        if array.get(keys, j) == FREE { break }
+        j = (j + 1) & (size - 1)
+      }
+      array.set(keys, j, key)
+      array.set(values, j, array.get(t.values, i))
+    }
+    i += 1
+  }
+  t.keys = keys
+  t.values = values
+  t.mask = size - 1
+}
+
+// ---------------------------------------------------------------- who touches whom
+// The corners that run along each edge, the face of each corner, and the edges at each vertex. Made once by an
+// operation that needs them; stale after `knit`.
+pub type Links = struct { edge_first: array<u32>, edge_corner: array<u32>, corner_face: array<u32>, vert_first: array<u32>, vert_edge: array<u32> }
+fn add_up(xs: ref<array<u32>>) -> unit effects {} {
+  var sum: u32 = 0
+  var i: u64 = 0
+  loop {
+    if i == array.len(xs) { break }
+    sum += array.get(xs, i)
+    array.set(xs, i, sum)
+    i += 1
+  }
+}
+pub fn links(b: ref<Body>) -> Links effects {alloc} {
+  let edges: u64 = edge_count(b)
+  let corners: u64 = corner_count(b)
+  let verts: u64 = vert_count(b)
+  var edge_first: array<u32> = array.repeat(0, edges + 2)
+  var edge_corner: array<u32> = array.repeat(0, corners)
+  var corner_face: array<u32> = array.repeat(0, corners)
+  var i: u64 = 0
+  loop {
+    if i == corners { break }
+    let e: u64 = edge_of(b, i)
+    array.set(edge_first, e + 2, array.get(edge_first, e + 2) + 1)
+    i += 1
+  }
+  add_up(edge_first)
+  i = 0
+  loop {
+    if i == corners { break }
+    let e: u64 = edge_of(b, i) + 1
+    let slot: u32 = array.get(edge_first, e)
+    array.set(edge_corner, wide(slot), slim(i))
+    array.set(edge_first, e, slot + 1)
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == face_count(b) { break }
+    let face: Face = array.get(b.faces, i)
+    var j: u64 = wide(face.first)
+    let stop: u64 = j + wide(face.count)
+    loop {
+      if j == stop { break }
+      array.set(corner_face, j, slim(i))
+      j += 1
+    }
+    i += 1
+  }
+  var vert_first: array<u32> = array.repeat(0, verts + 2)
+  var vert_edge: array<u32> = array.repeat(0, edges * 2)
+  i = 0
+  loop {
+    if i == edges { break }
+    let e: Edge = array.get(b.edges, i)
+    array.set(vert_first, wide(e.a) + 2, array.get(vert_first, wide(e.a) + 2) + 1)
+    array.set(vert_first, wide(e.b) + 2, array.get(vert_first, wide(e.b) + 2) + 1)
+    i += 1
+  }
+  add_up(vert_first)
+  i = 0
+  loop {
+    if i == edges { break }
+    let e: Edge = array.get(b.edges, i)
+    let p: u32 = array.get(vert_first, wide(e.a) + 1)
+    array.set(vert_edge, wide(p), slim(i))
+    array.set(vert_first, wide(e.a) + 1, p + 1)
+    let q: u32 = array.get(vert_first, wide(e.b) + 1)
+    array.set(vert_edge, wide(q), slim(i))
+    array.set(vert_first, wide(e.b) + 1, q + 1)
+    i += 1
+  }
+  Links {edge_first: edge_first, edge_corner: edge_corner, corner_face: corner_face, vert_first: vert_first, vert_edge: vert_edge}
+}
+pub fn uses(l: ref<Links>, e: u64) -> u64 effects {} { at32(l.edge_first, e + 1) - at32(l.edge_first, e) }
+pub fn use_at(l: ref<Links>, e: u64, i: u64) -> u64 effects {} { at32(l.edge_corner, at32(l.edge_first, e) + i) }
+pub fn face_at(l: ref<Links>, corner: u64) -> u64 effects {} { at32(l.corner_face, corner) }
+pub fn edges_at(l: ref<Links>, v: u64) -> u64 effects {} { at32(l.vert_first, v + 1) - at32(l.vert_first, v) }
+pub fn edge_at(l: ref<Links>, v: u64, i: u64) -> u64 effects {} { at32(l.vert_edge, at32(l.vert_first, v) + i) }
+pub fn edge_between(b: ref<Body>, l: ref<Links>, v: u64, w: u64) -> option<u64> effects {} {
+  var i: u64 = 0
+  let many: u64 = edges_at(l, v)
+  loop {
+    if i == many { break }
+    let e: u64 = edge_at(l, v, i)
+    if other_end(array.get(b.edges, e), v) == w { return option.some(e) }
+    i += 1
+  }
+  option.none()
+}
+// The other corner along the edge of this one, when the edge joins exactly two faces that agree on what is outside.
+pub fn across(b: ref<Body>, l: ref<Links>, corner: u64) -> option<u64> effects {} {
+  let e: u64 = edge_of(b, corner)
+  if uses(l, e) != 2 { return option.none() }
+  let one: u64 = use_at(l, e, 0)
+  let other: u64 = if one == corner { use_at(l, e, 1) } else { one }
+  if vert_of(b, other) == vert_of(b, corner) { return option.none() }
+  option.some(other)
+}
+
+// ---------------------------------------------------------------- building
+pub fn ring() -> Ring effects {alloc} { Ring {v: array.new(), uvs: array.new(), inks: array.new()} }
+pub fn shorten<T>(xs: ref<array<T>>, size: u64) -> unit effects {} {
+  loop {
+    if array.len(xs) <= size { break }
+    let _ = array.pop(xs)
+  }
+}
+pub fn clear(r: ref<Ring>) -> unit effects {} {
+  shorten(struct.borrow(r, field=v), 0)
+  shorten(struct.borrow(r, field=uvs), 0)
+  shorten(struct.borrow(r, field=inks), 0)
+}
+pub fn put(r: ref<Ring>, v: u64, uv: Uv, ink: u32) -> unit effects {alloc} {
+  array.push(r.v, slim(v))
+  array.push(r.uvs, uv)
+  array.push(r.inks, ink)
+}
+pub fn no_uv() -> Uv effects {} { Uv {u: 0.0, v: 0.0} }
+// How much a vertex is held still while sculpting, 0 to 1.
+pub fn held_still(b: ref<Body>, v: u64) -> f64 effects {} { count_f(wide(array.get(b.verts, v).marks >> 16)) / 65535.0 }
+pub fn with_hold(marks: u32, much: f64) -> u32 effects {} {
+  let part: u32 = cast.sat(fl.round(lesser(greater(much, 0.0), 1.0) * 65535.0))
+  (marks & 65535) | (part << 16)
+}
+pub fn hold_still(b: ref<Body>, v: u64, much: f64) -> unit effects {} {
+  let e: ref<Vertex> = array.borrow(b.verts, v)
+  e.marks = with_hold(e.marks, much)
+}
+// The mean of the corners of a face.
+pub fn face_hold(b: ref<Body>, f: u64) -> f64 effects {} {
+  var sum: f64 = 0.0
+  var i: u64 = first(b, f)
+  let stop: u64 = i + sides(b, f)
+  loop {
+    if i == stop { break }
+    sum += held_still(b, vert_of(b, i))
+    i += 1
+  }
+  sum / count_f(sides(b, f))
+}
+// No map any more, on any face.
+pub fn forget_map(b: ref<Body>) -> unit effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(b.uvs) { break }
+    array.set(b.uvs, i, no_uv())
+    i += 1
+  }
+}
+pub fn put_bare(r: ref<Ring>, v: u64) -> unit effects {alloc} { put(r, v, no_uv(), 0) }
+// Vertex v with the map place and colour of a corner.
+pub fn put_like(r: ref<Ring>, b: ref<Body>, v: u64, corner: u64) -> unit effects {alloc} {
+  put(r, v, array.get(b.uvs, corner), array.get(b.inks, corner))
+}
+pub fn mix_ink(a: u32, b: u32, t: f64) -> u32 effects {} {
+  if a == b { return a }
+  if a == 0 or b == 0 { return if t < 0.5 { a } else { b } }
+  var out: u32 = 0
+  var shift: u32 = 0
+  loop {
+    if shift == 32 { break }
+    let p: f64 = cast.float((a >> shift) & 255)
+    let q: f64 = cast.float((b >> shift) & 255)
+    let m: u32 = cast.sat(fl.round(p + (q - p) * t))
+    out |= m << shift
+    shift += 8
+  }
+  out
+}
+pub fn mix_uv(a: Uv, b: Uv, t: f64) -> Uv effects {} {
+  let k: f32 = cast.float(t)
+  Uv {u: a.u + (b.u - a.u) * k, v: a.v + (b.v - a.v) * k}
+}
+// Vertex v somewhere between two corners.
+pub fn put_between(r: ref<Ring>, b: ref<Body>, v: u64, c: u64, d: u64, t: f64) -> unit effects {alloc} {
+  put(r, v, mix_uv(array.get(b.uvs, c), array.get(b.uvs, d), t), mix_ink(array.get(b.inks, c), array.get(b.inks, d), t))
+}
+pub fn put_face(r: ref<Ring>, b: ref<Body>, f: u64) -> unit effects {alloc} {
+  var i: u64 = first(b, f)
+  let stop: u64 = i + sides(b, f)
+  loop {
+    if i == stop { break }
+    put_like(r, b, vert_of(b, i), i)
+    i += 1
+  }
+}
+pub fn reverse(r: ref<Ring>) -> unit effects {} {
+  let n: u64 = array.len(r.v)
+  var i: u64 = 0
+  loop {
+    if i * 2 + 1 >= n { break }
+    array.swap(r.v, i, n - 1 - i)
+    array.swap(r.uvs, i, n - 1 - i)
+    array.swap(r.inks, i, n - 1 - i)
+    i += 1
+  }
+}
+pub fn add_vert(b: ref<Body>, at: space.Vec) -> u64 effects {alloc} {
+  let slot: u64 = vert_count(b)
+  array.push(b.at, at)
+  array.push(b.verts, Vertex {id: b.next_vert, marks: 0})
+  b.next_vert += 1
+  slot
+}
+// An edge without a face. The caller makes sure there is none between the two yet.
+pub fn add_wire(b: ref<Body>, a: u64, c: u64) -> u64 effects {alloc} {
+  let slot: u64 = edge_count(b)
+  array.push(b.edges, Edge {a: slim(a), b: slim(c), id: b.next_edge, marks: WIRE, crease: 0.0})
+  b.next_edge += 1
+  slot
+}
+// The ring as a new face. id 0 gives it a new id; a changed face keeps the one it had. A ring of fewer than 3 is not added.
+pub fn add_face(b: ref<Body>, r: ref<Ring>, id: u32, marks: u32) -> u64 effects {alloc} {
+  let count: u64 = array.len(r.v)
+  let slot: u64 = face_count(b)
+  if count < 3 { return slot }
+  let start: u64 = corner_count(b)
+  var i: u64 = 0
+  loop {
+    if i == count { break }
+    array.push(b.corners, Corner {v: array.get(r.v, i), e: NONE})
+    array.push(b.uvs, array.get(r.uvs, i))
+    array.push(b.inks, array.get(r.inks, i))
+    i += 1
+  }
+  let name: u32 = if id == 0 { b.next_face } else { id }
+  if id == 0 { b.next_face += 1 }
+  array.push(b.faces, Face {first: slim(start), count: slim(count), id: name, marks: marks})
+  slot
+}
+pub fn kill_face(b: ref<Body>, f: u64) -> unit effects {} {
+  let face: ref<Face> = array.borrow(b.faces, f)
+  face.count = 0
+}
+pub fn dead(b: ref<Body>, f: u64) -> bool effects {} { array.get(b.faces, f).count == 0 }
+pub fn no_hints() -> array<Hint> effects {alloc} { array.new() }
+pub fn hint(a: u64, b: u64, marks: u32, crease: f32) -> Hint effects {} { Hint {a: slim(a), b: slim(b), marks: marks, crease: crease} }
+// The two halves of an edge are to be like the whole.
+pub fn halves(hints: ref<array<Hint>>, e: Edge, middle: u64) -> unit effects {alloc} {
+  if e.marks & ~WIRE == 0 and e.crease == 0.0 { return () }
+  array.push(hints, Hint {a: e.a, b: slim(middle), marks: e.marks & ~WIRE, crease: e.crease})
+  array.push(hints, Hint {a: slim(middle), b: e.b, marks: e.marks & ~WIRE, crease: e.crease})
+}
+
+// Make the body whole again: give every new corner its edge, drop dead faces, edges no face uses any more and
+// vertices no edge uses any more, and close the gaps. Slots change; ids do not.
+pub fn knit(b: ref<Body>, hints: ref<array<Hint>>) -> unit effects {alloc} {
+  connect(b, hints)
+  pack(b)
+}
+fn connect(b: ref<Body>, hints: ref<array<Hint>>) -> unit effects {alloc} {
+  // Which vertices have new corners: only edges between those can be meant.
+  var hot: array<bool> = array.repeat(false, vert_count(b))
+  var fresh: u64 = 0
+  let faces: u64 = face_count(b)
+  var f: u64 = 0
+  loop {
+    if f == faces { break }
+    let face: Face = array.get(b.faces, f)
+    // New corners come a face at a time, so the first one tells.
+    if face.count > 0 and array.get(b.corners, wide(face.first)).e == NONE {
+      var i: u64 = wide(face.first)
+      let stop: u64 = i + wide(face.count)
+      loop {
+        if i == stop { break }
+        array.set(hot, vert_of(b, i), true)
+        i += 1
+      }
+      fresh += wide(face.count)
+    }
+    f += 1
+  }
+  var h: u64 = 0
+  loop {
+    if h == array.len(hints) { break }
+    array.set(hot, wide(array.get(hints, h).a), true)
+    array.set(hot, wide(array.get(hints, h).b), true)
+    h += 1
+  }
+  if fresh == 0 and h == 0 { return () }
+  var held: Pairs = pairs(fresh)
+  var e: u64 = 0
+  loop {
+    if e == edge_count(b) { break }
+    let edge: Edge = array.get(b.edges, e)
+    if array.get(hot, wide(edge.a)) and array.get(hot, wide(edge.b)) { put_key(held, key_of(wide(edge.a), wide(edge.b)), e) }
+    e += 1
+  }
+  f = 0
+  loop {
+    if f == faces { break }
+    let face: Face = array.get(b.faces, f)
+    if face.count > 0 and array.get(b.corners, wide(face.first)).e == NONE {
+      var i: u64 = wide(face.first)
+      let stop: u64 = i + wide(face.count)
+      loop {
+        if i == stop { break }
+        let from_here: u64 = vert_of(b, i)
+        let to: u64 = vert_of(b, after(face, i))
+        let key: u64 = key_of(from_here, to)
+        let slot: u64 = match find_key(held, key) {
+          some(found) => found,
+          none => {
+            let made: u64 = add_wire(b, from_here, to)
+            put_key(held, key, made)
+            made },
+        }
+        array.set(b.corners, i, Corner {v: slim(from_here), e: slim(slot)})
+        i += 1
+      }
+    }
+    f += 1
+  }
+  h = 0
+  loop {
+    if h == array.len(hints) { break }
+    let wish: Hint = array.get(hints, h)
+    match find_key(held, key_of(wide(wish.a), wide(wish.b))) {
+      some(found) => {
+        let edge: ref<Edge> = array.borrow(b.edges, found)
+        edge.marks |= wish.marks
+        if wish.crease > edge.crease { edge.crease = wish.crease } },
+      none => {},
+    }
+    h += 1
+  }
+}
+fn pack(b: ref<Body>) -> unit effects {alloc} {
+  let edges: u64 = edge_count(b)
+  let verts: u64 = vert_count(b)
+  var used: array<bool> = array.repeat(false, edges)
+  var to_face: u64 = 0
+  var to_corner: u64 = 0
+  var f: u64 = 0
+  loop {
+    if f == face_count(b) { break }
+    let face: Face = array.get(b.faces, f)
+    let count: u64 = wide(face.count)
+    if count > 0 {
+      let start: u64 = wide(face.first)
+      var i: u64 = 0
+      loop {
+        if i == count { break }
+        let c: Corner = array.get(b.corners, start + i)
+        array.set(used, wide(c.e), true)
+        if start != to_corner {
+          array.set(b.corners, to_corner + i, c)
+          array.set(b.uvs, to_corner + i, array.get(b.uvs, start + i))
+          array.set(b.inks, to_corner + i, array.get(b.inks, start + i))
+        }
+        i += 1
+      }
+      array.set(b.faces, to_face, Face {first: slim(to_corner), count: face.count, id: face.id, marks: face.marks})
+      to_face += 1
+      to_corner += count
+    }
+    f += 1
+  }
+  shorten(struct.borrow(b, field=faces), to_face)
+  shorten(struct.borrow(b, field=corners), to_corner)
+  shorten(struct.borrow(b, field=uvs), to_corner)
+  shorten(struct.borrow(b, field=inks), to_corner)
+  var edge_to: array<u32> = array.repeat(NONE, edges)
+  var vert_to: array<u32> = array.repeat(NONE, verts)
+  var next: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i == edges { break }
+    var e: Edge = array.get(b.edges, i)
+    let on: bool = array.get(used, i)
+    if on { e.marks &= ~WIRE }
+    if on or e.marks & WIRE != 0 {
+      array.set(edge_to, i, slim(next))
+      array.set(vert_to, wide(e.a), 0)
+      array.set(vert_to, wide(e.b), 0)
+      array.set(b.edges, next, e)
+      next += 1
+    }
+    i += 1
+  }
+  let edges_moved: bool = next != edges
+  shorten(struct.borrow(b, field=edges), next)
+  next = 0
+  i = 0
+  loop {
+    if i == verts { break }
+    var v: Vertex = array.get(b.verts, i)
+    let on: bool = array.get(vert_to, i) == 0
+    if on { v.marks &= ~WIRE }
+    if on or v.marks & WIRE != 0 {
+      array.set(vert_to, i, slim(next))
+      array.set(b.verts, next, v)
+      if next != i { array.set(b.at, next, array.get(b.at, i)) }
+      next += 1
+    }
+    i += 1
+  }
+  let verts_moved: bool = next != verts
+  shorten(struct.borrow(b, field=at), next)
+  shorten(struct.borrow(b, field=verts), next)
+  if verts_moved {
+    i = 0
+    loop {
+      if i == edge_count(b) { break }
+      let e: ref<Edge> = array.borrow(b.edges, i)
+      e.a = array.get(vert_to, wide(e.a))
+      e.b = array.get(vert_to, wide(e.b))
+      i += 1
+    }
+  }
+  if verts_moved or edges_moved {
+    i = 0
+    loop {
+      if i == corner_count(b) { break }
+      let c: Corner = array.get(b.corners, i)
+      array.set(b.corners, i, Corner {v: array.get(vert_to, wide(c.v)), e: array.get(edge_to, wide(c.e))})
+      i += 1
+    }
+  }
+}
+// Everything of `other` as well, with new ids. Returns the slot of its first vertex.
+pub fn join(b: ref<Body>, other: ref<Body>) -> u64 effects {alloc} {
+  let verts: u64 = vert_count(b)
+  let edges: u64 = edge_count(b)
+  let corners: u64 = corner_count(b)
+  var i: u64 = 0
+  loop {
+    if i == vert_count(other) { break }
+    array.push(b.at, array.get(other.at, i))
+    array.push(b.verts, Vertex {id: b.next_vert, marks: array.get(other.verts, i).marks})
+    b.next_vert += 1
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == edge_count(other) { break }
+    let e: Edge = array.get(other.edges, i)
+    array.push(b.edges, Edge {a: slim(wide(e.a) + verts), b: slim(wide(e.b) + verts), id: b.next_edge, marks: e.marks, crease: e.crease})
+    b.next_edge += 1
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == face_count(other) { break }
+    let f: Face = array.get(other.faces, i)
+    array.push(b.faces, Face {first: slim(wide(f.first) + corners), count: f.count, id: b.next_face, marks: f.marks})
+    b.next_face += 1
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == corner_count(other) { break }
+    let c: Corner = array.get(other.corners, i)
+    array.push(b.corners, Corner {v: slim(wide(c.v) + verts), e: slim(wide(c.e) + edges)})
+    array.push(b.uvs, array.get(other.uvs, i))
+    array.push(b.inks, array.get(other.inks, i))
+    i += 1
+  }
+  verts
+}
+// Turn a face over. Its edges stay as they are, so the body stays whole.
+pub fn flip_face(b: ref<Body>, f: u64) -> unit effects {} {
+  let start: u64 = first(b, f)
+  let count: u64 = sides(b, f)
+  // Corners c0 c1 .. cn-1 become c0 cn-1 .. c1; the edge that led into a corner now leads out of it.
+  let into_first: u32 = array.get(b.corners, start + count - 1).e
+  var i: u64 = 1
+  loop {
+    if i * 2 >= count { break }
+    array.swap(b.corners, start + i, start + count - i)
+    array.swap(b.uvs, start + i, start + count - i)
+    array.swap(b.inks, start + i, start + count - i)
+    i += 1
+  }
+  shift_edges(b, start, count, into_first)
+}
+// Place i > 0 holds old corner n-i and needs the edge out of old corner n-i-1, which stands at place i+1.
+fn shift_edges(b: ref<Body>, start: u64, count: u64, into_first: u32) -> unit effects {} {
+  let out_of_first: u32 = array.get(b.corners, start).e
+  var i: u64 = 1
+  loop {
+    if i == count { break }
+    let e: u32 = if i + 1 == count { out_of_first } else { array.get(b.corners, start + i + 1).e }
+    let c: ref<Corner> = array.borrow(b.corners, start + i)
+    c.e = e
+    i += 1
+  }
+  let c: ref<Corner> = array.borrow(b.corners, start)
+  c.e = into_first
+}
+// A body in another place. A placement that turns it inside out has its faces turned over, so outside stays outside.
+pub fn placed(b: ref<Body>, m: space.Place) -> unit effects {} {
+  var i: u64 = 0
+  loop {
+    if i == vert_count(b) { break }
+    array.set(b.at, i, space.point(m, where(b, i)))
+    i += 1
+  }
+  if space.dot(space.cross(m.x, m.y), m.z) < 0.0 {
+    i = 0
+    loop {
+      if i == face_count(b) { break }
+      flip_face(b, i)
+      i += 1
+    }
+  }
+}
+
+// ---------------------------------------------------------------- what a body is like
+// border: edges with one face. crowded: with more than two. unbalanced: not run through as often one way as the other.
+pub type State = struct { verts: u64, edges: u64, faces: u64, border: u64, wires: u64, crowded: u64, unbalanced: u64, lone: u64,
+  low: space.Vec, high: space.Vec, area: f64, volume: f64 }
+pub fn state(b: ref<Body>) -> State effects {alloc} {
+  var balance: array<i32> = array.repeat(0, edge_count(b))
+  var many: array<u32> = array.repeat(0, edge_count(b))
+  var out: State = State {verts: vert_count(b), edges: edge_count(b), faces: face_count(b), border: 0, wires: 0, crowded: 0, unbalanced: 0, lone: 0,
+    low: space.zero(), high: space.zero(), area: 0.0, volume: 0.0}
+  var i: u64 = 0
+  loop {
+    if i == vert_count(b) { break }
+    let p: space.Vec = where(b, i)
+    if i == 0 {
+      out.low = p
+      out.high = p
+    }
+    out.low = low_of(out.low, p)
+    out.high = high_of(out.high, p)
+    if array.get(b.verts, i).marks & WIRE != 0 { out.lone += 1 }
+    i += 1
+  }
+  let middle: space.Vec = space.between(out.low, out.high, 0.5)
+  i = 0
+  loop {
+    if i == face_count(b) { break }
+    let face: Face = array.get(b.faces, i)
+    let turned: space.Vec = face_area(b, i)
+    out.area += space.length(turned) * 0.5
+    out.volume += face_volume(b, i, middle)
+    var j: u64 = wide(face.first)
+    let stop: u64 = j + wide(face.count)
+    loop {
+      if j == stop { break }
+      let c: Corner = array.get(b.corners, j)
+      let e: u64 = wide(c.e)
+      array.set(many, e, array.get(many, e) + 1)
+      array.set(balance, e, array.get(balance, e) + (if array.get(b.edges, e).a == c.v { 1 } else { -1 }))
+      j += 1
+    }
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == edge_count(b) { break }
+    let n: u32 = array.get(many, i)
+    if n == 0 { out.wires += 1 }
+    if n == 1 { out.border += 1 }
+    if n > 2 { out.crowded += 1 }
+    if array.get(balance, i) != 0 { out.unbalanced += 1 }
+    i += 1
+  }
+  out
+}
+// The volume between a point and a face, taken as a fan of triangles from the face's first corner.
+pub fn face_volume(b: ref<Body>, f: u64, middle: space.Vec) -> f64 effects {} {
+  let start: u64 = first(b, f)
+  let count: u64 = sides(b, f)
+  let p: space.Vec = space.minus(point_of(b, start), middle)
+  // The fan's cross products add up to the area vector, and every triangle of the fan holds the first corner.
+  if count < 3 { return 0.0 }
+  space.dot(p, face_area(b, f)) / 6.0
+}
+pub fn closed(s: State) -> bool effects {} { s.faces > 0 and s.unbalanced == 0 }
+
+// A number for a person: to four places that count, and downward, so that "less than" stays true.
+pub fn told(x: f64) -> string effects {alloc} {
+  if not fl.is_finite(x) or x == 0.0 { return string.from_float(x) }
+  var scale: f64 = 1.0
+  loop {
+    if fl.abs(x) * scale >= 1000.0 or scale >= 1.0e12 { break }
+    scale = scale * 10.0
+  }
+  let out: string = float_format.repr(fl.floor(x * scale) / scale)
+  if str.len(out) > 2 { if str.eq(str.slice(out, str.len(out) - 2, str.len(out)), ".0") { return string.copy(str.slice(out, 0, str.len(out) - 2)) } }
+  out
+}
+fn wrong(what: str, slot: u64) -> result<unit, string> effects {alloc} {
+  var out: string = string.copy(what)
+  string.append(out, " ")
+  string.append(out, string.from_int(slot))
+  result.err(out)
+}
+// Everything that must hold in a whole body: ok, or the first thing that does not. Nothing here trusts the body, so
+// it may be used on one read from a file.
+pub fn problem(b: ref<Body>) -> result<unit, string> effects {alloc} {
+  let verts: u64 = vert_count(b)
+  let edges: u64 = edge_count(b)
+  let corners: u64 = corner_count(b)
+  if array.len(b.verts) != verts { return result.err("vertices and places are not the same number") }
+  if array.len(b.uvs) != corners or array.len(b.inks) != corners { return result.err("corners, map places and colours are not the same number") }
+  if face_count(b) > MOST_FACES or corners > MOST_CORNERS or verts > MOST_CORNERS or edges > MOST_CORNERS { return result.err("the body is too large") }
+  if b.next_vert == 0 or b.next_edge == 0 or b.next_face == 0 { return result.err("the next id is 0") }
+  var touched: array<bool> = array.repeat(false, verts)
+  var held: Pairs = pairs(edges)
+  var i: u64 = 0
+  loop {
+    if i == edges { break }
+    let e: Edge = array.get(b.edges, i)
+    if wide(e.a) >= verts or wide(e.b) >= verts { return wrong("an end that is not there: edge", i) }
+    if e.a == e.b { return wrong("both ends are one vertex: edge", i) }
+    if e.id == 0 or e.id >= b.next_edge { return wrong("an id that was never given out: edge", i) }
+    if not (e.crease >= 0.0 and e.crease <= 1.0) { return wrong("a crease outside 0 to 1: edge", i) }
+    if e.marks > 7 { return wrong("unknown marks: edge", i) }
+    let key: u64 = key_of(wide(e.a), wide(e.b))
+    if option.is_some(find_key(held, key)) { return wrong("a second edge between the same vertices: edge", i) }
+    put_key(held, key, i)
+    array.set(touched, wide(e.a), true)
+    array.set(touched, wide(e.b), true)
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == verts { break }
+    let v: Vertex = array.get(b.verts, i)
+    let p: space.Vec = where(b, i)
+    if not space.finite(p) { return wrong("a place that is not a number: vertex", i) }
+    if fl.abs(p.x) > FARTHEST or fl.abs(p.y) > FARTHEST or fl.abs(p.z) > FARTHEST { return wrong("farther out than 1000 kilometres: vertex", i) }
+    if v.id == 0 or v.id >= b.next_vert { return wrong("an id that was never given out: vertex", i) }
+    if v.marks & ~(5 | MASK) != 0 { return wrong("unknown marks: vertex", i) }
+    if (v.marks & WIRE != 0) == array.get(touched, i) { return wrong("alone but not meant to be, or the other way round: vertex", i) }
+    i += 1
+  }
+  var used: array<bool> = array.repeat(false, edges)
+  // The last face that came by each vertex, to find a face that comes by twice.
+  var seen: array<u32> = array.repeat(NONE, verts)
+  var expected: u64 = 0
+  i = 0
+  loop {
+    if i == face_count(b) { break }
+    let f: Face = array.get(b.faces, i)
+    if f.count < 3 { return wrong("fewer than 3 sides: face", i) }
+    if wide(f.first) != expected { return wrong("corners out of order: face", i) }
+    expected += wide(f.count)
+    if expected > corners { return wrong("corners that are not there: face", i) }
+    if f.id == 0 or f.id >= b.next_face { return wrong("an id that was never given out: face", i) }
+    if f.marks > 3 { return wrong("unknown marks: face", i) }
+    var j: u64 = wide(f.first)
+    loop {
+      if j == expected { break }
+      let c: Corner = array.get(b.corners, j)
+      let to: Corner = array.get(b.corners, after(f, j))
+      if wide(c.v) >= verts or wide(c.e) >= edges { return wrong("a vertex or edge that is not there: face", i) }
+      if array.get(seen, wide(c.v)) == slim(i) { return wrong("comes by one vertex twice: face", i) }
+      array.set(seen, wide(c.v), slim(i))
+      let e: Edge = array.get(b.edges, wide(c.e))
+      if not ((e.a == c.v and e.b == to.v) or (e.b == c.v and e.a == to.v)) { return wrong("an edge that does not join its corners: face", i) }
+      let uv: Uv = array.get(b.uvs, j)
+      if not fl.is_finite(uv.u) or not fl.is_finite(uv.v) { return wrong("a map place that is not a number: face", i) }
+      let ink: u32 = array.get(b.inks, j)
+      if ink != 0 and ink >> 24 != 255 { return wrong("a colour that is not one: face", i) }
+      array.set(used, wide(c.e), true)
+      j += 1
+    }
+    i += 1
+  }
+  if expected != corners { return result.err("corners that belong to no face") }
+  i = 0
+  loop {
+    if i == edges { break }
+    if (array.get(b.edges, i).marks & WIRE != 0) == array.get(used, i) { return wrong("without a face but not meant to be, or the other way round: edge", i) }
+    i += 1
+  }
+  if not distinct(b) { return result.err("two elements with one id") }
+  result.ok(())
+}
+// Ids may be far larger than the lists after long editing, so they are looked up, not counted.
+fn distinct(b: ref<Body>) -> bool effects {alloc} {
+  var good: bool = true
+  var kind: u64 = 0
+  loop {
+    if kind == 3 or not good { break }
+    let size: u64 = if kind == 0 { vert_count(b) } else if kind == 1 { edge_count(b) } else { face_count(b) }
+    var held: Pairs = pairs(size)
+    var i: u64 = 0
+    var last: u32 = 0
+    var rising: bool = true
+    loop {
+      if i == size { break }
+      let id: u32 = if kind == 0 { array.get(b.verts, i).id } else if kind == 1 { array.get(b.edges, i).id } else { array.get(b.faces, i).id }
+      if id <= last { rising = false }
+      last = id
+      i += 1
+    }
+    i = if rising { size } else { 0 }
+    loop {
+      if i == size { break }
+      let id: u32 = if kind == 0 { array.get(b.verts, i).id } else if kind == 1 { array.get(b.edges, i).id } else { array.get(b.faces, i).id }
+      if option.is_some(find_key(held, wide(id))) {
+        good = false
+        break
+      }
+      put_key(held, wide(id), i)
+      i += 1
+    }
+    kind += 1
+  }
+  good
+}
+pub fn vert_eq(a: Vertex, b: Vertex) -> bool effects {} { a.id == b.id and a.marks == b.marks }
+pub fn edge_eq(a: Edge, b: Edge) -> bool effects {} { a.a == b.a and a.b == b.b and a.id == b.id and a.marks == b.marks and a.crease == b.crease }
+pub fn face_eq(a: Face, b: Face) -> bool effects {} { a.first == b.first and a.count == b.count and a.id == b.id and a.marks == b.marks }
+pub fn corner_eq(a: Corner, b: Corner) -> bool effects {} { a.v == b.v and a.e == b.e }
+pub fn uv_eq(a: Uv, b: Uv) -> bool effects {} { a.u == b.u and a.v == b.v }
+pub fn u32_eq(a: u32, b: u32) -> bool effects {} { a == b }
+fn alike<T>(a: ref<array<T>>, b: ref<array<T>>, equal: fn(T, T) -> bool effects {}) -> bool effects {} {
+  if array.len(a) != array.len(b) { return false }
+  var i: u64 = 0
+  loop {
+    if i == array.len(a) { break }
+    if not equal(array.get(a, i), array.get(b, i)) { return false }
+    i += 1
+  }
+  true
+}
+// Exactly the same, to the last number.
+pub fn same(a: ref<Body>, b: ref<Body>) -> bool effects {} {
+  a.next_vert == b.next_vert and a.next_edge == b.next_edge and a.next_face == b.next_face and
+    alike(struct.borrow(a, field=at), struct.borrow(b, field=at), vec_eq) and alike(struct.borrow(a, field=verts), struct.borrow(b, field=verts), vert_eq) and alike(struct.borrow(a, field=edges), struct.borrow(b, field=edges), edge_eq) and
+    alike(struct.borrow(a, field=faces), struct.borrow(b, field=faces), face_eq) and alike(struct.borrow(a, field=corners), struct.borrow(b, field=corners), corner_eq) and alike(struct.borrow(a, field=uvs), struct.borrow(b, field=uvs), uv_eq) and alike(struct.borrow(a, field=inks), struct.borrow(b, field=inks), u32_eq)
+}

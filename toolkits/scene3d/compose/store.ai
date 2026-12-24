@@ -1,0 +1,379 @@
+// Pictures and films from files and into files. PNG and EXR are read by our own code; films, and pictures of other kinds, through FFmpeg,
+// 16 bits for each colour, one picture after another through a pipe, so that nothing is written in between.
+module toolkit.scene3d.compose.store
+import "../studio/exr.ai" as exr
+import "exr_in.ai" as exr_in
+import "plane.ai" as plane
+import std.draw as draw
+import std.files as files
+import std.float as fl
+import std.image as image
+import std.media.ffmpeg as ffmpeg
+import std.media.video_clip as clip
+import std.process as proc
+import std.text as text
+
+const PATIENCE_MS: u64 = 120000
+
+fn ends(path: str, tail: str) -> bool effects {alloc} { text.ends_with(str.view(text.lower_ascii(path)), tail) }
+fn trouble(path: str, what: str) -> string effects {alloc} {
+  var out: string = string.copy(path)
+  string.append(out, ": ")
+  string.append(out, what)
+  out
+}
+/// The name of a picture in a row of them: ### in a name becomes the number with as many digits, or more when it needs them.
+pub fn numbered(path: str, number: u64) -> string effects {alloc} {
+  let at: u64 = match str.find(path, "#") { some(v) => v, none => { return string.copy(path) }, }
+  var end: u64 = at
+  loop {
+    if end >= str.len(path) { break }
+    if not str.eq(str.slice(path, end, end + 1), "#") { break }
+    end += 1
+  }
+  var out: string = string.copy(str.slice(path, 0, at))
+  let digits: string = string.from_int(number)
+  var gap: u64 = str.len(str.view(digits))
+  loop {
+    if gap >= end - at { break }
+    string.append(out, "0")
+    gap += 1
+  }
+  string.append(out, str.view(digits))
+  string.append(out, str.slice(path, end, str.len(path)))
+  out
+}
+fn of_surface(s: ref<draw.Surface>) -> plane.Plane effects {alloc} {
+  let wide: u64 = cast.wrap(s.width)
+  let high: u64 = cast.wrap(s.height)
+  var out: plane.Plane = plane.clear(wide, high)
+  var lights: array<f64> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == 256 { break }
+    array.push(lights, plane.light(plane.count_f(i) / 255.0))
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == wide * high { break }
+    let a8: u8 = cast.bits(array.get(s.pixels, i * 4 + 3))
+    let a_n: u64 = cast.wrap(a8)
+    let a: f64 = plane.count_f(a_n) / 255.0
+    var k: u64 = 0
+    loop {
+      if k == 3 { break }
+      let v8: u8 = cast.bits(array.get(s.pixels, i * 4 + k))
+      let v: u64 = cast.wrap(v8)
+      array.set(out.px, i * 4 + k, cast.float(array.get(lights, v) * a))
+      k += 1
+    }
+    array.set(out.px, i * 4 + 3, cast.float(a))
+    i += 1
+  }
+  out
+}
+/// A picture from a file.
+pub fn read(path: str, table: ref<array<f32>>) -> result<plane.Plane, string> effects {alloc, env, fs.meta, fs.read, io.write, process, time} {
+  if ends(path, ".exr") {
+    let data: bytes = match files.read_bytes(path) { ok(v) => v, err(why) => { return result.err(trouble(path, str.view(files.error_text(why)))) }, }
+    return match exr_in.decode(bytes.view(data)) { ok(v) => result.ok(v), err(why) => result.err(trouble(path, str.view(why))), }
+  }
+  if ends(path, ".png") {
+    let data: bytes = match files.read_bytes(path) { ok(v) => v, err(why) => { return result.err(trouble(path, str.view(files.error_text(why)))) }, }
+    match image.decode_png(bytes.view(data)) { ok(v) => { var s: draw.Surface = v
+        return result.ok(of_surface(s)) }, err(_) => {}, }
+  }
+  // Everything else, PNG files of 16 bits too: one picture through FFmpeg, with its cover.
+  var ask: array<string> = [ffmpeg.ffprobe_program(), "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0"]
+  array.push(ask, string.copy(path))
+  let said: string = match proc.output(ask, 65536, PATIENCE_MS) { ok(done) => string.copy(str.view(text.trim(str.view(done.stdout)))), err(why) => { return result.err(trouble(path, str.view(files.error_text(why)))) }, }
+  var sides: array<string> = text.split(str.view(said), ",")
+  if array.len(sides) < 2 { return result.err(trouble(path, "this picture cannot be read")) }
+  let wide: u64 = match text.parse_u64(str.view(array.borrow(sides, 0))) { some(v) => v, none => 0, }
+  let high: u64 = match text.parse_u64(str.view(array.borrow(sides, 1))) { some(v) => v, none => 0, }
+  if wide == 0 or high == 0 or wide > 32768 or high > 32768 { return result.err(trouble(path, "this picture cannot be read")) }
+  var argv: array<string> = [ffmpeg.ffmpeg_program(), "-nostdin", "-v", "error", "-i"]
+  array.push(argv, string.copy(path))
+  let more: array<str> = ["-frames:v", "1", "-pix_fmt", "rgba64le", "-f", "rawvideo", "-"]
+  var i: u64 = 0
+  loop {
+    if i == array.len(more) { break }
+    array.push(argv, string.copy(array.get(more, i)))
+    i += 1
+  }
+  var child: Child = match proc.spawn_piped(argv) { ok(v) => v, err(why) => { return result.err(trouble(path, str.view(files.error_text(why)))) }, }
+  let _ = proc.close_stdin(child)
+  let got: result<bytes, string> = exactly(child, wide * high * 8)
+  let _ = proc.terminate(child, 2000)
+  let data: bytes = match got { ok(v) => v, err(_) => { return result.err(trouble(path, "this picture cannot be read")) }, }
+  var out: plane.Plane = plane.clear(wide, high)
+  let v: view<byte> = bytes.view(data)
+  i = 0
+  loop {
+    if i == wide * high { break }
+    let a: f64 = plane.count_f(two(v, i * 8 + 6)) / 65535.0
+    var k: u64 = 0
+    loop {
+      if k == 3 { break }
+      array.set(out.px, i * 4 + k, cast.float(plane.real(array.get(table, two(v, i * 8 + k * 2))) * a))
+      k += 1
+    }
+    array.set(out.px, i * 4 + 3, cast.float(a))
+    i += 1
+  }
+  result.ok(out)
+}
+fn two(d: view<byte>, i: u64) -> u64 effects {} {
+  let a: u8 = cast.bits(view.get(d, i))
+  let b: u8 = cast.bits(view.get(d, i + 1))
+  let x: u64 = cast.wrap(a)
+  let y: u64 = cast.wrap(b)
+  x | (y << 8)
+}
+// So many bytes from a child, or why there are fewer.
+fn exactly(c: ref<Child>, count: u64) -> result<bytes, string> effects {alloc, process, time} {
+  var out: bytes = bytes.copy(b"")
+  loop {
+    let have: u64 = view.len(bytes.view(out))
+    if have == count { return result.ok(out) }
+    let more: u64 = count - have
+    match proc.read_stdout(c, if more > 1048576 { 1048576 } else { more }, proc.deadline_in(PATIENCE_MS)) {
+      ok(piece) => {
+        if view.len(bytes.view(piece)) == 0 { return result.err("the film ends before that picture") }
+        bytes.append(out, bytes.view(piece)) },
+      err(why) => { return result.err(string.copy(str.view(files.error_text(why)))) },
+    }
+  }
+  result.ok(out)
+}
+
+// ---------------------------------------------------------------- films in
+// next: the number of the picture that comes out of the pipe next.
+pub type Reel = struct { file: string, wide: u64, high: u64, frames: u64, child: option<Child>, next: u64, last: bytes, last_number: u64 }
+pub type About = struct { wide: u64, high: u64, frames: u64, fps: f64, sound: bool }
+pub fn about(path: str) -> result<About, string> effects {alloc, env, fs.meta, io.write, process, time} {
+  let s: clip.Source = match clip.open(path) { ok(v) => v, err(why) => { return result.err(trouble(path, str.view(why))) }, }
+  var turned: array<string> = [ffmpeg.ffprobe_program(), "-v", "error", "-select_streams", "v:0", "-show_entries", "stream_side_data=rotation:stream_tags=rotate", "-of", "csv=p=0"]
+  array.push(turned, string.copy(path))
+  // A phone held upright writes lying pictures; FFmpeg turns them, so the sides change places.
+  let side: bool = match proc.output(turned, 65536, 60000) { ok(done) => text.contains(done.stdout, "90") or text.contains(done.stdout, "270"), err(_) => false, }
+  result.ok(About {wide: if side { s.height } else { s.width }, high: if side { s.width } else { s.height }, frames: s.frames, fps: s.fps, sound: s.has_audio})
+}
+/// A film whose pictures come one after another from number `first` on.
+pub fn open(path: str, first: u64, matrix: str) -> result<Reel, string> effects {alloc, env, fs.meta, io.write, process, time} {
+  let a: About = try about(path)
+  var out: Reel = Reel {file: string.copy(path), wide: a.wide, high: a.high, frames: a.frames, child: option.none(), next: first, last: bytes.copy(b""), last_number: 18446744073709551615}
+  try start(out, matrix)
+  result.ok(out)
+}
+fn start(r: ref<Reel>, matrix: str) -> result<unit, string> effects {alloc, env, fs.meta, io.write, process} {
+  var argv: array<string> = [ffmpeg.ffmpeg_program(), "-nostdin", "-v", "error", "-threads", "4", "-i"]
+  array.push(argv, string.copy(str.view(r.file)))
+  array.push(argv, "-an")
+  array.push(argv, "-vf")
+  var filter: string = string.copy("select=gte(n\\,")
+  string.append(filter, string.from_int(r.next))
+  string.append(filter, "),scale=in_color_matrix=")
+  string.append(filter, matrix)
+  string.append(filter, ":out_range=pc:flags=lanczos+accurate_rnd+full_chroma_int+full_chroma_inp,format=rgb48le")
+  array.push(argv, filter)
+  let more: array<str> = ["-fps_mode", "passthrough", "-f", "rawvideo", "-"]
+  var i: u64 = 0
+  loop {
+    if i == array.len(more) { break }
+    array.push(argv, string.copy(array.get(more, i)))
+    i += 1
+  }
+  match proc.spawn_piped(argv) {
+    ok(v) => {
+      var child: Child = v
+      let _ = proc.close_stdin(child)
+      r.child = option.some(child)
+      result.ok(()) },
+    err(why) => result.err(trouble(str.view(r.file), str.view(files.error_text(why)))),
+  }
+}
+/// Picture `number`, which may be the one asked for last or any later one. As the bytes FFmpeg gave: 16 bits for red, green and blue.
+pub fn picture(r: ref<Reel>, number: u64) -> result<bytes, string> effects {alloc, process, time} {
+  if number == r.last_number { return result.ok(bytes.copy(bytes.view(r.last))) }
+  if number < r.next { return result.err(trouble(str.view(r.file), "a film only runs forward")) }
+  let size: u64 = r.wide * r.high * 6
+  loop {
+    let got: result<bytes, string> = match struct.borrow(r, field=child) { some(c) => exactly(c, size), none => result.err("the film is closed"), }
+    let data: bytes = match got {
+      ok(v) => v,
+      err(why) => {
+        var words: string = string.copy("picture ")
+        string.append(words, string.from_int(r.next))
+        string.append(words, " (counted from 0) is not to be had: ")
+        string.append(words, str.view(why))
+        return result.err(trouble(str.view(r.file), str.view(words))) },
+    }
+    r.next += 1
+    if r.next > number {
+      r.last = bytes.copy(bytes.view(data))
+      r.last_number = number
+      return result.ok(data)
+    }
+  }
+  result.err("the film is closed")
+}
+pub fn close(r: ref<Reel>) -> unit effects {alloc, process} {
+  match ref.swap(struct.borrow(r, field=child), option.none()) {
+    some(v) => {
+      var c: Child = v
+      // At once: it only reads, so there is nothing it could still bring to an end.
+      let _ = proc.terminate(c, 0) },
+    none => {},
+  }
+}
+
+// ---------------------------------------------------------------- out
+/// Under a name of its own first, and given the right one when all of it is there. An existing file is only replaced when that is wanted.
+fn publish(part: str, path: str, again: bool) -> result<unit, string> effects {alloc, fs.write} {
+  let done: result<unit, fs.error> = if again { files.rename(part, path) } else { files.rename_new(part, path) }
+  match done {
+    ok(_) => result.ok(()),
+    err(why) => {
+      let _ = files.remove(part)
+      result.err(if why.code == 3 { trouble(path, "there is a file of this name; it is not written over") } else { trouble(path, str.view(files.error_text(why))) }) },
+  }
+}
+fn part_name(path: str, tail: str) -> string effects {alloc, time} {
+  var out: string = string.copy(path)
+  string.append(out, ".")
+  string.append(out, string.from_int(sys.process_id()))
+  string.append(out, "-")
+  string.append(out, string.from_int(time.monotonic_ns()))
+  string.append(out, ".part")
+  string.append(out, tail)
+  out
+}
+/// PNG with its cover, or EXR with light, cover, distances and object numbers as they are.
+pub fn write(p: ref<plane.Plane>, path: str, again: bool) -> result<unit, string> effects {alloc, fs.read, fs.write, time} {
+  let part: string = part_name(path, "")
+  if ends(path, ".exr") {
+    plane.as_coded(p, false)
+    var list: array<exr.Channel> = array.new()
+    let names: array<str> = ["R", "G", "B", "A"]
+    var k: u64 = 0
+    loop {
+      if k == 4 { break }
+      var one: array<f32> = array.new()
+      var i: u64 = k
+      loop {
+        if i >= array.len(p.px) { break }
+        array.push(one, array.get(p.px, i))
+        i += 4
+      }
+      array.push(list, exr.channel(array.get(names, k), one, false))
+      k += 1
+    }
+    if array.len(p.far) > 0 { array.push(list, exr.channel("depth.Z", array.copy(array.view(p.far)), false)) }
+    if array.len(p.ids) > 0 {
+      var bits: array<f32> = array.new()
+      var i: u64 = 0
+      loop {
+        if i == array.len(p.ids) { break }
+        array.push(bits, cast.bits(array.get(p.ids, i)))
+        i += 1
+      }
+      array.push(list, exr.channel("id.Y", bits, true))
+    }
+    let data: array<byte> = try exr.encode(cast.wrap(p.wide), cast.wrap(p.high), list, 0.0)
+    match image.write_file(str.view(part), array.view(data)) { ok(_) => {}, err(why) => { return result.err(trouble(path, str.view(files.error_text(why)))) }, }
+    return publish(str.view(part), path, again)
+  }
+  if not ends(path, ".png") { return result.err(trouble(path, "pictures are written as .png or .exr")) }
+  let pixels: array<byte> = plane.to_bytes(p, false, true)
+  var s: draw.Surface = draw.Surface {width: cast.wrap(p.wide), height: cast.wrap(p.high), pixels: pixels}
+  let data: bytes = image.encode_png(s)
+  match image.write_file(str.view(part), bytes.view(data)) { ok(_) => {}, err(why) => { return result.err(trouble(path, str.view(files.error_text(why)))) }, }
+  publish(str.view(part), path, again)
+}
+pub type Film = struct { child: option<Child>, part: string, path: string, size: u64, again: bool }
+/// A film to be written: H.264 with the sound of a WAV file beside it, if there is one. crf: smaller is better, 15 looks like the source.
+pub fn begin(path: str, wide: u64, high: u64, fps: f64, sound: str, crf: u64, again: bool) -> result<Film, string> effects {alloc, env, fs.meta, io.write, process, time} {
+  if not ends(path, ".mp4") { return result.err(trouble(path, "films are written as .mp4")) }
+  if wide % 2 != 0 or high % 2 != 0 { return result.err(trouble(path, "a film needs an even width and height")) }
+  if not again and match files.exists(path) { ok(v) => v, err(_) => false, } { return result.err(trouble(path, "there is a file of this name; it is not written over")) }
+  let part: string = part_name(path, ".mp4")
+  var argv: array<string> = [ffmpeg.ffmpeg_program(), "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb48le", "-s"]
+  var side: string = string.from_int(wide)
+  string.append(side, "x")
+  string.append(side, string.from_int(high))
+  array.push(argv, side)
+  array.push(argv, "-r")
+  array.push(argv, string.from_float(fps))
+  array.push(argv, "-i")
+  array.push(argv, "-")
+  if str.len(sound) > 0 {
+    array.push(argv, "-i")
+    array.push(argv, string.copy(sound))
+  }
+  let more: array<str> = ["-vf", "scale=out_color_matrix=bt709:out_range=tv:flags=lanczos+accurate_rnd+full_chroma_int+full_chroma_inp,format=yuv420p", "-c:v", "libx264", "-preset", "medium", "-threads", "8",
+    "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv", "-movflags", "+faststart", "-crf"]
+  var i: u64 = 0
+  loop {
+    if i == array.len(more) { break }
+    array.push(argv, string.copy(array.get(more, i)))
+    i += 1
+  }
+  array.push(argv, string.from_int(crf))
+  if str.len(sound) > 0 {
+    array.push(argv, "-c:a")
+    array.push(argv, "aac")
+    array.push(argv, "-b:a")
+    array.push(argv, "256k")
+  }
+  array.push(argv, string.copy(str.view(part)))
+  match proc.spawn_piped(argv) {
+    ok(v) => result.ok(Film {child: option.some(v), part: part, path: string.copy(path), size: wide * high * 6, again: again}),
+    err(why) => result.err(trouble(path, str.view(files.error_text(why)))),
+  }
+}
+fn what_it_said(c: ref<Child>) -> string effects {alloc, process, time} {
+  match proc.read_stderr(c, 4000, proc.deadline_in(2000)) {
+    ok(v) => match str.from_bytes(bytes.view(v)) { some(said) => string.copy(said), none => string.copy("the film could not be written"), },
+    err(_) => string.copy("the film could not be written"),
+  }
+}
+pub fn add_picture(f: ref<Film>, data: view<byte>) -> result<unit, string> effects {alloc, process, time} {
+  if view.len(data) != f.size { return result.err("a picture of the film has another size") }
+  match struct.borrow(f, field=child) {
+    some(c) => match proc.write_all_stdin(c, data, proc.deadline_in(PATIENCE_MS)) { ok(_) => result.ok(()), err(_) => result.err(what_it_said(c)), },
+    none => result.err("the film is closed"),
+  }
+}
+pub fn abandon(f: ref<Film>) -> unit effects {alloc, fs.write, process, time} {
+  match ref.swap(struct.borrow(f, field=child), option.none()) { some(v) => { var c: Child = v
+      let _ = proc.terminate(c, 2000) }, none => {}, }
+  var tries: u64 = 0
+  loop {
+    match files.remove(str.view(f.part)) { ok(_) => { break }, err(why) => { if why.code == 1 or tries > 40 { break } }, }
+    tries += 1
+    time.sleep_ms(50)
+  }
+}
+pub fn finish(f: ref<Film>) -> result<unit, string> effects {alloc, fs.write, process, time} {
+  match ref.swap(struct.borrow(f, field=child), option.none()) {
+    some(v) => {
+      var c: Child = v
+      let _ = proc.close_stdin(c)
+      match proc.wait(c, proc.deadline_in(600000)) {
+        ok(status) => {
+          if not proc.success(status) {
+            let words: string = what_it_said(c)
+            let _ = files.remove(str.view(f.part))
+            return result.err(trouble(str.view(f.path), str.view(words)))
+          } },
+        err(why) => {
+          let _ = proc.terminate(c, 2000)
+          let _ = files.remove(str.view(f.part))
+          return result.err(trouble(str.view(f.path), str.view(files.error_text(why)))) },
+      } },
+    none => { return result.err("the film is closed") },
+  }
+  publish(str.view(f.part), str.view(f.path), f.again)
+}

@@ -1,0 +1,460 @@
+// Pictures for surfaces: PNG and JPEG files made ready for the card, one after another in one list of texels, each
+// with a row of smaller copies. Colours are averaged in linear light, so a distant picture is as bright as a near one.
+module toolkit.scene3d.studio.pictures
+import std.draw as draw
+import std.files as files
+import std.image as image
+import std.jpeg as jpeg
+import std.tasks as tasks_of
+import "look.ai" as look
+
+// records: 4 numbers per picture: its first texel, width, height, how many copies. Texels: red in the lowest byte. A grey picture
+// (roughness, metal, height) keeps its red only, four texels to a number, and has 256 added to its copies.
+pub type Shelf = struct { names: array<string>, plain: array<bool>, grey: array<bool>, records: array<u32>, texels: array<u32> }
+
+pub fn shelf() -> Shelf effects {alloc} { Shelf { names: array.new(), plain: array.new(), grey: array.new(), records: array.new(), texels: array.new() } }
+
+const MOST_BYTES: u64 = 268435456
+const MOST_PIXELS: u64 = 67108864
+
+fn named(what: str, path: str, why: str) -> string effects {alloc} {
+  var out: string = string.copy(what)
+  string.append(out, path)
+  string.append(out, ": ")
+  string.append(out, why)
+  out
+}
+
+fn load(path: str) -> result<draw.Surface, string> effects {alloc, fs.read} {
+  let data: bytes = match files.read_limited(path, MOST_BYTES) {
+    ok(value) => value,
+    err(problem) => match problem {
+      Io(why) => { return result.err(named("Cannot read the picture ", path, str.view(files.error_text(why)))) },
+      TooLarge => { return result.err(named("Cannot read the picture ", path, "it is larger than 256 MB")) },
+    },
+  }
+  let raw: view<byte> = bytes.view(data)
+  let first: u8 = if view.len(raw) > 1 { cast.bits(view.get(raw, 0)) } else { 0 }
+  if first == 255 {
+    return match jpeg.decode_bounded(raw, MOST_PIXELS) {
+      ok(value) => {
+        var held: jpeg.Image = value
+        match jpeg.to_surface_bounded(held, MOST_PIXELS) { ok(s) => result.ok(s), err(why) => result.err(named("Cannot read the picture ", path, str.view(jpeg.message(why)))), }
+      },
+      err(why) => result.err(named("Cannot read the picture ", path, str.view(jpeg.message(why)))),
+    }
+  }
+  match image.decode_png(raw) {
+    ok(s) => result.ok(s),
+    err(why) => result.err(named("Cannot read the picture ", path, str.view(image.message(why)))),
+  }
+}
+
+/// The number of the picture in `path`, loading it when it is new. plain: numbers rather than colours (roughness,
+/// height), which are averaged as they are.
+pub fn put(s: ref<Shelf>, path: str, plain: bool) -> result<u64, string> effects {alloc, fs.read} { put_as(s, path, plain, false) }
+/// The same for a picture of one number per texel, its red: a quarter of the memory.
+pub fn put_grey(s: ref<Shelf>, path: str) -> result<u64, string> effects {alloc, fs.read} { put_as(s, path, true, true) }
+fn put_as(s: ref<Shelf>, path: str, plain: bool, grey: bool) -> result<u64, string> effects {alloc, fs.read} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(s, field=names)) { break }
+    if str.eq(str.view(array.borrow(struct.borrow(s, field=names), i)), path) and array.get(struct.borrow(s, field=plain), i) == plain and array.get(struct.borrow(s, field=grey), i) == grey { return result.ok(i) }
+    i = i + 1
+  }
+  var picture: draw.Surface = try load(path)
+  try put_texels(s, path, picture, plain, grey)
+  result.ok(i)
+}
+
+pub fn put_surface(s: ref<Shelf>, name: str, picture: ref<draw.Surface>, plain: bool) -> result<unit, string> effects {alloc} { put_texels(s, name, picture, plain, false) }
+pub fn put_grey_surface(s: ref<Shelf>, name: str, picture: ref<draw.Surface>) -> result<unit, string> effects {alloc} { put_texels(s, name, picture, true, true) }
+fn put_texels(s: ref<Shelf>, name: str, picture: ref<draw.Surface>, plain: bool, grey: bool) -> result<unit, string> effects {alloc} {
+  let made: Made = try prepared(name, picture, plain, grey)
+  shelve(s, name, made, plain, grey)
+}
+
+// A picture with its smaller copies, as it goes on the shelf.
+type Made = struct { width: u64, height: u64, levels: u64, texels: array<u32> }
+fn prepared(name: str, picture: ref<draw.Surface>, plain: bool, grey: bool) -> result<Made, string> effects {alloc} {
+  let width: u64 = cast.wrap(picture.width)
+  let height: u64 = cast.wrap(picture.height)
+  if width == 0 or height == 0 { return result.err(named("Cannot use the picture ", name, "it is empty")) }
+  if width * height > 2000000000 { return result.err(named("Cannot use the picture ", name, "the pictures together are larger than 16 GB")) }
+  let data: view<byte> = array.view(struct.borrow(picture, field=pixels))
+  var levels: u64 = 1
+  var room: u64 = width * height
+  var w: u64 = width
+  var h: u64 = height
+  loop {
+    if w == 1 and h == 1 { break }
+    w = if w > 1 { w / 2 } else { 1 }
+    h = if h > 1 { h / 2 } else { 1 }
+    room = room + w * h
+    levels = levels + 1
+  }
+  let curve: Curve = curve_of(plain)
+  if grey {
+    // One number for a texel, its red.
+    var small: array<u8> = array.repeat(0, room)
+    var i: u64 = 0
+    loop {
+      if i == width * height { break }
+      array.set(small, i, cast.bits(view.get(data, i * 4)))
+      i = i + 1
+    }
+    shrink_grey(small, width, height, curve)
+    return result.ok(Made { width: width, height: height, levels: levels, texels: packed(small, width, height, levels) })
+  }
+  var texels: array<u32> = array.repeat(0, room)
+  var i: u64 = 0
+  loop {
+    if i == width * height { break }
+    array.set(texels, i, view.read_u32_le(data, i * 4))
+    i = i + 1
+  }
+  shrink(texels, width, height, curve)
+  result.ok(Made { width: width, height: height, levels: levels, texels: texels })
+}
+// Every copy half as wide and high as the one before. Every old texel is used, also the last of an odd row. The sums are always taken in the
+// same order, row by row, so that both ways through here give the same last bit.
+fn shrink(texels: ref<array<u32>>, width: u64, height: u64, curve: ref<Curve>) -> unit effects {} {
+  let light: ref<array<f64>> = struct.borrow(curve, field=light)
+  var w: u64 = width
+  var h: u64 = height
+  var at: u64 = 0
+  loop {
+    if w == 1 and h == 1 { break }
+    let nw: u64 = if w > 1 { w / 2 } else { 1 }
+    let nh: u64 = if h > 1 { h / 2 } else { 1 }
+    var to: u64 = at + w * h
+    let even: bool = nw * 2 == w and nh * 2 == h
+    var y: u64 = 0
+    loop {
+      if y == nh { break }
+      var x: u64 = 0
+      loop {
+        if x == nw { break }
+        if even {
+          let p: u64 = at + y * 2 * w + x * 2
+          let a: u32 = array.get(texels, p)
+          let b: u32 = array.get(texels, p + 1)
+          let c: u32 = array.get(texels, p + w)
+          let d: u32 = array.get(texels, p + w + 1)
+          if a == b and a == c and a == d and curve.steady {
+            // Four alike give the same again.
+            array.set(texels, to, a | 4278190080)
+          } else {
+            let r: u32 = nearest(curve, (part(light, a) + part(light, b) + part(light, c) + part(light, d)) / 4.0)
+            let g: u32 = nearest(curve, (part(light, a >> 8) + part(light, b >> 8) + part(light, c >> 8) + part(light, d >> 8)) / 4.0)
+            let l: u32 = nearest(curve, (part(light, a >> 16) + part(light, b >> 16) + part(light, c >> 16) + part(light, d >> 16)) / 4.0)
+            array.set(texels, to, 4278190080 | r | (g << 8) | (l << 16))
+          }
+        } else {
+          let x0: u64 = x * w / nw
+          let x1: u64 = (x + 1) * w / nw
+          let y0: u64 = y * h / nh
+          let y1: u64 = (y + 1) * h / nh
+          let count: f64 = cast.float((x1 - x0) * (y1 - y0))
+          var word: u32 = 4278190080
+          var shift: u32 = 0
+          loop {
+            if shift == 24 { break }
+            var sum: f64 = 0.0
+            var yy: u64 = y0
+            loop {
+              if yy == y1 { break }
+              var xx: u64 = x0
+              loop {
+                if xx == x1 { break }
+                sum = sum + part(light, array.get(texels, at + yy * w + xx) >> shift)
+                xx = xx + 1
+              }
+              yy = yy + 1
+            }
+            word = word | (nearest(curve, sum / count) << shift)
+            shift = shift + 8
+          }
+          array.set(texels, to, word)
+        }
+        to = to + 1
+        x = x + 1
+      }
+      y = y + 1
+    }
+    at = at + w * h
+    w = nw
+    h = nh
+  }
+}
+fn shrink_grey(small: ref<array<u8>>, width: u64, height: u64, curve: ref<Curve>) -> unit effects {} {
+  let light: ref<array<f64>> = struct.borrow(curve, field=light)
+  var w: u64 = width
+  var h: u64 = height
+  var at: u64 = 0
+  loop {
+    if w == 1 and h == 1 { break }
+    let nw: u64 = if w > 1 { w / 2 } else { 1 }
+    let nh: u64 = if h > 1 { h / 2 } else { 1 }
+    var to: u64 = at + w * h
+    let even: bool = nw * 2 == w and nh * 2 == h
+    var y: u64 = 0
+    loop {
+      if y == nh { break }
+      var x: u64 = 0
+      loop {
+        if x == nw { break }
+        var mean: f64 = 0.0
+        if even {
+          let p: u64 = at + y * 2 * w + x * 2
+          mean = (one(light, small, p) + one(light, small, p + 1) + one(light, small, p + w) + one(light, small, p + w + 1)) / 4.0
+        } else {
+          let x0: u64 = x * w / nw
+          let x1: u64 = (x + 1) * w / nw
+          let y0: u64 = y * h / nh
+          let y1: u64 = (y + 1) * h / nh
+          var yy: u64 = y0
+          loop {
+            if yy == y1 { break }
+            var xx: u64 = x0
+            loop {
+              if xx == x1 { break }
+              mean = mean + one(light, small, at + yy * w + xx)
+              xx = xx + 1
+            }
+            yy = yy + 1
+          }
+          mean = mean / cast.float((x1 - x0) * (y1 - y0))
+        }
+        array.set(small, to, cast.wrap(nearest(curve, mean)))
+        to = to + 1
+        x = x + 1
+      }
+      y = y + 1
+    }
+    at = at + w * h
+    w = nw
+    h = nh
+  }
+}
+// Four texels to a number; every copy begins with a number of its own.
+fn packed(small: ref<array<u8>>, width: u64, height: u64, levels: u64) -> array<u32> effects {alloc} {
+  var out: array<u32> = array.new()
+  array.reserve(out, array.len(small) / 4 + levels)
+  var w: u64 = width
+  var h: u64 = height
+  var at: u64 = 0
+  loop {
+    var i: u64 = 0
+    loop {
+      if i >= w * h { break }
+      var word: u32 = 0
+      var c: u64 = 0
+      loop {
+        if c == 4 or i + c >= w * h { break }
+        let v: u32 = cast.wrap(array.get(small, at + i + c))
+        let shift: u32 = cast.wrap(c * 8)
+        word = word | (v << shift)
+        c = c + 1
+      }
+      array.push(out, word)
+      i = i + 4
+    }
+    at = at + w * h
+    if w == 1 and h == 1 { break }
+    w = if w > 1 { w / 2 } else { 1 }
+    h = if h > 1 { h / 2 } else { 1 }
+  }
+  out
+}
+fn shelve(s: ref<Shelf>, name: str, made: ref<Made>, plain: bool, grey: bool) -> result<unit, string> effects {alloc} {
+  let first: u64 = array.len(struct.borrow(s, field=texels))
+  if first + made.width * made.height * 2 > 4000000000 { return result.err(named("Cannot use the picture ", name, "the pictures together are larger than 16 GB")) }
+  let shelf_texels: ref<array<u32>> = struct.borrow(s, field=texels)
+  let many: u64 = array.len(struct.borrow(made, field=texels))
+  // Only the first time: asking for a little more each time would copy the shelf over and over.
+  if first == 0 { array.reserve(shelf_texels, many) }
+  var i: u64 = 0
+  loop {
+    if i == many { break }
+    array.push(shelf_texels, array.get(struct.borrow(made, field=texels), i))
+    i = i + 1
+  }
+  array.push(struct.borrow(s, field=records), cast.wrap(first))
+  array.push(struct.borrow(s, field=records), cast.wrap(made.width))
+  array.push(struct.borrow(s, field=records), cast.wrap(made.height))
+  array.push(struct.borrow(s, field=records), cast.wrap(if grey { made.levels + 256 } else { made.levels }))
+  array.push(struct.borrow(s, field=names), string.copy(name))
+  array.push(struct.borrow(s, field=plain), plain)
+  array.push(struct.borrow(s, field=grey), grey)
+  result.ok(())
+}
+
+// ---------------------------------------------------------------- many at once
+pub const COLOUR: u64 = 0
+pub const PLAIN: u64 = 1
+pub const GREY: u64 = 2
+pub type Wanted = struct { path: string, kind: u64 }
+// So many are made ready at a time, and only so many texels: an 8192 picture takes about 630 MB while it is worked on.
+const TASKS: u64 = 8
+const TEXELS_AT_ONCE: u64 = 268435456
+
+fn is_there(s: ref<Shelf>, path: str, kind: u64) -> bool effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(s, field=names)) { return false }
+    if str.eq(str.view(array.borrow(struct.borrow(s, field=names), i)), path) and array.get(struct.borrow(s, field=plain), i) == (kind != COLOUR) and array.get(struct.borrow(s, field=grey), i) == (kind == GREY) { return true }
+    i = i + 1
+  }
+  false
+}
+// Texels of a picture, from its first bytes; as many as one may have when they do not say it.
+fn texels_in(path: str) -> u64 effects {alloc, fs.read} {
+  let head: bytes = match files.read_prefix(path, 64) { ok(value) => value, err(_) => { return 0 }, }
+  let raw: view<byte> = bytes.view(head)
+  if view.len(raw) < 24 { return 0 }
+  let first: u8 = cast.bits(view.get(raw, 0))
+  if first != 137 { return MOST_PIXELS }
+  let w: u64 = big_end(raw, 16)
+  let h: u64 = big_end(raw, 20)
+  if w > 65536 or h > 65536 { MOST_PIXELS } else { w * h }
+}
+fn big_end(raw: view<byte>, at: u64) -> u64 effects {} {
+  var out: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i == 4 { return out }
+    let v: u8 = cast.bits(view.get(raw, at + i))
+    let wide: u64 = cast.wrap(v)
+    out = out * 256 + wide
+    i = i + 1
+  }
+  out
+}
+fn made_from(path: string own, kind: u64) -> result<Made, string> effects {alloc, fs.read} {
+  let from: string = path
+  var picture: draw.Surface = try load(str.view(from))
+  prepared(str.view(from), picture, kind != COLOUR, kind == GREY)
+}
+/// Put all these pictures on the shelf, several made ready side by side; what is there already is left as it is. Texels, order and numbers are
+/// those of calling `put` for one after another. An error is that of the first picture in the list that fails; those before it are on the shelf.
+pub fn load_all(s: ref<Shelf>, wanted: ref<array<Wanted>>) -> result<unit, string> effects {alloc, fs.read, thread} {
+  // What is new, each once.
+  var list: array<u64> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(wanted) { break }
+    let one: ref<Wanted> = array.borrow(wanted, i)
+    var new: bool = str.len(str.view(struct.borrow(one, field=path))) > 0 and not is_there(s, str.view(struct.borrow(one, field=path)), one.kind)
+    var k: u64 = 0
+    loop {
+      if k == array.len(list) or not new { break }
+      let other: ref<Wanted> = array.borrow(wanted, array.get(list, k))
+      if other.kind == one.kind and str.eq(str.view(struct.borrow(other, field=path)), str.view(struct.borrow(one, field=path))) { new = false }
+      k = k + 1
+    }
+    if new { array.push(list, i) }
+    i = i + 1
+  }
+  // A few after another: as many as fit into the memory, at least one.
+  var from: u64 = 0
+  loop {
+    if from == array.len(list) { return result.ok(()) }
+    var to: u64 = from
+    var sum: u64 = 0
+    loop {
+      if to == array.len(list) or to - from == TASKS { break }
+      let many: u64 = texels_in(str.view(struct.borrow(array.borrow(wanted, array.get(list, to)), field=path)))
+      if to > from and sum + many > TEXELS_AT_ONCE { break }
+      sum = sum + many
+      to = to + 1
+    }
+    try some_of(s, wanted, list, from, to)
+    from = to
+  }
+  result.ok(())
+}
+fn some_of(s: ref<Shelf>, wanted: ref<array<Wanted>>, list: ref<array<u64>>, from: u64, to: u64) -> result<unit, string> effects {alloc, fs.read, thread} {
+  var done: array<result<Made, string>> = array.new()
+  task.scope {
+    var tasks: array<task<result<Made, string>>> = array.new()
+    var i: u64 = from
+    loop {
+      if i == to { break }
+      let one: ref<Wanted> = array.borrow(wanted, array.get(list, i))
+      array.push(tasks, task.spawn(string.copy(str.view(struct.borrow(one, field=path))), one.kind, fn=made_from))
+      i = i + 1
+    }
+    // From the last to the first: taking one from the middle would change the places of the others.
+    loop {
+      if array.len(tasks) == 0 { break }
+      array.push(done, tasks_of.join_index<result<Made, string>>(tasks, array.len(tasks) - 1))
+    }
+  }
+  // So the first of the list is the last here.
+  var i: u64 = 0
+  loop {
+    let outcome: result<Made, string> = match array.pop(done) { some(value) => value, none => { break }, }
+    let one: ref<Wanted> = array.borrow(wanted, array.get(list, from + i))
+    let kind: u64 = one.kind
+    let made: Made = try outcome
+    try shelve(s, str.view(struct.borrow(one, field=path)), made, kind != COLOUR, kind == GREY)
+    i = i + 1
+  }
+  result.ok(())
+}
+
+// ---------------------------------------------------------------- light and bytes
+// light: how bright each byte is. start: for each of 4096 equal steps of brightness the byte to begin looking from. steady: the middle of four times the
+// same byte is that byte.
+type Curve = struct { light: array<f64>, start: array<u32>, steady: bool }
+fn curve_of(plain: bool) -> Curve effects {alloc} {
+  var light: array<f64> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == 256 { break }
+    let v: f64 = cast.float(i)
+    array.push(light, if plain { v / 255.0 } else { look.to_linear(v / 255.0) })
+    i = i + 1
+  }
+  var start: array<u32> = array.new()
+  var low: u32 = 0
+  i = 0
+  loop {
+    if i > 4096 { break }
+    let value: f64 = cast.float(i) / 4096.0
+    loop {
+      if low == 254 or array.get(light, cast.wrap(low + 1)) > value { break }
+      low = low + 1
+    }
+    array.push(start, low)
+    i = i + 1
+  }
+  var out: Curve = Curve { light: light, start: start, steady: true }
+  var steady: bool = true
+  i = 0
+  loop {
+    if i == 256 { break }
+    let v: f64 = array.get(struct.borrow(out, field=light), i)
+    let same: u32 = cast.wrap(i)
+    if nearest(out, (v + v + v + v) / 4.0) != same { steady = false }
+    i = i + 1
+  }
+  out.steady = steady
+  out
+}
+fn part(light: ref<array<f64>>, word: u32) -> f64 effects {} { array.get(light, cast.wrap(word & 255)) }
+fn one(light: ref<array<f64>>, small: ref<array<u8>>, i: u64) -> f64 effects {} { array.get(light, cast.wrap(array.get(small, i))) }
+// The byte whose level is nearest, the lower one of two as near.
+fn nearest(curve: ref<Curve>, value: f64) -> u32 effects {} {
+  let light: ref<array<f64>> = struct.borrow(curve, field=light)
+  var low: u32 = array.get(struct.borrow(curve, field=start), cast.sat(value * 4096.0))
+  loop {
+    if low == 254 { break }
+    if array.get(light, cast.wrap(low + 1)) > value { break }
+    low = low + 1
+  }
+  let a: f64 = array.get(light, cast.wrap(low))
+  let b: f64 = array.get(light, cast.wrap(low + 1))
+  if value - a > b - value { low + 1 } else { low }
+}

@@ -1,0 +1,768 @@
+// The sounds of a scene as they are heard from the camera of a shot, or of several cut together, or of any camera for a while.
+//
+//     var m: mix.Mixer = try mix.open(world, scene_file, plan)
+//     loop {
+//       let count: u64 = mix.next(world, bank, m)       // pairs in m.out; 0 when there are no more
+//       ...
+//     }
+//
+// The mix has exactly as many samples as its pictures last. Sample n is heard at the moment n / rate after the first picture, so a sound that
+// starts at a time is on the very sample of that time. The same scene gives the same bits on every machine: nothing here depends on
+// the machine's own mathematics, on threads or on how much is asked for at once.
+//
+// Loudness goes with the distance: as set at a metre and nearer, half (6 decibels less) at two, a quarter at four. Left and right follow where it
+// is, with the same power all the way. Movement bends the pitch as air does at 343 metres a second. But a sound is not late for being far away: it
+// is in step with its picture when it begins, or when the shot does, as people expect of a film.
+module toolkit.scene3d.sound.mix
+import "../actor.ai" as actor
+import "../motion.ai" as motion
+import "../scene.ai" as scene
+import "../space.ai" as space
+import "data.ai" as data
+import "guard.ai" as keeper
+import "heard.ai" as heard
+import "room.ai" as room
+import "store.ai" as store
+import "tap.ai" as tap
+import std.codec as codec
+import std.float as fl
+import std.text as text
+
+fn least(a: f64, b: f64) -> f64 effects {} { if a < b { a } else { b } }
+fn larger(a: f64, b: f64) -> f64 effects {} { if a > b { a } else { b } }
+fn floats(v: i64) -> f64 effects {} { cast.float(v) }
+
+// ---------------------------------------------------------------- the recordings
+// A sound ready to play: both sides as they are, and one channel for a sound that comes from a place.
+pub type Loaded = struct { file: string, stereo: bool, left: tap.Reel, right: tap.Reel, one: tap.Reel }
+pub type Bank = struct { sounds: array<Loaded> }
+pub fn bank() -> Bank effects {alloc} { Bank {sounds: array.new()} }
+pub fn slot_in(b: ref<Bank>, file: str) -> option<u64> effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(b.sounds) { return option.none() }
+    if str.eq(str.view(struct.borrow(array.borrow(b.sounds, i), field=file)), file) { return option.some(i) }
+    i += 1
+  }
+  option.none()
+}
+// Put a sound into the bank under a name. rate: the rate of the mix it is for.
+pub fn load(b: ref<Bank>, file: str, w: ref<store.Wave>, rate: u64) -> unit effects {alloc} {
+  if option.is_some(slot_in(b, file)) { return () }
+  let had: f64 = cast.float(w.rate)
+  let goal: f64 = cast.float(rate)
+  let stereo: bool = w.channels == 2
+  var left: array<f32> = array.new()
+  var right: array<f32> = array.new()
+  var one: array<f32> = array.new()
+  let count: u64 = store.frames(w)
+  var i: u64 = 0
+  loop {
+    if i == count { break }
+    let l: f32 = array.get(w.samples, i * w.channels)
+    if stereo {
+      let r: f32 = array.get(w.samples, i * 2 + 1)
+      array.push(left, l)
+      array.push(right, r)
+      array.push(one, (l + r) * 0.5)
+    } else { array.push(one, l) }
+    i += 1
+  }
+  array.push(b.sounds, Loaded {file: string.copy(file), stereo: stereo, left: tap.slower(tap.Reel {rate: had, samples: left}, goal),
+    right: tap.slower(tap.Reel {rate: had, samples: right}, goal), one: tap.slower(tap.Reel {rate: had, samples: one}, goal)})
+}
+// Load every sound the scene uses, once each. The answer is a sentence for each that cannot be had; the mix goes without it.
+pub fn fill(b: ref<Bank>, world: ref<scene.Scene>, scene_file: str, rate: u64) -> array<string> effects {alloc, fs.read} {
+  var list: data.Listing = data.all(world)
+  var out: array<string> = struct.replace(list, array.new(), field=unread)
+  var tried: array<string> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(list.found) { return out }
+    let s: ref<data.Sound> = struct.borrow(array.borrow(list.found, i), field=sound)
+    let file: string = string.copy(str.view(struct.borrow(s, field=file)))
+    let title: string = string.copy(str.view(struct.borrow(s, field=title)))
+    let off: bool = s.off
+    i += 1
+    if off or option.is_some(slot_in(b, str.view(file))) or is_in(tried, str.view(file)) { continue }
+    match store.open(scene_file, str.view(file)) {
+      ok(found) => {
+        var one: store.Heard = found
+        load(b, str.view(file), struct.borrow(one, field=wave), rate) },
+      err(why) => {
+        var line: string = if str.len(str.view(title)) > 0 { title } else { string.copy(str.view(file)) }
+        string.append(line, ": ")
+        string.append(line, str.view(why))
+        array.push(out, line) },
+    }
+    array.push(tried, file)
+  }
+  out
+}
+fn is_in(list: ref<array<string>>, word: str) -> bool effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { return false }
+    if str.eq(str.view(array.borrow(list, i)), word) { return true }
+    i += 1
+  }
+  false
+}
+
+// ---------------------------------------------------------------- what is heard from where
+// A stretch of the scene heard from one camera. begin, end: its samples in the mix. exact: where in the mix its first picture is, in samples and
+// parts of them.
+pub type Part = struct { shot: option<u64>, camera: u64, start: f64, wide: f64, high: f64, begin: u64, end: u64, exact: f64 }
+pub type Plan = struct { rate: u64, parts: array<Part>, frames: u64, top: u64, under: u64 }
+pub const RATES: str = "44100, 48000 or 96000"
+pub fn is_rate(rate: u64) -> bool effects {} { rate == 44100 or rate == 48000 or rate == 96000 }
+// A frame rate as the fraction a film has: 24, 24000/1001.
+pub type Rate = struct { top: u64, under: u64 }
+pub fn rate_of(fps: f64) -> Rate effects {} {
+  let whole: f64 = fl.round(fps)
+  if fl.abs(fps - whole) < 0.0001 { return Rate {top: cast.sat(whole), under: 1} }
+  if fl.abs(fps - whole * 1000.0 / 1001.0) < 0.002 { return Rate {top: cast.sat(whole * 1000.0), under: 1001} }
+  Rate {top: cast.sat(fl.round(fps * 1000.0)), under: 1000}
+}
+// How many samples so many pictures last, to the nearest.
+pub fn samples_for(frames: u64, r: Rate, rate: u64) -> u64 effects {} { (frames * r.under * rate * 2 + r.top) / (2 * r.top) }
+// Shots one after the other, by their places in the scene's list, as they are cut together in a clip. They need one frame rate.
+pub fn of_shots(world: ref<scene.Scene>, shots: ref<array<u64>>, rate: u64) -> result<Plan, string> effects {alloc} {
+  if not is_rate(rate) { return result.err(text.concat("the mix has a rate of ", RATES)) }
+  if array.len(shots) == 0 { return result.err(string.copy("no shot to listen to")) }
+  var out: Plan = Plan {rate: rate, parts: array.new(), frames: 0, top: 0, under: 1}
+  let first: f64 = array.borrow(world.shots, array.get(shots, 0)).fps
+  let r: Rate = rate_of(first)
+  out.top = r.top
+  out.under = r.under
+  var i: u64 = 0
+  loop {
+    if i == array.len(shots) { return result.ok(out) }
+    let slot: u64 = array.get(shots, i)
+    let e: ref<scene.Shot> = array.borrow(world.shots, slot)
+    if e.fps != first { return result.err(string.copy("Shots cut together need one frame rate.")) }
+    let camera: u64 = match scene.slot_of(world, scene.CAMERAS, e.camera) { some(v) => v, none => { return result.err(string.copy("the shot has no camera")) }, }
+    let count: u64 = scene.frames(e)
+    let exact: f64 = cast.float(out.frames) * cast.float(r.under) * cast.float(rate) / cast.float(r.top)
+    let begin: u64 = samples_for(out.frames, r, rate)
+    out.frames = out.frames + count
+    array.push(out.parts, Part {shot: option.some(slot), camera: camera, start: e.start, wide: cast.float(e.width), high: cast.float(e.height), begin: begin,
+      end: samples_for(out.frames, r, rate), exact: exact})
+    i += 1
+  }
+  result.ok(out)
+}
+// Any stretch of the scene from any camera, without a shot.
+pub fn of_camera(world: ref<scene.Scene>, camera: u64, start: f64, seconds: f64, rate: u64) -> result<Plan, string> effects {alloc} {
+  if not is_rate(rate) { return result.err(text.concat("the mix has a rate of ", RATES)) }
+  if not (seconds > 0.0 and seconds <= 86400.0) or not (start >= 0.0 and start <= 86400.0) { return result.err(string.copy("a mix is longer than 0 and at most 86400 seconds, and begins in that time")) }
+  let end: u64 = cast.sat(fl.round(seconds * cast.float(rate)))
+  if end == 0 { return result.err(string.copy("this is shorter than a sample")) }
+  result.ok(Plan {rate: rate, parts: [Part {shot: option.none(), camera: camera, start: start, wide: 16.0, high: 9.0, begin: 0, end: end, exact: 0.0}], frames: 0, top: 0, under: 1})
+}
+pub fn long(p: ref<Plan>) -> u64 effects {} { array.get(p.parts, array.len(p.parts) - 1).end }
+
+// ---------------------------------------------------------------- one sound that plays
+const EVERYWHERE: u64 = 0
+const THING: u64 = 1
+const PERSON: u64 = 2
+const CAMERA: u64 = 3
+const SPOT: u64 = 4
+// begin, end: when it starts and when it is over, on the scene's time line, by its own clock. here: where it was
+// last. slip: how many seconds its own clock is behind the scene's, for it moved away. run: how far an engine's loop has run, in seconds of the recording.
+type Voice = struct { sound: u64, kind: u64, slot: u64, off: space.Vec, begin: f64, end: f64, from: f64, again: bool, pitch: f64, loud: f64, fade_in: f64, fade_out: f64,
+  engine: bool, made_at: f64, idle: f64, run: f64, speed_at: i64, speed_a: f64, speed_b: f64,
+  moves: bool, near_at: i64, near_a: space.Vec, near_b: space.Vec, skip: array<bool>, awake: bool, here: space.Vec, slip: f64, loss_a: tap.Loss, loss_b: tap.Loss, b: f64, y: f64,
+  left: f64, right: f64, send: f64 }
+// How often in a second places and loudness are worked out, and every how many times what stands in between; everything goes evenly from one to
+// the next. KNOTS: how often a second it is asked where something is; SPEEDS: how fast an engine goes.
+const TICKS: u64 = 300
+const LOOKS: i64 = 6
+const KNOTS: f64 = 60.0
+const SPEEDS: f64 = 50.0
+const NEVER: i64 = -1000000000
+
+fn hash(a: u64, b: u64) -> u64 effects {} {
+  var x: u64 = add.wrap(mul.wrap(a, 11400714819323198485), mul.wrap(b, 14029467366897019727))
+  x = x ^ (x >> 30)
+  x = mul.wrap(x, 13787848793156543929)
+  x = x ^ (x >> 27)
+  x = mul.wrap(x, 10723151780598845931)
+  x ^ (x >> 31)
+}
+fn chance(a: u64, b: u64) -> f64 effects {} { cast.float(hash(a, b) >> 11) / 9007199254740992.0 }
+
+fn place_at(world: ref<scene.Scene>, v: ref<Voice>, time: f64) -> space.Vec effects {alloc} {
+  if v.kind == THING { return space.point(motion.object_place(world, v.slot, time), v.off) }
+  if v.kind == PERSON {
+    var f: motion.Figure = motion.figure_at(world, v.slot, time)
+    // From the head, as a voice does; the offset is seen from where they stand and face.
+    let head: space.Place = array.get(f.places, actor.HEAD)
+    return space.plus(head.at, space.along(f.root, v.off))
+  }
+  if v.kind == CAMERA { return space.point(motion.camera_at(world, v.slot, time, 16.0, 9.0, true).place, v.off) }
+  v.off
+}
+// Where it is at any time: worked out sixty times a second, and straight in between.
+fn where_is(world: ref<scene.Scene>, v: ref<Voice>, time: f64) -> space.Vec effects {alloc} {
+  if not v.moves { return v.near_a }
+  let place: f64 = time * KNOTS
+  let low: f64 = fl.floor(place)
+  let k: i64 = cast.sat(low)
+  if v.near_at != k {
+    v.near_a = if v.near_at == k - 1 { v.near_b } else { place_at(world, v, low / KNOTS) }
+    v.near_b = place_at(world, v, (low + 1.0) / KNOTS)
+    v.near_at = k
+  }
+  space.between(v.near_a, v.near_b, place - low)
+}
+fn is_still(world: ref<scene.Scene>, kind: u64, slot: u64) -> bool effects {} {
+  if kind == THING { return not room.moves(world, slot) }
+  if kind == CAMERA {
+    let id: u64 = scene.id_at(world, scene.CAMERAS, slot)
+    return not motion.is_animated(world, id, "position") and not motion.is_animated(world, id, "aim")
+  }
+  kind != PERSON
+}
+// How fast the recording of an engine runs and how loud it is at a speed: twice as loud at the speed it was made at as at rest.
+fn turns(v: ref<Voice>, speed: f64) -> f64 effects {} { space.clamp(v.idle + (1.0 - v.idle) * speed / v.made_at, 0.05, 4.0) }
+fn force(v: ref<Voice>, speed: f64) -> f64 effects {} { space.clamp(0.5 + 0.5 * speed / v.made_at, 0.5, 1.5) }
+fn speed_now(world: ref<scene.Scene>, v: ref<Voice>, time: f64) -> f64 effects {alloc} {
+  let place: f64 = time * SPEEDS
+  let low: f64 = fl.floor(place)
+  let k: i64 = cast.sat(low)
+  if v.speed_at != k {
+    v.speed_a = if v.speed_at == k - 1 { v.speed_b } else { heard.speed_of(world, v.slot, low / SPEEDS) }
+    v.speed_b = heard.speed_of(world, v.slot, (low + 1.0) / SPEEDS)
+    v.speed_at = k
+  }
+  v.speed_a + (v.speed_b - v.speed_a) * (place - low)
+}
+// Let an engine run from one time to another without a sound, so that it is where it would be.
+fn run_on(world: ref<scene.Scene>, v: ref<Voice>, from: f64, to: f64) -> unit effects {alloc} {
+  var now: f64 = from
+  loop {
+    if now >= to { return () }
+    let next: f64 = least((fl.floor(now * SPEEDS + 0.000001) + 1.0) / SPEEDS, to)
+    let a: f64 = turns(v, speed_now(world, v, now + 0.0000001))
+    let b: f64 = turns(v, speed_now(world, v, next - 0.0000001))
+    v.run = v.run + 0.5 * (a + b) * (next - now) * v.pitch
+    now = next
+  }
+}
+
+// ---------------------------------------------------------------- the mixer
+// CEILING: the loudest a mix gets. out: the pairs `next` has made. peak: the loudest there was before anything was held back; low: the least the mix was turned down to, 1 for not
+// at all. notes: sentences about what is missing.
+pub const CEILING: f64 = 0.98
+pub type Mixer = struct { rate: u64, parts: array<Part>, total: u64, which: u64, begun: bool, tick: i64, ticks: i64, voices: array<Voice>, walls: room.Walls, ring: room.Ring, hall: room.Hall, hall_at: option<u64>, left_ring: room.Ring, moved: f64, answer: f64, wanted: u64,
+  set: data.Mix, table: tap.Table, file: string, sums: array<f64>, sends: array<f64>, waiting: array<f64>, waits_at: u64, guard: keeper.Guard, out: array<f64>, made: u64,
+  most: u64, peak: f64, low: f64, notes: array<string> }
+
+// scene_file: where the simulation is looked for when things land; may be empty. An error is one of the scene's mix itself; what else cannot
+// be read stands in `notes`.
+pub fn open(world: ref<scene.Scene>, scene_file: str, plan: ref<Plan>) -> result<Mixer, string> effects {alloc} {
+  let set: data.Mix = match data.mix_of(world) { ok(v) => v, err(why) => { return result.err(codec.describe(why)) }, }
+  var parts: array<Part> = array.copy(array.view(plan.parts))
+  // Across a cut the two sides are blended for ten milliseconds, so that it does not click.
+  var most: u64 = plan.rate / 200
+  var i: u64 = 0
+  loop {
+    if i == array.len(parts) { break }
+    let size: u64 = array.get(parts, i).end - array.get(parts, i).begin
+    if size == 0 { return result.err(string.copy("a shot has no pictures")) }
+    if size / 4 < most { most = size / 4 }
+    i += 1
+  }
+  result.ok(Mixer {rate: plan.rate, parts: parts, total: long(plan), which: 0, begun: false, tick: 0, ticks: 0, voices: array.new(), walls: room.Walls {list: array.new(), time: -1.0},
+    ring: room.silent(), hall: room.outdoors(), hall_at: option.none(), left_ring: room.silent(), moved: 1.0, answer: 0.0, wanted: 0, set: set, table: tap.table(), file: string.copy(scene_file), sums: array.new(), sends: array.new(), waiting: array.new(), waits_at: 0,
+    guard: keeper.guard(plan.rate, CEILING, 0.2), out: array.new(), made: 0, most: most, peak: 0.0, low: 1.0, notes: array.new()})
+}
+fn voice(sound: u64, kind: u64, slot: u64, off: space.Vec) -> Voice effects {alloc} {
+  Voice {sound: sound, kind: kind, slot: slot, off: off, begin: 0.0, end: 0.0, from: 0.0, again: false, pitch: 1.0, loud: 1.0, fade_in: 0.0, fade_out: 0.0, engine: false, made_at: 1.0, idle: 1.0,
+    run: 0.0, speed_at: NEVER, speed_a: 0.0, speed_b: 0.0, moves: false, near_at: NEVER, near_a: space.zero(), near_b: space.zero(), skip: array.new(), awake: false,
+    here: space.zero(), slip: 0.0, loss_a: tap.none(), loss_b: tap.none(), b: 0.0, y: 0.0, left: 0.0, right: 0.0, send: 0.0}
+}
+// Whether what is in the room of this shot is heard: everything but what stands in another room.
+fn in_earshot(world: ref<scene.Scene>, wanted: u64, id: u64) -> bool effects {} {
+  if wanted == 0 { return true }
+  var here: u64 = match scene.slot_of(world, scene.OBJECTS, id) { some(v) => v, none => { return true }, }
+  var depth: u64 = 0
+  loop {
+    let e: ref<scene.Object> = array.borrow(world.objects, here)
+    let mine: u64 = e.id
+    let above: u64 = e.parent
+    if mine != wanted and str.eq(str.view(struct.borrow(e, field=kind)), "room") { return false }
+    depth += 1
+    if mine == wanted or (depth > scene.DEEPEST) { return true }
+    match scene.slot_of(world, scene.OBJECTS, above) { some(up) => { here = up }, none => { return true }, }
+  }
+  true
+}
+fn seat(world: ref<scene.Scene>, m: ref<Mixer>, made: Voice own, owner: u64) -> unit effects {alloc} {
+  var v: Voice = made
+  if v.kind != EVERYWHERE {
+    v.moves = not is_still(world, v.kind, v.slot)
+    if not v.moves { v.near_a = place_at(world, v, 0.0) }
+    // What sounds does not stand in its own way.
+    var i: u64 = 0
+    loop {
+      if i == array.len(m.walls.list) { break }
+      let slot: u64 = array.borrow(m.walls.list, i).slot
+      array.push(v.skip, if owner != 0 { scene.is_within(world, slot, owner) } else { false })
+      i += 1
+    }
+  }
+  array.push(m.voices, v)
+}
+fn rank(h: ref<data.Held>) -> u64 effects {} {
+  (if h.owner != 0 { 2 } else { 0 }) + (if str.len(str.view(struct.borrow(struct.borrow(h, field=sound), field=only))) > 0 { 1 } else { 0 })
+}
+// Everything that will be heard in a part. A sound that is on the person or thing itself goes before one for everybody, and one for this
+// very ground or door before one for any; among several as good one is picked for each time.
+fn gather(world: ref<scene.Scene>, b: ref<Bank>, m: ref<Mixer>, p: Part, from: f64, to: f64) -> unit effects {alloc, fs.meta, fs.read} {
+  var list: data.Listing = data.all(world)
+  var follows: bool = false
+  var lands: bool = false
+  let wanted: u64 = match p.shot { some(slot) => array.borrow(world.shots, slot).room, none => 0, }
+  var i: u64 = 0
+  loop {
+    if i == array.len(list.found) { break }
+    let h: ref<data.Held> = array.borrow(list.found, i)
+    let owner: u64 = h.owner
+    let s: ref<data.Sound> = struct.borrow(h, field=sound)
+    i += 1
+    let which: u64 = match slot_in(b, str.view(struct.borrow(s, field=file))) { some(v) => v, none => { continue }, }
+    if s.off or not in_earshot(world, wanted, owner) { continue }
+    let when: string = string.copy(str.view(struct.borrow(s, field=when)))
+    let engine: bool = str.eq(str.view(when), "engine")
+    if str.len(str.view(when)) > 0 and not engine {
+      follows = true
+      if str.eq(str.view(when), "lands") { lands = true }
+      continue
+    }
+    var kind: u64 = if s.placed { SPOT } else { EVERYWHERE }
+    var slot: u64 = 0
+    if owner != 0 { match scene.find(world, owner) { some(at) => {
+      slot = at.slot
+      kind = if (at.list == scene.OBJECTS) { THING } else if (at.list == scene.ACTORS) { PERSON } else { CAMERA } }, none => { continue }, } }
+    var v: Voice = voice(which, kind, slot, data.place_of(s))
+    let left_of_it: f64 = tap.long(struct.borrow(array.borrow(b.sounds, which), field=one)) - s.from
+    if left_of_it <= 0.0 { continue }
+    v.begin = s.start
+    v.from = s.from
+    v.again = s.again
+    v.pitch = s.pitch
+    v.loud = tap.gain(s.loudness)
+    v.fade_in = s.fade_in
+    v.fade_out = s.fade_out
+    v.end = if s.again { 1.0e12 } else { s.start + left_of_it / s.pitch }
+    if s.length > 0.0 { v.end = least(v.end, s.start + s.length) }
+    if engine {
+      v.engine = true
+      v.again = true
+      v.made_at = s.made_at
+      v.idle = s.idle
+      if s.length > 0.0 { v.end = s.start + s.length } else {
+        match heard.under_way(world, slot) { some(span) => {
+          v.begin = larger(heard.starts(span), s.start)
+          v.end = heard.ends(span) }, none => { continue }, }
+      }
+      // An engine does not start at full voice from one sample to the next.
+      v.fade_in = larger(v.fade_in, 0.3)
+      v.fade_out = larger(v.fade_out, 0.5)
+    }
+    if v.begin >= to or v.end <= from { continue }
+    if v.engine and v.begin < from { run_on(world, v, v.begin, from) }
+    seat(world, m, v, owner)
+  }
+  if not follows { return () }
+  let simulated: string = if lands { string.copy(str.view(m.file)) } else { string.new() }
+  var h: heard.Heard = heard.all(world, str.view(simulated), larger(from, 0.0), to)
+  loop { match array.pop(h.unread) { some(words) => { array.push(m.notes, words) }, none => { break }, } }
+  var last: u64 = 1000000
+  i = 0
+  loop {
+    if i == array.len(h.cues) { return () }
+    let c: ref<heard.Cue> = array.borrow(h.cues, i)
+    let owner: u64 = c.owner
+    var fit: array<u64> = array.new()
+    var best: u64 = 0
+    var k: u64 = 0
+    loop {
+      if k == array.len(list.found) { break }
+      let one: ref<data.Held> = array.borrow(list.found, k)
+      let s: ref<data.Sound> = struct.borrow(one, field=sound)
+      let good: bool = str.eq(str.view(struct.borrow(s, field=when)), str.view(struct.borrow(c, field=what))) and (one.owner == owner or one.owner == 0) and not s.off and
+        c.time >= s.start and (s.length == 0.0 or c.time < s.start + s.length) and option.is_some(slot_in(b, str.view(struct.borrow(s, field=file)))) and
+        data.fits(str.view(struct.borrow(s, field=only)), str.view(struct.borrow(c, field=words)))
+      if good {
+        let as_good: u64 = rank(one)
+        if as_good > best { fit = array.new() }
+        if as_good >= best {
+          array.push(fit, k)
+          best = as_good
+        }
+      }
+      k += 1
+    }
+    i += 1
+    let many: u64 = array.len(fit)
+    if many == 0 or not in_earshot(world, wanted, owner) { continue }
+    let when_ms: u64 = cast.sat(fl.round(c.time * 1000.0))
+    let dice: u64 = hash(owner, when_ms)
+    var pick: u64 = array.get(fit, dice % many)
+    if pick == last and many > 1 { pick = array.get(fit, (dice % many + 1) % many) }
+    last = pick
+    let s: ref<data.Sound> = struct.borrow(array.borrow(list.found, pick), field=sound)
+    let which: u64 = option.unwrap(slot_in(b, str.view(struct.borrow(s, field=file))))
+    var v: Voice = voice(which, SPOT, 0, space.plus(c.at, space.vec(s.x, s.y + 0.05, s.z)))
+    v.begin = c.time
+    v.from = s.from
+    v.pitch = s.pitch * fl.exp2(s.vary * (chance(dice, 1) - 0.5) / 3.0)
+    v.loud = tap.gain(s.loudness + 6.0 * s.vary * (chance(dice, 2) - 0.5)) * c.strength
+    v.fade_in = s.fade_in
+    v.fade_out = s.fade_out
+    let left_of_it: f64 = tap.long(struct.borrow(array.borrow(b.sounds, which), field=one)) - s.from
+    v.end = c.time + left_of_it / v.pitch
+    if left_of_it > 0.0 and v.end > from { seat(world, m, v, owner) }
+  }
+}
+fn is_same(a: option<u64>, b: option<u64>) -> bool effects {} { match a { some(x) => match b { some(y) => x == y, none => false, }, none => match b { some(_) => false, none => true, }, } }
+// A camera that goes from one room into another, or out of doors, takes a tenth of a second to do so; the room it left rings out.
+fn enter(world: ref<scene.Scene>, m: ref<Mixer>, ear: space.Vec, time: f64) -> unit effects {alloc} {
+  if m.answer <= 0.0 or m.wanted != 0 or m.moved < 1.0 { return () }
+  let here: option<u64> = room.room_at(world, 0, ear, time)
+  if is_same(here, m.hall_at) { return () }
+  m.hall_at = here
+  m.hall = room.hall_in(world, here, time)
+  m.left_ring = struct.replace(m, room.ring_of(m.hall, cast.float(m.rate), m.answer), field=ring)
+  m.moved = 0.0
+}
+// The moment of a sample, counted from the part's first.
+fn time_of(m: ref<Mixer>, p: Part, sample: i64) -> f64 effects {} {
+  p.start + (floats(sample) + (cast.float(p.begin) - p.exact)) / cast.float(m.rate)
+}
+fn ear_at(world: ref<scene.Scene>, p: Part, time: f64) -> space.Place effects {} { motion.camera_at(world, p.camera, time, p.wide, p.high, true).place }
+
+fn start_part(world: ref<scene.Scene>, b: ref<Bank>, m: ref<Mixer>) -> unit effects {alloc, fs.meta, fs.read} {
+  let p: Part = array.get(m.parts, m.which)
+  let step: i64 = cast.wrap(m.rate / TICKS)
+  m.walls = if m.set.walls { room.walls(world, p.shot, p.start) } else { room.Walls {list: array.new(), time: p.start} }
+  let wanted: u64 = match p.shot { some(slot) => array.borrow(world.shots, slot).room, none => 0, }
+  let answer: f64 = if m.set.echo < -60.0 { 0.0 } else { tap.gain(m.set.echo) }
+  m.answer = answer
+  m.wanted = wanted
+  m.hall_at = if answer > 0.0 { room.room_at(world, wanted, ear_at(world, p, p.start).at, p.start) } else { option.none() }
+  m.hall = room.hall_in(world, m.hall_at, p.start)
+  m.ring = room.ring_of(m.hall, cast.float(m.rate), answer)
+  m.left_ring = room.silent()
+  m.moved = 1.0
+  // What sounded just before the shot still rings in it.
+  let before: f64 = least(if m.hall.on { least(larger(m.hall.low, 0.1), 3.0) } else { 0.1 }, p.start)
+  let blend: f64 = cast.float(m.most) / cast.float(m.rate)
+  let ahead: i64 = cast.sat(fl.ceil((before + blend) * cast.float(TICKS)))
+  m.tick = -ahead
+  let size: i64 = cast.wrap(p.end - p.begin + m.most)
+  m.ticks = (size + step - 1) / step
+  m.voices = array.new()
+  let from: f64 = time_of(m, p, m.tick * step)
+  let to: f64 = time_of(m, p, m.ticks * step)
+  gather(world, b, m, p, from, to)
+  m.begun = true
+}
+// How much faster than itself a sound comes in between two moments: (c + the ear towards it) / (c - it towards the ear). Of where both are in the
+// picture, not of where it was when what is heard now set out; so the pitch falls just as the car passes.
+fn bend(from: space.Vec, to: space.Vec, ear_from: space.Vec, ear_to: space.Vec, dt: f64) -> f64 effects {} {
+  let it: space.Vec = space.minus(to, from)
+  let ear: space.Vec = space.minus(ear_to, ear_from)
+  let most: f64 = 0.9 * room.SPEED * dt
+  // Nothing flies that fast: it, or the camera, is somewhere else from one picture to the next.
+  if space.length(it) > most or space.length(ear) > most { return 1.0 }
+  let way: space.Vec = space.minus(space.between(ear_from, ear_to, 0.5), space.between(from, to, 0.5))
+  let far: f64 = space.length(way)
+  if far < 0.000001 { return 1.0 }
+  let along: space.Vec = space.times(way, 1.0 / far)
+  (room.SPEED * dt - space.dot(ear, along)) / (room.SPEED * dt - space.dot(it, along))
+}
+fn slope(from: f64, long: f64) -> f64 effects {} { if long > 0.0 { space.clamp(from / long, 0.0, 1.0) } else if from >= 0.0 { 1.0 } else { 0.0 } }
+
+// Before the first moment of a sound: where it is, what stands before it, and in step with its picture.
+fn wake(world: ref<scene.Scene>, m: ref<Mixer>, v: ref<Voice>, p: Part, ear: space.Place, t0: f64) -> unit effects {alloc} {
+  v.awake = true
+  if v.kind != EVERYWHERE {
+    let from: space.Vec = where_is(world, v, t0)
+    if m.set.walls {
+      room.move_to(world, struct.borrow(m, field=walls), t0)
+      v.loss_b = room.between(struct.borrow(m, field=walls), struct.borrow(v, field=skip), from, ear.at)
+    }
+    v.loss_a = v.loss_b
+    v.here = from
+  }
+  set_gains(world, m, v, ear, t0, v.loss_b)
+}
+// One voice for one tick, into the sums.
+fn play(world: ref<scene.Scene>, b: ref<Bank>, m: ref<Mixer>, v: ref<Voice>, p: Part, ear_a: space.Place, ear_b: space.Place, t0: f64, t1: f64) -> unit effects {alloc} {
+  if v.end <= t0 - 5.0 { return () }
+  if not v.awake {
+    if v.begin >= t1 { return () }
+    wake(world, m, v, p, ear_a, t0)
+  }
+  let count: u64 = m.rate / TICKS
+  let n: f64 = cast.float(count)
+  let dt: f64 = 1.0 / cast.float(TICKS)
+  let far_off: bool = v.kind != EVERYWHERE
+  let slip_a: f64 = v.slip
+  let old_left: f64 = v.left
+  let old_right: f64 = v.right
+  let old_send: f64 = v.send
+  if far_off {
+    let was: space.Vec = v.here
+    v.here = where_is(world, v, t1)
+    // Before the first picture it is only heard as an echo; from there on it is in step.
+    if m.set.doppler and m.tick >= 0 { v.slip = v.slip + dt * (1.0 - bend(was, v.here, ear_a.at, ear_b.at, dt)) }
+    let turn: i64 = rem.floor(m.tick, LOOKS)
+    if turn == 0 {
+      v.loss_a = v.loss_b
+      if m.set.walls {
+        room.move_to(world, struct.borrow(m, field=walls), t0)
+        let here: space.Vec = where_is(world, v, t0)
+        v.loss_b = room.between(struct.borrow(m, field=walls), struct.borrow(v, field=skip), here, ear_a.at)
+      }
+    }
+    let share: f64 = floats(turn + 1) / floats(LOOKS)
+    set_gains(world, m, v, ear_b, t1, tap.Loss {low: space.mix(v.loss_a.low, v.loss_b.low, share), high: space.mix(v.loss_a.high, v.loss_b.high, share)})
+  } else { set_gains(world, m, v, ear_b, t1, tap.none()) }
+  // Its own clock at both ends of the tick.
+  let s0: f64 = t0 - slip_a
+  let s1: f64 = t1 - v.slip
+  var place: f64 = v.from + (s0 - v.begin) * v.pitch
+  var over: f64 = (s1 - s0) * v.pitch
+  if v.engine {
+    let a: f64 = larger(s0, v.begin)
+    let z: f64 = larger(s1, v.begin)
+    let fast_a: f64 = turns(v, speed_now(world, v, a))
+    let fast_z: f64 = turns(v, speed_now(world, v, z))
+    let ran: f64 = 0.5 * (fast_a + fast_z) * (z - a) * v.pitch
+    over = if z > a { ran * (s1 - s0) / (z - a) } else { 0.0 }
+    place = v.from + v.run - (over - ran)
+    v.run = v.run + ran
+  }
+  if s1 <= v.begin or s0 >= v.end { return () }
+  let sound: ref<Loaded> = array.borrow(b.sounds, v.sound)
+  let both: bool = not far_off and sound.stereo
+  let rate: f64 = struct.borrow(sound, field=one).rate
+  let first: i64 = cast.sat(fl.round(v.from * rate))
+  let size: i64 = cast.wrap(array.len(struct.borrow(sound, field=one).samples))
+  let around: i64 = size - first
+  let sends: bool = far_off and (m.moved < 1.0 or not room.is_silent(struct.borrow(m, field=ring)))
+  let keep: f64 = v.b
+  var i: u64 = 0
+  loop {
+    if i == count { break }
+    let share: f64 = cast.float(i) / n
+    let s: f64 = s0 + (s1 - s0) * share
+    // A beginning a few billionths of a second away is this sample.
+    if s >= v.begin - 1.0e-9 and s < v.end - 1.0e-9 {
+      let at: f64 = (place + over * share) * rate
+      var env: f64 = 1.0
+      if v.fade_in > 0.0 { env = slope(s - v.begin, v.fade_in) }
+      if v.fade_out > 0.0 { env = env * slope(v.end - s, v.fade_out) }
+      let left: f64 = (old_left + (v.left - old_left) * share) * env
+      let right: f64 = (old_right + (v.right - old_right) * share) * env
+      if both {
+        let l: f64 = tap.read(struct.borrow(m, field=table), struct.borrow(sound, field=left), at, v.again, first, around)
+        let r: f64 = tap.read(struct.borrow(m, field=table), struct.borrow(sound, field=right), at, v.again, first, around)
+        array.set(m.sums, 2 * i, array.get(m.sums, 2 * i) + left * l)
+        array.set(m.sums, 2 * i + 1, array.get(m.sums, 2 * i + 1) + right * r)
+      } else {
+        let x: f64 = tap.read(struct.borrow(m, field=table), struct.borrow(sound, field=one), at, v.again, first, around)
+        v.y = if keep == 0.0 { x } else { keep * v.y + (1.0 - keep) * x }
+        array.set(m.sums, 2 * i, array.get(m.sums, 2 * i) + left * v.y)
+        array.set(m.sums, 2 * i + 1, array.get(m.sums, 2 * i + 1) + right * v.y)
+        if sends { array.set(m.sends, i, array.get(m.sends, i) + (old_send + (v.send - old_send) * share) * env * v.y) }
+      }
+    }
+    i += 1
+  }
+}
+// How loud it is on both sides at a moment, and how loud in the room.
+fn set_gains(world: ref<scene.Scene>, m: ref<Mixer>, v: ref<Voice>, ear: space.Place, time: f64, walls: tap.Loss) -> unit effects {alloc} {
+  var loud: f64 = v.loud * tap.gain(m.set.loudness)
+  if v.engine { loud = loud * force(v, speed_now(world, v, larger(time, v.begin))) }
+  if v.kind == EVERYWHERE {
+    v.left = loud
+    v.right = loud
+    v.b = 0.0
+    return ()
+  }
+  let here: space.Vec = where_is(world, v, time)
+  let way: space.Vec = space.minus(here, ear.at)
+  let far: f64 = space.length(way)
+  let d: tap.Dull = tap.dull(if m.set.air { tap.both(walls, room.air(far)) } else { walls }, cast.float(m.rate))
+  let near: f64 = 1.0 / larger(far, 1.0)
+  // The sine of how far to the right it is; close to the ear it comes from everywhere.
+  let side: f64 = if far > 0.000001 { space.clamp(space.dot(way, ear.x) / far, -1.0, 1.0) * least(far / 0.5, 1.0) } else { 0.0 }
+  let turn: f64 = (side + 1.0) * space.pi() * 0.25
+  let gain: f64 = loud * d.gain * near
+  v.left = gain * fl.cos(turn)
+  v.right = gain * fl.sin(turn)
+  v.send = loud * d.gain * (if room.is_in(m.hall, here) { 1.0 } else { near })
+  v.b = d.b
+}
+fn clear(list: ref<array<f64>>, size: u64) -> unit effects {alloc} {
+  if array.len(list) != size {
+    let _ = ref.swap(list, array.repeat(0.0, size))
+    return ()
+  }
+  var i: u64 = 0
+  loop {
+    if i == size { return () }
+    array.set(list, i, 0.0)
+    i += 1
+  }
+}
+// Give the finished pairs before `until` to the guard, and put out what it lets go.
+fn let_out(m: ref<Mixer>, until: u64) -> unit effects {alloc} {
+  if until <= m.waits_at { return () }
+  let many: u64 = until - m.waits_at
+  let ahead: u64 = keeper.ahead(struct.borrow(m, field=guard))
+  var i: u64 = 0
+  loop {
+    if i == many { break }
+    let left: f64 = array.get(m.waiting, 2 * i)
+    let right: f64 = array.get(m.waiting, 2 * i + 1)
+    m.peak = larger(m.peak, larger(fl.abs(left), fl.abs(right)))
+    let gain: f64 = keeper.pass(struct.borrow(m, field=guard), left, right, struct.borrow(m, field=out))
+    m.low = least(m.low, gain)
+    i += 1
+  }
+  m.waiting = array.copy(view.slice(array.view(m.waiting), 2 * many, array.len(m.waiting)))
+  // The first pairs out of the guard are the silence that was in it.
+  if m.waits_at < ahead {
+    let old: u64 = if many < ahead - m.waits_at { many } else { ahead - m.waits_at }
+    m.out = array.copy(view.slice(array.view(m.out), 2 * old, array.len(m.out)))
+  }
+  m.waits_at = until
+}
+// The next pairs of the mix, a tenth of a second at a time, in m.out. The answer is how many; 0 when the mix is whole.
+pub fn next(world: ref<scene.Scene>, b: ref<Bank>, m: ref<Mixer>) -> u64 effects {alloc, fs.meta, fs.read} {
+  m.out = array.new()
+  loop {
+    if array.len(m.out) > 0 or m.made == m.total { break }
+    if m.which == array.len(m.parts) {
+      // Empty the guard. In a mix shorter than it looks ahead, some of its first silence is still in it.
+      let ahead: u64 = keeper.ahead(struct.borrow(m, field=guard))
+      let old: u64 = if m.total < ahead { ahead - m.total } else { 0 }
+      let left: u64 = m.total - m.made + old
+      var i: u64 = 0
+      loop {
+        if i == left { break }
+        let gain: f64 = keeper.pass(struct.borrow(m, field=guard), 0.0, 0.0, struct.borrow(m, field=out))
+        m.low = least(m.low, gain)
+        i += 1
+      }
+      m.out = array.copy(view.slice(array.view(m.out), 2 * old, array.len(m.out)))
+      break
+    }
+    if not m.begun { start_part(world, b, m) }
+    piece(world, b, m)
+  }
+  let many: u64 = array.len(m.out) / 2
+  m.made = m.made + many
+  many
+}
+fn piece(world: ref<scene.Scene>, b: ref<Bank>, m: ref<Mixer>) -> unit effects {alloc} {
+  let p: Part = array.get(m.parts, m.which)
+  let count: u64 = m.rate / TICKS
+  let step: i64 = cast.wrap(count)
+  let size: i64 = cast.wrap(p.end - p.begin)
+  let blend: i64 = cast.wrap(m.most)
+  let is_first: bool = m.which == 0
+  let is_last: bool = m.which + 1 == array.len(m.parts)
+  let low: i64 = if is_first { 0 } else { -blend }
+  let high: i64 = if is_last { size } else { size + blend }
+  let whole: f64 = floats(2 * blend)
+  let begin: i64 = cast.wrap(p.begin)
+  let waits_at: i64 = cast.wrap(m.waits_at)
+  var n: u64 = 0
+  loop {
+    if n == 30 or m.tick == m.ticks { break }
+    let first: i64 = m.tick * step
+    let t0: f64 = time_of(m, p, first)
+    let t1: f64 = time_of(m, p, first + step)
+    clear(struct.borrow(m, field=sums), 2 * count)
+    clear(struct.borrow(m, field=sends), count)
+    let ear_a: space.Place = ear_at(world, p, t0)
+    let ear_b: space.Place = ear_at(world, p, t1)
+    if rem.floor(m.tick, LOOKS) == 0 and m.tick > 0 { enter(world, m, ear_a.at, t0) }
+    let rings: bool = not room.is_silent(struct.borrow(m, field=ring))
+    let rang: bool = not room.is_silent(struct.borrow(m, field=left_ring))
+    // The voices are taken out while they play, for they use the rest of the mixer.
+    var voices: array<Voice> = struct.replace(m, array.new(), field=voices)
+    var i: u64 = 0
+    loop {
+      if i == array.len(voices) { break }
+      play(world, b, m, array.borrow(voices, i), p, ear_a, ear_b, t0, t1)
+      i += 1
+    }
+    m.voices = voices
+    i = 0
+    loop {
+      if i == count { break }
+      var left: f64 = array.get(m.sums, 2 * i)
+      var right: f64 = array.get(m.sums, 2 * i + 1)
+      if rings {
+        room.ring(struct.borrow(m, field=ring), array.get(m.sends, i) * m.moved)
+        left += m.ring.left
+        right += m.ring.right
+      }
+      if rang {
+        room.ring(struct.borrow(m, field=left_ring), array.get(m.sends, i) * (1.0 - m.moved))
+        left += m.left_ring.left
+        right += m.left_ring.right
+      }
+      if m.moved < 1.0 { m.moved = least(m.moved + 10.0 / cast.float(m.rate), 1.0) }
+      let q: i64 = first + cast.wrap(i)
+      if q >= low and q < high {
+        var share: f64 = 1.0
+        if not is_first and q < blend { share = (floats(q + blend) + 0.5) / whole }
+        if not is_last and q >= size - blend { share = (floats(size + blend - q) - 0.5) / whole }
+        let at: u64 = cast.wrap(2 * (begin + q - waits_at))
+        loop {
+          if array.len(m.waiting) >= at + 2 { break }
+          array.push(m.waiting, 0.0)
+        }
+        array.set(m.waiting, at, array.get(m.waiting, at) + left * share)
+        array.set(m.waiting, at + 1, array.get(m.waiting, at + 1) + right * share)
+      }
+      i += 1
+    }
+    m.tick = m.tick + 1
+    n += 1
+  }
+  // Nothing more comes to what lies before the blend with the next part.
+  let made: i64 = m.tick * step
+  let end: i64 = if is_last { size } else { size - blend }
+  let sure: i64 = if made > end { end } else { made }
+  if sure > low { let_out(m, cast.wrap(begin + sure)) }
+  if m.tick == m.ticks {
+    m.which = m.which + 1
+    m.begun = false
+  }
+}
+// The whole mix at once, for short ones and for tests.
+pub fn all(world: ref<scene.Scene>, b: ref<Bank>, m: ref<Mixer>) -> array<f64> effects {alloc, fs.meta, fs.read} {
+  var out: array<f64> = array.new()
+  loop {
+    let many: u64 = next(world, b, m)
+    if many == 0 { return out }
+    var i: u64 = 0
+    loop {
+      if i == 2 * many { break }
+      array.push(out, array.get(m.out, i))
+      i += 1
+    }
+  }
+  out
+}

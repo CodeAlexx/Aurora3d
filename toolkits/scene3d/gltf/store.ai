@@ -1,0 +1,256 @@
+// Where imported models live: beside the scene file, in
+//
+//     scene3d-assets/ID/model.glb     the whole model, with its pictures
+//     scene3d-assets/ID/about.json    its name, the file it came from, who made it: for people, never needed
+//
+// ID is the beginning of the SHA-256 of model.glb. So the same model is kept once however often it is brought in,
+// scenes in one folder share it, and a file that was changed or damaged is noticed and refused. A scene only ever
+// holds the ID, never a path. To move a scene, move its folder, or save it elsewhere and call `carry`.
+module toolkit.scene3d.gltf.store
+import "../model/store.ai" as bodies_store
+import "../scene.ai" as scene
+import "library.ai" as library
+import "../model/bodies.ai" as bodies
+import "../paint/fit.ai" as fit
+import "../paint/store.ai" as paintings
+import "../text/titles.ai" as titles
+import "../sound/store.ai" as sounds
+import "model.ai" as model
+import "pack.ai" as pack
+import "../formats/load.ai" as formats
+import "read.ai" as read
+import std.codec as codec
+import std.files as files
+import std.path as path
+import std.text as text
+
+pub const FOLDER: str = "scene3d-assets"
+
+pub fn folder_of(scene_file: str) -> string effects {alloc} { path.join(path.dirname(text.replace(scene_file, "\\", "/")), FOLDER) }
+fn asset_folder(scene_file: str, id: str) -> string effects {alloc} { path.join(folder_of(scene_file), id) }
+fn model_file(scene_file: str, id: str) -> string effects {alloc} { path.join(asset_folder(scene_file, id), "model.glb") }
+pub fn id_of(data: view<byte>) -> string effects {alloc} {
+  let digest: bytes = hash.sha256(data)
+  bytes.hex(view.slice(bytes.view(digest), 0, 16))
+}
+
+// A file read and checked, ready to be kept: nothing is written yet.
+pub type Found = struct { asset: library.Asset, data: bytes, notes: array<string> }
+// Any file formats/load.ai knows. up: "y", "z" or "" (load.ai).
+pub fn look_at(file: str) -> result<Found, string> effects {alloc, fs.meta, fs.read} { look_at_with(file, "") }
+pub fn look_at_with(file: str, up: str) -> result<Found, string> effects {alloc, fs.meta, fs.read} {
+  var packed: pack.Packed = try formats.load(file, up)
+  let data: bytes = struct.replace(packed, bytes.copy(b""), field=data)
+  var made: model.Model = try read.from_bytes(bytes.view(data))
+  let id: string = id_of(bytes.view(data))
+  var asset: library.Asset = try library.prepare(id, str.view(struct.borrow(packed, field=name)), made)
+  var notes: array<string> = struct.replace(packed, array.new(), field=notes)
+  let own_notes: ref<array<string>> = struct.borrow(struct.borrow(asset, field=model), field=notes)
+  var i: u64 = 0
+  loop {
+    if i == array.len(own_notes) { break }
+    array.push(notes, string.copy(str.view(array.borrow(own_notes, i))))
+    i = i + 1
+  }
+  result.ok(Found {asset: asset, data: data, notes: notes})
+}
+fn disk(words: str, failure: fs.error) -> string effects {alloc} { text.concat(words, str.view(files.error_text(failure))) }
+fn there(file: str) -> bool effects {fs.meta} { match files.is_file(file) { ok(value) => value, err(_) => false, } }
+// Give a file its name only when all of it is written. One that is there already is replaced, or stays.
+pub fn put(file: str, data: view<byte>, replace: bool) -> result<unit, string> effects {alloc, fs.meta, fs.read, fs.write} {
+  if not replace and there(file) { return result.ok(()) }
+  var attempt: u64 = 0
+  loop {
+    var temporary: string = string.copy(file)
+    string.append(temporary, ".new")
+    string.append(temporary, string.from_int(attempt))
+    match files.sink_create(file, temporary) {
+      ok(made) => {
+        var sink: files.Sink = made
+        match files.sink_write(sink, data) {
+          ok(_) => {},
+          err(failure) => {
+            let _ = files.sink_discard(sink)
+            return result.err(disk("The file cannot be written: ", failure)) },
+        }
+        if replace {
+          return match files.sink_publish(sink, true) { ok(_) => result.ok(()), err(failure) => result.err(disk("The file cannot be saved there: ", failure)), }
+        }
+        match files.sink_publish_new(sink, true) {
+          ok(_) => { return result.ok(()) },
+          err(failure) => {
+            // Somebody else may have put the same model there meanwhile; it has the same content.
+            if there(file) { return result.ok(()) }
+            return result.err(disk("The file cannot be saved there: ", failure)) },
+        } },
+      err(failure) => {
+        attempt = attempt + 1
+        if attempt == 10 { return result.err(disk("The file cannot be saved there: ", failure)) } },
+    }
+  }
+  result.ok(())
+}
+// Keep a model beside a scene file. Calling it again for the same model does nothing.
+pub fn keep(found: ref<Found>, file: str, scene_file: str) -> result<unit, string> effects {alloc, fs.meta, fs.read, fs.write} {
+  let id: string = string.copy(str.view(struct.borrow(struct.borrow(found, field=asset), field=id)))
+  match files.mkdirs(asset_folder(scene_file, id)) { ok(_) => {}, err(failure) => { return result.err(disk("The scene's folder for models cannot be made: ", failure)) }, }
+  let target: string = model_file(scene_file, id)
+  if there(target) {
+    // A damaged copy is replaced; a good one stays.
+    let good: bool = match read_checked(target, id) { ok(_) => true, err(_) => false, }
+    if not good { match files.remove(target) { ok(_) => {}, err(failure) => { return result.err(disk("A damaged copy of the model cannot be replaced: ", failure)) }, } }
+  }
+  try put(target, bytes.view(struct.borrow(found, field=data)), false)
+  var w: codec.Writer = codec.writer()
+  let asset: ref<library.Asset> = struct.borrow(found, field=asset)
+  let m: ref<model.Model> = struct.borrow(asset, field=model)
+  codec.begin_object(w)
+  codec.field_text(w, "schema", "air.scene3d.asset")
+  codec.field_text(w, "name", str.view(struct.borrow(asset, field=title)))
+  codec.field_text(w, "file", str.view(path.basename(text.replace(file, "\\", "/"))))
+  codec.field_text(w, "made_with", str.view(struct.borrow(m, field=generator)))
+  codec.field_text(w, "copyright", str.view(struct.borrow(m, field=copyright)))
+  codec.end_object(w)
+  match codec.finish(w) { ok(words) => { let _ = put(path.join(asset_folder(scene_file, id), "about.json"), str.bytes(str.view(words)), false) }, err(_) => {}, }
+  result.ok(())
+}
+fn read_checked(file: str, id: str) -> result<bytes, string> effects {alloc, fs.read} {
+  match files.read_limited(file, model.MOST_BYTES) {
+    ok(data) => {
+      if not str.eq(str.view(id_of(bytes.view(data))), id) { return result.err(string.copy("The model's file has been changed or damaged since it was brought in. Import it again.")) }
+      result.ok(data) },
+    err(failure) => match failure {
+      TooLarge => result.err(string.copy("The model's file is larger than 512 MB.")),
+      Io(problem) => result.err(if (problem.code == bodies_store.NOT_THERE) { text.concat(bodies_store.NO_FILE, file) } else { disk("The model's file cannot be read: ", problem) }),
+    },
+  }
+}
+// The name a model was brought in under; empty when nobody wrote it down.
+fn title_of(scene_file: str, id: str) -> string effects {alloc, fs.read} {
+  match files.read_limited(path.join(asset_folder(scene_file, id), "about.json"), 65536) {
+    ok(data) => match str.from_bytes(bytes.view(data)) { some(words) => match read.parse(string.copy(words)) {
+      ok(parsed) => {
+        var d: read.Description = parsed
+        read.words_in(d, 0, "name") },
+      err(_) => string.new(), }, none => string.new(), },
+    err(_) => string.new(),
+  }
+}
+pub fn open(scene_file: str, id: str) -> result<library.Asset, string> effects {alloc, fs.read} {
+  if not scene.is_asset(id) { return result.err(string.copy("This is not the name of a model.")) }
+  let data: bytes = try read_checked(model_file(scene_file, id), id)
+  library.prepare(id, title_of(scene_file, id), try read.from_bytes(bytes.view(data)))
+}
+// Bring the models a scene uses into a library, those that are not in it yet. The answer is a sentence for each
+// that could not be had; the scene can be drawn all the same, with boxes in their place.
+pub fn fill(lib: ref<library.Library>, world: ref<scene.Scene>, scene_file: str) -> array<string> effects {alloc, fs.read} {
+  var out: array<string> = array.new()
+  var tried: array<string> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == scene.count(world, scene.OBJECTS) { break }
+    let entry: ref<scene.Object> = array.borrow(struct.borrow(world, field=objects), i)
+    i = i + 1
+    if not scene.is_model(entry) { continue }
+    let id: string = string.copy(str.view(struct.borrow(entry, field=asset)))
+    let name: string = string.copy(str.view(struct.borrow(entry, field=name)))
+    if option.is_some(library.slot_of(lib, str.view(id))) or has(tried, str.view(id)) { continue }
+    match open(scene_file, str.view(id)) {
+      ok(asset) => { array.push(struct.borrow(lib, field=assets), asset) },
+      err(words) => {
+        var line: string = string.copy(str.view(name))
+        string.append(line, ": ")
+        string.append(line, words)
+        array.push(out, line) },
+    }
+    array.push(tried, id)
+  }
+  // Bodies shaped here lie beside the scene as well.
+  var shapes: array<string> = bodies.fill(struct.borrow(lib, field=bodies), world, scene_file)
+  loop { match array.pop(shapes) { some(words) => { array.push(out, words) }, none => { break }, } }
+  // Where their paint lies.
+  var painted: array<string> = fit.fill(struct.borrow(lib, field=paints), world, scene_file)
+  loop { match array.pop(painted) { some(words) => { array.push(out, words) }, none => { break }, } }
+  // Fonts of its texts, from this machine.
+  var fonts: array<string> = titles.fill(struct.borrow(lib, field=titles), world)
+  loop { match array.pop(fonts) { some(words) => { array.push(out, words) }, none => { break }, } }
+  gathered(out)
+}
+// One line for all files that are not there: a scene that was copied without its folder lacks every one of them.
+fn gathered(lines: ref<array<string>>) -> array<string> effects {alloc} {
+  var gone: array<string> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(lines) { break }
+    let line: str = str.view(array.borrow(lines, i))
+    i = i + 1
+    match str.find(line, bodies_store.NO_FILE) { some(at) => {
+        let file: string = string.copy(str.slice(line, at, str.len(line)))
+        if not has(gone, str.view(file)) { array.push(gone, file) } }, none => {}, }
+  }
+  var out: array<string> = array.new()
+  if array.len(gone) > 1 {
+    // The folders they belong in, beside the scene.
+    var words: string = string.from_int(array.len(gone))
+    string.append(words, " model files of this scene are missing; they belong in the folder ")
+    let shapes: bool = option.is_some(str.find(str.view(text.join(gone, " ")), bodies_store.FOLDER))
+    let models: bool = option.is_some(str.find(str.view(text.join(gone, " ")), FOLDER))
+    string.append(words, if shapes { bodies_store.FOLDER } else { FOLDER })
+    if shapes and models {
+      string.append(words, " and the folder ")
+      string.append(words, FOLDER)
+    }
+    string.append(words, " beside it. Copy that along, or open the scene where it was made.")
+    array.push(out, words)
+  }
+  i = 0
+  loop {
+    if i == array.len(lines) { return out }
+    let line: str = str.view(array.borrow(lines, i))
+    i = i + 1
+    if array.len(gone) > 1 and option.is_some(str.find(line, bodies_store.NO_FILE)) { continue }
+    // The same file is named once, however many things are made of it.
+    if array.len(gone) == 1 and option.is_some(str.find(line, bodies_store.NO_FILE)) and array.len(out) > 0 and option.is_some(str.find(str.view(array.borrow(out, array.len(out) - 1)), bodies_store.NO_FILE)) { continue }
+    array.push(out, string.copy(line))
+  }
+  out
+}
+fn has(list: ref<array<string>>, word: str) -> bool effects {} {
+  var found: bool = false
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { break }
+    if str.eq(str.view(array.borrow(list, i)), word) { found = true }
+    i = i + 1
+  }
+  found
+}
+// Take the models a scene uses along when it is saved in another folder.
+pub fn carry(world: ref<scene.Scene>, from_scene: str, to_scene: str) -> result<unit, string> effects {alloc, fs.meta, fs.read, fs.write} {
+  if str.eq(str.view(folder_of(from_scene)), str.view(folder_of(to_scene))) { return result.ok(()) }
+  var done: array<string> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == scene.count(world, scene.OBJECTS) { break }
+    let entry: ref<scene.Object> = array.borrow(struct.borrow(world, field=objects), i)
+    i = i + 1
+    if not scene.is_model(entry) { continue }
+    let id: string = string.copy(str.view(struct.borrow(entry, field=asset)))
+    if has(done, str.view(id)) { continue }
+    if there(model_file(to_scene, str.view(id))) and match read_checked(model_file(to_scene, str.view(id)), str.view(id)) { ok(_) => true, err(_) => false, } {
+      array.push(done, id)
+      continue
+    }
+    let data: bytes = try read_checked(model_file(from_scene, str.view(id)), str.view(id))
+    match files.mkdirs(asset_folder(to_scene, str.view(id))) { ok(_) => {}, err(failure) => { return result.err(disk("The scene's folder for models cannot be made: ", failure)) }, }
+    try put(model_file(to_scene, str.view(id)), bytes.view(data), false)
+    match files.read_limited(path.join(asset_folder(from_scene, str.view(id)), "about.json"), 65536) {
+      ok(about) => { let _ = put(path.join(asset_folder(to_scene, str.view(id)), "about.json"), bytes.view(about), false) },
+      err(_) => {},
+    }
+    array.push(done, id)
+  }
+  try paintings.carry(world, from_scene, to_scene)
+  try sounds.carry(world, from_scene, to_scene)
+  bodies.carry(world, from_scene, to_scene)
+}

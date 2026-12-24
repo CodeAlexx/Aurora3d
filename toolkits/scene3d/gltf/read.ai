@@ -1,0 +1,1559 @@
+// Reads a glTF 2.0 file, .glb or .gltf, into a model. Files come from anywhere, so nothing in one is believed:
+// every index, offset, count and number is checked before it is used, sizes are capped (model.ai has the
+// limits), and nothing here follows a call chain the file could make deep. The answer is a model that is safe
+// to work on, or one plain sentence. What can be left out without harm is left out with a note.
+//
+// This never opens a file. Buffers and pictures must be inside: in the binary part or as data: text. pack.ai
+// brings a file that has others beside it into that form first.
+module toolkit.scene3d.gltf.read
+import "../space.ai" as space
+import "model.ai" as model
+import "geometry.ai" as geometry
+import std.base64 as base64
+import std.float as fl
+import std.json as json
+import std.text as text
+
+// The description of a file, parsed.
+pub type Description = json.Document
+pub type Shell = struct { json: string, binary: bytes, trailing: bool }
+
+const BIG: u64 = 1099511627776   // no count or offset in a file may be larger; sums and products of two stay in range
+
+type View = struct { buffer: u64, at: u64, long: u64, stride: u64 }
+type Accessor = struct { view: u64, at: u64, kind: u64, width: u64, whole: bool, count: u64, sparse: u64,
+  slot_view: u64, slot_at: u64, slot_kind: u64, new_view: u64, new_at: u64 }
+type Work = struct { doc: json.Document, buffers: array<bytes>, views: array<View>, accessors: array<Accessor>, spent: u64,
+  vertices: u64, triangles: u64, out: model.Model }
+
+// ---------------------------------------------------------------- the container
+fn byte_at(data: view<byte>, i: u64) -> u64 effects {} {
+  let b: u8 = cast.bits(view.get(data, i))
+  cast.wrap(b)
+}
+pub fn is_binary(data: view<byte>) -> bool effects {} { view.len(data) >= 4 and view.read_u32_le(data, 0) == 0x46546C67 }
+// The JSON and the binary part of a .glb, or the whole of a .gltf.
+pub fn open(data: view<byte>) -> result<Shell, string> effects {alloc} {
+  let size: u64 = view.len(data)
+  if (size > model.MOST_BYTES) { return result.err(string.copy("The file is larger than 512 MB.")) }
+  if not is_binary(data) {
+    // A .gltf is text; some programs begin it with a byte order mark.
+    let from: u64 = if size >= 3 and byte_at(data, 0) == 239 and byte_at(data, 1) == 187 and byte_at(data, 2) == 191 { 3 } else { 0 }
+    let words: str = match str.from_bytes(view.slice(data, from, size)) { some(value) => value,
+      none => { return result.err(string.copy("This is neither a .glb nor a .gltf file.")) }, }
+    if first_letter(words) != 123 { return result.err(string.copy("This is neither a .glb nor a .gltf file.")) }
+    return result.ok(Shell {json: string.copy(words), binary: bytes.copy(b""), trailing: false})
+  }
+  if size < 20 { return result.err(string.copy("The file is cut short: it ends in its first line.")) }
+  let version: u64 = cast.wrap(view.read_u32_le(data, 4))
+  if version != 2 {
+    var words: string = string.copy("The file says glTF version ")
+    string.append(words, string.from_int(version))
+    string.append(words, "; only version 2 can be read.")
+    return result.err(words)
+  }
+  let said: u64 = cast.wrap(view.read_u32_le(data, 8))
+  if said > size { return result.err(string.copy("The file is cut short: it says it is longer than it is.")) }
+  let long: u64 = cast.wrap(view.read_u32_le(data, 12))
+  if view.read_u32_le(data, 16) != 0x4E4F534A { return result.err(string.copy("The file is damaged: it does not begin with its description.")) }
+  if said < 20 or long > said - 20 { return result.err(string.copy("The file is damaged: its description is longer than the file.")) }
+  let words: str = match str.from_bytes(view.slice(data, 20, 20 + long)) { some(value) => value,
+    none => { return result.err(string.copy("The file is damaged: its description is not text.")) }, }
+  var out: Shell = Shell {json: string.copy(words), binary: bytes.copy(b""), trailing: said != size}
+  var at: u64 = 20 + long
+  loop {
+    if at + 8 > said { break }
+    let chunk: u64 = cast.wrap(view.read_u32_le(data, at))
+    let kind: u32 = view.read_u32_le(data, at + 4)
+    if chunk > said - at - 8 { return result.err(string.copy("The file is damaged: its binary part is longer than the file.")) }
+    if kind == 0x004E4942 {
+      out.binary = bytes.copy(view.slice(data, at + 8, at + 8 + chunk))
+      break
+    }
+    at = at + 8 + chunk
+  }
+  result.ok(out)
+}
+fn first_letter(words: str) -> u64 effects {} {
+  var i: u64 = 0
+  loop {
+    if i == str.len(words) { return 0 }
+    let c: u64 = byte_at(str.bytes(words), i)
+    if c > 32 { return c }
+    i = i + 1
+  }
+  0
+}
+// The description, unless it holds more values than any real one.
+pub fn parse(words: string own) -> result<json.Document, string> effects {alloc} {
+  if (marks_in(str.view(words)) > model.MOST_TOKENS) { return result.err(string.copy("The model is too large for this program: its description has more than 4 million parts.")) }
+  match json.parse_owned_with_limit(words, 64) {
+    ok(doc) => {
+      var held: json.Document = doc
+      if not has_kind(held, 0, is_object) { return result.err(string.copy("The file is damaged: its description is not a list of named parts.")) }
+      result.ok(held) },
+    err(failure) => {
+      var said: string = string.copy("The file is damaged: its description cannot be read, ")
+      string.append(said, json.message(failure))
+      string.append(said, " at byte ")
+      string.append(said, string.from_int(failure.offset))
+      string.append(said, ".")
+      result.err(said) },
+  }
+}
+fn marks_in(words: str) -> u64 effects {} {
+  let data: view<byte> = str.bytes(words)
+  let size: u64 = view.len(data)
+  var marks: u64 = 0
+  var quoted: bool = false
+  var i: u64 = 0
+  loop {
+    if i >= size { break }
+    let c: u64 = byte_at(data, i)
+    if quoted {
+      if c == 92 { i = i + 1 }
+      if c == 34 { quoted = false }
+    } else {
+      if c == 34 { quoted = true }
+      if c == 44 or c == 58 or c == 91 or c == 123 { marks = marks + 1 }
+    }
+    i = i + 1
+  }
+  marks
+}
+
+// ---------------------------------------------------------------- values
+fn is_object(kind: json.Kind) -> bool effects {} { match kind { Object => true, _ => false, } }
+fn is_list(kind: json.Kind) -> bool effects {} { match kind { Array => true, _ => false, } }
+fn has_kind(d: ref<json.Document>, node: u64, check: fn(json.Kind) -> bool effects {}) -> bool effects {} {
+  match json.kind(d, node) { some(kind) => check(kind), none => false, }
+}
+fn place_of(what: str, i: u64) -> string effects {alloc} {
+  var out: string = string.copy(what)
+  string.append(out, " ")
+  string.append(out, string.from_int(i))
+  out
+}
+fn wrong(where: str, words: str) -> string effects {alloc} {
+  var out: string = string.copy("The file is damaged: ")
+  string.append(out, where)
+  string.append(out, " ")
+  string.append(out, words)
+  string.append(out, ".")
+  out
+}
+fn wrong_about(where: str, words: str, name: str) -> string effects {alloc} { wrong(where, str.view(text.concat(words, name))) }
+pub fn whole_number(d: ref<json.Document>, at: u64) -> option<u64> effects {alloc} {
+  match json.as_u64(d, at) { some(value) => { return if (value < BIG) { option.some(value) } else { option.none() } }, none => {}, }
+  match json.as_f64(d, at) {
+    some(value) => if value >= 0.0 and value < 1.0e12 and fl.floor(value) == value { option.some(cast.sat(value)) } else { option.none() },
+    none => option.none(),
+  }
+}
+// A count, offset or index; `otherwise` when the member is not there.
+pub fn whole(d: ref<json.Document>, node: u64, name: str, otherwise: u64, where: str) -> result<u64, string> effects {alloc} {
+  let at: u64 = match json.get(d, node, name) { some(value) => value, none => { return result.ok(otherwise) }, }
+  match whole_number(d, at) { some(value) => result.ok(value), none => result.err(wrong_about(where, "has no whole number as its ", name)), }
+}
+// An index into a list of `size` entries, or NONE when it is not there.
+fn index(d: ref<json.Document>, node: u64, name: str, size: u64, where: str) -> result<u64, string> effects {alloc} {
+  let value: u64 = try whole(d, node, name, model.NONE, where)
+  if value != model.NONE and value >= size { return result.err(wrong_about(where, "points at something that is not there with its ", name)) }
+  result.ok(value)
+}
+fn number(d: ref<json.Document>, node: u64, name: str, otherwise: f64, where: str) -> result<f64, string> effects {alloc} {
+  let at: u64 = match json.get(d, node, name) { some(value) => value, none => { return result.ok(otherwise) }, }
+  match json.as_f64(d, at) { some(value) => { if (fl.is_finite(value) and fl.abs(value) <= model.FARTHEST) { return result.ok(value) } }, none => {}, }
+  result.err(wrong_about(where, "has no sensible number as its ", name))
+}
+// A strength from 0 to `high`; what lies outside is brought in.
+fn share(d: ref<json.Document>, node: u64, name: str, otherwise: f64, high: f64, where: str) -> result<f64, string> effects {alloc} {
+  result.ok(space.clamp(try number(d, node, name, otherwise, where), 0.0, high))
+}
+fn yes(d: ref<json.Document>, node: u64, name: str) -> bool effects {alloc} {
+  match json.get(d, node, name) { some(at) => match json.as_bool(d, at) { some(value) => value, none => false, }, none => false, }
+}
+// A name or other words, no longer than anything sensible.
+pub fn words_in(d: ref<json.Document>, node: u64, name: str) -> string effects {alloc} {
+  match json.get(d, node, name) {
+    some(at) => match json.as_string(d, at) { some(value) => cut(value), none => string.new(), },
+    none => string.new(),
+  }
+}
+// At most 200 bytes, on one line.
+fn cut(words: str) -> string effects {alloc} {
+  var to: u64 = str.len(words)
+  if to > 200 {
+    to = 200
+    loop {
+      let c: u64 = byte_at(str.bytes(words), to)
+      if c < 128 or c >= 192 { break }
+      to = to - 1
+    }
+  }
+  var out: string = string.new()
+  var from: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i == to { break }
+    if byte_at(str.bytes(words), i) < 32 {
+      string.append(out, str.slice(words, from, i))
+      string.append(out, " ")
+      from = i + 1
+    }
+    i = i + 1
+  }
+  string.append(out, str.slice(words, from, to))
+  out
+}
+// A list of exactly `size` numbers, or an empty one when it is not there.
+fn numbers(d: ref<json.Document>, node: u64, name: str, size: u64, where: str) -> result<array<f64>, string> effects {alloc} {
+  var out: array<f64> = array.new()
+  let list: u64 = match json.get(d, node, name) { some(value) => value, none => { return result.ok(out) }, }
+  var next: option<u64> = json.first_item(d, list)
+  loop {
+    let at: u64 = match next { some(value) => value, none => { break }, }
+    match json.as_f64(d, at) {
+      some(value) => {
+        if (not fl.is_finite(value) or fl.abs(value) > model.FARTHEST) { return result.err(wrong_about(where, "has a number out of range in its ", name)) }
+        array.push(out, value) },
+      none => { return result.err(wrong_about(where, "has something that is no number in its ", name)) },
+    }
+    if array.len(out) > size { break }
+    next = json.next_item(d, list, at)
+  }
+  if array.len(out) != size { return result.err(wrong_about(where, "has the wrong number of values in its ", name)) }
+  result.ok(out)
+}
+fn vec_in(d: ref<json.Document>, node: u64, name: str, otherwise: space.Vec, where: str) -> result<space.Vec, string> effects {alloc} {
+  var p: array<f64> = try numbers(d, node, name, 3, where)
+  if array.len(p) == 0 { return result.ok(otherwise) }
+  result.ok(space.vec(array.get(p, 0), array.get(p, 1), array.get(p, 2)))
+}
+// The places of the entries of a list in the description; none when there is no such list.
+pub fn entries(d: ref<json.Document>, node: u64, name: str) -> result<array<u64>, string> effects {alloc} {
+  var out: array<u64> = array.new()
+  let list: u64 = match json.get(d, node, name) { some(value) => value, none => { return result.ok(out) }, }
+  if not has_kind(d, list, is_list) { return result.err(wrong(name, "should be a list and is not")) }
+  var next: option<u64> = json.first_item(d, list)
+  loop {
+    let at: u64 = match next { some(value) => value, none => { break }, }
+    if (array.len(out) == model.MOST_ENTRIES) { return result.err(text.concat("The model is too large for this program: it has more than 100000 ", name)) }
+    array.push(out, at)
+    next = json.next_item(d, list, at)
+  }
+  result.ok(out)
+}
+pub fn objects_in(d: ref<json.Document>, name: str) -> result<array<u64>, string> effects {alloc} {
+  var out: array<u64> = try entries(d, 0, name)
+  var i: u64 = 0
+  loop {
+    if i == array.len(out) { break }
+    if not has_kind(d, array.get(out, i), is_object) { return result.err(wrong(place_of(name, i), "is not what it should be")) }
+    i = i + 1
+  }
+  result.ok(out)
+}
+// A list of indices, each below `size`.
+fn indices_in(d: ref<json.Document>, node: u64, name: str, size: u64, where: str) -> result<array<u64>, string> effects {alloc} {
+  var places: array<u64> = try entries(d, node, name)
+  var out: array<u64> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(places) { break }
+    match whole_number(d, array.get(places, i)) {
+      some(value) => {
+        if value >= size { return result.err(wrong_about(where, "points at something that is not there with its ", name)) }
+        array.push(out, value) },
+      none => { return result.err(wrong_about(where, "has something that is no index in its ", name)) },
+    }
+    i = i + 1
+  }
+  result.ok(out)
+}
+fn extras_in(d: ref<json.Document>, node: u64) -> string effects {alloc} {
+  match json.get(d, node, "extras") {
+    some(at) => match json.raw(d, at) { some(value) => if str.len(str.view(value)) <= 65536 { value } else { string.new() }, none => string.new(), },
+    none => string.new(),
+  }
+}
+fn extension(d: ref<json.Document>, node: u64, name: str) -> option<u64> effects {alloc} {
+  match json.get(d, node, "extensions") { some(all) => match json.get(d, all, name) {
+    some(at) => if has_kind(d, at, is_object) { option.some(at) } else { option.none() }, none => option.none(), }, none => option.none(), }
+}
+
+// ---------------------------------------------------------------- extensions
+// Extensions whose content is read here.
+pub fn knows(name: str) -> bool effects {} {
+  str.eq(name, "KHR_lights_punctual") or str.eq(name, "KHR_materials_transmission") or str.eq(name, "KHR_materials_ior") or
+    str.eq(name, "KHR_materials_clearcoat") or str.eq(name, "KHR_materials_sheen") or str.eq(name, "KHR_materials_emissive_strength") or
+    str.eq(name, "KHR_materials_unlit") or str.eq(name, "KHR_materials_specular") or str.eq(name, "KHR_materials_volume") or
+    str.eq(name, "KHR_texture_transform") or str.eq(name, "KHR_mesh_quantization")
+}
+fn check_extensions(d: ref<json.Document>, out: ref<model.Model>) -> result<unit, string> effects {alloc} {
+  var needed: array<u64> = try entries(d, 0, "extensionsRequired")
+  var i: u64 = 0
+  loop {
+    if i == array.len(needed) { break }
+    let name: string = match json.as_string(d, array.get(needed, i)) { some(value) => cut(value), none => string.copy("(no name)"), }
+    if not knows(str.view(name)) {
+      var words: string = string.copy("The file cannot be shown without the extension ")
+      string.append(words, name)
+      string.append(words, ", which is not supported. ")
+      string.append(words, advice(str.view(name)))
+      return result.err(words)
+    }
+    i = i + 1
+  }
+  var used: array<u64> = try entries(d, 0, "extensionsUsed")
+  i = 0
+  loop {
+    if i == array.len(used) { break }
+    let name: string = match json.as_string(d, array.get(used, i)) { some(value) => cut(value), none => string.new(), }
+    if not knows(str.view(name)) and not str.eq(str.view(name), "KHR_animation_pointer") { model.noted(out, "Not used: the extension ", str.view(name), ".") }
+    i = i + 1
+  }
+  result.ok(())
+}
+fn advice(name: str) -> str effects {} {
+  if str.eq(name, "KHR_draco_mesh_compression") or str.eq(name, "EXT_meshopt_compression") or str.eq(name, "KHR_meshopt_compression") { return "Export it again without compressing the shapes." }
+  if str.eq(name, "KHR_texture_basisu") or str.eq(name, "EXT_texture_webp") or str.eq(name, "EXT_texture_avif") or str.eq(name, "MSFT_texture_dds") {
+    return "Export it again with PNG or JPEG pictures."
+  }
+  "Export it again without that extension."
+}
+
+// ---------------------------------------------------------------- buffers and accessors
+pub fn is_data_uri(uri: str) -> bool effects {} { str.len(uri) >= 5 and str.eq_ignore_case(str.slice(uri, 0, 5), "data:") }
+// The bytes of a data: text; none when it is not proper base64.
+pub fn data_uri(uri: str) -> option<bytes> effects {alloc} {
+  let comma: u64 = match str.find(uri, ",") { some(value) => value, none => { return option.none() }, }
+  if not text.ends_with(str.slice(uri, 0, comma), ";base64") { return option.none() }
+  match base64.decode(str.slice(uri, comma + 1, str.len(uri))) { ok(value) => option.some(value), err(_) => option.none(), }
+}
+fn load_buffers(f: ref<Work>, binary: bytes own) -> result<unit, string> effects {alloc} {
+  var places: array<u64> = try objects_in(struct.borrow(f, field=doc), "buffers")
+  var inside: option<bytes> = option.some(binary)
+  var i: u64 = 0
+  loop {
+    if i == array.len(places) { break }
+    let at: u64 = array.get(places, i)
+    let where: string = place_of("buffer", i)
+    let long: u64 = try whole(struct.borrow(f, field=doc), at, "byteLength", 0, where)
+    var data: bytes = bytes.copy(b"")
+    match json.get(struct.borrow(f, field=doc), at, "uri") {
+      some(uri_at) => {
+        let uri: string = match json.as_string(struct.borrow(f, field=doc), uri_at) { some(value) => value, none => string.new(), }
+        if not is_data_uri(uri) { return result.err(text.concat("The file needs another file beside it: ", str.view(cut(uri)))) }
+        data = match data_uri(uri) { some(value) => value, none => { return result.err(wrong(where, "is not proper base64 text")) }, } },
+      none => {
+        // Without a uri the first buffer is the binary part. Any other is for a compression not used here.
+        if i == 0 { match ref.swap(inside, option.none()) { some(value) => { data = value }, none => {}, } } },
+    }
+    if view.len(bytes.view(data)) < long { return result.err(wrong(where, "is shorter than it says")) }
+    array.push(struct.borrow(f, field=buffers), data)
+    i = i + 1
+  }
+  result.ok(())
+}
+fn load_views(f: ref<Work>) -> result<unit, string> effects {alloc} {
+  var places: array<u64> = try objects_in(struct.borrow(f, field=doc), "bufferViews")
+  let buffers: u64 = array.len(struct.borrow(f, field=buffers))
+  var i: u64 = 0
+  loop {
+    if i == array.len(places) { break }
+    let d: ref<json.Document> = struct.borrow(f, field=doc)
+    let at: u64 = array.get(places, i)
+    let where: string = place_of("buffer view", i)
+    let buffer: u64 = try index(d, at, "buffer", buffers, where)
+    if (buffer == model.NONE) { return result.err(wrong(where, "names no buffer")) }
+    let from: u64 = try whole(d, at, "byteOffset", 0, where)
+    let long: u64 = try whole(d, at, "byteLength", 0, where)
+    let stride: u64 = try whole(d, at, "byteStride", 0, where)
+    if stride > 252 or stride % 4 != 0 { return result.err(wrong(where, "has a step that is not a multiple of 4 up to 252")) }
+    if from + long > view.len(bytes.view(array.borrow(struct.borrow(f, field=buffers), buffer))) { return result.err(wrong(where, "reaches past the end of its buffer")) }
+    array.push(struct.borrow(f, field=views), View {buffer: buffer, at: from, long: long, stride: stride})
+    i = i + 1
+  }
+  result.ok(())
+}
+fn bytes_in(kind: u64) -> u64 effects {} {
+  if kind == 5120 or kind == 5121 { return 1 }
+  if kind == 5122 or kind == 5123 { return 2 }
+  if kind == 5125 or kind == 5126 { return 4 }
+  0
+}
+fn width_of(name: str) -> u64 effects {} {
+  if str.eq(name, "SCALAR") { return 1 }
+  if str.eq(name, "VEC2") { return 2 }
+  if str.eq(name, "VEC3") { return 3 }
+  if str.eq(name, "VEC4") { return 4 }
+  // Matrices are told from vectors by a hundred more.
+  if str.eq(name, "MAT2") { return 104 }
+  if str.eq(name, "MAT3") { return 109 }
+  if str.eq(name, "MAT4") { return 116 }
+  0
+}
+fn numbers_each(width: u64) -> u64 effects {} { if width > 100 { width - 100 } else { width } }
+// Where number j of an element begins, and how long an element is: the columns of a matrix start on 4 bytes.
+fn inside_at(width: u64, size: u64, j: u64) -> u64 effects {} {
+  if width < 100 { return j * size }
+  let rows: u64 = if width == 104 { 2 } else if width == 109 { 3 } else { 4 }
+  j / rows * ((rows * size + 3) / 4 * 4) + j % rows * size
+}
+fn length_of(width: u64, size: u64) -> u64 effects {} { inside_at(width, size, numbers_each(width) - 1) + size }
+fn load_accessors(f: ref<Work>) -> result<unit, string> effects {alloc} {
+  var places: array<u64> = try objects_in(struct.borrow(f, field=doc), "accessors")
+  let views: u64 = array.len(struct.borrow(f, field=views))
+  var i: u64 = 0
+  loop {
+    if i == array.len(places) { break }
+    let made: Accessor = try accessor_in(f, array.get(places, i), views, place_of("accessor", i))
+    array.push(struct.borrow(f, field=accessors), made)
+    i = i + 1
+  }
+  result.ok(())
+}
+fn accessor_in(f: ref<Work>, at: u64, views: u64, where: str) -> result<Accessor, string> effects {alloc} {
+  let d: ref<json.Document> = struct.borrow(f, field=doc)
+  let kind: u64 = try whole(d, at, "componentType", 0, where)
+  if bytes_in(kind) == 0 { return result.err(wrong(where, "has numbers of a kind glTF does not know")) }
+  let width: u64 = width_of(words_in(d, at, "type"))
+  if width == 0 { return result.err(wrong(where, "has a shape glTF does not know")) }
+  var made: Accessor = Accessor {view: try index(d, at, "bufferView", views, where), at: try whole(d, at, "byteOffset", 0, where), kind: kind, width: width,
+    whole: not yes(d, at, "normalized"), count: try whole(d, at, "count", 0, where), sparse: 0, slot_view: 0, slot_at: 0, slot_kind: 0, new_view: 0, new_at: 0}
+  if (made.count > model.MOST_NUMBERS) { return result.err(string.copy("The model is too large for this program: one of its lists says it has more than 100 million entries.")) }
+  let sparse: option<u64> = json.get(d, at, "sparse")
+  match sparse {
+    some(changes) => {
+      let slots: u64 = match json.get(d, changes, "indices") { some(value) => value, none => { return result.err(wrong(where, "has changes without places")) }, }
+      let news: u64 = match json.get(d, changes, "values") { some(value) => value, none => { return result.err(wrong(where, "has changes without values")) }, }
+      made.sparse = try whole(d, changes, "count", 0, where)
+      if made.sparse > made.count { return result.err(wrong(where, "has more changes than entries")) }
+      made.slot_view = try index(d, slots, "bufferView", views, where)
+      made.slot_at = try whole(d, slots, "byteOffset", 0, where)
+      made.slot_kind = try whole(d, slots, "componentType", 0, where)
+      made.new_view = try index(d, news, "bufferView", views, where)
+      made.new_at = try whole(d, news, "byteOffset", 0, where)
+      if (made.slot_view == model.NONE or made.new_view == model.NONE) { return result.err(wrong(where, "has changes that are nowhere")) }
+      if made.slot_kind != 5121 and made.slot_kind != 5123 and made.slot_kind != 5125 { return result.err(wrong(where, "counts its changes in numbers that cannot count")) } },
+    none => {},
+  }
+  if (made.view != model.NONE) { let _ = try fits(f, made.view, made.at, made.count, length_of(width, bytes_in(kind)), true, where) }
+  if made.sparse > 0 {
+    try fits(f, made.slot_view, made.slot_at, made.sparse, bytes_in(made.slot_kind), false, where)
+    let _ = try fits(f, made.new_view, made.new_at, made.sparse, length_of(width, bytes_in(kind)), false, where)
+  }
+  result.ok(made)
+}
+fn step_of(f: ref<Work>, view: u64, long: u64, strided: bool) -> u64 effects {} {
+  let stride: u64 = array.get(struct.borrow(f, field=views), view).stride
+  if stride == 0 or not strided { long } else { stride }
+}
+fn fits(f: ref<Work>, view: u64, at: u64, count: u64, long: u64, strided: bool, where: str) -> result<unit, string> effects {alloc} {
+  if count == 0 { return result.ok(()) }
+  let step: u64 = step_of(f, view, long, strided)
+  if step < long { return result.err(wrong(where, "has entries that overlap")) }
+  if at + (count - 1) * step + long > array.get(struct.borrow(f, field=views), view).long { return result.err(wrong(where, "reaches past the end of its data")) }
+  result.ok(())
+}
+// Unpacked numbers are counted, so a small file that names the same data ten thousand times is refused.
+fn spend(f: ref<Work>, count: u64) -> result<unit, string> effects {alloc} {
+  f.spent = f.spent + count
+  if (f.spent > model.MOST_NUMBERS) { return result.err(string.copy("The model is too large for this program: it unpacks to more than 100 million numbers.")) }
+  result.ok(())
+}
+fn as_wide(data: view<byte>, at: u64, kind: u64, whole: bool) -> f32 effects {} {
+  if kind == 5126 { return cast.bits(view.read_u32_le(data, at)) }
+  if kind == 5121 {
+    let v: f32 = cast.float(byte_at(data, at))
+    return if whole { v } else { v / 255.0 }
+  }
+  if kind == 5123 {
+    let v: f32 = cast.float(view.read_u16_le(data, at))
+    return if whole { v } else { v / 65535.0 }
+  }
+  if kind == 5120 {
+    let raw: i8 = cast.bits(view.get(data, at))
+    let v: f32 = cast.float(raw)
+    return if whole { v } else if v < -127.0 { -1.0 } else { v / 127.0 }
+  }
+  if kind == 5122 {
+    let v: f32 = cast.float(view.read_i16_le(data, at))
+    return if whole { v } else if v < -32767.0 { -1.0 } else { v / 32767.0 }
+  }
+  let v: f64 = cast.float(view.read_u32_le(data, at))
+  cast.float(if whole { v } else { v / 4294967295.0 })
+}
+fn as_count(data: view<byte>, at: u64, kind: u64) -> u32 effects {} {
+  if kind == 5121 { return cast.wrap(byte_at(data, at)) }
+  if kind == 5123 { return cast.wrap(view.read_u16_le(data, at)) }
+  view.read_u32_le(data, at)
+}
+fn buffer_of(f: ref<Work>, view: u64) -> u64 effects {} { array.get(struct.borrow(f, field=views), view).buffer }
+fn start_of(f: ref<Work>, view: u64) -> u64 effects {} { array.get(struct.borrow(f, field=views), view).at }
+// All numbers of an accessor, one after another. Without a place in the file they are zero.
+fn floats(f: ref<Work>, which: u64) -> result<array<f32>, string> effects {alloc} {
+  let a: Accessor = array.get(struct.borrow(f, field=accessors), which)
+  let each: u64 = numbers_each(a.width)
+  try spend(f, a.count * each)
+  let size: u64 = bytes_in(a.kind)
+  var out: array<f32> = array.new()
+  if (a.view == model.NONE) { out = array.repeat(0.0, a.count * each) } else {
+    array.reserve(out, a.count * each)
+    let step: u64 = step_of(f, a.view, length_of(a.width, size), true)
+    let from: u64 = start_of(f, a.view) + a.at
+    let data: view<byte> = bytes.view(array.borrow(struct.borrow(f, field=buffers), buffer_of(f, a.view)))
+    var i: u64 = 0
+    loop {
+      if i == a.count { break }
+      var j: u64 = 0
+      loop {
+        if j == each { break }
+        array.push(out, as_wide(data, from + i * step + inside_at(a.width, size, j), a.kind, a.whole))
+        j = j + 1
+      }
+      i = i + 1
+    }
+  }
+  if a.sparse > 0 {
+    var slots: array<u32> = try changed(f, a, which)
+    let from: u64 = start_of(f, a.new_view) + a.new_at
+    let step: u64 = length_of(a.width, size)
+    let data: view<byte> = bytes.view(array.borrow(struct.borrow(f, field=buffers), buffer_of(f, a.new_view)))
+    var i: u64 = 0
+    loop {
+      if i == a.sparse { break }
+      let slot: u64 = cast.wrap(array.get(slots, i))
+      var j: u64 = 0
+      loop {
+        if j == each { break }
+        array.set(out, slot * each + j, as_wide(data, from + i * step + inside_at(a.width, size, j), a.kind, a.whole))
+        j = j + 1
+      }
+      i = i + 1
+    }
+  }
+  result.ok(out)
+}
+fn changed(f: ref<Work>, a: Accessor, which: u64) -> result<array<u32>, string> effects {alloc} {
+  var out: array<u32> = array.new()
+  let from: u64 = start_of(f, a.slot_view) + a.slot_at
+  let size: u64 = bytes_in(a.slot_kind)
+  let data: view<byte> = bytes.view(array.borrow(struct.borrow(f, field=buffers), buffer_of(f, a.slot_view)))
+  var i: u64 = 0
+  loop {
+    if i == a.sparse { break }
+    let slot: u32 = as_count(data, from + i * size, a.slot_kind)
+    let wide: u64 = cast.wrap(slot)
+    if wide >= a.count { return result.err(wrong(place_of("accessor", which), "changes an entry it does not have")) }
+    array.push(out, slot)
+    i = i + 1
+  }
+  result.ok(out)
+}
+// Whole numbers that count or point.
+fn counts(f: ref<Work>, which: u64) -> result<array<u32>, string> effects {alloc} {
+  let a: Accessor = array.get(struct.borrow(f, field=accessors), which)
+  if a.kind != 5121 and a.kind != 5123 and a.kind != 5125 { return result.err(wrong(place_of("accessor", which), "should hold whole numbers from 0 and does not")) }
+  let each: u64 = numbers_each(a.width)
+  try spend(f, a.count * each)
+  let size: u64 = bytes_in(a.kind)
+  let nothing: u32 = 0
+  var out: array<u32> = array.new()
+  if (a.view == model.NONE) { out = array.repeat(nothing, a.count * each) } else {
+    array.reserve(out, a.count * each)
+    let step: u64 = step_of(f, a.view, length_of(a.width, size), true)
+    let from: u64 = start_of(f, a.view) + a.at
+    let data: view<byte> = bytes.view(array.borrow(struct.borrow(f, field=buffers), buffer_of(f, a.view)))
+    var i: u64 = 0
+    loop {
+      if i == a.count { break }
+      var j: u64 = 0
+      loop {
+        if j == each { break }
+        array.push(out, as_count(data, from + i * step + inside_at(a.width, size, j), a.kind))
+        j = j + 1
+      }
+      i = i + 1
+    }
+  }
+  if a.sparse > 0 {
+    var slots: array<u32> = try changed(f, a, which)
+    let from: u64 = start_of(f, a.new_view) + a.new_at
+    let step: u64 = length_of(a.width, size)
+    let data: view<byte> = bytes.view(array.borrow(struct.borrow(f, field=buffers), buffer_of(f, a.new_view)))
+    var i: u64 = 0
+    loop {
+      if i == a.sparse { break }
+      let slot: u64 = cast.wrap(array.get(slots, i))
+      var j: u64 = 0
+      loop {
+        if j == each { break }
+        array.set(out, slot * each + j, as_count(data, from + i * step + inside_at(a.width, size, j), a.kind))
+        j = j + 1
+      }
+      i = i + 1
+    }
+  }
+  result.ok(out)
+}
+fn all_within(values: ref<array<f32>>, most: f32) -> bool effects {} {
+  var good: bool = true
+  var i: u64 = 0
+  loop {
+    if i == array.len(values) { break }
+    let v: f32 = array.get(values, i)
+    if not (v <= most and v >= -most) { good = false }
+    i = i + 1
+  }
+  good
+}
+// Numbers a surface can do without being perfect: what is not a number becomes 0. True when any was not.
+fn mend(values: ref<array<f32>>, most: f32) -> bool effects {} {
+  var touched: bool = false
+  var i: u64 = 0
+  loop {
+    if i == array.len(values) { break }
+    let v: f32 = array.get(values, i)
+    if not (v <= most and v >= -most) {
+      array.set(values, i, 0.0)
+      touched = true
+    }
+    i = i + 1
+  }
+  touched
+}
+
+// ---------------------------------------------------------------- shapes
+// The accessor of an attribute, which must have this many entries of this many numbers.
+fn attribute(f: ref<Work>, node: u64, name: str, width: u64, count: u64, where: str) -> result<option<u64>, string> effects {alloc} {
+  let accessors: u64 = array.len(struct.borrow(f, field=accessors))
+  let which: u64 = try index(struct.borrow(f, field=doc), node, name, accessors, where)
+  if (which == model.NONE) { return result.ok(option.none()) }
+  let a: Accessor = array.get(struct.borrow(f, field=accessors), which)
+  if a.width != width { return result.err(wrong_about(where, "has the wrong shape of ", name)) }
+  if count != model.NONE and a.count != count { return result.err(wrong_about(where, "has not one entry for each vertex in its ", name)) }
+  result.ok(option.some(which))
+}
+fn numbered(name: str, i: u64) -> string effects {alloc} { text.concat(name, string.from_int(i)) }
+fn say(f: ref<Work>, words: str) -> unit effects {alloc} { model.note(struct.borrow(f, field=out), string.copy(words)) }
+
+fn part_in(f: ref<Work>, at: u64, where: str) -> result<option<model.Part>, string> effects {alloc} {
+  let materials: u64 = array.len(struct.borrow(struct.borrow(f, field=out), field=materials))
+  let accessors: u64 = array.len(struct.borrow(f, field=accessors))
+  let mode: u64 = try whole(struct.borrow(f, field=doc), at, "mode", 4, where)
+  if mode > 6 { return result.err(wrong(where, "is drawn in a way glTF does not know")) }
+  if mode < 4 {
+    say(f, "Skipped: points and lines. Only surfaces can be shown.")
+    return result.ok(option.none())
+  }
+  let attributes: u64 = match json.get(struct.borrow(f, field=doc), at, "attributes") { some(value) => value, none => { return result.err(wrong(where, "has no vertices")) }, }
+  var made: model.Part = model.part(try index(struct.borrow(f, field=doc), at, "material", materials, where))
+  let positions: u64 = match try attribute(f, attributes, "POSITION", 3, model.NONE, where) { some(value) => value,
+    none => {
+      say(f, "Skipped: a surface without positions.")
+      return result.ok(option.none()) }, }
+  let count: u64 = array.get(struct.borrow(f, field=accessors), positions).count
+  f.vertices = f.vertices + count
+  if (f.vertices > model.MOST_VERTICES) { return result.err(string.copy("The model is too large for this program: it has more than 10 million vertices.")) }
+  made.positions = try floats(f, positions)
+  if not all_within(struct.borrow(made, field=positions), 1.0e12) { return result.err(wrong(where, "has positions that are not numbers, or too far away")) }
+  match try attribute(f, attributes, "NORMAL", 3, count, where) {
+    some(which) => {
+      made.normals = try floats(f, which)
+      if tidy_normals(struct.borrow(made, field=normals)) { say(f, "Mended: normals that were not numbers.") } },
+    none => {},
+  }
+  match try attribute(f, attributes, "TANGENT", 4, count, where) {
+    some(which) => {
+      made.tangents = try floats(f, which)
+      let _ = mend(struct.borrow(made, field=tangents), 1000000.0) },
+    none => {},
+  }
+  var set: u64 = 0
+  loop {
+    match try attribute(f, attributes, numbered("TEXCOORD_", set), 2, count, where) {
+      some(which) => {
+        var values: array<f32> = try floats(f, which)
+        let _ = mend(values, 1000000.0)
+        array.push(struct.borrow(made, field=coords), model.Coords {values: values}) },
+      none => { break },
+    }
+    set = set + 1
+  }
+  try colours_in(f, made, attributes, count, where)
+  try holds_in(f, made, attributes, count, where)
+  // The corners.
+  let listed: u64 = try index(struct.borrow(f, field=doc), at, "indices", accessors, where)
+  var corners: array<u32> = array.new()
+  if (listed == model.NONE) {
+    try spend(f, count)
+    var i: u64 = 0
+    loop {
+      if i == count { break }
+      array.push(corners, cast.wrap(i))
+      i = i + 1
+    }
+  } else {
+    if array.get(struct.borrow(f, field=accessors), listed).width != 1 { return result.err(wrong(where, "has corners that are not single numbers")) }
+    corners = try counts(f, listed)
+    var i: u64 = 0
+    loop {
+      if i == array.len(corners) { break }
+      let c: u64 = cast.wrap(array.get(corners, i))
+      if c >= count { return result.err(wrong(where, "has a corner at a vertex that is not there")) }
+      i = i + 1
+    }
+  }
+  if mode == 4 and array.len(corners) % 3 != 0 { say(f, "Left out: corners at the end of a surface that make no whole triangle.") }
+  if mode != 4 { let _ = try spend(f, array.len(corners) * 2) }
+  made.indices = triangles_of(corners, mode)
+  let triangles: u64 = model.triangles(made)
+  f.triangles = f.triangles + triangles
+  if (f.triangles > model.MOST_TRIANGLES) { return result.err(string.copy("The model is too large for this program: it has more than 10 million triangles.")) }
+  try targets_in(f, made, at, count, where)
+  if triangles == 0 {
+    say(f, "Skipped: a surface without a single triangle.")
+    return result.ok(option.none())
+  }
+  if array.len(struct.borrow(made, field=normals)) == 0 {
+    // Three vertices a triangle, with everything each vertex carries.
+    let carried: u64 = 12 + 2 * array.len(struct.borrow(made, field=coords)) + 2 * made.holds + 6 * array.len(struct.borrow(made, field=targets))
+    try spend(f, triangles * 3 * carried)
+    made = geometry.flat_normals(made)
+    say(f, "Added: flat normals for a surface that has none.")
+  }
+  result.ok(option.some(made))
+}
+// Length 1, or zero for the triangle's own. True when something was no number at all.
+fn tidy_normals(values: ref<array<f32>>) -> bool effects {} {
+  let touched: bool = mend(values, 1.0e30)
+  var i: u64 = 0
+  loop {
+    if i * 3 >= array.len(values) { break }
+    let v: space.Vec = geometry.vec_at(values, i)
+    let long: f64 = space.dot(v, v)
+    if not (long > 0.999998 and long < 1.000002) {
+      let n: space.Vec = geometry.direction(v)
+      array.set(values, i * 3, cast.float(n.x))
+      array.set(values, i * 3 + 1, cast.float(n.y))
+      array.set(values, i * 3 + 2, cast.float(n.z))
+    }
+    i = i + 1
+  }
+  touched
+}
+fn colours_in(f: ref<Work>, made: ref<model.Part>, attributes: u64, count: u64, where: str) -> result<unit, string> effects {alloc} {
+  let accessors: u64 = array.len(struct.borrow(f, field=accessors))
+  let which: u64 = try index(struct.borrow(f, field=doc), attributes, "COLOR_0", accessors, where)
+  if (which == model.NONE) { return result.ok(()) }
+  let a: Accessor = array.get(struct.borrow(f, field=accessors), which)
+  if (a.width != 3 and a.width != 4) or a.count != count { return result.err(wrong(where, "has not one colour for each vertex")) }
+  var raw: array<f32> = try floats(f, which)
+  let _ = mend(raw, 1000000.0)
+  if a.width == 4 {
+    made.colours = raw
+    return result.ok(())
+  }
+  try spend(f, count)
+  let out: ref<array<f32>> = struct.borrow(made, field=colours)
+  var i: u64 = 0
+  loop {
+    if i == count { break }
+    array.push(out, array.get(raw, i * 3))
+    array.push(out, array.get(raw, i * 3 + 1))
+    array.push(out, array.get(raw, i * 3 + 2))
+    array.push(out, 1.0)
+    i = i + 1
+  }
+  result.ok(())
+}
+// Which joints hold each vertex, and how much. Sets of four are laid side by side, weights made to add up to 1.
+fn holds_in(f: ref<Work>, made: ref<model.Part>, attributes: u64, count: u64, where: str) -> result<unit, string> effects {alloc} {
+  var joints: array<array<u32>> = array.new()
+  var weights: array<array<f32>> = array.new()
+  var set: u64 = 0
+  loop {
+    let who: u64 = match try attribute(f, attributes, numbered("JOINTS_", set), 4, count, where) { some(value) => value, none => { break }, }
+    let much: u64 = match try attribute(f, attributes, numbered("WEIGHTS_", set), 4, count, where) { some(value) => value, none => { break }, }
+    array.push(joints, try counts(f, who))
+    var held: array<f32> = try floats(f, much)
+    let _ = mend(held, 1000000.0)
+    array.push(weights, held)
+    set = set + 1
+  }
+  if set == 0 { return result.ok(()) }
+  let holds: u64 = set * 4
+  try spend(f, count * holds * 2)
+  made.holds = holds
+  let out_joints: ref<array<u32>> = struct.borrow(made, field=joints)
+  let out_weights: ref<array<f32>> = struct.borrow(made, field=weights)
+  array.reserve(out_joints, count * holds)
+  array.reserve(out_weights, count * holds)
+  var i: u64 = 0
+  loop {
+    if i == count { break }
+    var sum: f64 = 0.0
+    var j: u64 = 0
+    loop {
+      if j == holds { break }
+      let w: f64 = cast.float(array.get(array.borrow(weights, j / 4), i * 4 + j % 4))
+      if w > 0.0 { sum = sum + w }
+      j = j + 1
+    }
+    j = 0
+    loop {
+      if j == holds { break }
+      let w: f64 = cast.float(array.get(array.borrow(weights, j / 4), i * 4 + j % 4))
+      array.push(out_joints, array.get(array.borrow(joints, j / 4), i * 4 + j % 4))
+      // Weights that add up already are kept to the last bit; a vertex nobody holds goes with its first joint.
+      let kept: f64 = if sum <= 0.0 { if j == 0 { 1.0 } else { 0.0 } } else if w <= 0.0 { 0.0 } else if fl.abs(sum - 1.0) < 0.000001 { w } else { w / sum }
+      array.push(out_weights, cast.float(kept))
+      j = j + 1
+    }
+    i = i + 1
+  }
+  result.ok(())
+}
+fn triangles_of(corners: ref<array<u32>>, mode: u64) -> array<u32> effects {alloc} {
+  var out: array<u32> = array.new()
+  let count: u64 = array.len(corners)
+  if count < 3 { return out }
+  if mode == 4 {
+    let whole: u64 = count / 3 * 3
+    array.reserve(out, whole)
+    var i: u64 = 0
+    loop {
+      if i == whole { break }
+      array.push(out, array.get(corners, i))
+      i = i + 1
+    }
+    return out
+  }
+  var i: u64 = 0
+  loop {
+    if i + 2 >= count { break }
+    // A strip turns every second triangle round; all triangles of a fan meet at the first corner.
+    let a: u32 = if mode == 5 { array.get(corners, i) } else { array.get(corners, i + 1) }
+    let b: u32 = if mode == 5 { array.get(corners, i + 1 + i % 2) } else { array.get(corners, i + 2) }
+    let c: u32 = if mode == 5 { array.get(corners, i + 2 - i % 2) } else { array.get(corners, 0) }
+    // Strips join their pieces with triangles that have no area.
+    if a != b and b != c and a != c {
+      array.push(out, a)
+      array.push(out, b)
+      array.push(out, c)
+    }
+    i = i + 1
+  }
+  out
+}
+fn targets_in(f: ref<Work>, made: ref<model.Part>, at: u64, count: u64, where: str) -> result<unit, string> effects {alloc} {
+  var places: array<u64> = try entries(struct.borrow(f, field=doc), at, "targets")
+  if array.len(places) > 1000 { return result.err(string.copy("The model is too large for this program: a surface has more than 1000 shapes to change into.")) }
+  var i: u64 = 0
+  loop {
+    if i == array.len(places) { break }
+    let target: u64 = array.get(places, i)
+    var to: model.Target = model.Target {positions: array.new(), normals: array.new()}
+    match try attribute(f, target, "POSITION", 3, count, where) {
+      some(which) => {
+        to.positions = try floats(f, which)
+        if not all_within(struct.borrow(to, field=positions), 1.0e12) { return result.err(wrong(where, "changes into a shape whose positions are not numbers")) } },
+      none => {},
+    }
+    match try attribute(f, target, "NORMAL", 3, count, where) {
+      some(which) => {
+        to.normals = try floats(f, which)
+        let _ = mend(struct.borrow(to, field=normals), 1000000.0) },
+      none => {},
+    }
+    array.push(struct.borrow(made, field=targets), to)
+    i = i + 1
+  }
+  result.ok(())
+}
+fn load_meshes(f: ref<Work>) -> result<unit, string> effects {alloc} {
+  var places: array<u64> = try objects_in(struct.borrow(f, field=doc), "meshes")
+  var total: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i == array.len(places) { break }
+    let at: u64 = array.get(places, i)
+    var made: model.Mesh = model.mesh(words_in(struct.borrow(f, field=doc), at, "name"))
+    made.extras = extras_in(struct.borrow(f, field=doc), at)
+    var parts: array<u64> = try entries(struct.borrow(f, field=doc), at, "primitives")
+    total = total + array.len(parts)
+    if (total > model.MOST_ENTRIES) { return result.err(string.copy("The model is too large for this program: it has more than 100000 surfaces.")) }
+    var targets: u64 = model.NONE
+    var j: u64 = 0
+    loop {
+      if j == array.len(parts) { break }
+      var where: string = place_of("mesh", i)
+      string.append(where, ", surface ")
+      string.append(where, string.from_int(j))
+      match try part_in(f, array.get(parts, j), where) {
+        some(found) => {
+          var one: model.Part = found
+          let here: u64 = array.len(struct.borrow(one, field=targets))
+          if (targets == model.NONE) { targets = here }
+          if targets != here { return result.err(wrong(where, "has another number of shapes to change into than the first one")) }
+          array.push(struct.borrow(made, field=parts), one) },
+        none => {},
+      }
+      j = j + 1
+    }
+    if (targets == model.NONE) { targets = 0 }
+    if targets > 0 { made.weights = try weights_in(struct.borrow(f, field=doc), at, targets, place_of("mesh", i)) }
+    match json.get(struct.borrow(f, field=doc), at, "extras") {
+      some(extras) => {
+        let list: array<u64> = match entries(struct.borrow(f, field=doc), extras, "targetNames") { ok(value) => value, err(_) => array.new(), }
+        var k: u64 = 0
+        loop {
+          if k == array.len(list) or k == targets { break }
+          let name: string = match json.as_string(struct.borrow(f, field=doc), array.get(list, k)) { some(value) => cut(value), none => string.new(), }
+          array.push(struct.borrow(made, field=target_names), name)
+          k = k + 1
+        } },
+      none => {},
+    }
+    array.push(struct.borrow(struct.borrow(f, field=out), field=meshes), made)
+    i = i + 1
+  }
+  result.ok(())
+}
+fn weights_in(d: ref<json.Document>, at: u64, targets: u64, where: str) -> result<array<f32>, string> effects {alloc} {
+  var wide: array<f64> = try numbers(d, at, "weights", targets, where)
+  if array.len(wide) == 0 { return result.ok(array.repeat(0.0, targets)) }
+  var out: array<f32> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == targets { break }
+    array.push(out, cast.float(space.clamp(array.get(wide, i), -1000.0, 1000.0)))
+    i = i + 1
+  }
+  result.ok(out)
+}
+
+// ---------------------------------------------------------------- materials
+fn load_images(f: ref<Work>) -> result<unit, string> effects {alloc} {
+  var places: array<u64> = try objects_in(struct.borrow(f, field=doc), "images")
+  let views: u64 = array.len(struct.borrow(f, field=views))
+  var i: u64 = 0
+  loop {
+    if i == array.len(places) { break }
+    let at: u64 = array.get(places, i)
+    let where: string = place_of("image", i)
+    var made: model.Image = model.Image {name: words_in(struct.borrow(f, field=doc), at, "name"), kind: string.new(), data: bytes.copy(b"")}
+    let view: u64 = try index(struct.borrow(f, field=doc), at, "bufferView", views, where)
+    if (view != model.NONE) {
+      let v: View = array.get(struct.borrow(f, field=views), view)
+      try spend(f, v.long / 4)
+      made.data = bytes.copy(view.slice(bytes.view(array.borrow(struct.borrow(f, field=buffers), v.buffer)), v.at, v.at + v.long))
+    } else {
+      match json.get(struct.borrow(f, field=doc), at, "uri") {
+        some(uri_at) => {
+          let uri: string = match json.as_string(struct.borrow(f, field=doc), uri_at) { some(value) => value, none => string.new(), }
+          if is_data_uri(uri) { match data_uri(uri) { some(value) => { made.data = value }, none => {}, } } },
+        none => {},
+      }
+    }
+    // What a picture is, its first bytes say best.
+    let kind: str = picture_kind(bytes.view(struct.borrow(made, field=data)))
+    let name: string = if str.len(str.view(struct.borrow(made, field=name))) > 0 { string.copy(str.view(struct.borrow(made, field=name))) } else { string.from_int(i) }
+    if view.len(bytes.view(struct.borrow(made, field=data))) == 0 { model.noted(struct.borrow(f, field=out), "Missing: the picture ", name, ". Its material keeps its plain colour.") }
+    else { if str.len(kind) == 0 { model.noted(struct.borrow(f, field=out), "Not used: the picture ", name, " is neither PNG nor JPEG.") } }
+    made.kind = string.copy(kind)
+    if str.len(kind) == 0 { made.data = bytes.copy(b"") }
+    array.push(struct.borrow(struct.borrow(f, field=out), field=images), made)
+    i = i + 1
+  }
+  result.ok(())
+}
+pub fn picture_kind(data: view<byte>) -> str effects {} {
+  let size: u64 = view.len(data)
+  if size > 8 and view.read_u32_le(data, 0) == 0x474E5089 { return "image/png" }
+  if size > 3 and byte_at(data, 0) == 255 and byte_at(data, 1) == 216 { return "image/jpeg" }
+  ""
+}
+fn load_textures(f: ref<Work>) -> result<unit, string> effects {alloc} {
+  var places: array<u64> = try objects_in(struct.borrow(f, field=doc), "textures")
+  var samplers: array<u64> = try objects_in(struct.borrow(f, field=doc), "samplers")
+  let images: u64 = array.len(struct.borrow(struct.borrow(f, field=out), field=images))
+  var i: u64 = 0
+  loop {
+    if i == array.len(places) { break }
+    let d: ref<json.Document> = struct.borrow(f, field=doc)
+    let at: u64 = array.get(places, i)
+    let where: string = place_of("texture", i)
+    var made: model.Texture = model.Texture {name: words_in(d, at, "name"), image: try index(d, at, "source", images, where), wrap_x: 10497, wrap_y: 10497, large: 0, small: 0}
+    let sampler: u64 = try index(d, at, "sampler", array.len(samplers), where)
+    if (sampler != model.NONE) {
+      let s: u64 = array.get(samplers, sampler)
+      made.wrap_x = wrap(try whole(d, s, "wrapS", 10497, where))
+      made.wrap_y = wrap(try whole(d, s, "wrapT", 10497, where))
+      made.large = filter(try whole(d, s, "magFilter", 0, where))
+      made.small = filter(try whole(d, s, "minFilter", 0, where))
+    }
+    array.push(struct.borrow(struct.borrow(f, field=out), field=textures), made)
+    i = i + 1
+  }
+  result.ok(())
+}
+fn wrap(value: u64) -> u64 effects {} { if value == 33071 or value == 33648 { value } else { 10497 } }
+fn filter(value: u64) -> u64 effects {} { if (value >= 9728 and value <= 9729) or (value >= 9984 and value <= 9987) { value } else { 0 } }
+fn picture(f: ref<Work>, node: u64, name: str, where: str) -> result<model.Picture, string> effects {alloc} {
+  let textures: u64 = array.len(struct.borrow(struct.borrow(f, field=out), field=textures))
+  let d: ref<json.Document> = struct.borrow(f, field=doc)
+  var out: model.Picture = model.no_picture()
+  let at: u64 = match json.get(d, node, name) { some(value) => value, none => { return result.ok(out) }, }
+  out.texture = try index(d, at, "index", textures, where)
+  out.coords = try whole(d, at, "texCoord", 0, where)
+  out.strength = try number(d, at, if str.eq(name, "occlusionTexture") { "strength" } else { "scale" }, 1.0, where)
+  match extension(d, at, "KHR_texture_transform") {
+    some(t) => {
+      var move: array<f64> = try numbers(d, t, "offset", 2, where)
+      if array.len(move) == 2 {
+        out.move_x = array.get(move, 0)
+        out.move_y = array.get(move, 1)
+      }
+      var size: array<f64> = try numbers(d, t, "scale", 2, where)
+      if array.len(size) == 2 {
+        out.scale_x = array.get(size, 0)
+        out.scale_y = array.get(size, 1)
+      }
+      out.turn = try number(d, t, "rotation", 0.0, where)
+      let set: u64 = try whole(d, t, "texCoord", model.NONE, where)
+      if (set != model.NONE) { out.coords = set } },
+    none => {},
+  }
+  result.ok(out)
+}
+fn load_materials(f: ref<Work>) -> result<unit, string> effects {alloc} {
+  var places: array<u64> = try objects_in(struct.borrow(f, field=doc), "materials")
+  var i: u64 = 0
+  loop {
+    if i == array.len(places) { break }
+    let made: model.Material = try material_in(f, array.get(places, i), place_of("material", i))
+    array.push(struct.borrow(struct.borrow(f, field=out), field=materials), made)
+    i = i + 1
+  }
+  result.ok(())
+}
+fn factor(f: ref<Work>, at: u64, name: str, otherwise: f64, high: f64, where: str) -> result<f64, string> effects {alloc} {
+  share(struct.borrow(f, field=doc), at, name, otherwise, high, where)
+}
+fn tone_in(f: ref<Work>, at: u64, name: str, otherwise: f64, where: str) -> result<space.Vec, string> effects {alloc} {
+  let c: space.Vec = try vec_in(struct.borrow(f, field=doc), at, name, space.vec(otherwise, otherwise, otherwise), where)
+  result.ok(space.vec(space.clamp(c.x, 0.0, 1000.0), space.clamp(c.y, 0.0, 1000.0), space.clamp(c.z, 0.0, 1000.0)))
+}
+fn more(f: ref<Work>, at: u64, name: str) -> option<u64> effects {alloc} { extension(struct.borrow(f, field=doc), at, name) }
+fn material_in(f: ref<Work>, at: u64, where: str) -> result<model.Material, string> effects {alloc} {
+  var m: model.Material = model.material(words_in(struct.borrow(f, field=doc), at, "name"))
+  m.extras = extras_in(struct.borrow(f, field=doc), at)
+  match json.get(struct.borrow(f, field=doc), at, "pbrMetallicRoughness") {
+    some(p) => {
+      var c: array<f64> = try numbers(struct.borrow(f, field=doc), p, "baseColorFactor", 4, where)
+      if array.len(c) == 4 {
+        m.r = space.clamp(array.get(c, 0), 0.0, 1.0)
+        m.g = space.clamp(array.get(c, 1), 0.0, 1.0)
+        m.b = space.clamp(array.get(c, 2), 0.0, 1.0)
+        m.a = space.clamp(array.get(c, 3), 0.0, 1.0)
+      }
+      m.metal = try factor(f, p, "metallicFactor", 1.0, 1.0, where)
+      m.rough = try factor(f, p, "roughnessFactor", 1.0, 1.0, where)
+      m.colour_map = try picture(f, p, "baseColorTexture", where)
+      m.surface_map = try picture(f, p, "metallicRoughnessTexture", where) },
+    none => {},
+  }
+  m.normal_map = try picture(f, at, "normalTexture", where)
+  m.shade_map = try picture(f, at, "occlusionTexture", where)
+  m.glow_map = try picture(f, at, "emissiveTexture", where)
+  let glow: space.Vec = try tone_in(f, at, "emissiveFactor", 0.0, where)
+  m.glow_r = glow.x
+  m.glow_g = glow.y
+  m.glow_b = glow.z
+  let mode: string = words_in(struct.borrow(f, field=doc), at, "alphaMode")
+  if str.eq(str.view(mode), "MASK") or str.eq(str.view(mode), "BLEND") { m.see_through = mode }
+  m.cutoff = try factor(f, at, "alphaCutoff", 0.5, 1.0e9, where)
+  m.both_sides = yes(struct.borrow(f, field=doc), at, "doubleSided")
+  m.unlit = option.is_some(more(f, at, "KHR_materials_unlit"))
+  match more(f, at, "KHR_materials_emissive_strength") {
+    some(e) => { m.glow_strength = try factor(f, e, "emissiveStrength", 1.0, 1.0e9, where) }, none => {}, }
+  match more(f, at, "KHR_materials_transmission") {
+    some(e) => {
+      m.glass = try factor(f, e, "transmissionFactor", 0.0, 1.0, where)
+      m.glass_map = try picture(f, e, "transmissionTexture", where) }, none => {}, }
+  match more(f, at, "KHR_materials_ior") {
+    some(e) => {
+      // 0 is a special value that means "all light is reflected"; else nothing is below 1.
+      let index: f64 = try factor(f, e, "ior", 1.5, 100.0, where)
+      m.index = if index > 0.0 and index < 1.0 { 1.0 } else { index } }, none => {}, }
+  match more(f, at, "KHR_materials_clearcoat") {
+    some(e) => {
+      m.coat = try factor(f, e, "clearcoatFactor", 0.0, 1.0, where)
+      m.coat_map = try picture(f, e, "clearcoatTexture", where)
+      m.coat_rough = try factor(f, e, "clearcoatRoughnessFactor", 0.0, 1.0, where)
+      m.coat_rough_map = try picture(f, e, "clearcoatRoughnessTexture", where)
+      m.coat_normal_map = try picture(f, e, "clearcoatNormalTexture", where) }, none => {}, }
+  match more(f, at, "KHR_materials_sheen") {
+    some(e) => {
+      let c: space.Vec = try tone_in(f, e, "sheenColorFactor", 0.0, where)
+      m.sheen_r = c.x
+      m.sheen_g = c.y
+      m.sheen_b = c.z
+      m.sheen_map = try picture(f, e, "sheenColorTexture", where)
+      m.sheen_rough = try factor(f, e, "sheenRoughnessFactor", 0.0, 1.0, where)
+      m.sheen_rough_map = try picture(f, e, "sheenRoughnessTexture", where) }, none => {}, }
+  match more(f, at, "KHR_materials_specular") {
+    some(e) => {
+      m.shine = try factor(f, e, "specularFactor", 1.0, 1.0, where)
+      m.shine_map = try picture(f, e, "specularTexture", where)
+      let c: space.Vec = try tone_in(f, e, "specularColorFactor", 1.0, where)
+      m.shine_r = c.x
+      m.shine_g = c.y
+      m.shine_b = c.z
+      m.shine_colour_map = try picture(f, e, "specularColorTexture", where) }, none => {}, }
+  match more(f, at, "KHR_materials_volume") {
+    some(e) => {
+      m.thickness = try factor(f, e, "thicknessFactor", 0.0, 1.0e9, where)
+      m.thickness_map = try picture(f, e, "thicknessTexture", where)
+      m.clear = try factor(f, e, "attenuationDistance", 0.0, 1.0e9, where)
+      let c: space.Vec = try tone_in(f, e, "attenuationColor", 1.0, where)
+      m.haze_r = c.x
+      m.haze_g = c.y
+      m.haze_b = c.z }, none => {}, }
+  result.ok(m)
+}
+
+// ---------------------------------------------------------------- cameras, lamps, nodes
+fn load_cameras(f: ref<Work>) -> result<unit, string> effects {alloc} {
+  var places: array<u64> = try objects_in(struct.borrow(f, field=doc), "cameras")
+  var i: u64 = 0
+  loop {
+    if i == array.len(places) { break }
+    let d: ref<json.Document> = struct.borrow(f, field=doc)
+    let at: u64 = array.get(places, i)
+    let where: string = place_of("camera", i)
+    var made: model.Camera = model.camera(words_in(d, at, "name"), 0.8, 0.0, 0.1, 0.0)
+    made.extras = extras_in(d, at)
+    made.flat = str.eq(str.view(words_in(d, at, "type")), "orthographic")
+    match json.get(d, at, if made.flat { "orthographic" } else { "perspective" }) {
+      some(p) => {
+        made.angle = space.clamp(try number(d, p, "yfov", 0.8, where), 0.001, 3.14)
+        made.aspect = try share(d, p, "aspectRatio", 0.0, 1000.0, where)
+        made.near = try share(d, p, "znear", 0.1, 1.0e9, where)
+        made.far = try share(d, p, "zfar", 0.0, 1.0e12, where)
+        made.wide = fl.abs(try number(d, p, "xmag", 1.0, where))
+        made.high = fl.abs(try number(d, p, "ymag", 1.0, where)) },
+      none => { return result.err(wrong(where, "says nothing about how it sees")) },
+    }
+    array.push(struct.borrow(struct.borrow(f, field=out), field=cameras), made)
+    i = i + 1
+  }
+  result.ok(())
+}
+fn load_lamps(f: ref<Work>) -> result<unit, string> effects {alloc} {
+  let all: u64 = match more(f, 0, "KHR_lights_punctual") { some(value) => value, none => { return result.ok(()) }, }
+  var places: array<u64> = try entries(struct.borrow(f, field=doc), all, "lights")
+  var i: u64 = 0
+  loop {
+    if i == array.len(places) { break }
+    let at: u64 = array.get(places, i)
+    let where: string = place_of("light", i)
+    let c: space.Vec = try tone_in(f, at, "color", 1.0, where)
+    let d: ref<json.Document> = struct.borrow(f, field=doc)
+    let kind: string = words_in(d, at, "type")
+    if not str.eq(str.view(kind), "directional") and not str.eq(str.view(kind), "point") and not str.eq(str.view(kind), "spot") {
+      return result.err(wrong(where, "is of a kind glTF does not know"))
+    }
+    var made: model.Lamp = model.Lamp {name: words_in(d, at, "name"), kind: kind, r: c.x, g: c.y, b: c.z,
+      strength: try share(d, at, "intensity", 1.0, 1.0e12, where), range: try share(d, at, "range", 0.0, 1.0e12, where), inner: 0.0, outer: 0.7853981633974483}
+    match json.get(d, at, "spot") {
+      some(spot) => {
+        made.outer = try share(d, spot, "outerConeAngle", 0.7853981633974483, 1.5707963267948966, where)
+        made.inner = try share(d, spot, "innerConeAngle", 0.0, made.outer, where) },
+      none => {},
+    }
+    array.push(struct.borrow(struct.borrow(f, field=out), field=lamps), made)
+    i = i + 1
+  }
+  result.ok(())
+}
+// How many of each a node may point at.
+type Bounds = struct { nodes: u64, meshes: u64, skins: u64, cameras: u64, lamps: u64 }
+fn node_in(f: ref<Work>, at: u64, most: Bounds, where: str) -> result<model.Node, string> effects {alloc} {
+  let d: ref<json.Document> = struct.borrow(f, field=doc)
+  var n: model.Node = model.node(words_in(d, at, "name"))
+  n.extras = extras_in(d, at)
+  n.children = try indices_in(d, at, "children", most.nodes, where)
+  n.mesh = try index(d, at, "mesh", most.meshes, where)
+  n.skin = try index(d, at, "skin", most.skins, where)
+  n.camera = try index(d, at, "camera", most.cameras, where)
+  match extension(d, at, "KHR_lights_punctual") {
+    some(e) => { n.lamp = try index(d, e, "light", most.lamps, where) }, none => {}, }
+  var m: array<f64> = try numbers(d, at, "matrix", 16, where)
+  if array.len(m) == 16 {
+    // By columns; the last row of any placement is 0 0 0 1.
+    if array.get(m, 3) != 0.0 or array.get(m, 7) != 0.0 or array.get(m, 11) != 0.0 or array.get(m, 15) != 1.0 { return result.err(wrong(where, "has a matrix that is no placement")) }
+    n.fixed = true
+    n.matrix = space.Place {x: space.vec(array.get(m, 0), array.get(m, 1), array.get(m, 2)), y: space.vec(array.get(m, 4), array.get(m, 5), array.get(m, 6)),
+      z: space.vec(array.get(m, 8), array.get(m, 9), array.get(m, 10)), at: space.vec(array.get(m, 12), array.get(m, 13), array.get(m, 14))}
+  } else {
+    n.at = try vec_in(d, at, "translation", space.zero(), where)
+    n.scale = try vec_in(d, at, "scale", space.vec(1.0, 1.0, 1.0), where)
+    var q: array<f64> = try numbers(d, at, "rotation", 4, where)
+    if array.len(q) == 4 {
+      let turn: space.Quat = space.quat(array.get(q, 0), array.get(q, 1), array.get(q, 2), array.get(q, 3))
+      let long: f64 = space.quat_length(turn)
+      if long > 1.0e9 or long < 1.0e-6 { return result.err(wrong(where, "has a turn that is no turn")) }
+      n.turn = space.quat_unit(turn)
+    }
+  }
+  result.ok(n)
+}
+fn load_nodes(f: ref<Work>) -> result<unit, string> effects {alloc} {
+  var places: array<u64> = try objects_in(struct.borrow(f, field=doc), "nodes")
+  let count: u64 = array.len(places)
+  let skins: array<u64> = try objects_in(struct.borrow(f, field=doc), "skins")
+  let held: ref<model.Model> = struct.borrow(f, field=out)
+  let most: Bounds = Bounds {nodes: count, meshes: array.len(struct.borrow(held, field=meshes)), skins: array.len(skins),
+    cameras: array.len(struct.borrow(held, field=cameras)), lamps: array.len(struct.borrow(held, field=lamps))}
+  var i: u64 = 0
+  loop {
+    if i == count { break }
+    let at: u64 = array.get(places, i)
+    let where: string = place_of("node", i)
+    var made: model.Node = try node_in(f, at, most, where)
+    if (made.mesh != model.NONE) {
+      let targets: u64 = array.len(struct.borrow(array.borrow(struct.borrow(struct.borrow(f, field=out), field=meshes), made.mesh), field=weights))
+      if targets > 0 and option.is_some(json.get(struct.borrow(f, field=doc), at, "weights")) {
+        try spend(f, targets)
+        made.weights = try weights_in(struct.borrow(f, field=doc), at, targets, where)
+      }
+    }
+    array.push(struct.borrow(struct.borrow(f, field=out), field=nodes), made)
+    i = i + 1
+  }
+  try hang(struct.borrow(f, field=out))
+  // The scene that is shown.
+  var scenes: array<u64> = try objects_in(struct.borrow(f, field=doc), "scenes")
+  if array.len(scenes) == 0 {
+    let out: ref<model.Model> = struct.borrow(f, field=out)
+    i = 0
+    loop {
+      if i == count { break }
+      if (array.borrow(struct.borrow(out, field=nodes), i).parent == model.NONE) { array.push(struct.borrow(out, field=roots), i) }
+      i = i + 1
+    }
+    return result.ok(())
+  }
+  let shown: u64 = try index(struct.borrow(f, field=doc), 0, "scene", array.len(scenes), "the scene")
+  if array.len(scenes) > 1 { say(f, "The file has several scenes; only the one it names, or the first, is used.") }
+  let scene_at: u64 = array.get(scenes, if (shown == model.NONE) { 0 } else { shown })
+  let name: string = words_in(struct.borrow(f, field=doc), scene_at, "name")
+  let extras: string = extras_in(struct.borrow(f, field=doc), scene_at)
+  var roots: array<u64> = try indices_in(struct.borrow(f, field=doc), scene_at, "nodes", count, "the scene")
+  var seen: array<bool> = array.repeat(false, count)
+  i = 0
+  loop {
+    if i == array.len(roots) { break }
+    let root: u64 = array.get(roots, i)
+    if array.get(seen, root) { return result.err(wrong(place_of("node", root), "is in the scene twice")) }
+    array.set(seen, root, true)
+    i = i + 1
+  }
+  let out: ref<model.Model> = struct.borrow(f, field=out)
+  out.name = name
+  out.extras = extras
+  out.roots = roots
+  result.ok(())
+}
+// Every node hangs under one other at most, and no ring is allowed. What is reached from the ones that hang
+// under nothing comes out with parents first; whatever is not reached is in a ring.
+fn hang(out: ref<model.Model>) -> result<unit, string> effects {alloc} {
+  let nodes: ref<array<model.Node>> = struct.borrow(out, field=nodes)
+  let count: u64 = array.len(nodes)
+  var i: u64 = 0
+  loop {
+    if i == count { break }
+    var children: array<u64> = array.copy(array.view(struct.borrow(array.borrow(nodes, i), field=children)))
+    var j: u64 = 0
+    loop {
+      if j == array.len(children) { break }
+      let child: u64 = array.get(children, j)
+      let under: ref<model.Node> = array.borrow(nodes, child)
+      if (under.parent != model.NONE) { return result.err(wrong(place_of("node", child), "hangs under two others")) }
+      under.parent = i
+      j = j + 1
+    }
+    i = i + 1
+  }
+  var order: array<u64> = array.new()
+  i = 0
+  loop {
+    if i == count { break }
+    if (array.borrow(nodes, i).parent == model.NONE) { array.push(order, i) }
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == array.len(order) { break }
+    let children: ref<array<u64>> = struct.borrow(array.borrow(nodes, array.get(order, i)), field=children)
+    var j: u64 = 0
+    loop {
+      if j == array.len(children) { break }
+      array.push(order, array.get(children, j))
+      j = j + 1
+    }
+    i = i + 1
+  }
+  if array.len(order) != count { return result.err(string.copy("The file is damaged: some of its nodes hang inside each other in a ring.")) }
+  out.order = order
+  result.ok(())
+}
+fn load_skins(f: ref<Work>) -> result<unit, string> effects {alloc} {
+  var places: array<u64> = try objects_in(struct.borrow(f, field=doc), "skins")
+  let nodes: u64 = array.len(struct.borrow(struct.borrow(f, field=out), field=nodes))
+  let accessors: u64 = array.len(struct.borrow(f, field=accessors))
+  var i: u64 = 0
+  loop {
+    if i == array.len(places) { break }
+    let at: u64 = array.get(places, i)
+    let where: string = place_of("skin", i)
+    let joints: array<u64> = try indices_in(struct.borrow(f, field=doc), at, "joints", nodes, where)
+    let count: u64 = array.len(joints)
+    if count == 0 { return result.err(wrong(where, "has no joints")) }
+    var made: model.Skin = model.Skin {name: words_in(struct.borrow(f, field=doc), at, "name"), joints: joints, inverse: array.new(),
+      skeleton: try index(struct.borrow(f, field=doc), at, "skeleton", nodes, where)}
+    let which: u64 = try index(struct.borrow(f, field=doc), at, "inverseBindMatrices", accessors, where)
+    try spend(f, count * 24)
+    if (which == model.NONE) {
+      var j: u64 = 0
+      loop {
+        if j == count { break }
+        array.push(struct.borrow(made, field=inverse), space.here())
+        j = j + 1
+      }
+    } else {
+      let a: Accessor = array.get(struct.borrow(f, field=accessors), which)
+      if a.width != 116 or a.count < count { return result.err(wrong(where, "has not one matrix for each joint")) }
+      var m: array<f32> = try floats(f, which)
+      if not all_within(m, 1.0e12) { return result.err(wrong(where, "has a matrix that is not made of numbers")) }
+      var j: u64 = 0
+      loop {
+        if j == count { break }
+        array.push(struct.borrow(made, field=inverse), space.Place {x: column(m, j, 0), y: column(m, j, 1), z: column(m, j, 2), at: column(m, j, 3)})
+        j = j + 1
+      }
+    }
+    array.push(struct.borrow(struct.borrow(f, field=out), field=skins), made)
+    i = i + 1
+  }
+  check_skinned(struct.borrow(f, field=out))
+}
+fn column(m: ref<array<f32>>, matrix: u64, c: u64) -> space.Vec effects {} {
+  let x: f64 = cast.float(array.get(m, matrix * 16 + c * 4))
+  let y: f64 = cast.float(array.get(m, matrix * 16 + c * 4 + 1))
+  let z: f64 = cast.float(array.get(m, matrix * 16 + c * 4 + 2))
+  space.vec(x, y, z)
+}
+// A surface is held by the joints of the skin its node names; each number must be one of them.
+fn check_skinned(out: ref<model.Model>) -> result<unit, string> effects {alloc} {
+  // The fewest joints each mesh is used with.
+  var allowed: array<u64> = array.repeat(model.NONE, array.len(struct.borrow(out, field=meshes)))
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(out, field=nodes)) { break }
+    let n: ref<model.Node> = array.borrow(struct.borrow(out, field=nodes), i)
+    let mesh: u64 = n.mesh
+    let skin: u64 = n.skin
+    if (mesh != model.NONE and skin != model.NONE) {
+      let joints: u64 = array.len(struct.borrow(array.borrow(struct.borrow(out, field=skins), skin), field=joints))
+      if joints < array.get(allowed, mesh) { array.set(allowed, mesh, joints) }
+    }
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == array.len(allowed) { break }
+    let most: u64 = array.get(allowed, i)
+    let parts: u64 = array.len(struct.borrow(array.borrow(struct.borrow(out, field=meshes), i), field=parts))
+    var j: u64 = 0
+    loop {
+      if most == model.NONE or j == parts { break }
+      let p: ref<model.Part> = array.borrow(struct.borrow(array.borrow(struct.borrow(out, field=meshes), i), field=parts), j)
+      let size: u64 = array.len(struct.borrow(p, field=joints))
+      var k: u64 = 0
+      loop {
+        if k == size { break }
+        let joint: u64 = cast.wrap(array.get(struct.borrow(p, field=joints), k))
+        if joint >= most {
+          // Some programs leave rubbish where the weight is 0.
+          if array.get(struct.borrow(p, field=weights), k) != 0.0 { return result.err(wrong(place_of("mesh", i), "is held by a joint that is not there")) }
+          array.set(struct.borrow(p, field=joints), k, 0)
+        }
+        k = k + 1
+      }
+      j = j + 1
+    }
+    i = i + 1
+  }
+  result.ok(())
+}
+
+// ---------------------------------------------------------------- movement
+fn load_clips(f: ref<Work>) -> result<unit, string> effects {alloc} {
+  var places: array<u64> = try objects_in(struct.borrow(f, field=doc), "animations")
+  var total: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i == array.len(places) { break }
+    let at: u64 = array.get(places, i)
+    var name: string = words_in(struct.borrow(f, field=doc), at, "name")
+    if str.len(str.view(name)) == 0 { name = numbered("Movement ", i + 1) }
+    var made: model.Clip = model.Clip {name: name, seconds: 0.0, channels: array.new()}
+    var channels: array<u64> = try entries(struct.borrow(f, field=doc), at, "channels")
+    var samplers: array<u64> = try entries(struct.borrow(f, field=doc), at, "samplers")
+    total = total + array.len(channels)
+    if (total > model.MOST_ENTRIES) { return result.err(string.copy("The model is too large for this program: it has more than 100000 animated values.")) }
+    var j: u64 = 0
+    loop {
+      if j == array.len(channels) { break }
+      var where: string = place_of("animation", i)
+      string.append(where, ", channel ")
+      string.append(where, string.from_int(j))
+      match try channel_in(f, array.get(channels, j), samplers, where) {
+        some(found) => {
+          var one: model.Channel = found
+          let keys: u64 = array.len(struct.borrow(one, field=times))
+          let last: f64 = cast.float(array.get(struct.borrow(one, field=times), keys - 1))
+          if last > made.seconds { made.seconds = last }
+          array.push(struct.borrow(made, field=channels), one) },
+        none => {},
+      }
+      j = j + 1
+    }
+    array.push(struct.borrow(struct.borrow(f, field=out), field=clips), made)
+    i = i + 1
+  }
+  result.ok(())
+}
+// "/cameras/N/perspective/yfov": the one place outside the nodes that can move here.
+fn lens_of(pointer: str) -> u64 effects {} {
+  if str.len(pointer) <= 26 or not str.starts_with(pointer, "/cameras/") or not text.ends_with(pointer, "/perspective/yfov") { return model.NONE }
+  match text.parse_u64(str.slice(pointer, 9, str.len(pointer) - 17)) { some(value) => value, none => model.NONE, }
+}
+// What a channel moves: a node or a camera, which value of it, and how wide that is. width 0: leave it out.
+type Moved = struct { node: u64, path: u64, width: u64 }
+fn moved_in(f: ref<Work>, target: u64, where: str) -> result<Moved, string> effects {alloc} {
+  let nodes: u64 = array.len(struct.borrow(struct.borrow(f, field=out), field=nodes))
+  let cameras: u64 = array.len(struct.borrow(struct.borrow(f, field=out), field=cameras))
+  let nothing: Moved = Moved {node: 0, path: 0, width: 0}
+  let path: string = words_in(struct.borrow(f, field=doc), target, "path")
+  let node: u64 = try index(struct.borrow(f, field=doc), target, "node", nodes, where)
+  if str.eq(str.view(path), "pointer") {
+    let pointer: string = match more(f, target, "KHR_animation_pointer") { some(e) => words_in(struct.borrow(f, field=doc), e, "pointer"), none => string.new(), }
+    let lens: u64 = lens_of(pointer)
+    if lens < cameras { return result.ok(Moved {node: lens, path: model.LENS, width: 1}) }
+    model.noted(struct.borrow(f, field=out), "Skipped: movement of ", str.view(pointer), "; only nodes and the angle of a camera can move.")
+    return result.ok(nothing)
+  }
+  // A channel may name no node when an extension says what it moves.
+  if (node == model.NONE) { return result.ok(nothing) }
+  let mesh: u64 = array.borrow(struct.borrow(struct.borrow(f, field=out), field=nodes), node).mesh
+  let fixed: bool = array.borrow(struct.borrow(struct.borrow(f, field=out), field=nodes), node).fixed
+  if str.eq(str.view(path), "weights") {
+    let width: u64 = if (mesh == model.NONE) { 0 } else { array.len(struct.borrow(array.borrow(struct.borrow(struct.borrow(f, field=out), field=meshes), mesh), field=weights)) }
+    if width == 0 { say(f, "Skipped: movement of shapes on something that has none.") }
+    return result.ok(Moved {node: node, path: model.WEIGHTS, width: width})
+  }
+  if fixed {
+    say(f, "Skipped: movement of a node that is placed by a matrix.")
+    return result.ok(nothing)
+  }
+  if str.eq(str.view(path), "translation") { return result.ok(Moved {node: node, path: model.MOVE, width: 3}) }
+  if str.eq(str.view(path), "rotation") { return result.ok(Moved {node: node, path: model.TURN, width: 4}) }
+  if str.eq(str.view(path), "scale") { return result.ok(Moved {node: node, path: model.SCALE, width: 3}) }
+  model.noted(struct.borrow(f, field=out), "Skipped: movement of ", str.view(path), ", which is not known.")
+  result.ok(nothing)
+}
+fn channel_in(f: ref<Work>, at: u64, samplers: ref<array<u64>>, where: str) -> result<option<model.Channel>, string> effects {alloc} {
+  let target: u64 = match json.get(struct.borrow(f, field=doc), at, "target") { some(value) => value, none => { return result.err(wrong(where, "moves nothing")) }, }
+  let what: Moved = try moved_in(f, target, where)
+  if what.width == 0 { return result.ok(option.none()) }
+  var made: model.Channel = model.Channel {node: what.node, path: what.path, way: model.LINEAR, width: what.width, times: array.new(), values: array.new()}
+  let which: u64 = try index(struct.borrow(f, field=doc), at, "sampler", array.len(samplers), where)
+  if (which == model.NONE) { return result.err(wrong(where, "has no keys")) }
+  let s: u64 = array.get(samplers, which)
+  let accessors: u64 = array.len(struct.borrow(f, field=accessors))
+  let input: u64 = try index(struct.borrow(f, field=doc), s, "input", accessors, where)
+  let output: u64 = try index(struct.borrow(f, field=doc), s, "output", accessors, where)
+  if (input == model.NONE or output == model.NONE) { return result.err(wrong(where, "has no keys")) }
+  let way: string = words_in(struct.borrow(f, field=doc), s, "interpolation")
+  if str.eq(str.view(way), "STEP") { made.way = model.STEP }
+  else { if str.eq(str.view(way), "CUBICSPLINE") { made.way = model.CUBIC }
+  else { if str.len(str.view(way)) > 0 and not str.eq(str.view(way), "LINEAR") { return result.err(wrong(where, "goes from key to key in a way glTF does not know")) } } }
+  let keys: Accessor = array.get(struct.borrow(f, field=accessors), input)
+  let news: Accessor = array.get(struct.borrow(f, field=accessors), output)
+  if keys.width != 1 or keys.kind != 5126 or keys.count == 0 { return result.err(wrong(where, "has no proper times")) }
+  let each: u64 = made.width * (if (made.way == model.CUBIC) { 3 } else { 1 })
+  // Weights are written one by one, everything else as wide as it is.
+  let wide: u64 = if (made.path == model.WEIGHTS or made.path == model.LENS) { 1 } else { made.width }
+  if news.width != wide or news.count * wide != keys.count * each { return result.err(wrong(where, "has not one value for each time")) }
+  made.times = try floats(f, input)
+  made.values = try floats(f, output)
+  if not all_within(struct.borrow(made, field=times), 86400.0) or not rising(struct.borrow(made, field=times)) {
+    say(f, "Skipped: movement whose times do not rise from 0, or are longer than a day.")
+    return result.ok(option.none())
+  }
+  if not all_within(struct.borrow(made, field=values), 1.0e12) {
+    say(f, "Skipped: movement whose values are not numbers.")
+    return result.ok(option.none())
+  }
+  result.ok(option.some(made))
+}
+fn rising(times: ref<array<f32>>) -> bool effects {} {
+  var good: bool = array.get(times, 0) >= 0.0
+  var i: u64 = 1
+  loop {
+    if i >= array.len(times) { break }
+    if not (array.get(times, i) > array.get(times, i - 1)) { good = false }
+    i = i + 1
+  }
+  good
+}
+
+// ---------------------------------------------------------------- the whole file
+pub fn from_bytes(data: view<byte>) -> result<model.Model, string> effects {alloc} {
+  var shell: Shell = try open(data)
+  let words: string = struct.replace(shell, string.new(), field=json)
+  let binary: bytes = struct.replace(shell, bytes.copy(b""), field=binary)
+  var f: Work = Work {doc: try parse(words), buffers: array.new(), views: array.new(), accessors: array.new(), spent: 0, vertices: 0, triangles: 0, out: model.create("")}
+  let asset: u64 = match json.get(struct.borrow(f, field=doc), 0, "asset") { some(value) => value,
+    none => { return result.err(string.copy("This is no glTF 2.0 file: it does not say what it is.")) }, }
+  let version: string = words_in(struct.borrow(f, field=doc), asset, "version")
+  if not str.starts_with(str.view(version), "2") { return result.err(text.concat("Only glTF version 2 can be read; this file says version ", str.view(version))) }
+  let least: string = words_in(struct.borrow(f, field=doc), asset, "minVersion")
+  if str.len(str.view(least)) > 0 and not str.eq(str.view(least), "2.0") { return result.err(text.concat("The file needs a newer glTF version: ", str.view(least))) }
+  let generator: string = words_in(struct.borrow(f, field=doc), asset, "generator")
+  let copyright: string = words_in(struct.borrow(f, field=doc), asset, "copyright")
+  let head: ref<model.Model> = struct.borrow(f, field=out)
+  head.generator = generator
+  head.copyright = copyright
+  if shell.trailing { say(f, "There is more in the file after its end; it was not looked at.") }
+  try check_extensions(struct.borrow(f, field=doc), struct.borrow(f, field=out))
+  try load_buffers(f, binary)
+  try load_views(f)
+  try load_accessors(f)
+  try load_images(f)
+  try load_textures(f)
+  try load_materials(f)
+  try load_meshes(f)
+  try load_cameras(f)
+  try load_lamps(f)
+  try load_nodes(f)
+  try load_skins(f)
+  try load_clips(f)
+  result.ok(struct.replace(f, model.create(""), field=out))
+}

@@ -1,0 +1,468 @@
+// Movements from files for the people of a scene: a recording (.bvh), or an animation of a model file (.glb, .gltf, .fbx, .usd...), becomes a
+// movement on the sixteen joints of actor.ai, kept with the scene like any other (mix.ai); the file is not needed any more. Blocks and people do it
+// alike, whatever their height.
+//
+// Carried over: how each part of the body is turned, how far the hips go measured in leg lengths, and where the feet stand (rig/retarget.ai). Not
+// carried over: fingers, shoulders by themselves, and a back that bends in more than one place; people do those by rules of their own.
+module toolkit.scene3d.animate.recorded
+import "../actor.ai" as actor
+import "../formats/load.ai" as load
+import "../gltf/model.ai" as model
+import "../gltf/pack.ai" as pack
+import "../gltf/read.ai" as read
+import "../mix.ai" as mix
+import "../rig/bvh.ai" as bvh
+import "../rig/clip.ai" as clip
+import "../rig/pose.ai" as pose
+import "../rig/retarget.ai" as retarget
+import "../rig/skeleton.ai" as skeleton
+import "../scene.ai" as scene
+import "../space.ai" as space
+import "bodies_in_files.ai" as bodies
+import "record.ai" as record
+import std.float as fl
+import std.path as path
+import std.text as text
+
+pub const LONGEST: f64 = 120.0
+const STEP: f64 = 60.0
+const TALL: f64 = 1.7
+
+// Somebody who moves: bones, and movements for them. notes: what was guessed.
+pub type Teacher = struct { bones: skeleton.Skeleton, clips: array<clip.Clip>, notes: array<string> }
+
+// ---------------------------------------------------------------- from a file
+// unit: metres in one of the file's units, 0 to tell it from the skeleton's size; only for .bvh, which does not say.
+pub fn open(file: str, unit: f64) -> result<Teacher, string> effects {alloc, fs.meta, fs.read} {
+  if text.ends_with(str.view(text.lower_ascii(file)), ".bvh") {
+    var m: bvh.Motion = try bvh.load(file, unit)
+    // Such a file has no name for its movement but its own.
+    let c: ref<clip.Clip> = struct.borrow(m, field=clip)
+    c.name = path.stem(str.view(text.replace(file, "\\", "/")))
+    return result.ok(from_motion(m))
+  }
+  var packed: pack.Packed = try load.load(file, "")
+  var m: model.Model = try read.from_bytes(bytes.view(struct.borrow(packed, field=data)))
+  from_model(m)
+}
+pub fn from_motion(m: ref<bvh.Motion>) -> Teacher effects {alloc} {
+  var out: Teacher = Teacher {bones: skeleton.copy(struct.borrow(m, field=bones)), clips: array.new(), notes: array.new()}
+  array.push(struct.borrow(out, field=clips), clip.copy(struct.borrow(m, field=clip)))
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(m, field=notes)) { return out }
+    array.push(struct.borrow(out, field=notes), string.copy(str.view(array.borrow(struct.borrow(m, field=notes), i))))
+    i = i + 1
+  }
+  out
+}
+// Every node of a model is a bone here, so that a file with bones and no surface will do.
+pub fn from_model(m: ref<model.Model>) -> result<Teacher, string> effects {alloc} {
+  if array.len(struct.borrow(m, field=clips)) == 0 { return result.err(string.copy("There is no movement in this file.")) }
+  let count: u64 = array.len(struct.borrow(m, field=nodes))
+  if (count > skeleton.MOST_BONES) { return result.err(string.copy("This file has more than 4096 parts, too many for a body.")) }
+  var out: Teacher = Teacher {bones: skeleton.create(), clips: array.new(), notes: array.new()}
+  var slots: array<u64> = array.repeat(bodies.NONE, count)
+  var ids: array<u64> = array.repeat(0, count)
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(m, field=order)) { break }
+    let at: u64 = array.get(struct.borrow(m, field=order), i)
+    i = i + 1
+    let n: ref<model.Node> = array.borrow(struct.borrow(m, field=nodes), at)
+    var b: skeleton.Bone = skeleton.bone(str.view(struct.borrow(n, field=name)), n.at, space.quat_unit(n.turn), space.zero())
+    b.scale = n.scale
+    if n.fixed {
+      let k: space.Place = n.matrix
+      let size: space.Vec = space.vec(space.length(k.x), space.length(k.y), space.length(k.z))
+      if not (size.x > 1.0e-9 and size.y > 1.0e-9 and size.z > 1.0e-9) { return result.err(string.copy("A part of this file has no size.")) }
+      let turn: space.Quat = space.rotation(space.Place {x: space.times(k.x, 1.0 / size.x), y: space.times(k.y, 1.0 / size.y), z: space.times(k.z, 1.0 / size.z), at: k.at})
+      b.at = k.at
+      b.turn = turn
+      b.zero = turn
+      b.scale = size
+    }
+    let parent: u64 = n.parent
+    let bones: ref<skeleton.Skeleton> = struct.borrow(out, field=bones)
+    let slot: u64 = skeleton.add(bones, if (parent == model.NONE) { bodies.NONE } else { array.get(slots, parent) }, b)
+    array.set(slots, at, slot)
+    array.set(ids, at, array.borrow(struct.borrow(bones, field=bones), slot).id)
+  }
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(m, field=clips)) { break }
+    let source: ref<model.Clip> = array.borrow(struct.borrow(m, field=clips), i)
+    var c: clip.Clip = clip.create(str.view(struct.borrow(source, field=name)), source.seconds)
+    var j: u64 = 0
+    loop {
+      if j == array.len(struct.borrow(source, field=channels)) { break }
+      let ch: ref<model.Channel> = array.borrow(struct.borrow(source, field=channels), j)
+      j = j + 1
+      if ch.path > 2 or array.len(struct.borrow(ch, field=times)) == 0 { continue }
+      if array.get(ids, ch.node) == 0 { continue }
+      array.push(struct.borrow(c, field=channels), clip.Channel {bone: array.get(ids, ch.node), path: ch.path, way: ch.way, width: ch.width,
+        times: array.copy(array.view(struct.borrow(ch, field=times))), values: array.copy(array.view(struct.borrow(ch, field=values)))})
+    }
+    array.push(struct.borrow(out, field=clips), c)
+    i = i + 1
+  }
+  match skeleton.problem(struct.borrow(out, field=bones)) { some(words) => result.err(words), none => result.ok(out), }
+}
+// What stands in the way of giving this file's movements to people, if anything does.
+pub fn fits(t: ref<Teacher>) -> option<string> effects {alloc} { match bodies.ready(struct.borrow(t, field=bones)) { ok(_) => option.none(), err(words) => option.some(words), } }
+pub fn name_of(t: ref<Teacher>, which: u64) -> string effects {alloc} {
+  let name: string = mix.plain_name(str.view(struct.borrow(array.borrow(struct.borrow(t, field=clips), which), field=name)))
+  if str.len(str.view(name)) > 0 { return name }
+  text.concat("Movement ", str.view(string.from_int(which + 1)))
+}
+pub fn seconds_of(t: ref<Teacher>, which: u64) -> f64 effects {} { array.borrow(struct.borrow(t, field=clips), which).seconds }
+
+// ---------------------------------------------------------------- the sixteen joints
+// actor.ai's figure as bones, for retarget.ai.
+fn figure_bones() -> skeleton.Skeleton effects {alloc} {
+  var s: skeleton.Skeleton = skeleton.create()
+  var i: u64 = 0
+  loop {
+    if (i == actor.JOINTS) { return s }
+    let tail: space.Vec = if i <= 3 { space.vec(0.0, 0.05 * TALL, 0.0) } else if i == 12 or i == 15 { space.vec(0.0, -0.045 * TALL, 0.08 * TALL) } else { space.vec(0.0, -0.1 * TALL, 0.0) }
+    let _ = skeleton.add(s, if i == 0 { bodies.NONE } else { actor.parent(i) }, skeleton.bone(actor.joint_name(i), actor.joint_offset(i, TALL), space.still(), tail))
+    i = i + 1
+  }
+  s
+}
+// A pose of those bones as actor.ai holds them. There a knee and an elbow only fold, so each limb is laid again through its three points.
+fn as_figure(s: ref<skeleton.Skeleton>, p: ref<pose.Pose>) -> actor.Pose effects {alloc} {
+  var out: actor.Pose = actor.rest()
+  var places: array<space.Place> = pose.places(s, p, space.here())
+  var turns: array<space.Quat> = pose.turns(s, p, space.still())
+  out.shift = space.minus(array.get(places, 0).at, actor.joint_offset(0, TALL))
+  var i: u64 = 0
+  loop {
+    if i == 4 { break }
+    let above: space.Quat = if i == 0 { space.still() } else { array.get(turns, actor.parent(i)) }
+    let q: space.Quat = space.quat_unit(space.then_by(space.back(above), array.get(turns, i)))
+    actor.set_joint(out, i, if i == 0 { q } else { actor.limited(i, q) })
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == 4 { return out }
+    let first: u64 = 4 + i * 3
+    let arm: bool = i < 2
+    i = i + 1
+    var now: array<space.Place> = actor.stand(space.here(), TALL, out)
+    let a: space.Vec = array.get(places, first).at
+    let b: space.Vec = array.get(places, first + 1).at
+    let c: space.Vec = array.get(places, first + 2).at
+    let line: space.Vec = space.unit_or(space.minus(c, a), space.vec(0.0, -1.0, 0.0))
+    let aside: space.Vec = space.minus(space.minus(b, a), space.times(line, space.dot(space.minus(b, a), line)))
+    let bent: f64 = space.length(aside) / (space.distance(a, b) + 1.0e-9)
+    // Where the middle joint goes when it is hardly bent: as the upper limb is turned. A recorded knee that gives way backward a little is a straight one.
+    let plain: space.Vec = space.turned(array.get(turns, first), space.vec(0.0, 0.0, if arm { -1.0 } else { 1.0 }))
+    let sure: f64 = space.smooth((bent - 0.05) / 0.2)
+    let hint: space.Vec = space.plus(space.times(space.unit_or(aside, plain), sure), space.times(plain, 1.0 - sure))
+    // From where the figure's own limb begins: a foot goes to its place, a hand keeps its way from the shoulder.
+    let begin: space.Vec = array.get(now, first).at
+    let limb: actor.Limb = actor.reach_with(begin, if arm { space.plus(begin, space.minus(c, a)) } else { c }, hint, space.distance(a, b), space.distance(b, c), if arm { -1.0 } else { 1.0 })
+    let above: space.Quat = space.rotation(array.get(now, actor.parent(first)))
+    let upper: space.Quat = actor.limited(first, space.quat_unit(space.then_by(space.back(above), limb.upper)))
+    var lower: space.Quat = actor.limited(first + 1, space.quat_unit(space.then_by(space.back(limb.upper), limb.lower)))
+    let end: space.Quat = array.get(turns, first + 2)
+    if arm {
+      // A wrist hardly turns about its length, the forearm does.
+      let held: space.Quat = space.then_by(space.then_by(above, upper), lower)
+      let more: space.Turn = space.to_turn(space.quat_unit(space.then_by(space.back(held), end)))
+      let folded: space.Turn = space.to_turn(lower)
+      lower = actor.limited(first + 1, space.from_turn(space.turn(folded.bend, 0.0, space.clamp(more.twist, -80.0, 80.0))))
+    }
+    let held: space.Quat = space.then_by(space.then_by(above, upper), lower)
+    actor.set_joint(out, first, upper)
+    actor.set_joint(out, first + 1, lower)
+    actor.set_joint(out, first + 2, actor.limited(first + 2, space.quat_unit(space.then_by(space.back(held), end))))
+  }
+  out
+}
+
+// ---------------------------------------------------------------- one movement
+// joints: for mix.keep, the way over the ground among them (mix.WAY). far: how far it goes, in heights.
+pub type Made = struct { joints: array<mix.Kept>, long: f64, round: bool, far: f64, keys: u64 }
+// From one second to another of a movement of the file.
+pub fn taught(t: ref<Teacher>, which: u64, from: f64, to: f64) -> result<Made, string> effects {alloc} {
+  if which >= array.len(struct.borrow(t, field=clips)) { return result.err(string.copy("There is no such movement in the file.")) }
+  let c: ref<clip.Clip> = array.borrow(struct.borrow(t, field=clips), which)
+  let whole: f64 = c.seconds
+  let end: f64 = if to > whole { whole } else { to }
+  let begin: f64 = if from < 0.0 { 0.0 } else { from }
+  if not (end - begin >= 0.05) { return result.err(string.copy("The end must be after the beginning, and both inside the movement.")) }
+  if end - begin > LONGEST + 0.001 { return result.err(string.copy("At most two minutes of a movement can be taken at once. Give a beginning and an end.")) }
+  var teacher: skeleton.Skeleton = try bodies.ready(struct.borrow(t, field=bones))
+  var figure: skeleton.Skeleton = figure_bones()
+  var list: array<retarget.Match> = retarget.matches(teacher, figure)
+  // Up to a second before and after goes along, to see where the body goes at both ends.
+  let steps: f64 = fl.ceil((end - begin) * STEP - 0.000001)
+  let each: f64 = (end - begin) / steps
+  let before: f64 = fl.floor((if begin < 1.0 { begin } else { 1.0 }) / each + 0.000001)
+  let after: f64 = fl.floor((if whole - end < 1.0 { whole - end } else { 1.0 }) / each + 0.000001)
+  var poses: array<pose.Pose> = retarget.taught_between(c, teacher, figure, list, begin - before * each, end + after * each, steps + before + after)
+  var made: array<actor.Pose> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(poses) { break }
+    array.push(made, as_figure(figure, array.borrow(poses, i)))
+    i = i + 1
+  }
+  heads_up(made)
+  on_the_ground(made)
+  kept(made, cast.sat(before), cast.sat(after), end - begin)
+}
+// How somebody carries his head is no nod: a bone that leans forward in him while he looks ahead would hang ours down all the time. What it leans by for half of
+// the time, up to 20 degrees, is taken for his posture and left out; only while he is upright is it looked at.
+fn heads_up(list: ref<array<actor.Pose>>) -> unit effects {alloc} {
+  var counts: array<u64> = array.repeat(0, 181)
+  var all: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { break }
+    var places: array<space.Place> = actor.stand(space.here(), TALL, array.borrow(list, i))
+    i = i + 1
+    if array.get(places, actor.TORSO).y.y < 0.82 { continue }
+    let down: f64 = -space.degrees(fl.asin(space.clamp(array.get(places, actor.HEAD).z.y, -1.0, 1.0)))
+    let at: u64 = cast.sat(fl.round(down + 90.0))
+    array.set(counts, at, array.get(counts, at) + 1)
+    all = all + 1
+  }
+  if all < 10 { return () }
+  var sum: u64 = 0
+  var middle: u64 = 0
+  loop {
+    sum = sum + array.get(counts, middle)
+    if sum * 2 >= all or middle == 180 { break }
+    middle = middle + 1
+  }
+  let much: f64 = space.clamp(cast.float(middle) - 90.0, -20.0, 20.0)
+  i = 0
+  loop {
+    if i == array.len(list) { break }
+    let p: ref<actor.Pose> = array.borrow(list, i)
+    actor.set_joint(p, actor.NECK, actor.limited(actor.NECK, space.then_by(actor.joint_of(p, actor.NECK), space.from_turn(space.turn(-0.35 * much, 0.0, 0.0)))))
+    actor.set_joint(p, actor.HEAD, actor.limited(actor.HEAD, space.then_by(actor.joint_of(p, actor.HEAD), space.from_turn(space.turn(-0.65 * much, 0.0, 0.0)))))
+    i = i + 1
+  }
+}
+// The floors of files are not all at nothing: the lowest a sole ever is, but for a few moments, is the ground.
+fn on_the_ground(list: ref<array<actor.Pose>>) -> unit effects {alloc} {
+  // The lowest ones, the least first.
+  let spare: u64 = array.len(list) / 30 + 1
+  var lows: array<f64> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { break }
+    var places: array<space.Place> = actor.stand(space.here(), TALL, array.borrow(list, i))
+    var low: f64 = 1.0e300
+    var k: u64 = 0
+    loop {
+      if k == 4 { break }
+      let y: f64 = actor.under_foot(places, if k < 2 { actor.LEFT_LEG } else { actor.RIGHT_LEG }, TALL, if k % 2 == 0 { -0.035 * TALL } else { 0.08 * TALL }).y
+      if y < low { low = y }
+      k = k + 1
+    }
+    array.push(lows, low)
+    var at: u64 = array.len(lows) - 1
+    loop {
+      if at == 0 { break }
+      if array.get(lows, at - 1) <= array.get(lows, at) { break }
+      array.swap(lows, at, at - 1)
+      at = at - 1
+    }
+    if array.len(lows) > spare { let _ = array.pop(lows) }
+    i = i + 1
+  }
+  let ground: f64 = array.get(lows, array.len(lows) - 1)
+  i = 0
+  loop {
+    if i == array.len(list) { return }
+    let p: ref<actor.Pose> = array.borrow(list, i)
+    p.shift = space.vec(p.shift.x, p.shift.y - ground, p.shift.z)
+    i = i + 1
+  }
+}
+// Which way the hips face, going on from `before`; who lies still faces where they did.
+fn facing(q: space.Quat, before: f64) -> f64 effects {} {
+  let front: space.Vec = space.turned(q, space.vec(0.0, 0.0, 1.0))
+  if space.length(space.flat(front)) < 0.5 { return before }
+  before + space.wrap_degrees(space.degrees(fl.atan2(front.x, front.z)) - before)
+}
+// Where a number goes, without the swing of the steps: the mean over half a second to each side, for a second holds about one double step, whose
+// swings to both sides make up for each other. Nearer to an end of the file than that, the straight line through its first or last two seconds. So
+// somebody who goes on round after round does not drift aside.
+fn evened(list: ref<array<f64>>, i: u64) -> f64 effects {} {
+  let last: u64 = array.len(list) - 1
+  var near: u64 = if i < last - i { i } else { last - i }
+  if near > 30 { near = 30 }
+  var mean: f64 = 0.0
+  var k: u64 = i - near
+  loop {
+    if k > i + near { break }
+    mean = mean + array.get(list, k)
+    k = k + 1
+  }
+  mean = mean / cast.float(2 * near + 1)
+  if near == 30 { return mean }
+  let from: u64 = if i < last - i or last < 120 { 0 } else { last - 120 }
+  let to: u64 = if from + 120 > last { last } else { from + 120 }
+  let many: f64 = cast.float(to - from + 1)
+  let middle: f64 = (many - 1.0) * 0.5
+  var sum: f64 = 0.0
+  var slope: f64 = 0.0
+  var spread: f64 = 0.0
+  var n: f64 = 0.0
+  k = from
+  loop {
+    if k > to { break }
+    let v: f64 = array.get(list, k)
+    sum = sum + v
+    slope = slope + (n - middle) * v
+    spread = spread + (n - middle) * (n - middle)
+    n = n + 1.0
+    k = k + 1
+  }
+  let here: f64 = cast.float(i - from)
+  let line: f64 = sum / many + (if spread > 0.0 { slope / spread } else { 0.0 }) * (here - middle)
+  let part: f64 = cast.float(near)
+  space.mix(line, mean, space.smooth(part / 30.0))
+}
+fn push(all: ref<array<mix.Kept>>, joint: u64, time: f64, value: array<f64> own) -> unit effects {alloc} {
+  array.push(struct.borrow(array.borrow(all, joint), field=keys), scene.Key {time: time, ease: string.copy("linear"), value: value})
+}
+// The third number of each key times `by`: the turn of the way in a measure like its metres, while keys are left out.
+fn third_by(list: ref<array<scene.Key>>, by: f64) -> unit effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { return }
+    let v: ref<array<f64>> = struct.borrow(array.borrow(list, i), field=value)
+    array.set(v, 2, array.get(v, 2) * by)
+    i = i + 1
+  }
+}
+// The way over the ground is where the hips go and face, without their sway, which stays in the body.
+// before, after: how many of the poses lie outside of the movement.
+fn kept(list: ref<array<actor.Pose>>, before: u64, after: u64, long: f64) -> result<Made, string> effects {alloc} {
+  let count: u64 = array.len(list)
+  if count < before + after + 2 { return result.err(string.copy("The movement is too short.")) }
+  var xs: array<f64> = array.new()
+  var zs: array<f64> = array.new()
+  var yaws: array<f64> = array.new()
+  var yaw: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == count { break }
+    let p: ref<actor.Pose> = array.borrow(list, i)
+    yaw = facing(actor.joint_of(p, 0), yaw)
+    array.push(xs, p.shift.x)
+    array.push(zs, p.shift.z)
+    array.push(yaws, yaw)
+    i = i + 1
+  }
+  let start: space.Vec = space.vec(evened(xs, before), 0.0, evened(zs, before))
+  let first: f64 = evened(yaws, before)
+  var out: Made = Made {joints: array.new(), long: long, round: true, far: 0.0, keys: 0}
+  var all: array<mix.Kept> = array.new()
+  i = 0
+  loop {
+    if (i > mix.WAY) { break }
+    array.push(all, mix.Kept {joint: i, keys: array.new()})
+    i = i + 1
+  }
+  let steps: f64 = cast.float(count - 1 - before - after)
+  i = before
+  loop {
+    if i == count - after { break }
+    let part: f64 = cast.float(i - before)
+    let time: f64 = long * part / steps
+    let p: ref<actor.Pose> = array.borrow(list, i)
+    let here: space.Vec = space.vec(evened(xs, i), 0.0, evened(zs, i))
+    let turn: f64 = evened(yaws, i)
+    let gone: space.Vec = space.times(space.turned(space.yaw(-first), space.minus(here, start)), 1.0 / TALL)
+    push(all, mix.WAY, time, [gone.x, gone.z, turn - first])
+    if space.length(gone) > out.far { out.far = space.length(gone) }
+    let level: space.Quat = space.yaw(-turn)
+    let away: space.Vec = space.times(space.turned(level, space.minus(p.shift, here)), 1.0 / TALL)
+    push(all, mix.HIPS_AWAY, time, [away.x, away.y, away.z])
+    var joint: u64 = 0
+    loop {
+      if (joint == actor.JOINTS) { break }
+      let q: space.Quat = if joint == 0 { space.quat_unit(space.then_by(level, actor.joint_of(p, 0))) } else { actor.joint_of(p, joint) }
+      push(all, joint, time, [q.x, q.y, q.z, q.w])
+      joint = joint + 1
+    }
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if (i > mix.WAY) { break }
+    let one: ref<mix.Kept> = array.borrow(all, i)
+    if i < 16 { if record.apart(struct.borrow(one, field=keys)) > 4.0 { out.round = false } }
+    // The legs closer than the rest, so that feet stand. Places in parts of the height, the way's turn as if a degree were four thousandths of it.
+    let most: f64 = if i >= 16 { 0.0008 } else if i == 0 or i >= 10 { 0.25 } else { 0.6 }
+    if (i == mix.WAY) { third_by(struct.borrow(one, field=keys), 0.004) }
+    var few: array<scene.Key> = record.straight(struct.borrow(one, field=keys), most)
+    if (i == mix.WAY) { third_by(few, 250.0) }
+    out.keys = out.keys + array.len(few)
+    array.push(struct.borrow(out, field=joints), mix.Kept {joint: i, keys: few})
+    i = i + 1
+  }
+  result.ok(out)
+}
+pub fn keep(world: ref<scene.Scene>, name: str, m: ref<Made>) -> bool effects {alloc} { mix.keep(world, name, mix.WHOLE, m.long, m.round, struct.borrow(m, field=joints)) }
+
+// ---------------------------------------------------------------- onto the time line
+// How a movement is put there. long: seconds on the time line, 0 for once through. way: goes along the movement's way, else it is done on the spot.
+// over: how long it takes to come in and to go out, below 0 for what suits its length.
+pub type Wish = struct { start: f64, from: f64, long: f64, speed: f64, repeat: bool, way: bool, over: f64 }
+pub fn wish(start: f64) -> Wish effects {} { Wish {start: start, from: 0.0, long: 0.0, speed: 1.0, repeat: false, way: true, over: -1.0} }
+// Put a kept movement on the lowest layer of a person that is free for as long as it lasts. The new clip's id; none when there is no such movement.
+pub fn put_on(world: ref<scene.Scene>, who: u64, name: str, w: Wish) -> option<u64> effects {alloc} {
+  let head: mix.Head = mix.head_of(world, name)
+  if not head.there or not (w.speed > 0.0) { return option.none() }
+  let long: f64 = if w.long > 0.0 { w.long } else { (head.long - w.from) / w.speed }
+  if not (long > 0.0) { return option.none() }
+  var list: array<mix.Clip> = mix.clips(world, who)
+  var layer: u64 = 0
+  var id: u64 = 1
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { break }
+    let had: u64 = array.borrow(list, i).id
+    if had >= id { id = had + 1 }
+    i = i + 1
+  }
+  loop {
+    if (layer + 1 == mix.LAYERS) { break }
+    var free: bool = true
+    i = 0
+    loop {
+      if i == array.len(list) { break }
+      let one: ref<mix.Clip> = array.borrow(list, i)
+      if one.layer == layer and one.start < w.start + long - 0.001 and one.start + one.long > w.start + 0.001 { free = false }
+      i = i + 1
+    }
+    if free { break }
+    layer = layer + 1
+  }
+  let over: f64 = if w.over >= 0.0 { w.over } else if long < 1.2 { long * 0.25 } else { 0.3 }
+  array.push(list, mix.Clip {id: id, layer: layer, name: string.copy(name), start: w.start, long: long, speed: w.speed, from: w.from, repeat: w.repeat, fade_in: over, fade_out: over, much: 1.0, added: false, of: head.of, way: w.way})
+  if mix.write_clips(world, who, list) { option.some(id) } else { option.none() }
+}
+// A name no movement of the scene has yet.
+pub fn free_name(world: ref<scene.Scene>, wanted: str) -> string effects {alloc} {
+  let plain: string = mix.plain_name(wanted)
+  let base: string = if str.len(str.view(plain)) > 0 { plain } else { string.copy("Recorded") }
+  var out: string = string.copy(str.view(base))
+  var n: u64 = 2
+  loop {
+    if not mix.head_of(world, str.view(out)).there { return out }
+    out = text.concat(text.concat(str.view(base), " "), str.view(string.from_int(n)))
+    n = n + 1
+  }
+  out
+}

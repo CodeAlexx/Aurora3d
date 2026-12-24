@@ -1,0 +1,396 @@
+// Shaping one thing, without any window: opening its body, finding the point, edge or face under a line of sight, choosing, and doing
+// an operation as one step to undo. tools.ai, pages.ai and clay.ai are what a person sees of it.
+module toolkit.scene3d.editor.shape.work
+import "../../frame.ai" as frame
+import "../../gltf/library.ai" as library
+import "../../model/bevel.ai" as bevel
+import "../../model/bodies.ai" as bodies
+import "../../model/body.ai" as body
+import "../../model/choose.ai" as choose
+import "../../model/cut.ai" as cut
+import "../../model/grow.ai" as grow
+import "../../model/join.ai" as join
+import "../../model/move.ai" as move
+import "../../model/show.ai" as show
+import "../../scene.ai" as scene
+import "../../space.ai" as space
+import "../handles.ai" as handles
+import "state.ai" as state
+import std.float as fl
+import std.text as text
+
+// ---------------------------------------------------------------- opening
+pub fn triangles_again(w: ref<state.Work>) -> unit effects {alloc} {
+  var t: show.Triangles = show.triangles(struct.borrow(w, field=made))
+  let _ = struct.replace(w, struct.replace(t, array.new(), field=verts), field=tris)
+  let _ = struct.replace(w, struct.replace(t, array.new(), field=faces), field=faces_of)
+  ()
+}
+// Which shape a thing has now: the name of its body, or for a plain one its kind and size, which can change without a name.
+fn body_name(world: ref<scene.Scene>, slot: u64) -> string effects {alloc} {
+  let one: ref<scene.Object> = array.borrow(struct.borrow(world, field=objects), slot)
+  if scene.is_body(one) { return string.copy(str.view(struct.borrow(one, field=body))) }
+  let size: space.Vec = one.size
+  var out: string = string.copy(str.view(struct.borrow(one, field=kind)))
+  string.append(out, " ")
+  string.append(out, string.from_float(size.x))
+  string.append(out, " ")
+  string.append(out, string.from_float(size.y))
+  string.append(out, " ")
+  string.append(out, string.from_float(size.z))
+  out
+}
+// The thing `id` as something to shape; err says why it cannot be.
+pub fn open(lib: ref<library.Library>, world: ref<scene.Scene>, id: u64, kind: u64, time: f64) -> result<state.Work, string> effects {alloc} {
+  let slot: u64 = match scene.slot_of(world, scene.OBJECTS, id) { some(value) => value, none => { return result.err("Choose a thing to shape.") }, }
+  let made: body.Body = match bodies.open(struct.borrow(lib, field=bodies), world, slot) { ok(value) => value, err(words) => { return result.err(words) }, }
+  var out: state.Work = state.Work {id: id, name: body_name(world, slot), made: made, kind: kind, tris: array.new(), faces_of: array.new(), place: bodies.into_scene(world, slot, time), trouble: string.new()}
+  triangles_again(out)
+  result.ok(out)
+}
+// Is what is open still what the scene has? After undo it is not.
+pub fn is_current(w: ref<state.Work>, world: ref<scene.Scene>) -> bool effects {alloc} {
+  match scene.slot_of(world, scene.OBJECTS, w.id) { some(slot) => str.eq(str.view(body_name(world, slot)), str.view(struct.borrow(w, field=name))), none => false, }
+}
+// Put the body as it is now into the scene; the caller makes that one step to undo.
+pub fn give(w: ref<state.Work>, lib: ref<library.Library>, world: ref<scene.Scene>, time: f64) -> result<unit, string> effects {alloc} {
+  let slot: u64 = match scene.slot_of(world, scene.OBJECTS, w.id) { some(value) => value, none => { return result.err("The thing is no longer there.") }, }
+  try bodies.give(struct.borrow(lib, field=bodies), world, slot, body.copy(struct.borrow(w, field=made)))
+  let _ = struct.replace(w, body_name(world, slot), field=name)
+  w.place = bodies.into_scene(world, slot, time)
+  triangles_again(w)
+  result.ok(())
+}
+
+// ---------------------------------------------------------------- what is under the pointer
+// face: the face that is met first. at: where, in the body's own space.
+pub type Met = struct { face: u64, at: space.Vec, normal: space.Vec }
+fn point(w: ref<state.Work>, i: u64) -> space.Vec effects {} { body.where(struct.borrow(w, field=made), body.wide(array.get(struct.borrow(w, field=tris), i))) }
+fn into_body(w: ref<state.Work>, ray: space.Ray) -> option<space.Ray> effects {} {
+  match space.inverse(w.place) { some(back) => option.some(space.Ray {from_point: space.point(back, ray.from_point), along: space.along(back, ray.along)}), none => option.none(), }
+}
+pub fn meet(w: ref<state.Work>, ray: space.Ray) -> option<Met> effects {} {
+  let line: space.Ray = match into_body(w, ray) { some(value) => value, none => { return option.none() }, }
+  var best: option<Met> = option.none()
+  var nearest: f64 = 1.0e300
+  var i: u64 = 0
+  loop {
+    if i + 2 >= array.len(struct.borrow(w, field=tris)) { break }
+    match space.ray_triangle(line, point(w, i), point(w, i + 1), point(w, i + 2)) {
+      some(far) => { if far < nearest {
+          nearest = far
+          let face: u64 = body.wide(array.get(struct.borrow(w, field=faces_of), i / 3))
+          best = option.some(Met {face: face, at: space.plus(line.from_point, space.times(line.along, far)), normal: body.face_normal(struct.borrow(w, field=made), face)})
+        } },
+      none => {},
+    }
+    i = i + 3
+  }
+  best
+}
+pub fn in_scene(w: ref<state.Work>, at: space.Vec) -> space.Vec effects {} { space.point(w.place, at) }
+// A direction of the body as one of the scene, one metre long.
+pub fn way_in_scene(w: ref<state.Work>, way: space.Vec) -> space.Vec effects {} { space.unit_or(space.along(w.place, way), space.vec(0.0, 1.0, 0.0)) }
+// How many metres of the body one metre of the scene is along a direction of the body: things may be stretched.
+pub fn metres(w: ref<state.Work>, way: space.Vec) -> f64 effects {} {
+  let long: f64 = space.length(space.along(w.place, space.unit_or(way, space.vec(0.0, 1.0, 0.0))))
+  if long < 0.000001 { 1.0 } else { 1.0 / long }
+}
+fn pixels_away(v: handles.View, at: space.Vec, x: f64, y: f64) -> f64 effects {} { match handles.project(v, at) { some(p) => fl.hypot(p.x - x, p.y - y), none => 1.0e9, } }
+fn along_edge(v: handles.View, a: space.Vec, c: space.Vec, x: f64, y: f64) -> f64 effects {} {
+  let p: handles.Pixel = match handles.project(v, a) { some(value) => value, none => { return 1.0e9 }, }
+  let q: handles.Pixel = match handles.project(v, c) { some(value) => value, none => { return 1.0e9 }, }
+  let dx: f64 = q.x - p.x
+  let dy: f64 = q.y - p.y
+  let long: f64 = dx * dx + dy * dy
+  let t: f64 = if long < 0.0001 { 0.0 } else { space.clamp(((x - p.x) * dx + (y - p.y) * dy) / long, 0.0, 1.0) }
+  fl.hypot(p.x + dx * t - x, p.y + dy * t - y)
+}
+// The point, edge or face of the kind that is chosen now, at a pixel of the view; points and edges within `near` pixels. Those of the face
+// that is met come first, so nothing behind it is taken by mistake; beside the thing its outline can still be taken.
+pub fn under(w: ref<state.Work>, v: handles.View, x: f64, y: f64, near: f64) -> option<u64> effects {} {
+  let b: ref<body.Body> = struct.borrow(w, field=made)
+  let hit: option<Met> = meet(w, handles.ray(v, x, y))
+  if (w.kind == choose.FACES) { return match hit { some(m) => option.some(m.face), none => option.none(), } }
+  var best: option<u64> = option.none()
+  var nearest: f64 = near
+  match hit {
+    some(m) => {
+      let first: u64 = body.first(b, m.face)
+      var i: u64 = 0
+      loop {
+        if i == body.sides(b, m.face) { break }
+        let corner: u64 = first + i
+        let far: f64 = if (w.kind == choose.VERTS) { pixels_away(v, in_scene(w, body.point_of(b, corner)), x, y) } else {
+          let e: body.Edge = array.get(struct.borrow(b, field=edges), body.edge_of(b, corner))
+          along_edge(v, in_scene(w, body.where(b, body.wide(e.a))), in_scene(w, body.where(b, body.wide(e.b))), x, y) }
+        if far < nearest {
+          nearest = far
+          best = option.some(if (w.kind == choose.VERTS) { body.vert_of(b, corner) } else { body.edge_of(b, corner) })
+        }
+        i = i + 1
+      } },
+    none => {
+      var i: u64 = 0
+      loop {
+        if i == choose.size_of(b, w.kind) or i == 200000 { break }
+        let far: f64 = if (w.kind == choose.VERTS) { pixels_away(v, in_scene(w, body.where(b, i)), x, y) } else {
+          let e: body.Edge = array.get(struct.borrow(b, field=edges), i)
+          along_edge(v, in_scene(w, body.where(b, body.wide(e.a))), in_scene(w, body.where(b, body.wide(e.b))), x, y) }
+        if far < nearest {
+          nearest = far
+          best = option.some(i)
+        }
+        i = i + 1
+      } },
+  }
+  best
+}
+
+// ---------------------------------------------------------------- choosing
+pub fn how_many(w: ref<state.Work>) -> u64 effects {} { choose.count(struct.borrow(w, field=made), w.kind) }
+// also: add it, or take it out when it was chosen.
+pub fn pick(w: ref<state.Work>, slot: option<u64>, also: bool) -> unit effects {} {
+  let b: ref<body.Body> = struct.borrow(w, field=made)
+  if not also { body.choose_nothing(b) }
+  match slot { some(i) => { choose.turn(b, w.kind, i, if also { not choose.is_on(b, w.kind, i) } else { true }) }, none => {}, }
+  ()
+}
+fn middle_of(b: ref<body.Body>, kind: u64, slot: u64) -> space.Vec effects {} {
+  if (kind == choose.VERTS) { return body.where(b, slot) }
+  if (kind == choose.EDGES) {
+    let e: body.Edge = array.get(struct.borrow(b, field=edges), slot)
+    return space.between(body.where(b, body.wide(e.a)), body.where(b, body.wide(e.b)), 0.5)
+  }
+  body.face_middle(b, slot)
+}
+// Everything of the kind whose middle is seen inside a box of the view, the far side of the thing as well.
+pub fn pick_box(w: ref<state.Work>, v: handles.View, x0: f64, y0: f64, x1: f64, y1: f64, also: bool) -> unit effects {} {
+  let left: f64 = if x0 < x1 { x0 } else { x1 }
+  let right: f64 = if x0 < x1 { x1 } else { x0 }
+  let top: f64 = if y0 < y1 { y0 } else { y1 }
+  let bottom: f64 = if y0 < y1 { y1 } else { y0 }
+  if not also { body.choose_nothing(struct.borrow(w, field=made)) }
+  var i: u64 = 0
+  loop {
+    if i == choose.size_of(struct.borrow(w, field=made), w.kind) { break }
+    match handles.project(v, in_scene(w, middle_of(struct.borrow(w, field=made), w.kind, i))) {
+      some(p) => { if p.x >= left and p.x <= right and p.y >= top and p.y <= bottom { choose.turn(struct.borrow(w, field=made), w.kind, i, true) } },
+      none => {},
+    }
+    i = i + 1
+  }
+}
+pub fn change_kind(w: ref<state.Work>, kind: u64) -> unit effects {alloc} {
+  choose.turn_into(struct.borrow(w, field=made), kind)
+  w.kind = kind
+}
+pub fn pick_words(w: ref<state.Work>, how: str) -> unit effects {alloc} {
+  let kind: u64 = w.kind
+  if str.eq(how, "loop") or str.eq(how, "ring") {
+    // Rows of edges, whatever was chosen; the edges are chosen afterwards.
+    if (kind != choose.EDGES) { change_kind(w, choose.EDGES) }
+    let c: ref<body.Body> = struct.borrow(w, field=made)
+    var row: array<bool> = if str.eq(how, "loop") { choose.loops(c) } else { choose.rings(c) }
+    choose.apply(c, choose.EDGES, row, choose.SET)
+    return
+  }
+  let b: ref<body.Body> = struct.borrow(w, field=made)
+  if str.eq(how, "all") { choose.apply_all(b, kind) }
+  else if str.eq(how, "none") { body.choose_nothing(b) }
+  else if str.eq(how, "other") { choose.invert(b, kind) }
+  else {
+    var flags: array<bool> = array.new()
+    if str.eq(how, "more") { flags = choose.more(b, kind) }
+    else if str.eq(how, "less") { flags = choose.less(b, kind) }
+    else if str.eq(how, "joined") { flags = choose.joined(b, kind, 180.0) }
+    else { flags = choose.joined(b, kind, 5.0) }
+    choose.apply(b, kind, flags, choose.SET)
+  }
+}
+// The middle of what is chosen and the way it looks, in the body's own space.
+pub type Front = struct { at: space.Vec, way: space.Vec }
+pub fn front(w: ref<state.Work>) -> option<Front> effects {alloc} {
+  let b: ref<body.Body> = struct.borrow(w, field=made)
+  let at: space.Vec = match choose.middle(b) { some(value) => value, none => { return option.none() }, }
+  var sum: space.Vec = space.zero()
+  if (w.kind == choose.FACES) {
+    var i: u64 = 0
+    loop {
+      if i == body.face_count(b) { break }
+      if body.face_chosen(b, i) { sum = space.plus(sum, body.face_area(b, i)) }
+      i = i + 1
+    }
+  } else {
+    var touched: array<bool> = choose.touched_verts(b)
+    var ways: array<space.Vec> = move.normals(b)
+    var i: u64 = 0
+    loop {
+      if i == array.len(ways) { break }
+      if array.get(touched, i) { sum = space.plus(sum, array.get(ways, i)) }
+      i = i + 1
+    }
+  }
+  option.some(Front {at: at, way: space.unit_or(sum, space.vec(0.0, 1.0, 0.0))})
+}
+
+// ---------------------------------------------------------------- operations
+// Numbers are metres of the scene. A chosen way for extrude: along the faces when they look the same way, else each part outward.
+pub fn extrude(w: ref<state.Work>, by: f64) -> result<unit, string> effects {alloc} {
+  let f: Front = match front(w) { some(value) => value, none => { return result.err("Choose the faces or edges that should come out first.") }, }
+  let far: f64 = by * metres(w, f.way)
+  let b: ref<body.Body> = struct.borrow(w, field=made)
+  if (w.kind == choose.EDGES) and choose.count(b, choose.FACES) == 0 { return grow.extrude_edges(b, space.times(f.way, far)) }
+  if (w.kind == choose.VERTS) { return result.err("Choose faces or edges to pull something out; points can be moved.") }
+  grow.extrude_out(b, far)
+}
+pub fn inset(w: ref<state.Work>, by: f64) -> result<unit, string> effects {alloc} {
+  if (w.kind != choose.FACES) or how_many(w) == 0 { return result.err("Choose the faces that should get a rim first.") }
+  let f: Front = match front(w) { some(value) => value, none => { return result.err("Choose the faces that should get a rim first.") }, }
+  // Across the face, not along the way it looks.
+  let side: space.Vec = space.unit_or(space.cross(f.way, if fl.abs(f.way.y) < 0.9 { space.vec(0.0, 1.0, 0.0) } else { space.vec(1.0, 0.0, 0.0) }), space.vec(1.0, 0.0, 0.0))
+  let far: f64 = by * metres(w, side)
+  grow.inset(struct.borrow(w, field=made), far, 0.0, false)
+}
+pub fn round_edges(w: ref<state.Work>, by: f64, rows: u64) -> result<unit, string> effects {alloc} {
+  if how_many(w) == 0 { return result.err("Choose the edges to round first.") }
+  let far: f64 = by * metres(w, space.vec(1.0, 1.0, 1.0))
+  let kind: u64 = w.kind
+  let b: ref<body.Body> = struct.borrow(w, field=made)
+  if (kind == choose.VERTS) { return bevel.corners(b, far, rows, false) }
+  // Of chosen faces the edges round them, not those inside.
+  if (kind == choose.FACES) {
+    var rim: array<bool> = choose.outline(b)
+    return bevel.bevel(b, rim, false, far, rows, false)
+  }
+  bevel.edges(b, far, rows, false)
+}
+pub fn cut_round(w: ref<state.Work>, count: u64, slide: f64) -> result<unit, string> effects {alloc} {
+  if (w.kind != choose.EDGES) or how_many(w) == 0 { return result.err("Choose an edge first; the cut goes across it and all round.") }
+  cut.loop_cut(struct.borrow(w, field=made), count, slide)
+}
+// by: in directions of the scene.
+pub fn shift(w: ref<state.Work>, by: space.Vec, soft: f64) -> result<unit, string> effects {alloc} {
+  if how_many(w) == 0 { return result.err("Choose what to move first.") }
+  let back: space.Place = match space.inverse(w.place) { some(value) => value, none => { return result.err("The thing is flat in one direction and cannot be shaped.") }, }
+  var how: move.Soft = move.soft(soft * metres(w, space.vec(1.0, 1.0, 1.0)), "smooth", true)
+  let to: space.Vec = space.along(back, by)
+  move.move(struct.borrow(w, field=made), to, how)
+}
+// The operations with nothing to set, by a word.
+pub fn simple(w: ref<state.Work>, what: str, near: f64) -> result<unit, string> effects {alloc} {
+  let kind: u64 = w.kind
+  let close_by: f64 = near * metres(w, space.vec(1.0, 1.0, 1.0))
+  if str.eq(what, "level") {
+    let f: Front = match front(w) { some(value) => value, none => { return result.err("Choose something on it first.") }, }
+    return move.flatten(struct.borrow(w, field=made), f.way, option.none())
+  }
+  let b: ref<body.Body> = struct.borrow(w, field=made)
+  let any: bool = choose.count(b, kind) > 0
+  if str.eq(what, "round") {
+    move.shade(b, true)
+    return result.ok(())
+  }
+  if str.eq(what, "flat") {
+    move.shade(b, false)
+    return result.ok(())
+  }
+  if str.eq(what, "auto") {
+    move.auto_shade(b, 30.0)
+    return result.ok(())
+  }
+  if str.eq(what, "finer") {
+    if body.face_count(b) > 100000 { return result.err("It has more than a hundred thousand faces already.") }
+    return cut.subdivide(b, 1)
+  }
+  if str.eq(what, "weld") {
+    let _ = try join.merge(b, close_by)
+    return result.ok(())
+  }
+  if str.eq(what, "holes") {
+    if join.fill_holes(b, 0) == 0 { return result.err("There is no hole.") }
+    return result.ok(())
+  }
+  if str.eq(what, "outward") {
+    let _ = join.repair(b)
+    return result.ok(())
+  }
+  if not any { return result.err("Choose something on it first.") }
+  if str.eq(what, "delete") { return join.delete(b, kind, join.WITH_ALL) }
+  if str.eq(what, "dissolve") { return join.dissolve(b, kind) }
+  if str.eq(what, "relax") { return move.relax(b, 0.5, 5) }
+  if str.eq(what, "fill") { return join.fill(b) }
+  if str.eq(what, "bridge") { return join.bridge(b, 1) }
+  if str.eq(what, "together") { return join.merge_to(b, option.none()) }
+  if str.eq(what, "connect") { return cut.connect(b) }
+  if str.eq(what, "turn over") {
+    join.flip(b)
+    return result.ok(())
+  }
+  if str.eq(what, "keep sharp") { return move.sharpen(b, true) }
+  if str.eq(what, "not sharp") { return move.sharpen(b, false) }
+  result.err("There is no such operation.")
+}
+// Make both sides the same, across the middle of the thing's own axis: 0 right to left, 1 up and down, 2 front and back.
+pub fn same_sides(w: ref<state.Work>, axis: u64) -> result<unit, string> effects {alloc} { join.symmetrise(struct.borrow(w, field=made), axis, 0.0, true) }
+
+// ---------------------------------------------------------------- to draw
+// The body as it is in the hand, for a picture: one mesh for each colour, placed in the scene.
+pub fn drawn(w: ref<state.Work>, picture: ref<frame.Frame>, r: u8, g: u8, b: u8, lit: bool) -> unit effects {alloc} {
+  var s: show.Shown = show.meshes(struct.borrow(w, field=made))
+  let place: array<f32> = space.matrix(w.place)
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(s, field=meshes)) { break }
+    let ink: u32 = array.get(struct.borrow(s, field=inks), i)
+    let at: u32 = cast.wrap(array.len(struct.borrow(picture, field=meshes)))
+    array.push(struct.borrow(picture, field=meshes), frame.copy_of(array.borrow(struct.borrow(s, field=meshes), i)))
+    array.push(struct.borrow(picture, field=instances), frame.Instance {mesh: at, model: array.copy(array.view(place)), r: if ink == 0 { r } else { cast.wrap(ink >> 16) }, g: if ink == 0 { g } else { cast.wrap(ink >> 8) },
+      b: if ink == 0 { b } else { cast.wrap(ink) }, object_id: cast.wrap(w.id), lit: lit})
+    i = i + 1
+  }
+}
+// The chosen faces, a little in front of the thing, to be drawn in one colour.
+pub fn chosen_faces(w: ref<state.Work>) -> option<frame.Mesh> effects {alloc} {
+  let b: ref<body.Body> = struct.borrow(w, field=made)
+  if choose.count(b, choose.FACES) == 0 { return option.none() }
+  let is: body.State = body.state(b)
+  let off: f64 = 0.0015 * space.distance(is.low, is.high)
+  var positions: array<f32> = array.new()
+  var normals: array<f32> = array.new()
+  var indices: array<u32> = array.new()
+  var i: u64 = 0
+  loop {
+    if i + 2 >= array.len(struct.borrow(w, field=tris)) { break }
+    let face: u64 = body.wide(array.get(struct.borrow(w, field=faces_of), i / 3))
+    if body.face_chosen(struct.borrow(w, field=made), face) {
+      let n: space.Vec = body.face_normal(struct.borrow(w, field=made), face)
+      var k: u64 = 0
+      loop {
+        if k == 3 { break }
+        let p: space.Vec = space.plus(point(w, i + k), space.times(n, off))
+        array.push(indices, cast.wrap(array.len(positions) / 3))
+        array.push(positions, cast.float(p.x))
+        array.push(positions, cast.float(p.y))
+        array.push(positions, cast.float(p.z))
+        array.push(normals, cast.float(n.x))
+        array.push(normals, cast.float(n.y))
+        array.push(normals, cast.float(n.z))
+        k = k + 1
+      }
+    }
+    i = i + 3
+  }
+  option.some(frame.mesh(positions, normals, indices))
+}
+pub fn counted(w: ref<state.Work>) -> string effects {alloc} {
+  let many: u64 = how_many(w)
+  let word: str = if (w.kind == choose.VERTS) { "points" } else if (w.kind == choose.EDGES) { "edges" } else { "faces" }
+  var out: string = string.from_int(many)
+  string.append(out, " of ")
+  string.append(out, string.from_int(choose.size_of(struct.borrow(w, field=made), w.kind)))
+  string.append(out, " ")
+  string.append(out, word)
+  string.append(out, " chosen")
+  text.trim(str.view(out))
+}

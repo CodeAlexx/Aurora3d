@@ -1,0 +1,1121 @@
+// Draws a frame.Frame on the GPU: colour, exact object ids and distance.
+//
+//   var context: GpuContext = try render.open_gpu()
+//   var r: render.Renderer = try render.open(context)
+//   try render.draw(context, r, frame, 864, 480, 3)
+//   let ids: array<u32> = try render.object_ids(context, r)
+//   try render.close(r)
+//
+// The caller owns the context; the renderer owns its stream, its kernels and every buffer. Buffers are kept
+// between frames; `trim` gives them back. A mesh is uploaded once and kept while it is drawn (key and version
+// in frame.ai). Drawing many copies of one mesh costs 176 bytes per copy. There is no CPU path: a machine without a usable GPU gets an error that says so.
+//
+// Colour is averaged in linear light over samples x samples points per pixel (1, 3 or 5). Object ids and
+// distances are those of the point at the pixel's centre and are never averaged; the odd counts exist so that
+// such a point is among the samples. Both sides of a triangle are drawn, the back lit as if it faced the eye.
+//
+// A live view: one renderer for as long as the window lives. A new size is only another width and height in
+// `draw`; when it fits the buffers already held nothing is allocated. `draw`, then `overlay` for grid, paths and
+// handles, then `surface` for the window and `object_at` for the pointer. Overlay lines go into the image
+// `surface` reads and nowhere else: the video export reads `bgr`, and the next `draw` starts clean.
+//
+// How it works, its limits, and where materials, textures, shadows and the rest would go: DRAWING.md.
+module toolkit.scene3d.render
+
+import std.draw as draw
+import std.gpu as agpu
+import std.math as math
+import "frame.ai" as frame
+import "render_air_kernels.ai" as rk
+
+// What the last draw did. queued: triangles drawn as tiles; tiles: how many; uploaded: mesh bytes sent.
+pub type Stats = struct { triangles: u64, queued: u64, tiles: u64, uploaded: u64 }
+
+// A mesh in the mesh buffer: positions, normals, indices from word `at`. print: a quick check of the numbers.
+// reach: the largest coordinate. used: the number of the last draw that needed it. copy: the numbers, for
+// comparing; empty for a named mesh unless named meshes are checked.
+type Kept = struct { key: u64, version: u64, vertices: u64, corners: u64, inks: u64, at: u64, print: u64, reach: f64, used: u64, copy: frame.Mesh }
+
+// kept, filled (words): what the mesh buffer holds. order: which of `kept` each mesh of the last frame was.
+pub type Renderer = struct { stream: GpuStream, kernels: GpuModule, width: u32, height: u32, samples: u32, small: u32,
+  staging: GpuHostMemory, reading: GpuHostMemory, bounds: GpuMemory, mesh: GpuMemory, instances: GpuMemory,
+  triangles: GpuMemory, queue: GpuMemory, counter: GpuMemory, visible: GpuMemory, rgba: GpuMemory, bgr: GpuMemory,
+  ids: GpuMemory, distance: GpuMemory, lines: GpuMemory, linear: array<f32>, camera: frame.Camera, kept: array<Kept>,
+  order: array<u64>, filled: u64, turn: u64, checking: bool, stats: Stats }
+
+const TILE: u32 = 16
+// Bounding boxes up to this many samples are drawn by the triangle's own thread. On an Arc Pro B70 a 2570
+// triangle scene takes the same time from 0 to 64 and gets slower from 256 up (examples/blocks.ai time).
+const SMALL: u32 = 64
+const MOST_TRIANGLES: u64 = 2147483647
+// Triangles are set up in batches of at most this many, fewer when the picture has very many tiles.
+const BATCH: u64 = 1048576
+const TILE_NUMBERS: u64 = 274877906944
+const TILES_PER_LAUNCH: u64 = 1048576
+// Tiles drawn by one group, the RUN of kernel `tiles`.
+const RUN: u64 = 16
+// Uploads go through a pinned buffer of at most this size.
+const STAGING: u64 = 33554432
+// Limits that keep every step within f64 and f32. Metres.
+const FARTHEST: f64 = 1000000000000.0
+const NEAREST: f64 = 0.000001
+
+fn told(what: str, problem: gpu.error) -> string effects {alloc} {
+  var out: string = string.copy("3D renderer: ")
+  string.append(out, what)
+  string.append(out, ": ")
+  string.append(out, problem.message)
+  out
+}
+
+fn wrong(what: str) -> string effects {alloc} {
+  var out: string = string.copy("3D frame: ")
+  string.append(out, what)
+  out
+}
+
+// "3D frame: meshes[4]: ..." The numbers count from 0, as in the frame's arrays.
+fn in_mesh(m: u64, key: u64, what: str) -> string effects {alloc} {
+  var out: string = wrong("meshes[")
+  string.append(out, str.view(string.from_int(m)))
+  string.append(out, "]")
+  if key != 0 {
+    string.append(out, " (key ")
+    string.append(out, str.view(string.from_int(key)))
+    string.append(out, ")")
+  }
+  string.append(out, ": ")
+  string.append(out, what)
+  out
+}
+
+fn in_instance(n: u64, id: u32, what: str) -> string effects {alloc} {
+  var out: string = wrong("instances[")
+  string.append(out, str.view(string.from_int(n)))
+  string.append(out, "] (object ")
+  string.append(out, str.view(string.from_int(id)))
+  string.append(out, "): ")
+  string.append(out, what)
+  out
+}
+
+fn checked<T>(what: str, outcome: result<T, gpu.error> own) -> result<T, string> effects {alloc} {
+  match outcome { ok(value) => result.ok(value), err(problem) => result.err(told(what, problem)) }
+}
+
+/// The first GPU, or an error for the user when there is none. The renderer has no CPU fallback.
+pub fn open_gpu() -> result<GpuContext, string> effects {alloc, gpu} {
+  match agpu.open(0) {
+    ok(context) => result.ok(context),
+    err(problem) => {
+      var out: string = string.copy("The 3D renderer needs a GPU and could not open one: ")
+      string.append(out, problem.message)
+      result.err(out)
+    },
+  }
+}
+
+fn device(context: ref<GpuContext>, size: u64) -> result<GpuMemory, string> effects {alloc, gpu} {
+  checked("GPU memory", gpu.alloc(context, if size < 16 { 16 } else { size }))
+}
+
+fn host(context: ref<GpuContext>, size: u64) -> result<GpuHostMemory, string> effects {alloc, gpu} {
+  checked("staging memory", agpu.pinned_empty_bytes(context, if size < 16 { 16 } else { size }))
+}
+
+fn too_big(what: str, size: u64, problem: gpu.error) -> string effects {alloc} {
+  var out: string = string.copy("3D renderer: not enough GPU memory for ")
+  string.append(out, what)
+  string.append(out, " (")
+  string.append(out, str.view(string.from_int(size / 1048576)))
+  string.append(out, " MB): ")
+  string.append(out, problem.message)
+  out
+}
+
+// Makes a buffer at least `size` bytes; its contents are lost when it has to grow. Buffers are replaced only
+// when idle: `draw` synchronizes before it returns. A buffer that grows again gets a quarter more than asked,
+// so a window being dragged larger does not allocate for every frame. When memory is short the old buffer is
+// given back first and only what is needed is asked for; a failure leaves a small, valid buffer.
+fn grow(context: ref<GpuContext>, slot: ref<GpuMemory>, size: u64, what: str) -> result<unit, string> effects {alloc, gpu} {
+  let had: u64 = gpu.memory_size(slot)
+  if had >= size { return result.ok(()) }
+  match gpu.alloc(context, if had > 16 { size + size / 4 } else { size }) {
+    ok(roomy) => {
+      let old: GpuMemory = ref.swap(slot, roomy)
+      return checked("GPU memory", gpu.memory_close(old))
+    },
+    err(_) => {},
+  }
+  let held: GpuMemory = ref.swap(slot, try device(context, 16))
+  try checked("GPU memory", gpu.memory_close(held))
+  match gpu.alloc(context, size) {
+    ok(exact) => {
+      let tiny: GpuMemory = ref.swap(slot, exact)
+      checked("GPU memory", gpu.memory_close(tiny))
+    },
+    err(problem) => result.err(too_big(what, size, problem)),
+  }
+}
+
+fn grow_host(context: ref<GpuContext>, slot: ref<GpuHostMemory>, size: u64) -> result<unit, string> effects {alloc, gpu} {
+  if gpu.host_size(slot) >= size { return result.ok(()) }
+  let old: GpuHostMemory = ref.swap(slot, try host(context, size))
+  checked("staging memory", agpu.close_pinned(old))
+}
+
+fn shrink(context: ref<GpuContext>, slot: ref<GpuMemory>) -> result<unit, string> effects {alloc, gpu} {
+  let old: GpuMemory = ref.swap(slot, try device(context, 16))
+  checked("GPU memory", gpu.memory_close(old))
+}
+
+fn to_linear(value: f64) -> f64 effects {} {
+  if value <= 0.04045 { value / 12.92 } else { math.pow((value + 0.055) / 1.055, 2.4) }
+}
+
+/// Compile the kernels and make an empty renderer. `context` stays the caller's.
+pub fn open(context: ref<GpuContext>) -> result<Renderer, string> effects {alloc, gpu} {
+  let kernels: GpuModule = try checked("compiling the kernels", agpu.compile(context,
+    kernel.unit(rk.clear, rk.setup(TILE=16), rk.tiles(TILE=16, RUN=16), rk.resolve, rk.overlay), "air_scene3d_render"))
+  var stream: GpuStream = try checked("GPU stream", agpu.compute_stream(context))
+  var linear: array<f32> = []
+  var bounds: array<f32> = []
+  var i: u64 = 0
+  loop {
+    if i >= 256 { break }
+    let level: f64 = cast.float(i)
+    array.push(linear, cast.float(to_linear(level / 255.0)))
+    array.push(bounds, if i == 0 { -1.0 } else { cast.float(to_linear((level - 0.5) / 255.0)) })
+    i = i + 1
+  }
+  var staging: GpuHostMemory = try host(context, 2048)
+  var bounds_memory: GpuMemory = try device(context, 2048)
+  // Byte bounds for encoding, then the 256 linear levels.
+  let _w: unit = try checked("table upload", gpu.host_write_f32(staging, 0, array.view(bounds)))
+  let _l: unit = try checked("table upload", gpu.host_write_f32(staging, 256, array.view(linear)))
+  let _c: unit = try checked("table upload", gpu.copy_h2d_async(stream, bounds_memory, 0, staging, 0, 2048))
+  let _s: unit = try checked("table upload", agpu.sync_stream(stream))
+  result.ok(Renderer { stream: stream, kernels: kernels, width: 0, height: 0, samples: 0, small: SMALL, staging: staging,
+    reading: try host(context, 16), bounds: bounds_memory, mesh: try device(context, 16), instances: try device(context, 16),
+    triangles: try device(context, 16), queue: try device(context, 16), counter: try device(context, 16),
+    visible: try device(context, 16), rgba: try device(context, 16), bgr: try device(context, 16),
+    ids: try device(context, 16), distance: try device(context, 16), lines: try device(context, 16), linear: linear,
+    camera: frame.Camera { view: [], fov_y: 1.0, near: 0.1, far: 1.0 }, kept: [], order: [], filled: 0,
+    turn: 0, checking: false, stats: Stats { triangles: 0, queued: 0, tiles: 0, uploaded: 0 } })
+}
+
+/// Release every buffer, the kernels and the stream. The context stays open.
+pub fn close(renderer: Renderer own) -> result<unit, string> effects {alloc, gpu} {
+  var r: Renderer = renderer
+  checked("finishing", agpu.sync_stream(struct.borrow(r, field=stream)))
+}
+
+/// Forget every mesh the renderer holds, named ones included; the next draw uploads what it needs. Call it
+/// before drawing another scene, or the same one opened again, whose keys may name other meshes.
+pub fn forget_meshes(r: ref<Renderer>) -> unit effects {alloc} {
+  struct.set(r, [], field=kept)
+  struct.set(r, [], field=order)
+  struct.set(r, 0, field=filled)
+}
+
+/// Compare the numbers of named meshes too, and refuse a mesh whose numbers changed under the same key and
+/// version. For tests and for finding a stale picture: it costs a copy of every mesh and a compare per draw.
+pub fn check_named_meshes(r: ref<Renderer>, on: bool) -> unit effects {alloc} {
+  struct.set(r, on, field=checking)
+  forget_meshes(r)
+}
+
+/// Give back all GPU memory that depends on the scene and the picture size, for a window that is hidden or
+/// before other work needs the card. The renderer stays usable; the next draw allocates again.
+pub fn trim(context: ref<GpuContext>, r: ref<Renderer>) -> result<unit, string> effects {alloc, gpu} {
+  struct.set(r, 0, field=width)
+  struct.set(r, 0, field=height)
+  forget_meshes(r)
+  try checked("finishing", agpu.sync_stream(struct.borrow(r, field=stream)))
+  try shrink(context, struct.borrow(r, field=mesh))
+  try shrink(context, struct.borrow(r, field=instances))
+  try shrink(context, struct.borrow(r, field=triangles))
+  try shrink(context, struct.borrow(r, field=queue))
+  try shrink(context, struct.borrow(r, field=visible))
+  try shrink(context, struct.borrow(r, field=rgba))
+  try shrink(context, struct.borrow(r, field=bgr))
+  try shrink(context, struct.borrow(r, field=ids))
+  try shrink(context, struct.borrow(r, field=distance))
+  try shrink(context, struct.borrow(r, field=lines))
+  let staging: GpuHostMemory = ref.swap(struct.borrow(r, field=staging), try host(context, 16))
+  try checked("staging memory", agpu.close_pinned(staging))
+  let reading: GpuHostMemory = ref.swap(struct.borrow(r, field=reading), try host(context, 16))
+  checked("staging memory", agpu.close_pinned(reading))
+}
+
+fn same_f32(a: view<f32>, b: view<f32>) -> bool effects {} {
+  if view.len(a) != view.len(b) { return false }
+  var i: u64 = 0
+  loop {
+    if i >= view.len(b) { break }
+    let x: u32 = cast.bits(view.get(a, i))
+    let y: u32 = cast.bits(view.get(b, i))
+    if x != y { return false }
+    i = i + 1
+  }
+  true
+}
+
+fn same_u32(a: view<u32>, b: view<u32>) -> bool effects {} {
+  if view.len(a) != view.len(b) { return false }
+  var i: u64 = 0
+  loop {
+    if i >= view.len(b) { break }
+    if view.get(a, i) != view.get(b, i) { return false }
+    i = i + 1
+  }
+  true
+}
+
+// Block pictures do not depend on uvs or paint_uvs, so meshes that differ only there are the same one here; check_named_meshes does
+// not look at them either.
+fn same_numbers(a: ref<frame.Mesh>, b: ref<frame.Mesh>) -> bool effects {} {
+  same_f32(array.view(struct.borrow(a, field=positions)), array.view(struct.borrow(b, field=positions))) and
+    same_f32(array.view(struct.borrow(a, field=normals)), array.view(struct.borrow(b, field=normals))) and
+    same_u32(array.view(struct.borrow(a, field=indices)), array.view(struct.borrow(b, field=indices))) and
+    same_u32(array.view(struct.borrow(a, field=inks)), array.view(struct.borrow(b, field=inks)))
+}
+
+fn same_lengths(kept: ref<Kept>, mesh: ref<frame.Mesh>) -> bool effects {} {
+  array.len(struct.borrow(mesh, field=positions)) == kept.vertices * 3 and
+    array.len(struct.borrow(mesh, field=normals)) == kept.vertices * 3 and
+    array.len(struct.borrow(mesh, field=indices)) == kept.corners and array.len(struct.borrow(mesh, field=inks)) == kept.inks
+}
+
+// Whether `kept` is meshes[m]. An error when a name's promise is broken.
+fn is_kept(kept: ref<Kept>, mesh: ref<frame.Mesh>, m: u64, checking: bool) -> result<bool, string> effects {alloc} {
+  if kept.key != mesh.key or kept.version != mesh.version { return result.ok(false) }
+  if not same_lengths(kept, mesh) {
+    if mesh.key == 0 { return result.ok(false) }
+    return result.err(in_mesh(m, mesh.key, "has other array lengths than before under the same key and version; raise the version when a mesh changes, and never give two meshes one key"))
+  }
+  if mesh.key != 0 and not checking { return result.ok(true) }
+  if same_numbers(struct.borrow(kept, field=copy), mesh) { return result.ok(true) }
+  if mesh.key == 0 { return result.ok(false) }
+  result.err(in_mesh(m, mesh.key, "has other numbers than before under the same key and version; raise the version when a mesh changes, and never give two meshes one key"))
+}
+
+// Of all the numbers, to pass over most meshes that differ without comparing them.
+fn print_of(mesh: ref<frame.Mesh>) -> u64 effects {} {
+  var h: u64 = 1469598103934665603
+  let p: view<f32> = array.view(struct.borrow(mesh, field=positions))
+  var i: u64 = 0
+  loop {
+    if i >= view.len(p) { break }
+    let bits: u32 = cast.bits(view.get(p, i))
+    h = mul.wrap(h ^ cast.wrap(bits), 1099511628211)
+    i = i + 1
+  }
+  let n: view<u32> = array.view(struct.borrow(mesh, field=indices))
+  i = 0
+  loop {
+    if i >= view.len(n) { break }
+    h = mul.wrap(h ^ cast.wrap(view.get(n, i)), 1099511628211)
+    i = i + 1
+  }
+  let k: view<u32> = array.view(struct.borrow(mesh, field=inks))
+  i = 0
+  loop {
+    if i >= view.len(k) { break }
+    h = mul.wrap(h ^ cast.wrap(view.get(k, i)), 1099511628211)
+    i = i + 1
+  }
+  h
+}
+
+fn finite(value: f32) -> bool effects {} {
+  let wide: f64 = cast.float(value)
+  math.is_finite(wide)
+}
+
+// The largest size among the numbers, or none when one is not finite.
+fn largest_of(values: ref<array<f32>>) -> option<f64> effects {} {
+  let v: view<f32> = array.view(values)
+  var most: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i >= view.len(v) { break }
+    let x: f64 = cast.float(view.get(v, i))
+    let size: f64 = if x < 0.0 { 0.0 - x } else { x }
+    // Not a number compares false both ways.
+    if size > most { most = size } else if not (size <= most) { return option.none() }
+    i = i + 1
+  }
+  if most > 1.0e39 { option.none() } else { option.some(most) }
+}
+
+// Everything the GPU will rely on. Gives the largest coordinate.
+fn inspect(mesh: ref<frame.Mesh>, m: u64) -> result<f64, string> effects {alloc} {
+  let numbers: u64 = array.len(struct.borrow(mesh, field=positions))
+  let corners: u64 = array.len(struct.borrow(mesh, field=indices))
+  if numbers % 3 != 0 { return result.err(in_mesh(m, mesh.key, "its positions are not 3 numbers per vertex")) }
+  if corners % 3 != 0 { return result.err(in_mesh(m, mesh.key, "its indices are not 3 per triangle")) }
+  if array.len(struct.borrow(mesh, field=normals)) != numbers { return result.err(in_mesh(m, mesh.key, "it needs one normal per vertex")) }
+  match frame.fault_of(mesh, true) { ok(_) => {}, err(words) => { return result.err(in_mesh(m, mesh.key, words)) }, }
+  let reach: f64 = match largest_of(struct.borrow(mesh, field=positions)) {
+    some(v) => v, none => { return result.err(in_mesh(m, mesh.key, "a position is not a finite number")) },
+  }
+  match largest_of(struct.borrow(mesh, field=normals)) {
+    some(v) => { if v > 1000000.0 { return result.err(in_mesh(m, mesh.key, "a normal is longer than 1000000; normals should have length 1")) } },
+    none => { return result.err(in_mesh(m, mesh.key, "a normal is not a finite number")) },
+  }
+  let v: view<u32> = array.view(struct.borrow(mesh, field=indices))
+  let vertices: u64 = numbers / 3
+  var i: u64 = 0
+  loop {
+    if i >= corners { break }
+    let corner: u64 = cast.wrap(view.get(v, i))
+    if corner >= vertices {
+      var what: string = string.copy("triangle ")
+      string.append(what, str.view(string.from_int(i / 3)))
+      string.append(what, " uses vertex ")
+      string.append(what, str.view(string.from_int(corner)))
+      string.append(what, " but there are ")
+      string.append(what, str.view(string.from_int(vertices)))
+      return result.err(in_mesh(m, mesh.key, str.view(what)))
+    }
+    i = i + 1
+  }
+  result.ok(reach)
+}
+
+// Collects bytes for one device buffer in the staging memory and sends them in as few copies as possible.
+type Feed = struct { start: u64, held: u64, sent: u64 }
+
+fn flush(stream: ref<GpuStream>, staging: ref<GpuHostMemory>, target: ref<GpuMemory>, f: ref<Feed>) -> result<unit, string>
+    effects {alloc, gpu} {
+  if f.held == 0 { return result.ok(()) }
+  try checked("upload", gpu.copy_h2d_async(stream, target, f.start, staging, 0, f.held))
+  try checked("upload", agpu.sync_stream(stream))
+  f.sent = f.sent + f.held
+  f.held = 0
+  result.ok(())
+}
+
+fn feed(stream: ref<GpuStream>, staging: ref<GpuHostMemory>, target: ref<GpuMemory>, f: ref<Feed>, at: u64, data: view<byte>)
+    -> result<unit, string> effects {alloc, gpu} {
+  let room: u64 = gpu.host_size(staging)
+  if f.held > 0 and f.start + f.held != at { let _ = try flush(stream, staging, target, f) }
+  var from: u64 = 0
+  loop {
+    if from >= view.len(data) { break }
+    if f.held == 0 { f.start = at + from }
+    let part: u64 = least(view.len(data) - from, room - f.held)
+    try checked("staging", agpu.write_pinned_bytes(staging, f.held, view.slice(data, from, from + part)))
+    f.held = f.held + part
+    from = from + part
+    if f.held == room { let _ = try flush(stream, staging, target, f) }
+  }
+  result.ok(())
+}
+
+fn least(a: u64, b: u64) -> u64 effects {} { if a < b { a } else { b } }
+
+const NOWHERE: u64 = 18446744073709551615
+
+// The kept mesh that is meshes[m]: the one that was in the same place last time, else any.
+fn find(r: ref<Renderer>, mesh: ref<frame.Mesh>, m: u64) -> result<u64, string> effects {alloc} {
+  if m < array.len(struct.borrow(r, field=order)) {
+    let last: u64 = array.get(struct.borrow(r, field=order), m)
+    if try is_kept(array.borrow(struct.borrow(r, field=kept), last), mesh, m, r.checking) { return result.ok(last) }
+  }
+  let count: u64 = array.len(struct.borrow(r, field=kept))
+  let print: u64 = if mesh.key == 0 and count > 0 { print_of(mesh) } else { 0 }
+  var k: u64 = 0
+  loop {
+    if k >= count { break }
+    let one: ref<Kept> = array.borrow(struct.borrow(r, field=kept), k)
+    if one.key == mesh.key and one.print == print {
+      if try is_kept(one, mesh, m, r.checking) { return result.ok(k) }
+    }
+    k = k + 1
+  }
+  result.ok(NOWHERE)
+}
+
+fn words_of(mesh: ref<frame.Mesh>) -> u64 effects {} {
+  array.len(struct.borrow(mesh, field=positions)) * 2 + array.len(struct.borrow(mesh, field=indices)) + array.len(struct.borrow(mesh, field=inks))
+}
+
+fn raw_f32(values: view<f32>) -> option<view<byte>> from values effects {} { view.cast(values) }
+fn raw_u32(values: view<u32>) -> option<view<byte>> from values effects {} { view.cast(values) }
+fn raw_f64(values: view<f64>) -> option<view<byte>> from values effects {} { view.cast(values) }
+
+// Sends meshes[m] to word `at` and gives the record to keep. `inspect` has passed it.
+fn send(r: ref<Renderer>, mesh: ref<frame.Mesh>, at: u64, reach: f64, f: ref<Feed>) -> result<Kept, string> effects {alloc, gpu} {
+  let vertices: u64 = array.len(struct.borrow(mesh, field=positions)) / 3
+  let corners: u64 = array.len(struct.borrow(mesh, field=indices))
+  match raw_f32(array.view(struct.borrow(mesh, field=positions))) { none => {}, some(data) => {
+    let _ = try feed(struct.borrow(r, field=stream), struct.borrow(r, field=staging), struct.borrow(r, field=mesh), f, at * 4, data) } }
+  match raw_f32(array.view(struct.borrow(mesh, field=normals))) { none => {}, some(data) => {
+    let _ = try feed(struct.borrow(r, field=stream), struct.borrow(r, field=staging), struct.borrow(r, field=mesh), f, (at + vertices * 3) * 4, data) } }
+  match raw_u32(array.view(struct.borrow(mesh, field=indices))) { none => {}, some(data) => {
+    let _ = try feed(struct.borrow(r, field=stream), struct.borrow(r, field=staging), struct.borrow(r, field=mesh), f, (at + vertices * 6) * 4, data) } }
+  match raw_u32(array.view(struct.borrow(mesh, field=inks))) { none => {}, some(data) => {
+    let _ = try feed(struct.borrow(r, field=stream), struct.borrow(r, field=staging), struct.borrow(r, field=mesh), f, (at + vertices * 6 + corners) * 4, data) } }
+  let copied: bool = mesh.key == 0 or r.checking
+  // Without uvs: they are not compared.
+  var copy: frame.Mesh = if copied {
+    frame.mesh(array.copy(array.view(struct.borrow(mesh, field=positions))), array.copy(array.view(struct.borrow(mesh, field=normals))), array.copy(array.view(struct.borrow(mesh, field=indices))))
+  } else { frame.mesh([], [], []) }
+  if copied { copy.inks = array.copy(array.view(struct.borrow(mesh, field=inks))) }
+  result.ok(Kept { key: mesh.key, version: mesh.version, vertices: vertices, corners: corners, inks: array.len(struct.borrow(mesh, field=inks)), at: at,
+    print: if mesh.key == 0 { print_of(mesh) } else { 0 }, reach: reach, used: r.turn, copy: copy })
+}
+
+// Uploads the meshes `r` does not hold yet. A changed mesh of unchanged size replaces its old self; others go
+// behind what is there; when they do not fit, everything this frame does not use is dropped and the rest is
+// sent again.
+fn place_meshes(context: ref<GpuContext>, r: ref<Renderer>, picture: ref<frame.Frame>, f: ref<Feed>) -> result<unit, string>
+    effects {alloc, gpu} {
+  let count: u64 = array.len(struct.borrow(picture, field=meshes))
+  r.turn = r.turn + 1
+  var order: array<u64> = []
+  var reaches: array<f64> = []
+  var missing: u64 = 0
+  var needed: u64 = 0
+  var total: u64 = 0
+  var m: u64 = 0
+  // Everything is looked at before anything is replaced, so a refused frame costs the renderer nothing.
+  loop {
+    if m >= count { break }
+    let mesh: ref<frame.Mesh> = array.borrow(struct.borrow(picture, field=meshes), m)
+    match frame.fault_of(mesh, mesh.key == 0) { ok(_) => {}, err(words) => { return result.err(in_mesh(m, mesh.key, words)) }, }
+    let at: u64 = try find(r, mesh, m)
+    if at == NOWHERE {
+      missing = missing + 1
+      needed = needed + words_of(mesh)
+      array.push(reaches, try inspect(mesh, m))
+    } else {
+      let one: ref<Kept> = array.borrow(struct.borrow(r, field=kept), at)
+      one.used = r.turn
+      array.push(reaches, one.reach)
+    }
+    total = total + words_of(mesh)
+    array.push(order, at)
+    m = m + 1
+  }
+  if missing == 0 {
+    r.order = order
+    return result.ok(())
+  }
+  if total > 4294967295 { return result.err(wrong("the meshes together are larger than 16 GB")) }
+  try grow_host(context, struct.borrow(r, field=staging), least(needed * 4, STAGING))
+  // In place: the mesh that stood here last time, not needed now, of the same size and name.
+  m = 0
+  loop {
+    if m >= count or m >= array.len(struct.borrow(r, field=order)) { break }
+    if array.get(order, m) == NOWHERE {
+      let mesh: ref<frame.Mesh> = array.borrow(struct.borrow(picture, field=meshes), m)
+      let last: u64 = array.get(struct.borrow(r, field=order), m)
+      let old: ref<Kept> = array.borrow(struct.borrow(r, field=kept), last)
+      let free: bool = old.used != r.turn and old.key == mesh.key and same_lengths(old, mesh)
+      let at: u64 = old.at
+      if free {
+        let fresh: Kept = try send(r, mesh, at, array.get(reaches, m), f)
+        let _old: Kept = ref.swap(array.borrow(struct.borrow(r, field=kept), last), fresh)
+        array.set(order, m, last)
+        needed = needed - words_of(mesh)
+      }
+    }
+    m = m + 1
+  }
+  if (r.filled + needed) * 4 > gpu.memory_size(struct.borrow(r, field=mesh)) {
+    // What is held was meant for the buffer about to be replaced.
+    f.held = 0
+    forget_meshes(r)
+    try grow(context, struct.borrow(r, field=mesh), total * 4, "the meshes")
+    try grow_host(context, struct.borrow(r, field=staging), least(total * 4, STAGING))
+    order = array.repeat(NOWHERE, count)
+  }
+  m = 0
+  loop {
+    if m >= count { break }
+    if array.get(order, m) == NOWHERE {
+      let mesh: ref<frame.Mesh> = array.borrow(struct.borrow(picture, field=meshes), m)
+      // The same mesh may stand in the frame twice.
+      var at: u64 = try find(r, mesh, m)
+      if at == NOWHERE {
+        let start: u64 = r.filled
+        let fresh: Kept = try send(r, mesh, start, array.get(reaches, m), f)
+        at = array.len(struct.borrow(r, field=kept))
+        array.push(struct.borrow(r, field=kept), fresh)
+        r.filled = start + words_of(mesh)
+      }
+      array.set(order, m, at)
+    }
+    m = m + 1
+  }
+  try flush(struct.borrow(r, field=stream), struct.borrow(r, field=staging), struct.borrow(r, field=mesh), f)
+  r.order = order
+  result.ok(())
+}
+
+fn load_meshes(context: ref<GpuContext>, r: ref<Renderer>, picture: ref<frame.Frame>) -> result<u64, string> effects {alloc, gpu} {
+  var f: Feed = Feed { start: 0, held: 0, sent: 0 }
+  match place_meshes(context, r, picture, f) {
+    ok(_) => result.ok(f.sent),
+    err(problem) => {
+      // Records may exist for bytes that never arrived.
+      if f.sent + f.held > 0 { forget_meshes(r) }
+      result.err(problem)
+    },
+  }
+}
+
+fn wide_at(values: view<f32>, i: u64) -> f64 effects {} { cast.float(view.get(values, i)) }
+
+fn twelve(values: ref<array<f32>>) -> bool effects {} {
+  if array.len(values) != 12 { return false }
+  var i: u64 = 0
+  loop {
+    if i >= 12 { break }
+    if not finite(array.get(values, i)) { return false }
+    i = i + 1
+  }
+  true
+}
+
+// A camera matrix turns and moves: rows of length 1, at right angles, not mirrored.
+fn rigid(m: view<f32>) -> bool effects {} {
+  var y: u64 = 0
+  loop {
+    if y >= 3 { break }
+    var x: u64 = 0
+    loop {
+      if x >= 3 { break }
+      let dot: f64 = wide_at(m, y * 4) * wide_at(m, x * 4) + wide_at(m, y * 4 + 1) * wide_at(m, x * 4 + 1) + wide_at(m, y * 4 + 2) * wide_at(m, x * 4 + 2)
+      if math.abs(dot - (if x == y { 1.0 } else { 0.0 })) > 0.001 { return false }
+      x = x + 1
+    }
+    if math.abs(wide_at(m, y * 4 + 3)) > FARTHEST { return false }
+    y = y + 1
+  }
+  minor(m, 5, 10, 6, 9) * wide_at(m, 0) + minor(m, 6, 8, 4, 10) * wide_at(m, 1) + minor(m, 4, 9, 5, 8) * wide_at(m, 2) > 0.0
+}
+
+fn minor(m: view<f32>, a: u64, b: u64, c: u64, d: u64) -> f64 effects {} { wide_at(m, a) * wide_at(m, b) - wide_at(m, c) * wide_at(m, d) }
+
+fn larger(a: f64, b: f64, c: f64) -> f64 effects {} { math.max(math.abs(a), math.max(math.abs(b), math.abs(c))) }
+
+type Placed = struct { triangles: u64, count: u64, looks: u64, info: u64 }
+
+// Instance buffer: transforms (96 bytes each), looks (48), info (32). Instances without triangles are left out.
+fn load_instances(context: ref<GpuContext>, r: ref<Renderer>, picture: ref<frame.Frame>) -> result<Placed, string>
+    effects {alloc, gpu} {
+  let count: u64 = array.len(struct.borrow(picture, field=instances))
+  var transforms: array<f64> = []
+  var looks: array<f32> = []
+  var info: array<u32> = []
+  array.reserve(transforms, count * 12)
+  array.reserve(looks, count * 12)
+  array.reserve(info, count * 8)
+  var triangles: u64 = 0
+  var used: u64 = 0
+  let eye: array<f32> = array.copy(array.view(struct.borrow(struct.borrow(picture, field=camera), field=view)))
+  let e: view<f32> = array.view(eye)
+  var n: u64 = 0
+  loop {
+    if n >= count { break }
+    let it: ref<frame.Instance> = array.borrow(struct.borrow(picture, field=instances), n)
+    let which: u64 = cast.wrap(it.mesh)
+    if which >= array.len(struct.borrow(r, field=order)) {
+      var what: string = string.copy("it uses meshes[")
+      string.append(what, str.view(string.from_int(which)))
+      string.append(what, "] but the frame has ")
+      string.append(what, str.view(string.from_int(array.len(struct.borrow(r, field=order)))))
+      string.append(what, " meshes")
+      return result.err(in_instance(n, it.object_id, str.view(what)))
+    }
+    if not twelve(struct.borrow(it, field=model)) { return result.err(in_instance(n, it.object_id, "its model matrix is not 12 finite numbers")) }
+    let slot: u64 = array.get(struct.borrow(r, field=order), which)
+    let kept: ref<Kept> = array.borrow(struct.borrow(r, field=kept), slot)
+    let at: u64 = kept.at
+    let vertices: u64 = kept.vertices
+    let corners: u64 = kept.corners
+    let inks: u64 = kept.inks
+    let reach: f64 = kept.reach
+    let m: view<f32> = array.view(struct.borrow(it, field=model))
+    n = n + 1
+    if corners == 0 { continue }
+    var y: u64 = 0
+    loop {
+      if y >= 3 { break }
+      let e0: f64 = wide_at(e, y * 4)
+      let e1: f64 = wide_at(e, y * 4 + 1)
+      let e2: f64 = wide_at(e, y * 4 + 2)
+      array.push(transforms, e0 * wide_at(m, 0) + e1 * wide_at(m, 4) + e2 * wide_at(m, 8))
+      array.push(transforms, e0 * wide_at(m, 1) + e1 * wide_at(m, 5) + e2 * wide_at(m, 9))
+      array.push(transforms, e0 * wide_at(m, 2) + e1 * wide_at(m, 6) + e2 * wide_at(m, 10))
+      array.push(transforms, wide_at(e, y * 4 + 3) + e0 * wide_at(m, 3) + e1 * wide_at(m, 7) + e2 * wide_at(m, 11))
+      let span: f64 = (math.abs(wide_at(m, y * 4)) + math.abs(wide_at(m, y * 4 + 1)) + math.abs(wide_at(m, y * 4 + 2))) * reach +
+        math.abs(wide_at(m, y * 4 + 3))
+      if not (span <= FARTHEST) {
+        return result.err(in_instance(n - 1, it.object_id, "it reaches farther than a million million metres from the origin"))
+      }
+      y = y + 1
+    }
+    // Normals go by the cofactor matrix: the inverse transpose without its division, so a flattened model
+    // still has one. A mirroring model turns it round.
+    let c0: f64 = minor(m, 5, 10, 6, 9)
+    let c1: f64 = minor(m, 6, 8, 4, 10)
+    let c2: f64 = minor(m, 4, 9, 5, 8)
+    let c3: f64 = minor(m, 9, 2, 10, 1)
+    let c4: f64 = minor(m, 10, 0, 8, 2)
+    let c5: f64 = minor(m, 8, 1, 9, 0)
+    let c6: f64 = minor(m, 1, 6, 2, 5)
+    let c7: f64 = minor(m, 2, 4, 0, 6)
+    let c8: f64 = minor(m, 0, 5, 1, 4)
+    let mirrored: bool = c0 * wide_at(m, 0) + c1 * wide_at(m, 1) + c2 * wide_at(m, 2) < 0.0
+    let most: f64 = larger(larger(c0, c1, c2), larger(c3, c4, c5), larger(c6, c7, c8))
+    let scale: f64 = (if most > 0.0 { 1.0 / most } else { 0.0 }) * (if mirrored { -1.0 } else { 1.0 })
+    array.push(looks, cast.float(c0 * scale))
+    array.push(looks, cast.float(c1 * scale))
+    array.push(looks, cast.float(c2 * scale))
+    array.push(looks, cast.float(c3 * scale))
+    array.push(looks, cast.float(c4 * scale))
+    array.push(looks, cast.float(c5 * scale))
+    array.push(looks, cast.float(c6 * scale))
+    array.push(looks, cast.float(c7 * scale))
+    array.push(looks, cast.float(c8 * scale))
+    array.push(looks, linear_of(r, it.r))
+    array.push(looks, linear_of(r, it.g))
+    array.push(looks, linear_of(r, it.b))
+    let lit: u32 = if it.lit { 1 } else { 0 }
+    let turned: u32 = if mirrored { 2 } else { 0 }
+    array.push(info, cast.wrap(triangles))
+    array.push(info, cast.wrap(at + vertices * 6))
+    array.push(info, cast.wrap(at))
+    array.push(info, cast.wrap(at + vertices * 3))
+    array.push(info, it.object_id)
+    array.push(info, lit + turned)
+    // Word 0 holds a position, so 0 can say that there are none.
+    array.push(info, if inks > 0 { cast.wrap(at + vertices * 6 + corners) } else { 0 })
+    array.push(info, 0)
+    triangles = triangles + corners / 3
+    if triangles > MOST_TRIANGLES { return result.err(wrong("the instances add up to more than 2147483647 triangles")) }
+    used = used + 1
+  }
+  let looks_at: u64 = used * 96
+  let info_at: u64 = looks_at + used * 48
+  let size: u64 = info_at + used * 32
+  try grow_host(context, struct.borrow(r, field=staging), least(size, STAGING))
+  try grow(context, struct.borrow(r, field=instances), size, "the instances")
+  var f: Feed = Feed { start: 0, held: 0, sent: 0 }
+  match raw_f64(array.view(transforms)) { none => {}, some(data) => {
+    let _ = try feed(struct.borrow(r, field=stream), struct.borrow(r, field=staging), struct.borrow(r, field=instances), f, 0, data) } }
+  match raw_f32(array.view(looks)) { none => {}, some(data) => {
+    let _ = try feed(struct.borrow(r, field=stream), struct.borrow(r, field=staging), struct.borrow(r, field=instances), f, looks_at, data) } }
+  match raw_u32(array.view(info)) { none => {}, some(data) => {
+    let _ = try feed(struct.borrow(r, field=stream), struct.borrow(r, field=staging), struct.borrow(r, field=instances), f, info_at, data) } }
+  try flush(struct.borrow(r, field=stream), struct.borrow(r, field=staging), struct.borrow(r, field=instances), f)
+  result.ok(Placed { triangles: triangles, count: used, looks: looks_at, info: info_at })
+}
+
+fn linear_of(r: ref<Renderer>, value: u8) -> f32 effects {} {
+  let i: u64 = cast.wrap(value)
+  array.get(struct.borrow(r, field=linear), i)
+}
+
+fn pushed(outcome: result<unit, gpu.error>) -> result<unit, string> effects {alloc} { checked("kernel arguments", outcome) }
+
+fn groups(count: u64) -> u32 effects {} { cast.wrap((count + 255) / 256) }
+
+/// Draw `picture` at width x height output pixels with samples x samples points per pixel (1, 3 or 5). When it
+/// returns, the images are complete on the GPU: read them with `surface`, `object_ids` and `distances`, or take
+/// the packed BGR bytes from the `bgr` field. An error leaves the renderer usable.
+pub fn draw(context: ref<GpuContext>, r: ref<Renderer>, picture: ref<frame.Frame>, width: u32, height: u32, samples: u32)
+    -> result<unit, string> effects {alloc, gpu} {
+  if width == 0 or height == 0 or width > 16384 or height > 16384 { return result.err(wrong("width and height must be 1 to 16384")) }
+  if samples != 1 and samples != 3 and samples != 5 { return result.err(wrong("samples per axis must be 1, 3 or 5")) }
+  let camera: ref<frame.Camera> = struct.borrow(picture, field=camera)
+  if not twelve(struct.borrow(camera, field=view)) { return result.err(wrong("the camera view must be 12 finite numbers")) }
+  if not rigid(array.view(struct.borrow(camera, field=view))) {
+    return result.err(wrong("the camera view must only turn and move: no scale, mirror or skew, and no more than a million million metres"))
+  }
+  let near: f64 = cast.float(camera.near)
+  let far: f64 = cast.float(camera.far)
+  let angle: f64 = cast.float(camera.fov_y)
+  // The f32 nearest a limit written in decimal still counts as on it.
+  if not (near >= NEAREST * 0.999999 and far > near and far <= FARTHEST * 1.000001) {
+    return result.err(wrong("the camera needs near < far, within 0.000001 to 1000000000000 metres"))
+  }
+  let flat_height: f64 = cast.float(camera.flat_height)
+  if not (flat_height == 0.0 or (flat_height >= NEAREST * 0.999999 and flat_height <= FARTHEST * 1.000001)) {
+    return result.err(wrong("the camera's flat_height must be 0 for perspective, or 0.000001 to 1000000000000 metres for a parallel view"))
+  }
+  let flat: bool = flat_height > 0.0
+  if not flat and not (angle >= 0.0000999 and angle <= 3.1401) { return result.err(wrong("the camera angle must be 0.0001 to 3.14 radians")) }
+  let given: frame.Light = picture.light
+  if not (given.ambient >= 0.0 and given.ambient <= 1.0) { return result.err(wrong("the ambient light must be 0 to 1")) }
+  let lx: f64 = cast.float(given.x)
+  let ly: f64 = cast.float(given.y)
+  let lz: f64 = cast.float(given.z)
+  let length: f64 = math.sqrt(lx * lx + ly * ly + lz * lz)
+  if not (length >= 0.000001 and length <= 1.0e30) { return result.err(wrong("the light needs a direction of finite length, not 0")) }
+  // Length 1 to rounding is used as given.
+  let straighten: f64 = if math.abs(length - 1.0) < 0.00001 { 1.0 } else { 1.0 / length }
+  struct.set(r, 0, field=width)
+  struct.set(r, 0, field=height)
+  let uploaded: u64 = try load_meshes(context, r, picture)
+  let placed: Placed = try load_instances(context, r, picture)
+
+  let columns: u32 = width * samples
+  let rows: u32 = height * samples
+  let wide: u64 = cast.wrap(width)
+  let high: u64 = cast.wrap(height)
+  let per_pixel: u64 = cast.wrap(samples * samples)
+  let pixels: u64 = wide * high
+  let points: u64 = pixels * per_pixel
+  try grow(context, struct.borrow(r, field=visible), points * 8, "the picture's points")
+  try grow(context, struct.borrow(r, field=rgba), pixels * 4, "the picture")
+  try grow(context, struct.borrow(r, field=bgr), pixels * 3, "the picture")
+  try grow(context, struct.borrow(r, field=ids), pixels * 4, "the picture's object ids")
+  try grow(context, struct.borrow(r, field=distance), pixels * 4, "the picture's distances")
+  try grow(context, struct.borrow(r, field=triangles), placed.triangles * 72, "the triangles")
+  let picture_tiles: u64 = (cast.wrap(columns / TILE) + 1) * (cast.wrap(rows / TILE) + 1)
+  let batch: u64 = least(least(BATCH, (TILE_NUMBERS - 1) / picture_tiles), placed.triangles)
+  // Queue of one batch: entries (16 bytes each), then starts (8).
+  try grow(context, struct.borrow(r, field=queue), batch * 24, "the triangle queue")
+  try grow_host(context, struct.borrow(r, field=reading), 16)
+
+  // Half the picture's height at distance 1, or at any distance in a parallel view.
+  let half: f64 = if flat { flat_height * 0.5 } else { math.sin(angle * 0.5) / math.cos(angle * 0.5) }
+  let aspect: f64 = cast.float(wide) / cast.float(high)
+  let across: f64 = cast.float(wide * cast.wrap(samples))
+  let down: f64 = cast.float(high * cast.wrap(samples))
+  let eye: rk.View = rk.View { kx: 2.0 * half * aspect / across, ky: 2.0 * half / down, ax: half * aspect, ay: half, near: near,
+    near_key: cast.float(if flat { near } else { 1.0 / near }), far_key: cast.float(if flat { far } else { 1.0 / far }), columns: columns, rows: rows, small: r.small,
+    instances: cast.wrap(placed.count),
+    flat: if flat { 1 } else { 0 } }
+  var a: GpuArgs = try checked("kernel arguments", agpu.arguments(context))
+  try pushed(agpu.push_memory(a, struct.borrow(r, field=visible)))
+  try pushed(agpu.push_memory(a, struct.borrow(r, field=counter)))
+  try pushed(agpu.push_u64(a, points))
+  try checked("clearing", gpu.launch(struct.borrow(r, field=kernels), struct.borrow(r, field=stream), a,
+    kernel.entry(rk.clear), groups((points + rk.CLEARED - 1) / rk.CLEARED), 1, 1, 256, 1, 1, 0))
+
+  var queued: u64 = 0
+  var tiles: u64 = 0
+  var launches: u64 = 0
+  var first: u64 = 0
+  loop {
+    if first >= placed.triangles { break }
+    let some_triangles: u64 = least(batch, placed.triangles - first)
+    if first > 0 {
+      // An empty clear: only the counter.
+      var z: GpuArgs = try checked("kernel arguments", agpu.arguments(context))
+      try pushed(agpu.push_memory(z, struct.borrow(r, field=visible)))
+      try pushed(agpu.push_memory(z, struct.borrow(r, field=counter)))
+      try pushed(agpu.push_u64(z, 0))
+      let _ = try checked("clearing", gpu.launch(struct.borrow(r, field=kernels), struct.borrow(r, field=stream), z,
+        kernel.entry(rk.clear), 1, 1, 1, 256, 1, 1, 0))
+    }
+    let base_triangle: u32 = cast.wrap(first)
+    let batch_count: u32 = cast.wrap(some_triangles)
+    var b: GpuArgs = try checked("kernel arguments", agpu.arguments(context))
+    try pushed(agpu.push_value(b, eye))
+    try pushed(agpu.push_value(b, base_triangle))
+    try pushed(agpu.push_value(b, batch_count))
+    try pushed(agpu.push_memory(b, struct.borrow(r, field=mesh)))
+    try pushed(agpu.push_memory(b, struct.borrow(r, field=instances)))
+    try pushed(agpu.push_memory_at(b, struct.borrow(r, field=instances), placed.info))
+    try pushed(agpu.push_memory(b, struct.borrow(r, field=triangles)))
+    try pushed(agpu.push_memory(b, struct.borrow(r, field=visible)))
+    try pushed(agpu.push_memory(b, struct.borrow(r, field=counter)))
+    try pushed(agpu.push_memory_at(b, struct.borrow(r, field=queue), batch * 16))
+    try pushed(agpu.push_memory(b, struct.borrow(r, field=queue)))
+    try checked("triangle setup", gpu.launch(struct.borrow(r, field=kernels), struct.borrow(r, field=stream), b,
+      kernel.entry(rk.setup, TILE=16), groups(some_triangles), 1, 1, 256, 1, 1, 0))
+    try checked("triangle setup", gpu.copy_d2h_async(struct.borrow(r, field=stream), struct.borrow(r, field=reading), 0,
+      struct.borrow(r, field=counter), 0, 8))
+    try checked("triangle setup", agpu.sync_stream(struct.borrow(r, field=stream)))
+    let raw: bytes = try checked("triangle setup", agpu.read_pinned_bytes(struct.borrow(r, field=reading), 0, 8))
+    let taken: u64 = view.read_u64_le(bytes.view(raw), 0)
+    let slots: u32 = cast.wrap(taken >> 38)
+    let batch_tiles: u64 = taken & (TILE_NUMBERS - 1)
+    queued = queued + (taken >> 38)
+    tiles = tiles + batch_tiles
+    var base: u64 = 0
+    loop {
+      if base >= batch_tiles { break }
+      let some_tiles: u64 = least(TILES_PER_LAUNCH, batch_tiles - base)
+      var c: GpuArgs = try checked("kernel arguments", agpu.arguments(context))
+      try pushed(agpu.push_value(c, eye))
+      try pushed(agpu.push_memory(c, struct.borrow(r, field=triangles)))
+      try pushed(agpu.push_memory(c, struct.borrow(r, field=visible)))
+      try pushed(agpu.push_memory_at(c, struct.borrow(r, field=queue), batch * 16))
+      try pushed(agpu.push_memory(c, struct.borrow(r, field=queue)))
+      try pushed(agpu.push_value(c, slots))
+      try pushed(agpu.push_u64(c, base))
+      try pushed(agpu.push_u64(c, batch_tiles))
+      try checked("drawing tiles", gpu.launch(struct.borrow(r, field=kernels), struct.borrow(r, field=stream), c,
+        kernel.entry(rk.tiles, TILE=16, RUN=16), cast.wrap((some_tiles + RUN - 1) / RUN), 1, 1, TILE * TILE, 1, 1, 0))
+      base = base + some_tiles
+      // A frame of many screen-filling triangles is worked off in pieces, not queued without end.
+      launches = launches + 1
+      if launches % 32 == 0 { let _ = try checked("drawing tiles", agpu.sync_stream(struct.borrow(r, field=stream))) }
+    }
+    // The next batch writes the queue these tiles are read from; the stream keeps their order.
+    first = first + some_triangles
+  }
+
+  let shade: rk.Shade = rk.Shade { light_x: cast.float(lx * straighten), light_y: cast.float(ly * straighten),
+    light_z: cast.float(lz * straighten), ambient: given.ambient,
+    background_r: linear_of(r, picture.background_r), background_g: linear_of(r, picture.background_g),
+    background_b: linear_of(r, picture.background_b), width: width, height: height, samples: samples }
+  var d: GpuArgs = try checked("kernel arguments", agpu.arguments(context))
+  try pushed(agpu.push_value(d, eye))
+  try pushed(agpu.push_value(d, shade))
+  try pushed(agpu.push_memory(d, struct.borrow(r, field=triangles)))
+  try pushed(agpu.push_memory(d, struct.borrow(r, field=visible)))
+  try pushed(agpu.push_memory(d, struct.borrow(r, field=mesh)))
+  try pushed(agpu.push_memory_at(d, struct.borrow(r, field=instances), placed.looks))
+  try pushed(agpu.push_memory_at(d, struct.borrow(r, field=instances), placed.info))
+  try pushed(agpu.push_memory(d, struct.borrow(r, field=bounds)))
+  try pushed(agpu.push_memory(d, struct.borrow(r, field=rgba)))
+  try pushed(agpu.push_memory(d, struct.borrow(r, field=bgr)))
+  try pushed(agpu.push_memory(d, struct.borrow(r, field=ids)))
+  try pushed(agpu.push_memory(d, struct.borrow(r, field=distance)))
+  try checked("shading", gpu.launch(struct.borrow(r, field=kernels), struct.borrow(r, field=stream), d,
+    kernel.entry(rk.resolve), groups(pixels), 1, 1, 256, 1, 1, 0))
+  try checked("shading", agpu.sync_stream(struct.borrow(r, field=stream)))
+  struct.set(r, Stats { triangles: placed.triangles, queued: queued, tiles: tiles, uploaded: uploaded }, field=stats)
+  struct.set(r, frame.Camera { view: array.copy(array.view(struct.borrow(camera, field=view))), fov_y: camera.fov_y, near: camera.near,
+    far: camera.far, flat_height: camera.flat_height }, field=camera)
+  struct.set(r, width, field=width)
+  struct.set(r, height, field=height)
+  struct.set(r, samples, field=samples)
+  result.ok(())
+}
+
+type Image = enum { Colour, Ids, Distance }
+
+// Brings an image into the reading buffer; gives its size in bytes.
+fn fetch(context: ref<GpuContext>, r: ref<Renderer>, image: Image) -> result<u64, string> effects {alloc, gpu} {
+  let wide: u64 = cast.wrap(r.width)
+  let high: u64 = cast.wrap(r.height)
+  let size: u64 = wide * high * 4
+  if size == 0 { return result.err(string.copy("3D renderer: nothing has been drawn")) }
+  try grow_host(context, struct.borrow(r, field=reading), size)
+  try checked("reading the picture", match image {
+    Colour => gpu.copy_d2h_async(struct.borrow(r, field=stream), struct.borrow(r, field=reading), 0,
+      struct.borrow(r, field=rgba), 0, size),
+    Ids => gpu.copy_d2h_async(struct.borrow(r, field=stream), struct.borrow(r, field=reading), 0,
+      struct.borrow(r, field=ids), 0, size),
+    Distance => gpu.copy_d2h_async(struct.borrow(r, field=stream), struct.borrow(r, field=reading), 0,
+      struct.borrow(r, field=distance), 0, size),
+  })
+  try checked("reading the picture", agpu.sync_stream(struct.borrow(r, field=stream)))
+  result.ok(size)
+}
+
+fn read(context: ref<GpuContext>, r: ref<Renderer>, image: Image) -> result<bytes, string> effects {alloc, gpu} {
+  let size: u64 = try fetch(context, r, image)
+  checked("reading the picture", agpu.read_pinned_bytes(struct.borrow(r, field=reading), 0, size))
+}
+
+// Pieces this small stay in the processor's cache and come from memory already in use. A buffer as large as
+// the picture is new to the process every time, and its first touch costs more than the copy.
+const PIECE: u64 = 131072
+
+fn unload(reading: ref<GpuHostMemory>, target: ref<array<byte>>) -> result<unit, string> effects {alloc, gpu} {
+  let size: u64 = array.len(target)
+  var at: u64 = 0
+  loop {
+    if at >= size { break }
+    let part: bytes = try checked("reading the picture", agpu.read_pinned_bytes(reading, at, least(PIECE, size - at)))
+    array.copy_from(target, at, bytes.view(part))
+    at = at + PIECE
+  }
+  result.ok(())
+}
+
+/// The last picture's colours, opaque RGBA, with the overlay when one was drawn since.
+pub fn surface(context: ref<GpuContext>, r: ref<Renderer>) -> result<draw.Surface, string> effects {alloc, gpu} {
+  var out: draw.Surface = draw.Surface { width: 0, height: 0, pixels: [] }
+  try surface_into(context, r, out)
+  result.ok(out)
+}
+
+/// The same into a surface the caller keeps, in about half the time: when it already has the picture's size its
+/// memory is written over and nothing is allocated. For a live view, hand back the surface of the picture
+/// before last. An error leaves it as it was or partly written.
+pub fn surface_into(context: ref<GpuContext>, r: ref<Renderer>, target: ref<draw.Surface>) -> result<unit, string> effects {alloc, gpu} {
+  let size: u64 = try fetch(context, r, Image.Colour)
+  if array.len(struct.borrow(target, field=pixels)) != size {
+    let zero: u8 = 0
+    struct.set(target, array.repeat(cast.bits(zero), size), field=pixels)
+  }
+  target.width = r.width
+  target.height = r.height
+  unload(struct.borrow(r, field=reading), struct.borrow(target, field=pixels))
+}
+
+/// The object id at each pixel's centre, row by row from the top; 0 where nothing was drawn.
+pub fn object_ids(context: ref<GpuContext>, r: ref<Renderer>) -> result<array<u32>, string> effects {alloc, gpu} {
+  let raw: bytes = try read(context, r, Image.Ids)
+  let data: view<byte> = bytes.view(raw)
+  var out: array<u32> = []
+  array.reserve(out, view.len(data) / 4)
+  var i: u64 = 0
+  loop {
+    if i >= view.len(data) { break }
+    array.push(out, view.read_u32_le(data, i))
+    i = i + 4
+  }
+  result.ok(out)
+}
+
+/// The distance in metres at each pixel's centre, measured along the camera's direction (not along the
+/// pixel's own ray); 0 where nothing was drawn.
+pub fn distances(context: ref<GpuContext>, r: ref<Renderer>) -> result<array<f32>, string> effects {alloc, gpu} {
+  let raw: bytes = try read(context, r, Image.Distance)
+  let data: view<byte> = bytes.view(raw)
+  var out: array<f32> = []
+  array.reserve(out, view.len(data) / 4)
+  var i: u64 = 0
+  loop {
+    if i >= view.len(data) { break }
+    array.push(out, cast.bits(view.read_u32_le(data, i)))
+    i = i + 4
+  }
+  result.ok(out)
+}
+
+/// The object under output pixel (x, y) of the last picture, for picking in an editor; 0 for none.
+pub fn object_at(context: ref<GpuContext>, r: ref<Renderer>, x: u32, y: u32) -> result<u32, string> effects {alloc, gpu} {
+  if x >= r.width or y >= r.height { return result.ok(0) }
+  let column: u64 = cast.wrap(x)
+  let line: u64 = cast.wrap(y)
+  let wide: u64 = cast.wrap(r.width)
+  try checked("reading the picture", gpu.copy_d2h_async(struct.borrow(r, field=stream), struct.borrow(r, field=reading), 0,
+    struct.borrow(r, field=ids), (line * wide + column) * 4, 4))
+  try checked("reading the picture", agpu.sync_stream(struct.borrow(r, field=stream)))
+  let raw: bytes = try checked("reading the picture", agpu.read_pinned_bytes(struct.borrow(r, field=reading), 0, 4))
+  result.ok(view.read_u32_le(bytes.view(raw), 0))
+}
+
+/// One overlay line between two world positions, `width` output pixels wide with soft edges. alpha: 0..255.
+/// on_top: drawn over everything; otherwise the picture's objects hide it.
+pub type Line = struct { ax: f32, ay: f32, az: f32, bx: f32, by: f32, bz: f32, width: f32, r: u8, g: u8, b: u8, alpha: u8, on_top: bool }
+
+const LINES_PER_LAUNCH: u64 = 8192
+
+// Narrows [low, high] of a line's parameter to where start + s * change <= limit; false when nothing is left.
+type Span = struct { low: f64, high: f64 }
+fn narrow(span: ref<Span>, start: f64, change: f64, limit: f64) -> bool effects {} {
+  if change == 0.0 { return start <= limit }
+  let s: f64 = (limit - start) / change
+  if change > 0.0 { span.high = math.min(span.high, s) } else { span.low = math.max(span.low, s) }
+  span.low <= span.high
+}
+
+fn seen_from(view: view<f32>, line: u64, x: f64, y: f64, z: f64) -> f64 effects {} {
+  wide_at(view, line * 4) * x + wide_at(view, line * 4 + 1) * y + wide_at(view, line * 4 + 2) * z + wide_at(view, line * 4 + 3)
+}
+
+/// Draw lines, in order, over the last picture through that picture's camera. Object ids, distances and
+/// exported files are not touched.
+pub fn overlay(context: ref<GpuContext>, r: ref<Renderer>, lines: ref<array<Line>>) -> result<unit, string> effects {alloc, gpu} {
+  if r.width == 0 { return result.err(string.copy("3D renderer: draw a picture before its overlay")) }
+  let wide: u64 = cast.wrap(r.width)
+  let high: u64 = cast.wrap(r.height)
+  let columns: f64 = cast.float(wide)
+  let rows: f64 = cast.float(high)
+  let near: f64 = cast.float(r.camera.near)
+  let angle: f64 = cast.float(r.camera.fov_y)
+  let flat_height: f64 = cast.float(r.camera.flat_height)
+  let flat: bool = flat_height > 0.0
+  // Pixels per metre at distance 1, or at any distance in a parallel view.
+  let scale: f64 = if flat { rows / flat_height } else { rows * 0.5 * math.cos(angle * 0.5) / math.sin(angle * 0.5) }
+  let eye: array<f32> = array.copy(array.view(r.camera.view))
+  var records: array<f32> = []
+  var i: u64 = 0
+  loop {
+    if i >= array.len(lines) { break }
+    let it: Line = array.get(lines, i)
+    i = i + 1
+    if not (finite(it.ax) and finite(it.ay) and finite(it.az) and finite(it.bx) and finite(it.by) and finite(it.bz) and
+        it.width > 0.0 and it.width <= 1000.0) { return result.err(wrong("an overlay line needs finite ends and a width up to 1000 pixels")) }
+    let v: view<f32> = array.view(eye)
+    let ax: f64 = seen_from(v, 0, cast.float(it.ax), cast.float(it.ay), cast.float(it.az))
+    let ay: f64 = seen_from(v, 1, cast.float(it.ax), cast.float(it.ay), cast.float(it.az))
+    let ad: f64 = 0.0 - seen_from(v, 2, cast.float(it.ax), cast.float(it.ay), cast.float(it.az))
+    let bx: f64 = seen_from(v, 0, cast.float(it.bx), cast.float(it.by), cast.float(it.bz))
+    let by: f64 = seen_from(v, 1, cast.float(it.bx), cast.float(it.by), cast.float(it.bz))
+    let bd: f64 = 0.0 - seen_from(v, 2, cast.float(it.bx), cast.float(it.by), cast.float(it.bz))
+    // In front of the near plane, in camera space.
+    var cut: Span = Span { low: 0.0, high: 1.0 }
+    if not narrow(cut, 0.0 - ad, ad - bd, 0.0 - near) { continue }
+    let d0: f64 = ad + (bd - ad) * cut.low
+    let d1: f64 = ad + (bd - ad) * cut.high
+    let p0: f64 = if flat { 1.0 } else { d0 }
+    let p1: f64 = if flat { 1.0 } else { d1 }
+    let x0: f64 = columns * 0.5 + (ax + (bx - ax) * cut.low) / p0 * scale
+    let y0: f64 = rows * 0.5 - (ay + (by - ay) * cut.low) / p0 * scale
+    let x1: f64 = columns * 0.5 + (ax + (bx - ax) * cut.high) / p1 * scale
+    let y1: f64 = rows * 0.5 - (ay + (by - ay) * cut.high) / p1 * scale
+    // Inside the picture and a margin, so the GPU gets small numbers only.
+    let half: f64 = cast.float(it.width) * 0.5
+    let margin: f64 = half + 2.0
+    var part: Span = Span { low: 0.0, high: 1.0 }
+    if not narrow(part, x0, x1 - x0, columns + margin) { continue }
+    if not narrow(part, 0.0 - x0, x0 - x1, margin) { continue }
+    if not narrow(part, y0, y1 - y0, rows + margin) { continue }
+    if not narrow(part, 0.0 - y0, y0 - y1, margin) { continue }
+    let c0: f64 = if flat { d0 } else { 1.0 / d0 }
+    let c1: f64 = if flat { d1 } else { 1.0 / d1 }
+    array.push(records, cast.float(x0 + (x1 - x0) * part.low))
+    array.push(records, cast.float(y0 + (y1 - y0) * part.low))
+    array.push(records, cast.float(x0 + (x1 - x0) * part.high))
+    array.push(records, cast.float(y0 + (y1 - y0) * part.high))
+    array.push(records, cast.float(c0 + (c1 - c0) * part.low))
+    array.push(records, cast.float(c0 + (c1 - c0) * part.high))
+    array.push(records, cast.float(half))
+    array.push(records, if it.on_top { 1.0 } else { 0.0 })
+    array.push(records, linear_of(r, it.r))
+    array.push(records, linear_of(r, it.g))
+    array.push(records, linear_of(r, it.b))
+    let opacity: u64 = cast.wrap(it.alpha)
+    let level: f64 = cast.float(opacity)
+    array.push(records, cast.float(level / 255.0))
+  }
+  let count: u64 = array.len(records) / 12
+  if count == 0 { return result.ok(()) }
+  if count > 16777216 { return result.err(wrong("more than 16777216 overlay lines")) }
+  try grow_host(context, struct.borrow(r, field=staging), least(count * 48, STAGING))
+  try grow(context, struct.borrow(r, field=lines), count * 48, "the overlay lines")
+  var f: Feed = Feed { start: 0, held: 0, sent: 0 }
+  match raw_f32(array.view(records)) { none => {}, some(data) => {
+    let _ = try feed(struct.borrow(r, field=stream), struct.borrow(r, field=staging), struct.borrow(r, field=lines), f, 0, data) } }
+  try flush(struct.borrow(r, field=stream), struct.borrow(r, field=staging), struct.borrow(r, field=lines), f)
+  var first: u64 = 0
+  loop {
+    if first >= count { break }
+    let now: u64 = if count - first > LINES_PER_LAUNCH { LINES_PER_LAUNCH } else { count - first }
+    let from: u32 = cast.wrap(first)
+    let some_lines: u32 = cast.wrap(now)
+    var a: GpuArgs = try checked("kernel arguments", agpu.arguments(context))
+    try pushed(agpu.push_value(a, r.width))
+    try pushed(agpu.push_value(a, r.height))
+    try pushed(agpu.push_memory(a, struct.borrow(r, field=lines)))
+    try pushed(agpu.push_value(a, from))
+    try pushed(agpu.push_value(a, some_lines))
+    try pushed(agpu.push_memory_at(a, struct.borrow(r, field=bounds), 1024))
+    try pushed(agpu.push_memory(a, struct.borrow(r, field=bounds)))
+    try pushed(agpu.push_memory(a, struct.borrow(r, field=distance)))
+    try pushed(agpu.push_memory(a, struct.borrow(r, field=rgba)))
+    let flat_view: u32 = if flat { 1 } else { 0 }
+    try pushed(agpu.push_value(a, flat_view))
+    try checked("overlay", gpu.launch(struct.borrow(r, field=kernels), struct.borrow(r, field=stream), a, kernel.entry(rk.overlay),
+      cast.wrap((wide + 15) / 16), cast.wrap((high + 15) / 16), 1, 256, 1, 1, 0))
+    first = first + now
+  }
+  checked("overlay", agpu.sync_stream(struct.borrow(r, field=stream)))
+}

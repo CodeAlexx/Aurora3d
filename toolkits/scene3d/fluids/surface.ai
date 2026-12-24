@@ -1,0 +1,426 @@
+// The surface of the water as one closed mesh, picture after picture.
+//
+//   var s: surface.Surface = try surface.open(context, w, surface.Settings {})
+//   try surface.set_shape(context, s, far)          // when the real shape of what holds the water is known, not only its cells
+//   let skin: surface.Skin = try surface.of(context, s, w)
+//
+// Around the middle of every cell it is reckoned how full of water the room there is that walls leave, softened over the neighbours; the surface lies where
+// that is half. So it runs on into walls without a dent, and is cut off at the wall itself. Its faces: surface nets (Gibson 1998).
+// Drops and pieces with fewer than `least` cells are left out, and so are films thinner than about half a cell.
+module toolkit.scene3d.fluids.surface
+import "card.ai" as card
+import "gas_air_kernels.ai" as gs
+import "water.ai" as water
+import std.float as fl
+import std.gpu as agpu
+
+const WHO: str = "the surface of the water"
+const BEYOND: u64 = 3
+// soft: how often it is softened; even: how often the points of the mesh are evened out. gap: metres of air left between water and wall. level: how full it is at the surface.
+pub type Settings = struct { soft: u32 = 2, even: u32 = 5, least: u64 = 20, gap: f64 = 0.0, level: f64 = 0.5 }
+const PLACE: u64 = 0
+const SUMS: u64 = 1
+const FULL: u64 = 2
+const FREE: u64 = 3
+const SPARE: u64 = 4
+const FAR: u64 = 5
+const FIELD: u64 = 6
+const KEPT: u64 = 7
+pub type Surface = struct { set: Settings, card: card.Card, lists: array<GpuMemory>, grid: gs.Grid, places: u64, shaped: bool }
+// Three numbers for a point: positions in metres, normals away from the water. left_out: litres in pieces that were too small.
+pub type Skin = struct { positions: array<f32>, normals: array<f32>, indices: array<u32>, left_out: f64 }
+
+fn long(x: u32) -> u64 effects {} { cast.wrap(x) }
+fn short(x: u64) -> u32 effects {} { cast.wrap(x) }
+fn narrow(x: f64) -> f32 effects {} { cast.float(x) }
+fn wide(x: f32) -> f64 effects {} { cast.float(x) }
+fn num(x: u64) -> f64 effects {} { cast.float(x) }
+fn raw_f32(values: view<f32>) -> option<view<byte>> from values effects {} { view.cast(values) }
+
+pub fn open(context: ref<GpuContext>, w: ref<water.Water>, set: Settings) -> result<Surface, string> effects {alloc, gpu} {
+  let kernels: GpuModule = try card.checked(WHO, "compiling the kernels", agpu.compile(context, kernel.unit(gs.skin_crowd(contract=true), gs.skin_shares(contract=true), gs.skin_soften(contract=true), gs.skin_restore(contract=true), gs.skin_field(contract=true)), "air_scene3d_skin"))
+  let stream: GpuStream = try card.checked(WHO, "a queue", agpu.compute_stream(context))
+  let g: gs.Grid = gs.Grid {nx: w.set.nx, ny: w.set.ny, nz: w.set.nz, open: w.set.open, cell: narrow(w.set.cell), dt: 0.0, wind_x: 0.0, wind_y: 0.0, wind_z: 0.0}
+  let places: u64 = (long(g.nx) + 6) * (long(g.ny) + 6) * (long(g.nz) + 6)
+  var s: Surface = Surface {set: set, card: card.Card {who: string.copy(WHO), kernels: kernels, stream: stream}, lists: array.new(), grid: g, places: places, shaped: false}
+  var i: u64 = 0
+  loop {
+    if i > KEPT { break }
+    let made: GpuMemory = try card.list(context, struct.borrow(s, field=card), if i == PLACE { 64 } else if i == SUMS { places * 8 } else { places * 4 })
+    array.push(struct.borrow(s, field=lists), made)
+    i = i + 1
+  }
+  result.ok(s)
+}
+/// How many numbers `set_shape` wants, and where in metres each belongs: the middles of the cells and of three more beyond each side, x fastest.
+pub fn places(s: ref<Surface>) -> u64 effects {} { s.places }
+/// Metres from there to the nearest wall, less than 0 inside it.
+pub fn set_shape(context: ref<GpuContext>, s: ref<Surface>, far: ref<array<f32>>) -> result<unit, string> effects {alloc, gpu} {
+  if array.len(far) != s.places { return result.err(card.wrong(WHO, "the shape needs one number for every place")) }
+  var cells: array<f32> = array.new()
+  array.reserve(cells, s.places)
+  var i: u64 = 0
+  loop {
+    if i == s.places { break }
+    array.push(cells, array.get(far, i) / s.grid.cell)
+    i = i + 1
+  }
+  match raw_f32(array.view(cells)) { some(data) => { let _ = try card.send(context, struct.borrow(s, field=card), array.borrow(struct.borrow(s, field=lists), FAR), 0, data) }, none => {}, }
+  s.shaped = true
+  result.ok(())
+}
+fn put(s: ref<Surface>, a: ref<GpuArgs>, i: u64) -> result<unit, string> effects {alloc, gpu} { card.put(WHO, a, array.borrow(struct.borrow(s, field=lists), i)) }
+fn blur(context: ref<GpuContext>, s: ref<Surface>, from: u64, to: u64) -> result<unit, string> effects {alloc, gpu} {
+  var a: GpuArgs = try card.begin(context, struct.borrow(s, field=card))
+  try card.say(WHO, a, s.grid)
+  try put(s, a, from)
+  try put(s, a, to)
+  card.run(struct.borrow(s, field=card), a, kernel.entry(gs.skin_soften, contract=true), s.places)
+}
+fn soften(context: ref<GpuContext>, s: ref<Surface>, which: u64) -> result<unit, string> effects {alloc, gpu} {
+  if s.set.soft == 0 { return result.ok(()) }
+  var n: u32 = 0
+  loop {
+    if n == s.set.soft { break }
+    try blur(context, s, which, SPARE)
+    array.swap(struct.borrow(s, field=lists), which, SPARE)
+    n = n + 1
+  }
+  // As often again, beside it.
+  try blur(context, s, which, KEPT)
+  n = 1
+  loop {
+    if n == s.set.soft { break }
+    try blur(context, s, KEPT, SPARE)
+    array.swap(struct.borrow(s, field=lists), KEPT, SPARE)
+    n = n + 1
+  }
+  var a: GpuArgs = try card.begin(context, struct.borrow(s, field=card))
+  try card.say(WHO, a, s.grid)
+  try put(s, a, KEPT)
+  try put(s, a, which)
+  card.run(struct.borrow(s, field=card), a, kernel.entry(gs.skin_restore, contract=true), s.places)
+}
+/// About how many cells it is from each place to the surface, less than 0 in the water.
+pub fn field(context: ref<GpuContext>, s: ref<Surface>, w: ref<water.Water>) -> result<array<f32>, string> effects {alloc, gpu} {
+  try water.settled(w)
+  try card.clear(struct.borrow(s, field=card), array.borrow(struct.borrow(s, field=lists), SUMS), s.places * 8)
+  if w.count > 0 {
+    var a: GpuArgs = try card.begin(context, struct.borrow(s, field=card))
+    try card.say(WHO, a, s.grid)
+    try card.say(WHO, a, short(w.count))
+    try card.put(WHO, a, water.places_list(w))
+    try put(s, a, SUMS)
+    let _ = try card.run(struct.borrow(s, field=card), a, kernel.entry(gs.skin_crowd, contract=true), w.count)
+  }
+  var b: GpuArgs = try card.begin(context, struct.borrow(s, field=card))
+  try card.say(WHO, b, s.grid)
+  // Walls take part by their real shape only when the water itself runs by it.
+  try card.say(WHO, b, water.shaped(w))
+  try card.put(WHO, b, water.walls_list(w))
+  try put(s, b, SUMS)
+  try card.put(WHO, b, water.shape_list(w))
+  try put(s, b, FULL)
+  try put(s, b, FREE)
+  try card.run(struct.borrow(s, field=card), b, kernel.entry(gs.skin_shares, contract=true), s.places)
+  try soften(context, s, FULL)
+  try soften(context, s, FREE)
+  let shaped: u32 = if s.shaped { 1 } else { 0 }
+  let gap: f64 = s.set.gap / wide(s.grid.cell)
+  var c: GpuArgs = try card.begin(context, struct.borrow(s, field=card))
+  try card.say(WHO, c, s.grid)
+  try card.say(WHO, c, shaped)
+  try card.say(WHO, c, narrow(gap))
+  try card.say(WHO, c, narrow(s.set.level))
+  try put(s, c, FULL)
+  try put(s, c, FREE)
+  try put(s, c, FAR)
+  try put(s, c, FIELD)
+  try card.run(struct.borrow(s, field=card), c, kernel.entry(gs.skin_field, contract=true), s.places)
+  card.fetch(context, struct.borrow(s, field=card), array.borrow(struct.borrow(s, field=lists), FIELD), s.places)
+}
+// Pieces of fewer than `least` places are taken out. How many places those were.
+fn drop_small(f: ref<array<f32>>, row: u64, sheet: u64, least: u64) -> u64 effects {alloc} {
+  let all: u64 = array.len(f)
+  var seen: array<u8> = array.repeat(0, all)
+  var gone: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i == all { break }
+    if array.get(f, i) < 0.0 and array.get(seen, i) == 0 {
+      var piece: array<u64> = [i]
+      array.set(seen, i, 1)
+      var n: u64 = 0
+      loop {
+        if n == array.len(piece) { break }
+        let at: u64 = array.get(piece, n)
+        n = n + 1
+        var c: u64 = 0
+        loop {
+          if c == 6 { break }
+          let step: u64 = if c < 2 { 1 } else if c < 4 { row } else { sheet }
+          // The outermost places are never water, so no neighbour is beyond the list.
+          let to: u64 = if c % 2 == 0 { at - step } else { at + step }
+          if array.get(f, to) < 0.0 and array.get(seen, to) == 0 {
+            array.set(seen, to, 1)
+            array.push(piece, to)
+          }
+          c = c + 1
+        }
+      }
+      if array.len(piece) < least {
+        gone = gone + array.len(piece)
+        n = 0
+        loop {
+          if n == array.len(piece) { break }
+          array.set(f, array.get(piece, n), 0.5)
+          n = n + 1
+        }
+      }
+    }
+    i = i + 1
+  }
+  gone
+}
+// How the field changes along `step` at x, y, z in the cube of eight places from `at` on, each place's own from its two neighbours.
+fn slope(f: ref<array<f32>>, at: u64, row: u64, sheet: u64, x: f64, y: f64, z: f64, step: u64) -> f64 effects {} {
+  var sum: f64 = 0.0
+  var c: u64 = 0
+  loop {
+    if c == 8 { break }
+    let a: u64 = c % 2
+    let b: u64 = c / 2 % 2
+    let d: u64 = c / 4
+    let n: u64 = at + a + b * row + d * sheet
+    let w: f64 = (if a == 1 { x } else { 1.0 - x }) * (if b == 1 { y } else { 1.0 - y }) * (if d == 1 { z } else { 1.0 - z })
+    sum = sum + w * (wide(array.get(f, n + step)) - wide(array.get(f, n - step)))
+    c = c + 1
+  }
+  sum
+}
+// Every point toward the middle of its neighbours by `share`, all at once; a second time the other way keeps the size (Taubin 1995).
+fn draw_in(p: ref<array<f32>>, t: ref<array<u32>>, share: f64) -> unit effects {alloc} {
+  let points: u64 = array.len(p) / 3
+  var sums: array<f64> = array.repeat(0.0, points * 4)
+  var i: u64 = 0
+  loop {
+    if i == array.len(t) { break }
+    // The four corners of a face in turn; its two triangles are a b c and a c d.
+    let corners: array<u64> = [long(array.get(t, i)), long(array.get(t, i + 1)), long(array.get(t, i + 2)), long(array.get(t, i + 5))]
+    var c: u64 = 0
+    loop {
+      if c == 4 { break }
+      let a: u64 = array.get(corners, c)
+      let b: u64 = array.get(corners, (c + 1) % 4)
+      var x: u64 = 0
+      loop {
+        if x == 3 { break }
+        array.set(sums, a * 4 + x, array.get(sums, a * 4 + x) + wide(array.get(p, b * 3 + x)))
+        array.set(sums, b * 4 + x, array.get(sums, b * 4 + x) + wide(array.get(p, a * 3 + x)))
+        x = x + 1
+      }
+      array.set(sums, a * 4 + 3, array.get(sums, a * 4 + 3) + 1.0)
+      array.set(sums, b * 4 + 3, array.get(sums, b * 4 + 3) + 1.0)
+      c = c + 1
+    }
+    i = i + 6
+  }
+  i = 0
+  loop {
+    if i == points * 3 { break }
+    let many: f64 = array.get(sums, i / 3 * 4 + 3)
+    let had: f64 = wide(array.get(p, i))
+    if many > 0.0 { array.set(p, i, narrow(had + share * (array.get(sums, i / 3 * 4 + i % 3) / many - had))) }
+    i = i + 1
+  }
+}
+// The place below x that has two more on its far side and one on the near.
+fn inner(x: f64, most: u64) -> u64 effects {} {
+  let i: u64 = cast.sat(fl.floor(x))
+  if i < 1 { 1 } else if i + 3 > most { most - 3 } else { i }
+}
+const NONE: u32 = 4294967295
+/// The mesh of a field: closed, and seen from outside its triangles run to the left.
+pub fn net(s: ref<Surface>, w: ref<water.Water>, f: ref<array<f32>>) -> Skin effects {alloc} {
+  let row: u64 = long(s.grid.nx) + 6
+  let high: u64 = long(s.grid.ny) + 6
+  let deep: u64 = long(s.grid.nz) + 6
+  let sheet: u64 = row * high
+  let cell: f64 = w.set.cell
+  // Closed at the rim, whatever flows out there.
+  var i: u64 = 0
+  loop {
+    if i == s.places { break }
+    let a: u64 = i % row
+    let b: u64 = i / row % high
+    let c: u64 = i / sheet
+    if (a == 0 or b == 0 or c == 0 or a + 1 == row or b + 1 == high or c + 1 == deep) and array.get(f, i) < 0.5 { array.set(f, i, 0.5) }
+    i = i + 1
+  }
+  let gone: u64 = drop_small(f, row, sheet, s.set.least)
+  var out: Skin = Skin {positions: array.new(), normals: array.new(), indices: array.new(), left_out: num(gone) * cell * cell * cell * 1000.0}
+  var points: array<u32> = array.repeat(NONE, s.places)
+  var made: u32 = 0
+  i = 0
+  loop {
+    if i == s.places { break }
+    let a: u64 = i % row
+    let b: u64 = i / row % high
+    let c: u64 = i / sheet
+    if a + 1 < row and b + 1 < high and c + 1 < deep {
+      var wet: u64 = 0
+      var n: u64 = 0
+      loop {
+        if n == 8 { break }
+        if array.get(f, i + n % 2 + n / 2 % 2 * row + n / 4 * sheet) < 0.0 { wet = wet + 1 }
+        n = n + 1
+      }
+      if wet > 0 and wet < 8 {
+        // The middle of where the surface crosses the cube's edges.
+        var x: f64 = 0.0
+        var y: f64 = 0.0
+        var z: f64 = 0.0
+        var many: f64 = 0.0
+        n = 0
+        loop {
+          if n == 12 { break }
+          // Edge n: along axis n / 4, at the corner n % 4 of the other two.
+          let axis: u64 = n / 4
+          let u: u64 = n % 2
+          let v: u64 = n / 2 % 2
+          let ex: u64 = if axis == 0 { 0 } else { u }
+          let ey: u64 = if axis == 1 { 0 } else if axis == 0 { u } else { v }
+          let ez: u64 = if axis == 2 { 0 } else { v }
+          let from: u64 = i + ex + ey * row + ez * sheet
+          let p: f64 = wide(array.get(f, from))
+          let q: f64 = wide(array.get(f, from + (if axis == 0 { 1 } else if axis == 1 { row } else { sheet })))
+          if (p < 0.0) != (q < 0.0) {
+            let t: f64 = p / (p - q)
+            x = x + num(ex) + (if axis == 0 { t } else { 0.0 })
+            y = y + num(ey) + (if axis == 1 { t } else { 0.0 })
+            z = z + num(ez) + (if axis == 2 { t } else { 0.0 })
+            many = many + 1.0
+          }
+          n = n + 1
+        }
+        x = x / many
+        y = y / many
+        z = z / many
+        array.push(struct.borrow(out, field=positions), narrow(num(a) + x))
+        array.push(struct.borrow(out, field=positions), narrow(num(b) + y))
+        array.push(struct.borrow(out, field=positions), narrow(num(c) + z))
+        array.set(points, i, made)
+        made = made + 1
+      }
+    }
+    i = i + 1
+  }
+  // A four-sided face around every edge the surface crosses, from the points of the four cubes that share it.
+  i = 0
+  loop {
+    if i == s.places { break }
+    let a: u64 = i % row
+    let b: u64 = i / row % high
+    let c: u64 = i / sheet
+    if a > 0 and b > 0 and c > 0 and a + 1 < row and b + 1 < high and c + 1 < deep {
+      let here: bool = array.get(f, i) < 0.0
+      var axis: u64 = 0
+      loop {
+        if axis == 3 { break }
+        let step: u64 = if axis == 0 { 1 } else if axis == 1 { row } else { sheet }
+        if (array.get(f, i + step) < 0.0) != here {
+          let u: u64 = if axis == 0 { row } else if axis == 1 { sheet } else { 1 }
+          let v: u64 = if axis == 0 { sheet } else if axis == 1 { 1 } else { row }
+          let p0: u32 = array.get(points, i - u - v)
+          let p1: u32 = array.get(points, i - v)
+          let p2: u32 = array.get(points, i)
+          let p3: u32 = array.get(points, i - u)
+          let to: ref<array<u32>> = struct.borrow(out, field=indices)
+          if here {
+            array.push(to, p0)
+            array.push(to, p1)
+            array.push(to, p2)
+            array.push(to, p0)
+            array.push(to, p2)
+            array.push(to, p3)
+          } else {
+            array.push(to, p0)
+            array.push(to, p3)
+            array.push(to, p2)
+            array.push(to, p0)
+            array.push(to, p2)
+            array.push(to, p1)
+          }
+        }
+        axis = axis + 1
+      }
+    }
+    i = i + 1
+  }
+  var n: u32 = 0
+  loop {
+    if n == s.set.even { break }
+    draw_in(struct.borrow(out, field=positions), struct.borrow(out, field=indices), 0.5)
+    draw_in(struct.borrow(out, field=positions), struct.borrow(out, field=indices), -0.53)
+    n = n + 1
+  }
+  // From places to metres, and which way the surface looks.
+  i = 0
+  loop {
+    if i == long(made) { break }
+    let x: f64 = wide(array.get(struct.borrow(out, field=positions), i * 3))
+    let y: f64 = wide(array.get(struct.borrow(out, field=positions), i * 3 + 1))
+    let z: f64 = wide(array.get(struct.borrow(out, field=positions), i * 3 + 2))
+    let a: u64 = inner(x, row)
+    let b: u64 = inner(y, high)
+    let c: u64 = inner(z, deep)
+    let at: u64 = a + b * row + c * sheet
+    let gx: f64 = slope(f, at, row, sheet, x - num(a), y - num(b), z - num(c), 1)
+    let gy: f64 = slope(f, at, row, sheet, x - num(a), y - num(b), z - num(c), row)
+    let gz: f64 = slope(f, at, row, sheet, x - num(a), y - num(b), z - num(c), sheet)
+    let size: f64 = fl.sqrt(gx * gx + gy * gy + gz * gz)
+    let by: f64 = if size > 1.0e-9 { 1.0 / size } else { 0.0 }
+    array.push(struct.borrow(out, field=normals), narrow(gx * by))
+    array.push(struct.borrow(out, field=normals), narrow(if by > 0.0 { gy * by } else { 1.0 }))
+    array.push(struct.borrow(out, field=normals), narrow(gz * by))
+    array.set(struct.borrow(out, field=positions), i * 3, narrow(w.set.x + (x + 0.5 - num(BEYOND)) * cell))
+    array.set(struct.borrow(out, field=positions), i * 3 + 1, narrow(w.set.y + (y + 0.5 - num(BEYOND)) * cell))
+    array.set(struct.borrow(out, field=positions), i * 3 + 2, narrow(w.set.z + (z + 0.5 - num(BEYOND)) * cell))
+    i = i + 1
+  }
+  out
+}
+pub fn of(context: ref<GpuContext>, s: ref<Surface>, w: ref<water.Water>) -> result<Skin, string> effects {alloc, gpu} {
+  var f: array<f32> = try field(context, s, w)
+  result.ok(net(s, w, f))
+}
+/// Litres inside.
+pub fn litres(k: ref<Skin>) -> f64 effects {} {
+  let p: ref<array<f32>> = struct.borrow(k, field=positions)
+  let t: ref<array<u32>> = struct.borrow(k, field=indices)
+  if array.len(p) == 0 { return 0.0 }
+  // From the first point, so that far from the origin no digits are lost.
+  let ox: f64 = wide(array.get(p, 0))
+  let oy: f64 = wide(array.get(p, 1))
+  let oz: f64 = wide(array.get(p, 2))
+  var sum: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == array.len(t) { break }
+    let a: u64 = long(array.get(t, i)) * 3
+    let b: u64 = long(array.get(t, i + 1)) * 3
+    let c: u64 = long(array.get(t, i + 2)) * 3
+    let ax: f64 = wide(array.get(p, a)) - ox
+    let ay: f64 = wide(array.get(p, a + 1)) - oy
+    let az: f64 = wide(array.get(p, a + 2)) - oz
+    let bx: f64 = wide(array.get(p, b)) - ox
+    let by: f64 = wide(array.get(p, b + 1)) - oy
+    let bz: f64 = wide(array.get(p, b + 2)) - oz
+    let cx: f64 = wide(array.get(p, c)) - ox
+    let cy: f64 = wide(array.get(p, c + 1)) - oy
+    let cz: f64 = wide(array.get(p, c + 2)) - oz
+    sum = sum + ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx)
+    i = i + 3
+  }
+  sum / 6.0 * 1000.0
+}

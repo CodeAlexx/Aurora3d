@@ -1,0 +1,665 @@
+// A scene turned into water: the box it is worked out in, what is poured and what runs, what is in the way with its real shape, and the file of it all.
+//
+// Things in the way are those of stage.ai. The mesh of the water meets their real surfaces: near every triangle its distance is taken. A vessel is reckoned
+// from its size instead of its mesh, as hollow and open at the top. A wall thinner than a cell holds the water, but the mesh meets it only to
+// about half a cell; a vessel's wall is met exactly from within, however thin it is, and reaches out to 1.6 cells for water outside it.
+module toolkit.scene3d.fluids.water_stage
+import "../frame.ai" as frame
+import "../gltf/library.ai" as library
+import "../motion.ai" as motion
+import "../sample.ai" as sample
+import "../scene.ai" as scene
+import "../space.ai" as space
+import "bake.ai" as bake
+import "setup.ai" as setup
+import "stage.ai" as stage
+import "surface.ai" as surface
+import "water.ai" as water
+import "water_bake.ai" as film
+import "water_setup.ai" as notes
+import std.codec as codec
+import std.float as fl
+
+// Metres of air between water and walls, and at least this share of a cell, by about which the evened mesh strays: where water lies exactly on a
+// wall, light slips behind the wall in realistic pictures.
+pub const GAP: f64 = 0.0001
+pub const GAP_CELLS: f64 = 0.06
+pub fn gap_of(cell: f64) -> f64 effects {} { most((GAP), (GAP_CELLS) * cell) }
+// How many cells from a wall its distance is known, and how thick a vessel's wall is at least.
+const BAND: f64 = 2.0
+const THICK: f64 = 1.6
+// What moves goes at most this share of a cell before the walls are set again.
+const STRIDE: f64 = 0.4
+const MOST_CELLS: u64 = 40000000
+
+fn number(x: u64) -> f64 effects {} { cast.float(x) }
+fn long(x: u32) -> u64 effects {} { cast.wrap(x) }
+fn least(a: f64, b: f64) -> f64 effects {} { if a < b { a } else { b } }
+fn most(a: f64, b: f64) -> f64 effects {} { if a > b { a } else { b } }
+fn said<T>(outcome: result<T, codec.Error> own) -> result<T, string> effects {alloc} { match outcome { ok(v) => result.ok(v), err(why) => result.err(codec.describe(why)), } }
+fn solved<T>(outcome: result<T, string> own) -> result<T, codec.Error> effects {alloc} { match outcome { ok(v) => result.ok(v), err(why) => result.err(setup.bad("the water", "water that can be worked out", str.view(why))), } }
+fn id_at(world: ref<scene.Scene>, slot: u64) -> u64 effects {} { array.borrow(struct.borrow(world, field=objects), slot).id }
+
+// ---------------------------------------------------------------- vessels
+// at: its middle; x, y, z: its own axes, each 1 long; half: from the middle to its outside, metres.
+pub type Hollow = struct { at: space.Vec, x: space.Vec, y: space.Vec, z: space.Vec, half: space.Vec, wall: f64, floor: f64, full: f64, round: bool }
+pub fn hollow_of(world: ref<scene.Scene>, slot: u64, time: f64) -> result<Hollow, codec.Error> effects {alloc} {
+  let v: notes.Vessel = match try notes.vessel_of(world, id_at(world, slot)) { some(found) => found, none => { return result.err(setup.bad("/notes/water.vessel", "a vessel", "another thing")) }, }
+  let o: ref<scene.Object> = array.borrow(struct.borrow(world, field=objects), slot)
+  let m: space.Place = motion.object_place(world, slot, time)
+  let size: space.Vec = o.size
+  let round: bool = str.eq(str.view(struct.borrow(o, field=kind)), "cylinder")
+  result.ok(Hollow {at: m.at, x: space.unit_or(m.x, space.vec(1.0, 0.0, 0.0)), y: space.unit_or(m.y, space.vec(0.0, 1.0, 0.0)), z: space.unit_or(m.z, space.vec(0.0, 0.0, 1.0)),
+    half: space.vec(0.5 * size.x * space.length(m.x), 0.5 * size.y * space.length(m.y), 0.5 * size.z * space.length(m.z)), wall: v.wall, floor: v.floor, full: v.full, round: round})
+}
+// Metres from a point to the outside of a prism, less than 0 in it: from its middle, and how far it reaches.
+fn to_prism(p: space.Vec, half: space.Vec, round: bool) -> f64 effects {} {
+  let b: f64 = fl.abs(p.y) - half.y
+  if round {
+    let a: f64 = fl.sqrt(p.x * p.x + p.z * p.z) - half.x
+    return fl.sqrt(most(a, 0.0) * most(a, 0.0) + most(b, 0.0) * most(b, 0.0)) + least(most(a, b), 0.0)
+  }
+  let a: f64 = fl.abs(p.x) - half.x
+  let c: f64 = fl.abs(p.z) - half.z
+  fl.sqrt(most(a, 0.0) * most(a, 0.0) + most(b, 0.0) * most(b, 0.0) + most(c, 0.0) * most(c, 0.0)) + least(most(a, most(b, c)), 0.0)
+}
+// Metres from a place to the wall or floor of a vessel, less than 0 in them. thick: how thick they are at least.
+fn to_vessel(h: ref<Hollow>, there: space.Vec, thick: f64) -> f64 effects {} {
+  let d: space.Vec = space.minus(there, h.at)
+  let p: space.Vec = space.vec(space.dot(d, h.x), space.dot(d, h.y), space.dot(d, h.z))
+  let out: f64 = most(thick - h.wall, 0.0)
+  let down: f64 = most(thick - h.floor, 0.0)
+  let outer: f64 = to_prism(space.vec(p.x, p.y + 0.5 * down, p.z), space.vec(h.half.x + out, h.half.y + 0.5 * down, h.half.z + out), h.round)
+  // The room inside goes on upward without end.
+  let high: f64 = 1000000.0
+  let inner: f64 = to_prism(space.vec(p.x, p.y + h.half.y - h.floor - high, p.z), space.vec(h.half.x - h.wall, high, h.half.z - h.wall), h.round)
+  most(outer, -inner)
+}
+// How far a thing reaches along the world's axes.
+fn reach_of(x: space.Vec, y: space.Vec, z: space.Vec, half: space.Vec) -> space.Vec effects {} {
+  space.vec(fl.abs(x.x) * half.x + fl.abs(y.x) * half.y + fl.abs(z.x) * half.z, fl.abs(x.y) * half.x + fl.abs(y.y) * half.y + fl.abs(z.y) * half.z, fl.abs(x.z) * half.x + fl.abs(y.z) * half.y + fl.abs(z.z) * half.z)
+}
+fn vessels_at(world: ref<scene.Scene>, time: f64) -> result<array<Hollow>, codec.Error> effects {alloc} {
+  let list: array<u64> = notes.having(world, "water.vessel")
+  var out: array<Hollow> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { break }
+    array.push(out, try hollow_of(world, array.get(list, i), time))
+    i = i + 1
+  }
+  result.ok(out)
+}
+
+// ---------------------------------------------------------------- taps
+// Where the mouth is: under the lowest point of the thing.
+fn mouth_of(world: ref<scene.Scene>, slot: u64, time: f64) -> space.Vec effects {alloc} {
+  let c: space.Place = stage.cube_of(world, slot, 1.0, time)
+  space.vec(c.at.x, c.at.y - reach_of(c.x, c.y, c.z, space.vec(1.0, 1.0, 1.0)).y, c.at.z)
+}
+fn radius_of(world: ref<scene.Scene>, slot: u64, t: ref<notes.Tap>, time: f64) -> f64 effects {alloc} {
+  if t.width > 0.0 { return 0.5 * t.width }
+  let c: space.Place = stage.cube_of(world, slot, 1.0, time)
+  least(space.length(c.x), space.length(c.z))
+}
+// The seconds a tap runs within the time that is worked out; none: not at all. The end 0: until the end.
+type Runs = struct { from_: f64, until: f64 }
+fn runs(t: ref<notes.Tap>, p: ref<notes.Pool>) -> option<Runs> effects {} {
+  let from: f64 = if t.from_ == 0.0 { 0.0 } else { most(t.from_ - p.start, 0.0) }
+  if from >= p.length or (t.until > 0.0 and t.until - p.start <= from) { return option.none() }
+  option.some(Runs {from_: from, until: if t.until > 0.0 { t.until - p.start } else { 0.0 }})
+}
+
+// ---------------------------------------------------------------- the box
+/// As the scene says it, or laid around its vessels and its water, wherever they go, and down to the ground when that is near.
+pub fn box_of(world: ref<scene.Scene>) -> result<stage.Box, codec.Error> effects {alloc} {
+  let p: notes.Pool = try notes.pool_of(world)
+  var low: space.Vec = space.vec(1.0e30, 1.0e30, 1.0e30)
+  var high: space.Vec = space.vec(-1.0e30, -1.0e30, -1.0e30)
+  // The narrowest room for water and the narrowest mouth.
+  var narrow: f64 = 1.0e30
+  var mouth: f64 = 1.0e30
+  let bodies: array<u64> = notes.having(world, "water.body")
+  let taps: array<u64> = notes.having(world, "water.tap")
+  var k: u64 = 0
+  loop {
+    if k == 17 { break }
+    let time: f64 = p.start + p.length * number(k) / 16.0
+    var list: array<Hollow> = try vessels_at(world, time)
+    var i: u64 = 0
+    loop {
+      if i == array.len(list) { break }
+      let h: Hollow = array.get(list, i)
+      let r: space.Vec = reach_of(h.x, h.y, h.z, h.half)
+      low = space.vec(least(low.x, h.at.x - r.x), least(low.y, h.at.y - r.y), least(low.z, h.at.z - r.z))
+      high = space.vec(most(high.x, h.at.x + r.x), most(high.y, h.at.y + r.y), most(high.z, h.at.z + r.z))
+      narrow = least(narrow, 2.0 * (least(h.half.x, h.half.z) - h.wall))
+      i = i + 1
+    }
+    i = 0
+    loop {
+      if i == array.len(bodies) or k > 0 { break }
+      if try notes.is_body(world, id_at(world, array.get(bodies, i))) {
+        let c: space.Place = stage.cube_of(world, array.get(bodies, i), 1.0, time)
+        let r: space.Vec = reach_of(c.x, c.y, c.z, space.vec(1.0, 1.0, 1.0))
+        low = space.vec(least(low.x, c.at.x - r.x), least(low.y, c.at.y - r.y), least(low.z, c.at.z - r.z))
+        high = space.vec(most(high.x, c.at.x + r.x), most(high.y, c.at.y + r.y), most(high.z, c.at.z + r.z))
+        narrow = least(narrow, 2.0 * least(space.length(c.x), space.length(c.z)))
+      }
+      i = i + 1
+    }
+    k = k + 1
+  }
+  let across: f64 = most(high.x - low.x, high.z - low.z)
+  if high.x < low.x and p.wide <= 0.0 { return result.err(setup.bad("/notes/water", "a vessel, or water, to lay the box around; or a box: scene3d-fluid pool FILE --at X,Y,Z --size X,Y,Z", "neither")) }
+  k = 0
+  loop {
+    if k == 17 { break }
+    let time: f64 = p.start + p.length * number(k) / 16.0
+    var i: u64 = 0
+    loop {
+      if i == array.len(taps) { break }
+      match try notes.tap_of(world, id_at(world, array.get(taps, i))) { some(found) => {
+        var t: notes.Tap = found
+        let at: space.Vec = mouth_of(world, array.get(taps, i), time)
+        let r: f64 = radius_of(world, array.get(taps, i), t, time)
+        low = space.vec(least(low.x, at.x - r), least(low.y, at.y), least(low.z, at.z - r))
+        high = space.vec(most(high.x, at.x + r), most(high.y, at.y + r), most(high.z, at.z + r))
+        mouth = least(mouth, 2.0 * r)
+      }, none => {}, }
+      i = i + 1
+    }
+    k = k + 1
+  }
+  var size: space.Vec = space.vec(p.wide, p.high, p.deep)
+  if p.wide > 0.0 { low = space.vec(p.x, p.y, p.z) } else {
+    let more: f64 = 0.2 * across
+    low = space.vec(low.x - more, if p.ground and low.y < across and low.y >= 0.0 { 0.0 } else { low.y - 0.1 * across }, low.z - more)
+    high = space.vec(high.x + more, high.y + 0.5 * more, high.z + more)
+    size = space.minus(high, low)
+  }
+  let longest: f64 = most(size.x, most(size.y, size.z))
+  let cell: f64 = if p.cell > 0.0 { p.cell } else { least(longest / 128.0, least(mouth / 3.2, narrow / 24.0)) }
+  let b: stage.Box = stage.Box {nx: stage.cells(size.x, cell), ny: stage.cells(size.y, cell), nz: stage.cells(size.z, cell), cell: cell, x: low.x, y: low.y, z: low.z}
+  if b.nx > 1024 or b.ny > 1024 or b.nz > 1024 or b.nx * b.ny * b.nz > MOST_CELLS { return result.err(setup.bad("/notes/water/cell", "at most 1024 cells along each side and 40000000 in all; larger cells, a wider tap or a smaller box", "more")) }
+  result.ok(b)
+}
+/// The settings of the solver: how much water there will ever be decides what it takes on the card (water.bytes_of).
+pub fn settings(world: ref<scene.Scene>, b: stage.Box) -> result<water.Settings, codec.Error> effects {alloc} {
+  let p: notes.Pool = try notes.pool_of(world)
+  var held: notes.Pool = p
+  var cubic: f64 = 0.0
+  let bodies: array<u64> = notes.having(world, "water.body")
+  var i: u64 = 0
+  loop {
+    if i == array.len(bodies) { break }
+    let c: space.Place = stage.cube_of(world, array.get(bodies, i), 1.0, p.start)
+    cubic = cubic + 8.0 * space.length(c.x) * space.length(c.y) * space.length(c.z)
+    i = i + 1
+  }
+  let taps: array<u64> = notes.having(world, "water.tap")
+  i = 0
+  loop {
+    if i == array.len(taps) { break }
+    match try notes.tap_of(world, id_at(world, array.get(taps, i))) { some(found) => {
+      var t: notes.Tap = found
+      match runs(t, held) { some(r) => { cubic = cubic + 0.001 * t.litres * ((if r.until > 0.0 { least(r.until, p.length) } else { p.length }) - r.from_) }, none => {}, }
+    }, none => {}, }
+    i = i + 1
+  }
+  var list: array<Hollow> = try vessels_at(world, p.start)
+  i = 0
+  loop {
+    if i == array.len(list) { break }
+    let h: Hollow = array.get(list, i)
+    cubic = cubic + 8.0 * h.half.x * h.half.y * h.half.z * h.full
+    i = i + 1
+  }
+  let wanted: f64 = cubic / (b.cell * b.cell * b.cell) * 8.0 * 1.05 + 10000.0
+  if wanted > 268435456.0 { return result.err(setup.bad("/notes/water/cell", "at most 268 million particles, eight in a cell of water; larger cells", "more")) }
+  result.ok(water.Settings {nx: cast.sat(b.nx), ny: cast.sat(b.ny), nz: cast.sat(b.nz), cell: b.cell, x: b.x, y: b.y, z: b.z, open: if p.closed { 0 } else if p.ground { 59 } else { 63 }, pull: p.pull, most: cast.sat(wanted)})
+}
+
+// ---------------------------------------------------------------- what is in the way
+// What is not a wall by its mesh: water, taps and vessels.
+fn others(world: ref<scene.Scene>) -> array<u64> effects {alloc} {
+  var out: array<u64> = array.new()
+  let names: array<str> = ["water.body", "water.tap", "water.vessel"]
+  var k: u64 = 0
+  loop {
+    if k == 3 { break }
+    let list: array<u64> = notes.having(world, array.get(names, k))
+    var i: u64 = 0
+    loop {
+      if i == array.len(list) { break }
+      array.push(out, id_at(world, array.get(list, i)))
+      i = i + 1
+    }
+    k = k + 1
+  }
+  out
+}
+/// The cells that things fill at a time and how fast they move there, as stage.walls_at, with vessels hollow.
+pub fn walls_at(world: ref<scene.Scene>, lib: ref<library.Library>, b: stage.Box, time: f64, dt: f64) -> result<stage.Walls, codec.Error> effects {alloc} {
+  let but: array<u64> = others(world)
+  var out: stage.Walls = try stage.walls_but(world, lib, b, time, dt, array.view(but))
+  var now: array<Hollow> = try vessels_at(world, time)
+  var next: array<Hollow> = try vessels_at(world, time + dt)
+  let places: u64 = (b.nx + 1) * (b.ny + 1) * (b.nz + 1)
+  var i: u64 = 0
+  loop {
+    if i == array.len(now) { break }
+    let h: ref<Hollow> = array.borrow(now, i)
+    let g: ref<Hollow> = array.borrow(next, i)
+    i = i + 1
+    let r: space.Vec = space.plus(reach_of(h.x, h.y, h.z, h.half), space.vec(3.0 * b.cell, 3.0 * b.cell, 3.0 * b.cell))
+    let x0: u64 = inside((h.at.x - r.x - b.x) / b.cell, b.nx)
+    let x1: u64 = inside((h.at.x + r.x - b.x) / b.cell, b.nx)
+    let y0: u64 = inside((h.at.y - r.y - b.y) / b.cell, b.ny)
+    let y1: u64 = inside((h.at.y + r.y - b.y) / b.cell, b.ny)
+    let z1: u64 = inside((h.at.z + r.z - b.z) / b.cell, b.nz)
+    var z: u64 = inside((h.at.z - r.z - b.z) / b.cell, b.nz)
+    loop {
+      if z > z1 { break }
+      var y: u64 = y0
+      loop {
+        if y > y1 { break }
+        var x: u64 = x0
+        loop {
+          if x > x1 { break }
+          let q: space.Vec = space.vec(b.x + (number(x) + 0.5) * b.cell, b.y + (number(y) + 0.5) * b.cell, b.z + (number(z) + 0.5) * b.cell)
+          if to_vessel(h, q, THICK * b.cell) < 0.0 {
+            let n: u64 = x + (b.nx + 1) * (y + (b.ny + 1) * z)
+            array.set(struct.borrow(out, field=full), n, 1)
+            out.print = mul.wrap(out.print ^ n, 1099511628211)
+            out.any = true
+            // The same point of the vessel a little later.
+            let d: space.Vec = space.minus(q, h.at)
+            let then: space.Vec = space.plus(g.at, space.plus(space.times(g.x, space.dot(d, h.x)), space.plus(space.times(g.y, space.dot(d, h.y)), space.times(g.z, space.dot(d, h.z)))))
+            let v: space.Vec = space.times(space.minus(then, q), 1.0 / dt)
+            if space.length(v) > 0.00001 {
+              if array.len(struct.borrow(out, field=moving)) == 0 { out.moving = array.repeat(0.0, places * 4) }
+              array.set(struct.borrow(out, field=moving), n * 4, cast.float(v.x))
+              array.set(struct.borrow(out, field=moving), n * 4 + 1, cast.float(v.y))
+              array.set(struct.borrow(out, field=moving), n * 4 + 2, cast.float(v.z))
+            }
+          }
+          x = x + 1
+        }
+        y = y + 1
+      }
+      z = z + 1
+    }
+  }
+  result.ok(out)
+}
+fn inside(x: f64, count: u64) -> u64 effects {} {
+  if not (x > 0.0) { return 0 }
+  let n: u64 = cast.sat(x)
+  if n >= count { count - 1 } else { n }
+}
+// The square of the distance from p to the triangle a, b, c (Ericson, "Real-time collision detection", 5.1.5).
+fn to_triangle(p: space.Vec, a: space.Vec, b: space.Vec, c: space.Vec) -> f64 effects {} {
+  let ab: space.Vec = space.minus(b, a)
+  let ac: space.Vec = space.minus(c, a)
+  let ap: space.Vec = space.minus(p, a)
+  let d1: f64 = space.dot(ab, ap)
+  let d2: f64 = space.dot(ac, ap)
+  if d1 <= 0.0 and d2 <= 0.0 { return space.dot(ap, ap) }
+  let bp: space.Vec = space.minus(p, b)
+  let d3: f64 = space.dot(ab, bp)
+  let d4: f64 = space.dot(ac, bp)
+  if d3 >= 0.0 and d4 <= d3 { return space.dot(bp, bp) }
+  let vc: f64 = d1 * d4 - d3 * d2
+  if vc <= 0.0 and d1 >= 0.0 and d3 <= 0.0 { return apart(p, space.plus(a, space.times(ab, d1 / (d1 - d3)))) }
+  let cp: space.Vec = space.minus(p, c)
+  let d5: f64 = space.dot(ab, cp)
+  let d6: f64 = space.dot(ac, cp)
+  if d6 >= 0.0 and d5 <= d6 { return space.dot(cp, cp) }
+  let vb: f64 = d5 * d2 - d1 * d6
+  if vb <= 0.0 and d2 >= 0.0 and d6 <= 0.0 { return apart(p, space.plus(a, space.times(ac, d2 / (d2 - d6)))) }
+  let va: f64 = d3 * d6 - d5 * d4
+  if va <= 0.0 and d4 - d3 >= 0.0 and d5 - d6 >= 0.0 { return apart(p, space.plus(b, space.times(space.minus(c, b), (d4 - d3) / (d4 - d3 + d5 - d6)))) }
+  let whole: f64 = va + vb + vc
+  if whole == 0.0 { return space.dot(ap, ap) }
+  apart(p, space.plus(a, space.plus(space.times(ab, vb / whole), space.times(ac, vc / whole))))
+}
+fn apart(a: space.Vec, b: space.Vec) -> f64 effects {} {
+  let d: space.Vec = space.minus(a, b)
+  space.dot(d, d)
+}
+/// Metres from every place of surface.set_shape to the nearest wall, less than 0 in it; far from walls just more than the mesh asks for.
+pub fn shape_at(world: ref<scene.Scene>, lib: ref<library.Library>, b: stage.Box, time: f64) -> result<array<f32>, codec.Error> effects {alloc} {
+  var none_yet: Known = nothing_known()
+  shape_with(world, lib, b, time, none_yet)
+}
+/// The shape of all but the vessels, kept for as long as nothing of that moves; print says from what it was made.
+pub type Known = struct { far: array<f32>, print: u64 }
+pub fn nothing_known() -> Known effects {alloc} { Known {far: array.new(), print: 0} }
+fn mixed(print: u64, x: u64) -> u64 effects {} { mul.wrap(print ^ x, 1099511628211) }
+fn mixed_all(print: u64, list: ref<array<f32>>) -> u64 effects {} {
+  var out: u64 = print
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { break }
+    let v: u32 = cast.bits(array.get(list, i))
+    out = mixed(out, long(v))
+    i = i + 1
+  }
+  out
+}
+fn shape_with(world: ref<scene.Scene>, lib: ref<library.Library>, b: stage.Box, time: f64, known: ref<Known>) -> result<array<f32>, codec.Error> effects {alloc} {
+  let but: array<u64> = others(world)
+  let eye: motion.Eye = motion.Eye {place: space.here(), fov_y: 0.6, near: 0.1, far: 100.0}
+  var now: frame.Frame = sample.view_frame_with(world, lib, time, eye, option.none(), false)
+  var print: u64 = 1469598103934665603
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(now, field=instances)) { break }
+    let it: ref<frame.Instance> = array.borrow(struct.borrow(now, field=instances), i)
+    i = i + 1
+    let id: u64 = long(it.object_id)
+    if stage.is_one_of(id, array.view(but)) or not try stage.stands(world, id) { continue }
+    print = mixed(mixed_all(mixed_all(print, struct.borrow(it, field=model)), struct.borrow(array.borrow(struct.borrow(now, field=meshes), long(it.mesh)), field=positions)), id)
+  }
+  if array.len(struct.borrow(known, field=far)) == 0 or known.print != print {
+    let _ = ref.swap(struct.borrow(known, field=far), try things_at(world, now, b, array.view(but)))
+    known.print = print
+  }
+  var out: array<f32> = array.copy(array.view(struct.borrow(known, field=far)))
+  let row: u64 = b.nx + 6
+  let high: u64 = b.ny + 6
+  let deep: u64 = b.nz + 6
+  let c: f64 = b.cell
+  let edge: f64 = BAND * c
+  var list: array<Hollow> = try vessels_at(world, time)
+  i = 0
+  loop {
+    if i == array.len(list) { break }
+    let h: ref<Hollow> = array.borrow(list, i)
+    i = i + 1
+    // Farther from it nothing changes.
+    let r: space.Vec = space.plus(reach_of(h.x, h.y, h.z, h.half), space.vec(5.0 * c, 5.0 * c, 5.0 * c))
+    let x0: u64 = inside((h.at.x - r.x - b.x) / c + 3.0, row)
+    let x1: u64 = inside((h.at.x + r.x - b.x) / c + 3.0, row)
+    let y0: u64 = inside((h.at.y - r.y - b.y) / c + 3.0, high)
+    let y1: u64 = inside((h.at.y + r.y - b.y) / c + 3.0, high)
+    let z1: u64 = inside((h.at.z + r.z - b.z) / c + 3.0, deep)
+    var z: u64 = inside((h.at.z - r.z - b.z) / c + 3.0, deep)
+    loop {
+      if z > z1 { break }
+      var y: u64 = y0
+      loop {
+        if y > y1 { break }
+        var x: u64 = x0
+        loop {
+          if x > x1 { break }
+          let at: u64 = x + row * (y + high * z)
+          let d: f64 = to_vessel(h, space.vec(b.x + (number(x) - 2.5) * c, b.y + (number(y) - 2.5) * c, b.z + (number(z) - 2.5) * c), THICK * c)
+          if d < cast.float(array.get(out, at)) { array.set(out, at, cast.float(if d < -edge { -edge } else { d })) }
+          x = x + 1
+        }
+        y = y + 1
+      }
+      z = z + 1
+    }
+  }
+  result.ok(out)
+}
+// All but the vessels, and the closed sides of the box.
+fn things_at(world: ref<scene.Scene>, now: ref<frame.Frame>, b: stage.Box, but: view<u64>) -> result<array<f32>, codec.Error> effects {alloc} {
+  let p: notes.Pool = try notes.pool_of(world)
+  let row: u64 = b.nx + 6
+  let high: u64 = b.ny + 6
+  let deep: u64 = b.nz + 6
+  let c: f64 = b.cell
+  let edge: f64 = BAND * c
+  var out: array<f64> = array.repeat(edge, row * high * deep)
+  // The same box with three more cells on every side.
+  let wider: stage.Box = stage.Box {nx: row, ny: high, nz: deep, cell: c, x: b.x - 3.0 * c, y: b.y - 3.0 * c, z: b.z - 3.0 * c}
+  // For one thing at a time: the square of the distance, and whether a place is in it.
+  var near: array<f64> = array.repeat(edge * edge, row * high * deep)
+  var full: array<u8> = array.repeat(0, row * high * deep)
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(now, field=instances)) { break }
+    let it: ref<frame.Instance> = array.borrow(struct.borrow(now, field=instances), i)
+    i = i + 1
+    let id: u64 = long(it.object_id)
+    if stage.is_one_of(id, but) or not try stage.stands(world, id) { continue }
+    let m: space.Place = stage.place_of(struct.borrow(it, field=model))
+    let mesh: ref<frame.Mesh> = array.borrow(struct.borrow(now, field=meshes), long(it.mesh))
+    let cells: array<u64> = stage.fill(mesh, m, wider)
+    if array.len(cells) == 0 { continue }
+    var touched: array<u64> = array.new()
+    var k: u64 = 0
+    loop {
+      if k == array.len(cells) { break }
+      let n: u64 = array.get(cells, k)
+      let at: u64 = n % (row + 1) + row * (n / (row + 1) % (high + 1) + high * (n / (row + 1) / (high + 1)))
+      if array.get(full, at) == 0 { array.push(touched, at) }
+      array.set(full, at, 1)
+      k = k + 1
+    }
+    let points: ref<array<f32>> = struct.borrow(mesh, field=positions)
+    let corners: ref<array<u32>> = struct.borrow(mesh, field=indices)
+    k = 0
+    loop {
+      if k + 2 >= array.len(corners) { break }
+      let a0: space.Vec = corner(points, long(array.get(corners, k)), m)
+      let a1: space.Vec = corner(points, long(array.get(corners, k + 1)), m)
+      let a2: space.Vec = corner(points, long(array.get(corners, k + 2)), m)
+      k = k + 3
+      let lx: f64 = (least(a0.x, least(a1.x, a2.x)) - wider.x) / c - 0.5 - BAND
+      let ly: f64 = (least(a0.y, least(a1.y, a2.y)) - wider.y) / c - 0.5 - BAND
+      let lz: f64 = (least(a0.z, least(a1.z, a2.z)) - wider.z) / c - 0.5 - BAND
+      let hx: f64 = (most(a0.x, most(a1.x, a2.x)) - wider.x) / c - 0.5 + BAND
+      let hy: f64 = (most(a0.y, most(a1.y, a2.y)) - wider.y) / c - 0.5 + BAND
+      let hz: f64 = (most(a0.z, most(a1.z, a2.z)) - wider.z) / c - 0.5 + BAND
+      if hx < 0.0 or hy < 0.0 or hz < 0.0 or lx > number(row) or ly > number(high) or lz > number(deep) { continue }
+      let x1: u64 = inside(hx, row)
+      let y1: u64 = inside(hy, high)
+      let z1: u64 = inside(hz, deep)
+      // Its plane says quickly that a place is too far.
+      let n: space.Vec = space.unit_or(space.cross(space.minus(a1, a0), space.minus(a2, a0)), space.zero())
+      var z: u64 = inside(lz, deep)
+      loop {
+        if z > z1 { break }
+        var y: u64 = inside(ly, high)
+        loop {
+          if y > y1 { break }
+          var x: u64 = inside(lx, row)
+          loop {
+            if x > x1 { break }
+            let q: space.Vec = space.vec(wider.x + (number(x) + 0.5) * c, wider.y + (number(y) + 0.5) * c, wider.z + (number(z) + 0.5) * c)
+            if fl.abs(space.dot(space.minus(q, a0), n)) < edge {
+              let at: u64 = x + row * (y + high * z)
+              let d: f64 = to_triangle(q, a0, a1, a2)
+              if d < array.get(near, at) {
+                if array.get(near, at) == edge * edge and array.get(full, at) == 0 { array.push(touched, at) }
+                array.set(near, at, d)
+              }
+            }
+            x = x + 1
+          }
+          y = y + 1
+        }
+        z = z + 1
+      }
+    }
+    k = 0
+    loop {
+      if k == array.len(touched) { break }
+      let at: u64 = array.get(touched, k)
+      let d: f64 = fl.sqrt(array.get(near, at))
+      let signed: f64 = if array.get(full, at) != 0 { -d } else { d }
+      if signed < array.get(out, at) { array.set(out, at, signed) }
+      array.set(near, at, edge * edge)
+      array.set(full, at, 0)
+      k = k + 1
+    }
+  }
+  var done: array<f32> = array.new()
+  array.reserve(done, row * high * deep)
+  i = 0
+  loop {
+    if i == row * high * deep { break }
+    let q: space.Vec = space.vec(wider.x + (number(i % row) + 0.5) * c, wider.y + (number(i / row % high) + 0.5) * c, wider.z + (number(i / row / high) + 0.5) * c)
+    var d: f64 = array.get(out, i)
+    if p.closed or p.ground { d = least(d, q.y - b.y) }
+    if p.closed {
+      d = least(d, least(q.x - b.x, b.x + number(b.nx) * c - q.x))
+      d = least(d, least(b.y + number(b.ny) * c - q.y, least(q.z - b.z, b.z + number(b.nz) * c - q.z)))
+    }
+    array.push(done, cast.float(if d < -edge { -edge } else { d }))
+    i = i + 1
+  }
+  result.ok(done)
+}
+fn corner(points: ref<array<f32>>, n: u64, m: space.Place) -> space.Vec effects {} { space.point(m, space.vec(cast.float(array.get(points, n * 3)), cast.float(array.get(points, n * 3 + 1)), cast.float(array.get(points, n * 3 + 2)))) }
+
+// ---------------------------------------------------------------- at work
+/// there: the walls the solver has, empty when it must be told again. shaped: whether water and mesh have the shape of things as they stand.
+pub type Work = struct { box: stage.Box, start: f64, there: array<u64>, shaped: bool, taps: array<u64>, known: Known }
+fn fastest(walls: ref<stage.Walls>) -> f64 effects {} {
+  let m: ref<array<f32>> = struct.borrow(walls, field=moving)
+  var top: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i >= array.len(m) { break }
+    let v: space.Vec = space.vec(cast.float(array.get(m, i)), cast.float(array.get(m, i + 1)), cast.float(array.get(m, i + 2)))
+    top = most(top, space.dot(v, v))
+    i = i + 4
+  }
+  fl.sqrt(top)
+}
+fn put_walls(context: ref<GpuContext>, w: ref<water.Water>, job: ref<Work>, walls: ref<stage.Walls>) -> result<unit, string> effects {alloc, gpu} {
+  let moves: bool = array.len(struct.borrow(walls, field=moving)) > 0
+  if not moves and array.len(struct.borrow(job, field=there)) == 1 { if array.get(struct.borrow(job, field=there), 0) == walls.print { return result.ok(()) } }
+  job.there = if moves { array.new() } else { [walls.print] }
+  water.set_walls(context, w, array.view(struct.borrow(walls, field=full)), array.view(struct.borrow(walls, field=moving)))
+}
+fn put_shape(world: ref<scene.Scene>, lib: ref<library.Library>, job: ref<Work>, context: ref<GpuContext>, w: ref<water.Water>, time: f64) -> result<array<f32>, string> effects {alloc, gpu} {
+  var far: array<f32> = try said(shape_with(world, lib, job.box, time, struct.borrow(job, field=known)))
+  try water.set_shape(context, w, array.view(far))
+  result.ok(far)
+}
+/// The water as it is when it begins, in its vessels, with its taps, and the surface with the shape of what holds it.
+pub type Ready = struct { water: water.Water, skins: surface.Surface, work: Work }
+pub fn begin(context: ref<GpuContext>, world: ref<scene.Scene>, lib: ref<library.Library>) -> result<Ready, codec.Error> effects {alloc, gpu} {
+  if not try notes.is_used(world) { return result.err(setup.bad("/notes/water", "water, a full vessel or a tap", "none; see scene3d-fluid help")) }
+  var p: notes.Pool = try notes.pool_of(world)
+  let b: stage.Box = try box_of(world)
+  let set: water.Settings = try settings(world, b)
+  var w: water.Water = try solved(water.open(context, set))
+  var job: Work = Work {box: b, start: p.start, there: array.new(), shaped: false, taps: array.new(), known: nothing_known()}
+  var walls: stage.Walls = try walls_at(world, lib, b, p.start, 0.001)
+  try solved(put_walls(context, w, job, walls))
+  var far: array<f32> = try solved(put_shape(world, lib, job, context, w, p.start))
+  // What is full, what is water, and what runs.
+  let full: array<u64> = notes.having(world, "water.vessel")
+  var i: u64 = 0
+  loop {
+    if i == array.len(full) { break }
+    let h: Hollow = try hollow_of(world, array.get(full, i), p.start)
+    let slot: u64 = array.get(full, i)
+    i = i + 1
+    if h.full <= 0.0 { continue }
+    if h.y.y < 0.99999 { return result.err(setup.about(id_at(world, slot), "water.vessel", setup.bad("full", "a vessel that stands upright when the water begins", "one that leans"))) }
+    let tall: f64 = (2.0 * h.half.y - h.floor) * h.full
+    let half: space.Vec = space.vec(h.half.x - h.wall, 0.5 * tall, h.half.z - h.wall)
+    let middle: space.Vec = space.plus(h.at, space.times(h.y, h.floor - h.half.y + 0.5 * tall))
+    let m: space.Place = space.Place {x: space.times(h.x, half.x), y: space.times(h.y, half.y), z: space.times(h.z, half.z), at: middle}
+    let _ = try pour(context, w, m, if h.round { 2 } else { 0 })
+  }
+  let bodies: array<u64> = notes.having(world, "water.body")
+  i = 0
+  loop {
+    if i == array.len(bodies) { break }
+    let slot: u64 = array.get(bodies, i)
+    i = i + 1
+    if not try notes.is_body(world, id_at(world, slot)) { continue }
+    let kind: u32 = stage.kind_number(str.view(struct.borrow(array.borrow(struct.borrow(world, field=objects), slot), field=kind)))
+    let _ = try pour(context, w, stage.cube_of(world, slot, 1.0, p.start), kind)
+  }
+  let taps: array<u64> = notes.having(world, "water.tap")
+  i = 0
+  loop {
+    if i == array.len(taps) { break }
+    let slot: u64 = array.get(taps, i)
+    i = i + 1
+    var t: notes.Tap = match try notes.tap_of(world, id_at(world, slot)) { some(found) => found, none => { continue }, }
+    let when: Runs = match runs(t, p) { some(r) => r, none => { continue }, }
+    let at: space.Vec = mouth_of(world, slot, p.start)
+    try solved(water.tap(w, water.Tap {x: at.x, y: at.y, z: at.z, radius: radius_of(world, slot, t, p.start), litres: t.litres, from_: when.from_, until: when.until}))
+    array.push(struct.borrow(job, field=taps), slot)
+  }
+  var skins: surface.Surface = try solved(surface.open(context, w, surface.Settings {gap: gap_of(b.cell)}))
+  try solved(surface.set_shape(context, skins, far))
+  job.shaped = true
+  result.ok(Ready {water: w, skins: skins, work: job})
+}
+fn pour(context: ref<GpuContext>, w: ref<water.Water>, m: space.Place, kind: u32) -> result<unit, codec.Error> effects {alloc, gpu} {
+  let undo: space.Place = match space.inverse(m) { some(v) => v, none => { return result.err(setup.bad("/notes/water.body", "water with a size", "none")) }, }
+  let _ = try solved(water.pour_turned(context, w, water.Shape {kind: kind, x: m.at.x, y: m.at.y, z: m.at.z, half_x: space.length(m.x), half_y: space.length(m.y), half_z: space.length(m.z)}, undo))
+  result.ok(())
+}
+/// The water runs on by dt seconds from `time` after its beginning, in as many parts as what moves asks for.
+pub fn advance(world: ref<scene.Scene>, lib: ref<library.Library>, job: ref<Work>, context: ref<GpuContext>, w: ref<water.Water>, skins: ref<surface.Surface>, time: f64, dt: f64) -> result<unit, string> effects {alloc, gpu} {
+  let begun: f64 = job.start + time
+  var walls: stage.Walls = try said(walls_at(world, lib, job.box, begun, dt))
+  let speed: f64 = fastest(walls)
+  let moves: bool = speed > 0.0
+  let parts: u64 = if moves { cast.sat(fl.ceil(speed * dt / (STRIDE * job.box.cell))) } else { 1 }
+  if parts > 400 { return result.err(string.copy("something moves too fast through the box for such small cells")) }
+  let many: u64 = if parts < 1 { 1 } else { parts }
+  let part: f64 = dt / number(many)
+  var i: u64 = 0
+  loop {
+    if i == many { break }
+    let now: f64 = begun + number(i) * part
+    if many > 1 { walls = try said(walls_at(world, lib, job.box, now, part)) }
+    try put_walls(context, w, job, walls)
+    if moves or not job.shaped { let _ = try put_shape(world, lib, job, context, w, now) }
+    var k: u64 = 0
+    loop {
+      if k == array.len(struct.borrow(job, field=taps)) { break }
+      let at: space.Vec = mouth_of(world, array.get(struct.borrow(job, field=taps), k), now)
+      water.move_tap(w, k, at.x, at.y, at.z)
+      k = k + 1
+    }
+    let _ = try water.go(context, w, part)
+    i = i + 1
+  }
+  if moves or not job.shaped {
+    var far: array<f32> = try put_shape(world, lib, job, context, w, begun + dt)
+    try surface.set_shape(context, skins, far)
+    job.shaped = true
+  }
+  result.ok(())
+}
+/// Work the water of a scene out into `path`, as bake.make does its smoke.
+pub fn make<S>(context: ref<GpuContext>, world: ref<scene.Scene>, lib: ref<library.Library>, path: str, again: bool, spare: u64, state: ref<S>,
+    keep_going: fn(ref<S>, u64, u64) -> bool effects {alloc, fs.meta, fs.read, fs.write, io.write, sync, thread, time})
+    -> result<bake.Outcome, codec.Error> effects {alloc, fs.meta, fs.read, fs.write, gpu, io.write, sync, thread, time} {
+  try scene.problem(world)
+  let print: string = try notes.fingerprint(world)
+  let p: notes.Pool = try notes.pool_of(world)
+  var r: Ready = try begin(context, world, lib)
+  var head: film.Head = film.head_for(struct.borrow(r, field=water), str.view(print), p.start, p.rate, cast.sat(fl.floor(p.length * number(p.rate) + 0.000001) + 1.0))
+  // What stood when it was stopped is not known: walls and shape are given again with the first frame that follows.
+  if again {
+    r.work.shaped = false
+    r.work.there = array.new()
+  }
+  let out: result<bake.Outcome, codec.Error> = film.make(context, path, head, struct.borrow(r, field=water), struct.borrow(r, field=skins), again, spare, world, lib, struct.borrow(r, field=work), advance, state, keep_going)
+  out
+}
+/// How the file at `path` stands to the scene as it is now.
+pub fn look(world: ref<scene.Scene>, path: str) -> result<bake.State, codec.Error> effects {alloc, fs.meta, fs.read} { result.ok(film.look(str.view(try notes.fingerprint(world)), path)) }
+/// The water of a scene, ready to be shown; a file that is missing, out of date or damaged is refused.
+pub fn open(world: ref<scene.Scene>, path: str) -> result<film.Film, codec.Error> effects {alloc, fs.meta, fs.read} {
+  var held: bake.State = try look(world, path)
+  if not bake.can_show(held) { return result.err(setup.bad(path, "the water of the scene as it is now; work it out with: scene3d-fluid bake", str.view(bake.told(held)))) }
+  film.open_file(path)
+}

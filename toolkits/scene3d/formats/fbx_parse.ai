@@ -1,0 +1,336 @@
+// An FBX file taken apart, binary or text: a flat list of records, each with its name, its numbers and its words. There is no official
+// description of the file. The binary form is read after the public article "FBX binary file format specification" (2013); that from
+// version 7500 on the three lengths of a record have 8 bytes instead of 4 is from other public notes and from files. The text form says
+// itself what it is. What a record means is in fbx_read.ai.
+// The depth of records never becomes a chain of calls.
+module toolkit.scene3d.formats.fbx_parse
+import "../gltf/model.ai" as model
+import std.float as fl
+import std.gzip as gzip
+import std.text as text
+
+// numbers: its values, those of a list or its single ones; whole: the single ones that are whole, exactly. words: its texts. raw: where
+// bytes lie in the file that are neither. end: the record after the last one inside it.
+pub type Record = struct { name: string, parent: u64, end: u64, numbers: array<f64>, whole: array<i64>, words: array<string>, raw_from: u64, raw_to: u64 }
+pub type Tree = struct { version: u64, records: array<Record> }
+
+const MOST_DEEP: u64 = 200
+fn record(name: str, parent: u64) -> Record effects {alloc} {
+  Record {name: string.copy(name), parent: parent, end: 0, numbers: array.new(), whole: array.new(), words: array.new(), raw_from: 0, raw_to: 0}
+}
+fn damaged(words: str) -> string effects {alloc} { text.concat("The file is damaged: ", words) }
+fn byte(data: view<byte>, i: u64) -> u8 effects {} { if i < view.len(data) { cast.bits(view.get(data, i)) } else { 0 } }
+fn is_binary(data: view<byte>) -> bool effects {} {
+  let head: str = "Kaydara FBX Binary  "
+  var i: u64 = 0
+  loop {
+    if i == str.len(head) { return view.len(data) >= 27 }
+    if byte(data, i) != cast.bits(view.get(str.bytes(head), i)) { return false }
+    i = i + 1
+  }
+  true
+}
+pub fn parse(data: view<byte>) -> result<Tree, string> effects {alloc} {
+  if is_binary(data) { return binary(data) }
+  words_form(data)
+}
+// Nothing more goes into a record: what comes now is after it.
+fn close(out: ref<Tree>, which: u64) -> unit effects {} {
+  let now: u64 = array.len(struct.borrow(out, field=records))
+  struct.set(array.borrow(struct.borrow(out, field=records), which), now, field=end)
+}
+fn word_of(data: view<byte>, from: u64, to: u64) -> string effects {alloc} {
+  match str.from_bytes(view.slice(data, from, to)) { some(found) => string.copy(found), none => string.new(), }
+}
+
+// ---------------------------------------------------------------- the binary form
+type Open = struct { record: u64, end: u64 }
+fn four(data: view<byte>, at: u64) -> u64 effects {} { cast.wrap(view.read_u32_le(data, at)) }
+fn length_at(data: view<byte>, at: u64, wide: bool) -> u64 effects {} { if wide { view.read_u64_le(data, at) } else { four(data, at) } }
+fn binary(data: view<byte>) -> result<Tree, string> effects {alloc} {
+  let version: u64 = four(data, 23)
+  if version < 7000 or version > 9000 { return result.err(string.copy("This FBX file is older than 2011, which cannot be read. Let the other program write a newer one, or .glb.")) }
+  let wide: bool = version >= 7500
+  let step: u64 = if wide { 8 } else { 4 }
+  let size: u64 = view.len(data)
+  var out: Tree = Tree {version: version, records: array.new()}
+  var open: array<Open> = array.new()
+  var spent: u64 = 0
+  var at: u64 = 27
+  loop {
+    // What ends here is closed.
+    loop {
+      if array.len(open) == 0 { break }
+      let last: Open = array.get(open, array.len(open) - 1)
+      if at < last.end { break }
+      if at > last.end { return result.err(damaged("a record is longer than the one it is in")) }
+      close(out, last.record)
+      let _ = array.pop(open)
+    }
+    if at + step * 3 + 1 > size { return result.err(string.copy("The file is cut short.")) }
+    let end: u64 = length_at(data, at, wide)
+    let count: u64 = length_at(data, at + step, wide)
+    let long: u64 = length_at(data, at + step * 2, wide)
+    let letters: u64 = cast.wrap(byte(data, at + step * 3))
+    let named: u64 = at + step * 3 + 1
+    if end == 0 {
+      if count != 0 or long != 0 or letters != 0 { return result.err(damaged("a record has no end")) }
+      // An empty record ends the list it is in; the one at the top ends the file.
+      if array.len(open) == 0 { return result.ok(out) }
+      if named != array.get(open, array.len(open) - 1).end { return result.err(damaged("a list ends before its record")) }
+      at = named
+      continue
+    }
+    let from: u64 = named + letters
+    if end > size or from > end or long > end - from or count > long { return result.err(damaged("a record is longer than the file")) }
+    if array.len(out.records) >= 4000000 or array.len(open) >= MOST_DEEP { return result.err(string.copy("The file has more records than this program takes.")) }
+    let name: string = word_of(data, named, from)
+    var r: Record = record(str.view(name), if array.len(open) == 0 { model.NONE } else { array.get(open, array.len(open) - 1).record })
+    let _ = try properties(data, from, from + long, count, r, spent)
+    spent = spent + array.len(r.numbers)
+    if (spent > model.MOST_NUMBERS) { return result.err(string.copy("The model is too large for this program.")) }
+    array.push(out.records, r)
+    array.push(open, Open {record: array.len(out.records) - 1, end: end})
+    at = from + long
+  }
+  result.ok(out)
+}
+fn size_of(kind: u8) -> u64 effects {} {
+  if kind == 67 or kind == 98 { 1 } else if kind == 89 { 2 } else if kind == 73 or kind == 70 or kind == 105 or kind == 102 { 4 } else { 8 }
+}
+fn number_at(data: view<byte>, at: u64, kind: u8) -> f64 effects {} {
+  // C b: a byte; Y: 2 bytes; I i: whole numbers of 4, L l of 8; F f, D d: with a point.
+  if kind == 67 or kind == 98 { let v: u8 = byte(data, at)
+    return cast.float(v) }
+  if kind == 70 or kind == 102 { let v: f32 = cast.bits(view.read_u32_le(data, at))
+    return cast.float(v) }
+  if kind == 68 or kind == 100 { let v: f64 = cast.bits(view.read_u64_le(data, at))
+    return v }
+  let v: i64 = whole_at(data, at, kind)
+  cast.float(v)
+}
+fn whole_at(data: view<byte>, at: u64, kind: u8) -> i64 effects {} {
+  if kind == 89 {
+    let raw: u16 = view.read_u16_le(data, at)
+    let v: i16 = cast.bits(raw)
+    return cast.wrap(v)
+  }
+  if kind == 73 or kind == 105 {
+    let v: i32 = cast.bits(view.read_u32_le(data, at))
+    return cast.wrap(v)
+  }
+  if kind == 76 or kind == 108 {
+    let v: i64 = cast.bits(view.read_u64_le(data, at))
+    return v
+  }
+  let v: u8 = byte(data, at)
+  cast.wrap(v)
+}
+fn sane(v: f64) -> f64 effects {} { if fl.is_finite(v) { v } else { 0.0 } }
+fn properties(data: view<byte>, first: u64, end: u64, count: u64, r: ref<Record>, spent: u64) -> result<unit, string> effects {alloc} {
+  var at: u64 = first
+  var i: u64 = 0
+  loop {
+    if i == count { return result.ok(()) }
+    i = i + 1
+    if at >= end { return result.err(damaged("a value is missing")) }
+    let kind: u8 = byte(data, at)
+    at = at + 1
+    // C Y I F D L: one value.
+    if kind == 67 or kind == 89 or kind == 73 or kind == 70 or kind == 68 or kind == 76 {
+      let long: u64 = size_of(kind)
+      if long > end - at { return result.err(damaged("a value is cut short")) }
+      array.push(struct.borrow(r, field=numbers), sane(number_at(data, at, kind)))
+      if kind != 70 and kind != 68 { array.push(struct.borrow(r, field=whole), whole_at(data, at, kind)) }
+      at = at + long
+      continue
+    }
+    // S R: a text, or bytes.
+    if kind == 83 or kind == 82 {
+      if end - at < 4 { return result.err(damaged("a text is cut short")) }
+      let long: u64 = four(data, at)
+      at = at + 4
+      if long > end - at { return result.err(damaged("a text is longer than its record")) }
+      if kind == 83 { array.push(struct.borrow(r, field=words), word_of(data, at, at + long)) } else {
+        r.raw_from = at
+        r.raw_to = at + long
+      }
+      at = at + long
+      continue
+    }
+    // f d l i b: a list, plain or pressed.
+    if not (kind == 102 or kind == 100 or kind == 108 or kind == 105 or kind == 98) { return result.err(damaged("a value of a kind that is not known")) }
+    if end - at < 12 { return result.err(damaged("a list is cut short")) }
+    let many: u64 = four(data, at)
+    let pressed: u64 = four(data, at + 4)
+    let long: u64 = four(data, at + 8)
+    at = at + 12
+    if long > end - at or pressed > 1 { return result.err(damaged("a list is longer than its record")) }
+    if (many > model.MOST_NUMBERS or spent + many > model.MOST_NUMBERS) { return result.err(string.copy("The model is too large for this program.")) }
+    let each: u64 = size_of(kind)
+    if many == 0 {
+      at = at + long
+      continue
+    }
+    if pressed == 0 {
+      if long < many * each { return result.err(damaged("a list is shorter than it says")) }
+      let _ = list_in(view.slice(data, at, at + long), many, kind, r)
+    } else {
+      let plain: bytes = match gzip.inflate_all(gzip.Framing.Zlib, view.slice(data, at, at + long), many * each + 1) { ok(value) => value, err(_) => { return result.err(damaged("a pressed list cannot be opened")) }, }
+      if view.len(bytes.view(plain)) < many * each { return result.err(damaged("a list is shorter than it says")) }
+      let _ = list_in(bytes.view(plain), many, kind, r)
+    }
+    at = at + long
+  }
+  result.ok(())
+}
+fn list_in(data: view<byte>, many: u64, kind: u8, r: ref<Record>) -> unit effects {alloc} {
+  let each: u64 = size_of(kind)
+  array.reserve(struct.borrow(r, field=numbers), many)
+  var i: u64 = 0
+  loop {
+    if i == many { return () }
+    array.push(struct.borrow(r, field=numbers), sane(number_at(data, i * each, kind)))
+    i = i + 1
+  }
+  ()
+}
+
+// ---------------------------------------------------------------- the text form
+fn is_blank(c: u8) -> bool effects {} { c == 32 or c == 9 or c == 13 }
+fn words_form(data: view<byte>) -> result<Tree, string> effects {alloc} {
+  var out: Tree = Tree {version: 0, records: array.new()}
+  let size: u64 = view.len(data)
+  var open: array<u64> = array.new()
+  var at: u64 = 0
+  var spent: u64 = 0
+  loop {
+    // Between records.
+    let c: u8 = byte(data, at)
+    if at >= size { break }
+    if is_blank(c) or c == 10 {
+      at = at + 1
+      continue
+    }
+    if c == 59 {
+      loop {
+        if at >= size or byte(data, at) == 10 { break }
+        at = at + 1
+      }
+      continue
+    }
+    if c == 125 {
+      match array.pop(open) { some(which) => { close(out, which) }, none => { return result.err(damaged("a bracket is closed that was not opened")) }, }
+      at = at + 1
+      continue
+    }
+    // NAME:
+    let from: u64 = at
+    loop {
+      let d: u8 = byte(data, at)
+      if at >= size or d == 58 or d == 10 or d == 123 or d == 125 or d == 34 { break }
+      at = at + 1
+    }
+    if byte(data, at) != 58 or at == from or at - from > 200 { return result.err(string.copy(if array.len(out.records) == 0 { "This is no FBX file." } else { "The file is damaged: a line that says nothing." })) }
+    if array.len(out.records) >= 4000000 or array.len(open) >= MOST_DEEP { return result.err(string.copy("The file has more records than this program takes.")) }
+    let name: string = text.trim(str.view(word_of(data, from, at)))
+    var r: Record = record(str.view(name), if array.len(open) == 0 { model.NONE } else { array.get(open, array.len(open) - 1) })
+    at = at + 1
+    // Its values: after a comma they may go on in the next line.
+    var opened: bool = false
+    var more: bool = false
+    loop {
+      let d: u8 = byte(data, at)
+      if at >= size { break }
+      if is_blank(d) {
+        at = at + 1
+        continue
+      }
+      if d == 10 {
+        if not more { break }
+        at = at + 1
+        continue
+      }
+      if d == 44 {
+        more = true
+        at = at + 1
+        continue
+      }
+      if d == 123 {
+        opened = true
+        at = at + 1
+        break
+      }
+      if d == 125 or d == 59 { break }
+      more = false
+      if d == 34 {
+        let start: u64 = at + 1
+        at = start
+        loop {
+          if at >= size or byte(data, at) == 34 { break }
+          at = at + 1
+        }
+        if at >= size { return result.err(string.copy("The file is cut short.")) }
+        array.push(struct.borrow(r, field=words), text.replace(str.view(word_of(data, start, at)), "&quot;", "\""))
+        at = at + 1
+        continue
+      }
+      let start: u64 = at
+      loop {
+        let e: u8 = byte(data, at)
+        if at >= size or is_blank(e) or e == 10 or e == 44 or e == 123 or e == 125 { break }
+        at = at + 1
+      }
+      // *24 only says how many follow inside.
+      if d == 42 { continue }
+      let said: string = word_of(data, start, at)
+      match text.parse_f64(str.view(said)) { some(v) => {
+        array.push(struct.borrow(r, field=numbers), sane(v))
+        match text.parse_i64(str.view(said)) { some(whole) => { array.push(struct.borrow(r, field=whole), whole) }, none => {}, }
+        spent = spent + 1
+        if (spent > model.MOST_NUMBERS) { return result.err(string.copy("The model is too large for this program.")) } }, none => {
+        // Yes and no are bare letters.
+        if str.eq(str.view(said), "T") or str.eq(str.view(said), "Y") { array.push(struct.borrow(r, field=numbers), 1.0) } else if str.eq(str.view(said), "F") or str.eq(str.view(said), "N") { array.push(struct.borrow(r, field=numbers), 0.0) } else { array.push(struct.borrow(r, field=words), said) } }, }
+    }
+    array.push(out.records, r)
+    if opened { array.push(open, array.len(out.records) - 1) } else {
+      let mine: u64 = array.len(out.records) - 1
+      close(out, mine)
+    }
+  }
+  if array.len(open) > 0 { return result.err(string.copy("The file is cut short.")) }
+  let head: u64 = child(out, model.NONE, "FBXHeaderExtension")
+  if (head != model.NONE) {
+    let said: u64 = child(out, head, "FBXVersion")
+    if (said != model.NONE) { if array.len(struct.borrow(array.borrow(out.records, said), field=whole)) > 0 {
+      let v: i64 = array.get(struct.borrow(array.borrow(out.records, said), field=whole), 0)
+      if v > 0 { out.version = cast.wrap(v) } } }
+  }
+  if out.version == 0 { return result.err(string.copy("This is no FBX file.")) }
+  if out.version < 7000 { return result.err(string.copy("This FBX file is older than 2011, which cannot be read. Let the other program write a newer one, or .glb.")) }
+  result.ok(out)
+}
+
+// ---------------------------------------------------------------- finding
+pub fn at_record(t: ref<Tree>, i: u64) -> ref<Record> from t effects {} { array.borrow(struct.borrow(t, field=records), i) }
+// The first record of a name right inside another, or at the top with NONE.
+pub fn child(t: ref<Tree>, of: u64, name: str) -> u64 effects {} { next_child(t, of, if (of == model.NONE) { 0 } else { of + 1 }, name) }
+// The same, looking from `from` on; an empty name fits every record.
+pub fn next_child(t: ref<Tree>, of: u64, from: u64, name: str) -> u64 effects {} {
+  let last: u64 = if (of == model.NONE) { array.len(struct.borrow(t, field=records)) } else { at_record(t, of).end }
+  var i: u64 = from
+  loop {
+    if i >= last { return model.NONE }
+    if str.len(name) == 0 or str.eq(str.view(struct.borrow(at_record(t, i), field=name)), name) { return i }
+    let next: u64 = at_record(t, i).end
+    i = if next > i { next } else { i + 1 }
+  }
+  model.NONE
+}
+// The record that holds the numbers of a list: in the text form they stand in one more called "a".
+pub fn list(t: ref<Tree>, of: u64, name: str) -> u64 effects {} {
+  let at: u64 = child(t, of, name)
+  if (at == model.NONE) { return model.NONE }
+  let inner: u64 = child(t, at, "a")
+  if (inner == model.NONE) { at } else { inner }
+}

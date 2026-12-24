@@ -1,0 +1,1781 @@
+// A scene set in motion: makes solids, cloth, hair and ropes from what a scene holds and what setup.ai says about it, lets
+// time run in whole frames, and gives a still of every frame.
+//
+//   var run: stage.Run = try stage.open(world)
+//   loop { try stage.next(run, world) ... let still: stage.Still = stage.still(run) ... }
+//
+// The scene is only read. Time is counted in whole steps from the start, never added up, so frame n is the same whether
+// it was reached in one go or by `pack` and `unpack` on the way.
+module toolkit.scene3d.sim.stage
+import "../space.ai" as space
+import "../actor.ai" as actor
+import "../scene.ai" as scene
+import "../draw/marks.ai" as drawings
+import "../motion.ai" as motion
+import "setup.ai" as setup
+import "shape.ai" as shape
+import "rigid.ai" as rigid
+import "chain.ai" as chain
+import "alive.ai" as alive
+import "risen.ai" as risen
+import "cloth.ai" as cloth
+import "strand.ai" as strand
+import "mane.ai" as mane
+import "air.ai" as air
+import "touch.ai" as touch
+import "veil.ai" as veil
+import "seen.ai" as seen
+import "wearer.ai" as wearer
+import "tailor.ai" as tailor
+import "../rig/crowd.ai" as crowd
+import "net.ai" as net
+import "../frame.ai" as frame
+import "../gltf/library.ai" as library
+import std.codec as codec
+import std.float as fl
+
+// Something that has a place: a thing of the scene (kind OBJECT, its slot), a part of a person (PERSON, slot and part), a body that
+// is simulated (BODY, its number), a stitch on a person's surface (STITCH, its number), a bone
+// of one with a surface (BONE, her number in `dressed` and the bone), or the world.
+const NOWHERE: u64 = 0
+const OBJECT: u64 = 1
+const PERSON: u64 = 2
+const BODY: u64 = 3
+const STITCH: u64 = 4
+const BONE: u64 = 5
+// A joint of a person who falls: her number in `people`, and the joint.
+const LIMB: u64 = 6
+type Anchor = struct { kind: u64, slot: u64, part: u64, local: space.Place }
+// A body that follows the scene. release: until when, 0 for always.
+type Led = struct { body: u64, at: Anchor, release: f64, tall: f64 }
+// A body that is recorded: the thing it belongs to.
+pub type Moved = struct { id: u64, body: u64 }
+type Held = struct { item: u64, pin: u64, at: Anchor }
+// The strands of one thing: hair with the anchor of what it grows on, or a rope.
+pub type Tress = struct { id: u64, is_rope: bool, on: Anchor, fill: strand.Fill, width: f64, r: u8, g: u8, b: u8 }
+// joints: only of who falls. fall: her number in `falls`.
+type Person = struct { slot: u64, places: array<space.Place>, joints: array<space.Place>, style: string, height: f64, first: u64, solid: bool, fall: option<u64> }
+// Somebody who falls. who: her number in `people`; made: her bodies and joints; from: when; push: metres a second; was: how her joints were turned then.
+pub type Fall = struct { who: u64, slot: u64, id: u64, made: chain.Made, from: f64, push: space.Vec, mass: f64, strength: f64, stiff_legs: bool, was: array<space.Quat>, awake: f64, mind: alive.Mind, habits: array<f64>, rest: f64, up: risen.Up, planned: option<scene.Scene> }
+// Someone with a surface of her own that cloth and hair meet. friction: hers.
+type Dressed = struct { body: wearer.Wearer, id: u64, friction: f64 }
+// A place on one of `dressed` that something is sewn to.
+type Stitch = struct { who: u64, spot: wearer.Spot }
+// Clothes: item, the number of the cloth; person, the slot of the actor.
+pub type Worn = struct { item: u64, person: u64, id: u64, settle: f64, r: u8, g: u8, b: u8 }
+pub type Run = struct { set: setup.World, world: rigid.World, moved: array<Moved>, led: array<Led>, people: array<Person>, cloths: array<cloth.Cloth>, cloth_holds: array<Held>,
+  lines: array<strand.Lines>, tresses: array<Tress>, line_holds: array<Held>, joints: array<u64>, bodies: array<u64>, owners: array<u64>, frame: u64, step: u64, begun: bool,
+  heap: touch.Heap, veils: array<veil.Veil>, dressed: array<Dressed>, stitches: array<Stitch>, wears: array<Worn>, put_on: u64, settled: u64, falls: array<Fall> }
+// One frame. bodies: 7 numbers for each of `moved`: place and quaternion of the thing; then for each of `falls` the same of her sixteen joints. cloths: x, y, z of every point; tris only
+// where the cloth has torn. lines: x, y, z of the points that were worked out.
+// tops: 12 numbers for each of them, how what the hair grows on is placed (its X, Y and Z axis and its middle).
+pub type Sheet = struct { points: array<f32>, tris: array<u32> }
+pub type Still = struct { number: u64, bodies: array<f64>, cloths: array<Sheet>, lines: array<array<f32>>, tops: array<f64> }
+
+fn bad(path: str, expected: str, actual: str) -> codec.Error effects {alloc} { codec.error(codec.Code.Invalid, path, expected, actual) }
+fn named(world: ref<scene.Scene>, id: u64) -> string effects {alloc} {
+  var out: string = string.new()
+  match scene.find(world, id) { some(at) => { string.append(out, scene.name_at(world, at.list, at.slot))
+      string.append(out, ", ") }, none => {}, }
+  string.append(out, "id ")
+  string.append(out, string.from_int(id))
+  out
+}
+fn told<T>(world: ref<scene.Scene>, id: u64, outcome: result<T, string> own) -> result<T, codec.Error> effects {alloc} {
+  match outcome { ok(value) => result.ok(value), err(why) => result.err(bad(str.view(named(world, id)), "something that can be simulated", str.view(why))), }
+}
+fn kind_of(world: ref<scene.Scene>, slot: u64) -> string effects {alloc} { string.copy(str.view(struct.borrow(array.borrow(struct.borrow(world, field=objects), slot), field=kind))) }
+
+// ---------------------------------------------------------------- places at a moment
+fn pose_people(run: ref<Run>, world: ref<scene.Scene>, time: f64) -> unit effects {alloc} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(run, field=people)) { break }
+    let fall: option<u64> = array.borrow(struct.borrow(run, field=people), i).fall
+    match fall { some(number) => { if has_fallen(run, number, time) {
+      follow(run, i)
+      i = i + 1
+      continue
+    } }, none => {}, }
+    let p: ref<Person> = array.borrow(struct.borrow(run, field=people), i)
+    var figure: motion.Figure = motion.figure_at(world, p.slot, time)
+    let height: f64 = p.height
+    let style: string = string.copy(str.view(struct.borrow(p, field=style)))
+    var places: array<space.Place> = array.new()
+    var k: u64 = 0
+    loop {
+      if k == actor.part_count(style) { break }
+      array.push(places, actor.part_place(actor.part(k, height, style), struct.borrow(figure, field=places), figure.root, height))
+      k = k + 1
+    }
+    let _ = ref.swap(struct.borrow(p, field=places), places)
+    if option.is_some(fall) { let _ = struct.replace(p, struct.replace(figure, array.new(), field=places), field=joints) }
+    i = i + 1
+  }
+  ()
+}
+// Has her body taken over from her movement?
+fn has_fallen(run: ref<Run>, number: u64, time: f64) -> bool effects {} { time > struct.get(array.borrow(struct.borrow(run, field=falls), number), field=from) + 1.0e-9 }
+// Somebody who has fallen is where her bodies are.
+fn follow(run: ref<Run>, who: u64) -> unit effects {alloc} {
+  let falls: option<u64> = array.borrow(struct.borrow(run, field=people), who).fall
+  let number: u64 = match falls { some(value) => value, none => { return () }, }
+  let made: chain.Made = struct.get(array.borrow(struct.borrow(run, field=falls), number), field=made)
+  var joints: array<space.Place> = chain.places_of(struct.borrow(run, field=world), made.body)
+  let p: ref<Person> = array.borrow(struct.borrow(run, field=people), who)
+  let height: f64 = p.height
+  let style: string = string.copy(str.view(struct.borrow(p, field=style)))
+  let hips: space.Vec = array.get(joints, actor.HIPS).at
+  let root: space.Place = space.place(space.still(), space.minus(hips, space.vec(0.0, 0.52 * height, 0.0)))
+  var places: array<space.Place> = array.new()
+  var k: u64 = 0
+  loop {
+    if k == actor.part_count(style) { break }
+    let part: actor.Part = actor.part(k, height, style)
+    array.push(places, if part.body { chain.box_place(joints, height) } else { actor.part_place(part, joints, root, height) })
+    k = k + 1
+  }
+  let _ = struct.replace(p, places, field=places)
+  let _ = struct.replace(p, joints, field=joints)
+  ()
+}
+// The scene as it is now with those who have fallen lying as they do; none while nobody has.
+fn with_fallen(run: ref<Run>, world: ref<scene.Scene>, time: f64) -> option<scene.Scene> effects {alloc} {
+  var i: u64 = 0
+  var some_has: bool = false
+  loop {
+    if i == array.len(struct.borrow(run, field=falls)) { break }
+    if has_fallen(run, i, time) { some_has = true }
+    i = i + 1
+  }
+  if not some_has { return option.none() }
+  // Only cloth, hair and ropes ask.
+  let is_asked: bool = array.len(struct.borrow(run, field=dressed)) + array.len(struct.borrow(run, field=cloths)) + array.len(struct.borrow(run, field=lines)) > 0
+  if not is_asked { return option.none() }
+  var out: scene.Scene = scene.copy(world)
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(run, field=falls)) { break }
+    if has_fallen(run, i, time) {
+      let who: u64 = struct.get(array.borrow(struct.borrow(run, field=falls), i), field=who)
+      follow(run, who)
+      let p: ref<Person> = array.borrow(struct.borrow(run, field=people), who)
+      let slot: u64 = p.slot
+      chain.stand_in(out, slot, time, struct.borrow(p, field=joints))
+    }
+    i = i + 1
+  }
+  option.some(out)
+}
+// Does somebody who fell move by a recording or the scene's plan again?
+fn is_led_again(run: ref<Run>, number: u64) -> bool effects {} { struct.get(struct.borrow(array.borrow(struct.borrow(run, field=falls), number), field=up), field=phase) >= risen.RISES }
+// Where she is to be at `time`.
+fn stand_up(run: ref<Run>, world: ref<scene.Scene>, number: u64, time: f64) -> unit effects {alloc} {
+  let f: ref<Fall> = array.borrow(struct.borrow(run, field=falls), number)
+  let who: u64 = f.who
+  let slot: u64 = f.slot
+  let fell: f64 = f.from
+  let u: ref<risen.Up> = struct.borrow(f, field=up)
+  let has_plan: bool = match struct.borrow(f, field=planned) { some(_) => true, none => false, }
+  if (u.phase == risen.PLANNED) and not has_plan {
+    let _ = struct.replace(f, option.some(risen.plan(world, slot, fell, u.to_time, u.to_at, u.to_yaw)), field=planned)
+  }
+  let height: f64 = array.borrow(struct.borrow(run, field=people), who).height
+  var joints: array<space.Place> = risen.now(u, struct.borrow(f, field=planned), slot, height, time)
+  let _ = struct.replace(array.borrow(struct.borrow(run, field=people), who), joints, field=joints)
+  ()
+}
+// All her bodies are led from now on; for this step they stay where they are.
+fn in_hand(w: ref<rigid.World>, first: u64) -> unit effects {} {
+  var i: u64 = 0
+  loop {
+    if (i == actor.JOINTS) { return () }
+    let place: space.Place = rigid.owner_place(w, first + i)
+    rigid.take_in_hand(w, first + i)
+    rigid.lead(w, first + i, place.at, rigid.owner_turn(w, first + i))
+    i = i + 1
+  }
+}
+// From lying to getting up, from getting up to what is planned. True while the muscles are not asked any more.
+fn go_on(run: ref<Run>, number: u64, time: f64, dt: f64) -> bool effects {alloc} {
+  let f: ref<Fall> = array.borrow(struct.borrow(run, field=falls), number)
+  if f.rest < 0.0 { return false }
+  let first: u64 = f.made.body
+  let height: f64 = array.borrow(struct.borrow(run, field=people), f.who).height
+  let u: ref<risen.Up> = struct.borrow(f, field=up)
+  let w: ref<rigid.World> = struct.borrow(run, field=world)
+  if (u.phase == risen.PLANNED) { return true }
+  var here: array<space.Place> = chain.places_of(w, first)
+  if (u.phase == risen.NOT) {
+    let since: f64 = time - f.from
+    if (f.mind.state == alive.BALANCE) and f.mind.calm > 0.5 and f.mind.swing == 0 {
+      // She stayed on her feet and goes on.
+      let level: f64 = match rigid.below(w, array.get(here, 0).at, 3.0) { some(y) => y, none => { return false }, }
+      risen.hand_over(u, here, level, height, time)
+      in_hand(w, first)
+      return true
+    }
+    let lies: f64 = since - f.mind.since - f.rest
+    // Asked twice a second, for something may be in the way or she may still be rolling.
+    if (f.mind.state != alive.DOWN) or lies < 0.0 or (lies >= dt and fl.floor(2.0 * lies) == fl.floor(2.0 * (lies - dt))) or space.length(rigid.motion(w, first).v) > 0.2 { return false }
+    match risen.even_ground(w, here, height) { some(level) => { let _ = risen.choose(u, w, first, here, level, height, time) }, none => {}, }
+    return false
+  }
+  let gone: f64 = time - u.began
+  if (u.phase == risen.DRAWN) {
+    if (gone < risen.DRAWS) { return false }
+    // Not while an arm still swings, though that may not take for ever.
+    var fastest: f64 = 0.0
+    var k: u64 = 0
+    loop {
+      if (k == actor.JOINTS) { break }
+      let speed: f64 = space.length(rigid.speed_at(w, first + k, array.get(here, k).at))
+      if speed > fastest { fastest = speed }
+      k = k + 1
+    }
+    if fastest > 0.35 and (gone < risen.DRAWS + 1.0) { return false }
+    let level: f64 = u.at.y
+    u.at = space.vec(array.get(here, 0).at.x, level, array.get(here, 0).at.z)
+    u.phase = risen.RISES
+    u.began = time
+    let _ = struct.replace(u, here, field=from)
+    in_hand(w, first)
+    return true
+  }
+  if (gone >= risen.long(u.clip)) {
+    let level: f64 = u.at.y
+    risen.hand_over(u, here, level, height, time)
+  }
+  true
+}
+// What acts on those who fall during the step that ends at `time`: the aim of their muscles, and the push at the beginning.
+const PUSH_FOR: f64 = 0.125
+fn drive(run: ref<Run>, world: ref<scene.Scene>, time: f64, dt: f64) -> unit effects {alloc} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(run, field=falls)) { break }
+    let number: u64 = i
+    i = i + 1
+    if not has_fallen(run, number, time) { continue }
+    if go_on(run, number, time, dt) { continue }
+    let f: ref<Fall> = array.borrow(struct.borrow(run, field=falls), number)
+    let made: chain.Made = f.made
+    let from: f64 = f.from
+    let push: space.Vec = f.push
+    let mass: f64 = f.mass
+    let who: u64 = f.who
+    let height: f64 = array.borrow(struct.borrow(run, field=people), who).height
+    var list: array<chain.Want> = chain.wants(struct.borrow(f, field=was), f.id, time - from, f.strength, f.stiff_legs)
+    if f.awake > 0.0 {
+      let slot: u64 = f.slot
+      let awake: f64 = f.awake
+      let seed: u64 = f.id
+      var mind: alive.Mind = f.mind
+      // What the movement would do now, as long as it goes on.
+      var base: array<space.Quat> = array.new()
+      if (mind.state == alive.CARRY) {
+        var figure: motion.Figure = motion.figure_at(world, slot, time)
+        var k: u64 = 0
+        loop {
+          if (k == actor.JOINTS) { break }
+          array.push(base, chain.turn_at(struct.borrow(figure, field=places), k))
+          k = k + 1
+        }
+      } else { base = array.repeat(space.still(), actor.JOINTS) }
+      let next: array<chain.Want> = alive.wants(struct.borrow(run, field=world), made.body, mind, base, list, seed, time - from, dt, awake, height, struct.borrow(f, field=habits))
+      list = next
+      if (struct.get(struct.borrow(f, field=up), field=phase) == risen.DRAWN) { list = risen.drawn(struct.borrow(f, field=up), time - struct.get(struct.borrow(f, field=up), field=began)) }
+      let kept: ref<Fall> = array.borrow(struct.borrow(run, field=falls), number)
+      kept.mind = mind
+      // Who breathes never lies quite still.
+      rigid.wake(struct.borrow(run, field=world), made.body)
+    }
+    chain.aim(struct.borrow(run, field=world), made.joint, mass, height, list, dt)
+    let begun: f64 = most_of(time - dt, from)
+    let end: f64 = if time < from + PUSH_FOR { time } else { from + PUSH_FOR }
+    if end > begun and space.length(push) > 0.0 {
+      let torso: space.Place = rigid.owner_place(struct.borrow(run, field=world), made.body + actor.TORSO)
+      rigid.strike(struct.borrow(run, field=world), made.body + actor.TORSO, space.point(torso, space.vec(0.0, 0.17 * height, 0.0)), space.times(push, mass * (end - begun) / PUSH_FOR))
+    }
+  }
+  ()
+}
+// The stretch of a place along its Y, and the place without it.
+type Plain = struct { tall: f64, place: space.Place }
+fn plain(m: space.Place) -> Plain effects {} {
+  let tall: f64 = space.length(m.y)
+  if fl.abs(tall - 1.0) < 1.0e-12 or tall < 1.0e-9 { return Plain {tall: 1.0, place: m} }
+  Plain {tall: tall, place: space.Place {x: m.x, y: space.times(m.y, 1.0 / tall), z: m.z, at: m.at}}
+}
+fn stands(run: ref<Run>, world: ref<scene.Scene>, a: Anchor, time: f64) -> space.Place effects {alloc} {
+  if a.kind == OBJECT { return space.inside(motion.object_place(world, a.slot, time), a.local) }
+  if a.kind == PERSON { return space.inside(plain(array.get(struct.borrow(array.borrow(struct.borrow(run, field=people), a.slot), field=places), a.part)).place, a.local) }
+  if a.kind == LIMB { return array.get(struct.borrow(array.borrow(struct.borrow(run, field=people), a.slot), field=joints), a.part) }
+  if a.kind == BONE { return space.inside(array.get(struct.borrow(struct.borrow(array.borrow(struct.borrow(run, field=dressed), a.slot), field=body), field=places), a.part), a.local) }
+  if a.kind == STITCH {
+    let s: Stitch = array.get(struct.borrow(run, field=stitches), a.slot)
+    return space.place(space.still(), wearer.place_of(struct.borrow(array.borrow(struct.borrow(run, field=dressed), s.who), field=body), s.spot))
+  }
+  if a.kind == BODY { return space.inside(rigid.owner_place(struct.borrow(run, field=world), a.slot), a.local) }
+  a.local
+}
+fn undone(m: space.Place) -> space.Place effects {} { space.view_of(m) }
+// Fix a place of the world to a thing or person as they stand now; 0 is the world itself. A thing that is simulated holds it itself.
+fn anchor(run: ref<Run>, world: ref<scene.Scene>, id: u64, at: space.Place, time: f64) -> Anchor effects {alloc} {
+  match scene.slot_of(world, scene.OBJECTS, id) {
+    some(slot) => {
+      match body_for(run, id) {
+        some(body) => { if rigid.mode_of(struct.borrow(run, field=world), body) == rigid.FREE or is_let_go(run, body) {
+          return Anchor {kind: BODY, slot: body, part: 0, local: space.inside(undone(rigid.owner_place(struct.borrow(run, field=world), body)), at)} } },
+        none => {},
+      }
+      return Anchor {kind: OBJECT, slot: slot, part: 0, local: space.inside(undone(motion.object_place(world, slot, time)), at)} },
+    none => {},
+  }
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(run, field=people)) { break }
+    let slot: u64 = array.borrow(struct.borrow(run, field=people), i).slot
+    if scene.id_at(world, scene.ACTORS, slot) == id {
+      // The part whose middle is nearest.
+      let places: ref<array<space.Place>> = struct.borrow(array.borrow(struct.borrow(run, field=people), i), field=places)
+      var best: u64 = 0
+      var k: u64 = 1
+      loop {
+        if k == array.len(places) { break }
+        if space.distance(array.get(places, k).at, at.at) < space.distance(array.get(places, best).at, at.at) { best = k }
+        k = k + 1
+      }
+      return Anchor {kind: PERSON, slot: i, part: best, local: space.inside(undone(plain(array.get(places, best)).place), at)}
+    }
+    i = i + 1
+  }
+  Anchor {kind: NOWHERE, slot: 0, part: 0, local: at}
+}
+fn is_let_go(run: ref<Run>, body: u64) -> bool effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(run, field=led)) { break }
+    let l: Led = array.get(struct.borrow(run, field=led), i)
+    if l.body == body { return l.release > 0.0 }
+    i = i + 1
+  }
+  false
+}
+// The body a thing belongs to.
+fn body_for(run: ref<Run>, id: u64) -> option<u64> effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(run, field=owners)) { break }
+    if array.get(struct.borrow(run, field=owners), i) == id { return option.some(array.get(struct.borrow(run, field=bodies), i)) }
+    i = i + 1
+  }
+  option.none()
+}
+
+// ---------------------------------------------------------------- making it
+type Role = struct { holder: u64, said: option<setup.Body> }
+// Who speaks for a thing: itself, or the nearest group around it that says something.
+fn role_of(world: ref<scene.Scene>, slot: u64) -> result<Role, codec.Error> effects {alloc} {
+  var at: u64 = slot
+  var steps: u64 = 0
+  loop {
+    let id: u64 = scene.id_at(world, scene.OBJECTS, at)
+    match try setup.body_of(world, id) { some(said) => { return result.ok(Role {holder: at, said: option.some(said)}) }, none => {}, }
+    let above: u64 = array.borrow(struct.borrow(world, field=objects), at).parent
+    steps = steps + 1
+    if above == 0 or (steps > scene.DEEPEST) { break }
+    match scene.slot_of(world, scene.OBJECTS, above) { some(value) => { at = value }, none => { break }, }
+  }
+  result.ok(Role {holder: slot, said: option.none()})
+}
+fn is_led(world: ref<scene.Scene>, slot: u64) -> bool effects {} {
+  var at: u64 = slot
+  var steps: u64 = 0
+  loop {
+    let id: u64 = scene.id_at(world, scene.OBJECTS, at)
+    if motion.is_animated(world, id, "position") or motion.is_animated(world, id, "rotation") { return true }
+    let above: u64 = array.borrow(struct.borrow(world, field=objects), at).parent
+    steps = steps + 1
+    if above == 0 or (steps > scene.DEEPEST) { break }
+    match scene.slot_of(world, scene.OBJECTS, above) { some(value) => { at = value }, none => { break }, }
+  }
+  false
+}
+fn is_hidden(world: ref<scene.Scene>, slot: u64) -> bool effects {} {
+  var at: u64 = slot
+  var steps: u64 = 0
+  loop {
+    let entry: ref<scene.Object> = array.borrow(struct.borrow(world, field=objects), at)
+    if entry.hidden { return true }
+    let above: u64 = entry.parent
+    steps = steps + 1
+    if above == 0 or (steps > scene.DEEPEST) { break }
+    match scene.slot_of(world, scene.OBJECTS, above) { some(value) => { at = value }, none => { break }, }
+  }
+  false
+}
+// A plane has no thickness; what lands on it meets a plate of this much under it.
+const PLATE: f64 = 0.05
+pub fn solid(kind: str, size: space.Vec, m: space.Place) -> shape.Shape effects {alloc} {
+  if str.eq(kind, "sphere") { return shape.ball(0.5 * size.x, m.at) }
+  if str.eq(kind, "capsule") {
+    let half: f64 = 0.5 * (size.y - size.x)
+    return shape.capsule(0.5 * size.x, space.point(m, space.vec(0.0, -half, 0.0)), space.point(m, space.vec(0.0, half, 0.0)))
+  }
+  if str.eq(kind, "cylinder") { return shape.cylinder(size.x, size.y, m) }
+  if str.eq(kind, "plane") { return shape.box(space.vec(size.x, PLATE, size.z), space.inside(m, space.place(space.still(), space.vec(0.0, -0.5 * PLATE, 0.0)))) }
+  shape.box(size, m)
+}
+fn is_said(b: ref<setup.Body>, role: str) -> bool effects {} { str.eq(str.view(struct.borrow(b, field=role)), role) }
+fn copy_body(b: ref<setup.Body>) -> setup.Body effects {alloc} {
+  setup.Body {role: string.copy(str.view(struct.borrow(b, field=role))), density: b.density, mass: b.mass, friction: b.friction, bounce: b.bounce, roll: b.roll, vx: b.vx, vy: b.vy, vz: b.vz,
+    sx: b.sx, sy: b.sy, sz: b.sz, gravity: b.gravity, drag: b.drag, release: b.release}
+}
+
+// A drawn net as something to bump into: exact where it stands or is led, its solid outline where it falls.
+fn outline(from: ref<net.Net>, falls: bool) -> result<shape.Shape, string> effects {alloc} {
+  var points: array<space.Vec> = array.copy(array.view(struct.borrow(from, field=x)))
+  if falls { return shape.hull(array.view(points)) }
+  var corners: array<u32> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(from, field=tris)) { break }
+    array.push(corners, cast.wrap(array.get(struct.borrow(from, field=tris), i)))
+    i = i + 1
+  }
+  shape.mesh(array.view(points), array.view(corners))
+}
+fn add_things(run: ref<Run>, world: ref<scene.Scene>, lib: ref<library.Library>, picture: ref<frame.Frame>, start: f64) -> result<unit, codec.Error> effects {alloc} {
+  let total: u64 = scene.count(world, scene.OBJECTS)
+  // The parts of each body: which slot speaks for each drawn thing.
+  var holders: array<u64> = array.new()
+  var slot: u64 = 0
+  loop {
+    if slot == total { break }
+    let kind: string = kind_of(world, slot)
+    var holder: u64 = total
+    if scene.is_shape(kind) and not drawings.is_drawing(world, scene.id_at(world, scene.OBJECTS, slot)) and not option.is_some(try setup.cloth_of(world, scene.id_at(world, scene.OBJECTS, slot))) {
+      var role: Role = try role_of(world, slot)
+      // Hidden things are out of the way unless something is said about them.
+      if struct.borrow(run, field=set).solid and not is_hidden(world, slot) { holder = role.holder }
+      match struct.replace(role, option.none(), field=said) {
+        some(b) => { var held: setup.Body = b
+          holder = if is_said(held, "none") { total } else { role.holder } },
+        none => {},
+      }
+    }
+    array.push(holders, holder)
+    slot = slot + 1
+  }
+  slot = 0
+  loop {
+    if slot == total { break }
+    var parts: array<shape.Shape> = array.new()
+    var stuff: array<rigid.Matter> = array.new()
+    let id: u64 = scene.id_at(world, scene.OBJECTS, slot)
+    let place: space.Place = motion.object_place(world, slot, start)
+    let undo: space.Place = undone(place)
+    let given: option<setup.Body> = try setup.body_of(world, id)
+    let is_speaker: bool = option.is_some(given)
+    var b: setup.Body = match given { some(value) => value, none => setup.new_body(if is_led(world, slot) { "led" } else { "fixed" }), }
+    let number: u64 = rigid.count(struct.borrow(run, field=world))
+    var part: u64 = 0
+    loop {
+      if part == total { break }
+      if array.get(holders, part) == slot {
+        let size: space.Vec = array.borrow(struct.borrow(world, field=objects), part).size
+        let local: space.Place = space.inside(undo, motion.object_place(world, part, start))
+        let part_id: u64 = scene.id_at(world, scene.OBJECTS, part)
+        if seen.is_shaped(world, lib, part) {
+          var drawn: net.Net = seen.net_of(picture, part_id, undo, false)
+          var fine: net.Net = net.weld(drawn)
+          if net.count(fine) == 0 { array.push(parts, solid(kind_of(world, part), size, local)) } else { array.push(parts, try told(world, part_id, outline(fine, is_said(b, "free")))) }
+        } else { array.push(parts, solid(kind_of(world, part), size, local)) }
+        array.push(stuff, rigid.Matter {density: b.density, friction: b.friction, bounce: b.bounce, roll: b.roll})
+        array.push(struct.borrow(run, field=owners), scene.id_at(world, scene.OBJECTS, part))
+        array.push(struct.borrow(run, field=bodies), number)
+      }
+      part = part + 1
+    }
+    if array.len(parts) > 0 {
+      if is_speaker and array.get(holders, slot) != slot {
+        array.push(struct.borrow(run, field=owners), id)
+        array.push(struct.borrow(run, field=bodies), number)
+      }
+      let free: bool = is_said(b, "free")
+      let led: bool = is_said(b, "led")
+      var made: rigid.Body = rigid.body(id, if free { rigid.FREE } else if led { rigid.LED } else { rigid.FIXED }, place.at, space.rotation(place))
+      made.mass = b.mass
+      made.gravity = b.gravity
+      made.drag = b.drag
+      let _ = try told(world, id, rigid.add(struct.borrow(run, field=world), made, parts, stuff))
+      if free {
+        array.push(struct.borrow(run, field=moved), Moved {id: id, body: number})
+        if b.release > start {
+          rigid.take_in_hand(struct.borrow(run, field=world), number)
+          array.push(struct.borrow(run, field=led), Led {body: number, at: Anchor {kind: OBJECT, slot: slot, part: 0, local: space.here()}, release: b.release, tall: 1.0})
+        } else {
+          rigid.set_motion(struct.borrow(run, field=world), number, space.vec(b.vx, b.vy, b.vz), space.vec(space.radians(b.sx), space.radians(b.sy), space.radians(b.sz)))
+        }
+      }
+      if led { array.push(struct.borrow(run, field=led), Led {body: number, at: Anchor {kind: OBJECT, slot: slot, part: 0, local: space.here()}, release: 0.0, tall: 1.0}) }
+    } else {
+      if is_speaker and is_said(b, "free") { return result.err(bad(str.view(named(world, id)), "a free thing with a shape, or a group with shapes in it", "nothing that can fall")) }
+    }
+    slot = slot + 1
+  }
+  result.ok(())
+}
+fn add_people(run: ref<Run>, world: ref<scene.Scene>, start: f64) -> result<unit, codec.Error> effects {alloc} {
+  var slot: u64 = 0
+  loop {
+    if slot == scene.count(world, scene.ACTORS) { break }
+    let entry: ref<scene.Actor> = array.borrow(struct.borrow(world, field=actors), slot)
+    let hidden: bool = entry.hidden
+    let height: f64 = entry.height
+    let style: string = string.copy(str.view(struct.borrow(entry, field=style)))
+    let id: u64 = entry.id
+    var b: setup.Body = match try setup.body_of(world, id) { some(value) => value, none => setup.new_body("led"), }
+    var fall: option<u64> = option.none()
+    match try setup.fall_of(world, id) {
+      some(said) => {
+        fall = option.some(array.len(struct.borrow(run, field=falls)))
+        array.push(struct.borrow(run, field=falls), Fall {who: slot, slot: slot, id: id, made: chain.Made {body: 0, joint: 0}, from: said.at, push: space.vec(said.x, said.y, said.z),
+          mass: if said.mass > 0.0 { said.mass } else { chain.usual_mass(height) }, strength: said.strength, stiff_legs: str.eq(str.view(style), "Block"), was: array.new(), awake: if str.eq(str.view(style), "Block") { 0.0 } else { said.awake }, mind: alive.fresh(), habits: alive.habits(), rest: if said.rise and said.awake > 0.0 and not str.eq(str.view(style), "Block") { said.rest } else { -1.0 }, up: risen.down(), planned: option.none()})
+      },
+      none => {},
+    }
+    let in_the_way: bool = not is_said(b, "none") and not hidden and struct.borrow(run, field=set).solid
+    array.push(struct.borrow(run, field=people), Person {slot: slot, places: array.new(), joints: array.new(), style: style, height: height, first: 0, solid: in_the_way, fall: fall})
+    slot = slot + 1
+  }
+  pose_people(run, world, start)
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(run, field=people)) { break }
+    let p: ref<Person> = array.borrow(struct.borrow(run, field=people), i)
+    let solid_one: bool = p.solid
+    let height: f64 = p.height
+    let who: u64 = p.slot
+    let style: string = string.copy(str.view(struct.borrow(p, field=style)))
+    let id: u64 = scene.id_at(world, scene.ACTORS, who)
+    var b: setup.Body = match try setup.body_of(world, id) { some(value) => value, none => setup.new_body("led"), }
+    p.first = rigid.count(struct.borrow(run, field=world))
+    let falls: option<u64> = p.fall
+    match falls {
+      some(number) => {
+        try add_fall(run, world, i, number, start)
+        i = i + 1
+        continue },
+      none => {},
+    }
+    var k: u64 = 0
+    loop {
+      if k == actor.part_count(style) or not solid_one { break }
+      let part: actor.Part = actor.part(k, height, style)
+      // The eyes are only paint.
+      if not part.dark {
+        let now: Plain = plain(array.get(struct.borrow(array.borrow(struct.borrow(run, field=people), i), field=places), k))
+        let size: space.Vec = space.vec(part.size.x, part.size.y * now.tall, part.size.z)
+        var shapes: array<shape.Shape> = array.new()
+        array.push(shapes, solid(if part.round { "capsule" } else { "box" }, size, space.here()))
+        var stuff: array<rigid.Matter> = [rigid.Matter {density: 1000.0, friction: b.friction, bounce: b.bounce, roll: 0.0}]
+        let number: u64 = try told(world, id, rigid.add(struct.borrow(run, field=world), rigid.body(id, rigid.LED, now.place.at, space.rotation(now.place)), shapes, stuff))
+        array.push(struct.borrow(run, field=led), Led {body: number, at: Anchor {kind: PERSON, slot: i, part: k, local: space.here()}, release: 0.0, tall: now.tall})
+      }
+      k = k + 1
+    }
+    i = i + 1
+  }
+  result.ok(())
+}
+// Somebody who will fall: her chain, led by her movement until then. One who falls from the start has the speed she would have had.
+fn add_fall(run: ref<Run>, world: ref<scene.Scene>, who: u64, number: u64, start: f64) -> result<unit, codec.Error> effects {alloc} {
+  let f: ref<Fall> = array.borrow(struct.borrow(run, field=falls), number)
+  let id: u64 = f.id
+  let slot: u64 = f.slot
+  let from: f64 = f.from
+  let mass: f64 = f.mass
+  let height: f64 = array.borrow(struct.borrow(run, field=people), who).height
+  var places: array<space.Place> = array.copy(array.view(struct.borrow(array.borrow(struct.borrow(run, field=people), who), field=joints)))
+  let made: chain.Made = try told(world, id, chain.build(struct.borrow(run, field=world), id, height, mass, places))
+  // What the muscles hold on to at first.
+  var then: motion.Figure = motion.figure_at(world, slot, most_of(from, start))
+  var soon: motion.Figure = motion.figure_at(world, slot, start + 0.01)
+  var was: array<space.Quat> = array.new()
+  var i: u64 = 0
+  loop {
+    if (i == actor.JOINTS) { break }
+    array.push(was, chain.turn_at(struct.borrow(then, field=places), i))
+    let body: u64 = made.body + i
+    // An arm that is held farther out just then is not snapped back.
+    if i > 0 { rigid.allow(struct.borrow(run, field=world), made.joint + i - 1, array.get(was, i)) }
+    if from > start {
+      rigid.take_in_hand(struct.borrow(run, field=world), body)
+      array.push(struct.borrow(run, field=led), Led {body: body, at: Anchor {kind: LIMB, slot: who, part: i, local: space.here()}, release: from, tall: 1.0})
+    } else {
+      let one: space.Place = array.get(places, i)
+      let two: space.Place = array.get(struct.borrow(soon, field=places), i)
+      var by: space.Quat = space.then_by(space.rotation(two), space.back(space.rotation(one)))
+      if by.w < 0.0 { by = space.quat(-by.x, -by.y, -by.z, -by.w) }
+      let spin: space.Vec = space.vec(200.0 * by.x, 200.0 * by.y, 200.0 * by.z)
+      let middle: space.Vec = rigid.middle_of(struct.borrow(run, field=world), body)
+      let joint_speed: space.Vec = space.times(space.minus(two.at, one.at), 100.0)
+      rigid.set_motion(struct.borrow(run, field=world), body, space.plus(joint_speed, space.cross(spin, space.minus(middle, one.at))), spin)
+    }
+    i = i + 1
+  }
+  if from <= start { rigid.untangle(struct.borrow(run, field=world), made.body, actor.JOINTS) }
+  // The shove as she sees it, turned into the scene by the way she faces then.
+  let said: setup.Fall = match try setup.fall_of(world, id) { some(value) => value, none => setup.Fall {at: from}, }
+  let front: space.Vec = space.unit_or(space.flat(array.get(struct.borrow(then, field=places), actor.HIPS).z), space.vec(0.0, 0.0, 1.0))
+  let left: space.Vec = space.cross(space.vec(0.0, 1.0, 0.0), front)
+  let round: f64 = space.radians(said.way)
+  let shove: space.Vec = space.times(space.plus(space.times(front, fl.cos(round)), space.times(left, fl.sin(round))), said.push)
+  let kept: ref<Fall> = array.borrow(struct.borrow(run, field=falls), number)
+  kept.push = space.plus(kept.push, shove)
+  kept.made = made
+  let _ = struct.replace(kept, was, field=was)
+  result.ok(())
+}
+fn joint_body(run: ref<Run>, world: ref<scene.Scene>, id: u64, at: space.Vec) -> result<u64, codec.Error> effects {alloc} {
+  if id == 0 { return result.ok(0) }
+  match body_for(run, id) { some(body) => { return result.ok(body) }, none => {}, }
+  if option.is_some(scene.slot_of(world, scene.ACTORS, id)) {
+    // The part of the person that is nearest.
+    var best: option<u64> = option.none()
+    var far: f64 = 1.0e300
+    var i: u64 = 0
+    loop {
+      if i == rigid.count(struct.borrow(run, field=world)) { break }
+      if array.borrow(struct.borrow(struct.borrow(run, field=world), field=bodies), i).id == id {
+        let d: f64 = space.distance(rigid.owner_place(struct.borrow(run, field=world), i).at, at)
+        if d < far {
+          far = d
+          best = option.some(i)
+        }
+      }
+      i = i + 1
+    }
+    match best { some(body) => { return result.ok(body) }, none => {}, }
+  }
+  result.err(bad(str.view(named(world, id)), "a thing or person that is in the way or falls, to tie something to", "something that takes no part"))
+}
+fn add_joints(run: ref<Run>, world: ref<scene.Scene>) -> result<unit, codec.Error> effects {alloc} {
+  var slot: u64 = 0
+  loop {
+    if slot == scene.count(world, scene.OBJECTS) { break }
+    let id: u64 = scene.id_at(world, scene.OBJECTS, slot)
+    slot = slot + 1
+    match try setup.joint_of(world, id) {
+      some(found) => {
+        var j: setup.Joint = found
+        let kind: string = string.copy(str.view(struct.borrow(j, field=kind)))
+        let at: space.Vec = space.vec(j.x, j.y, j.z)
+        // The fixed or led one first, so that a hinge turns the free one forward.
+        let a: u64 = try joint_body(run, world, j.a, at)
+        let b: u64 = try joint_body(run, world, j.b, at)
+        let w: ref<rigid.World> = struct.borrow(run, field=world)
+        var made: rigid.Joint = rigid.joint(w, id, if str.eq(kind, "ball") { rigid.BALL } else if str.eq(kind, "hinge") { rigid.HINGE } else { rigid.GLUE }, b, a, at, space.vec(j.axis_x, j.axis_y, j.axis_z))
+        if str.eq(kind, "rope") {
+          // Between the middles of the two, or the place itself where the world holds it.
+          let end_a: space.Vec = if j.a == 0 { at } else { rigid.middle_of(w, a) }
+          let end_b: space.Vec = if j.b == 0 { at } else { rigid.middle_of(w, b) }
+          made = rigid.rope(w, id, b, end_b, a, end_a, j.low, j.high)
+        } else {
+          if j.low <= j.high {
+            made.low = space.radians(j.low)
+            made.high = space.radians(j.high)
+          }
+          made.drive = space.radians(j.drive)
+          made.torque = j.torque
+        }
+        made.breaks = j.breaks
+        made.twist = j.twist
+        if j.touch { made.touch = true }
+        let _ = try told(world, id, rigid.add_joint(w, made))
+        array.push(struct.borrow(run, field=joints), id)
+      },
+      none => {},
+    }
+  }
+  result.ok(())
+}
+// Which points of cloth made from a shape a pin's word means: by where they lie in the box around it, or at its hem.
+fn net_pins(c: ref<cloth.Cloth>, undo: space.Place, words: str) -> array<bool> effects {alloc} {
+  var low: space.Vec = space.vec(1.0e300, 1.0e300, 1.0e300)
+  var high: space.Vec = space.vec(-1.0e300, -1.0e300, -1.0e300)
+  var i: u64 = 0
+  loop {
+    if i == cloth.count(c) { break }
+    let p: space.Vec = space.point(undo, array.get(struct.borrow(c, field=x), i))
+    low = shape.low_of(low, p)
+    high = shape.high_of(high, p)
+    i = i + 1
+  }
+  var out: array<bool> = array.repeat(false, cloth.count(c))
+  if str.eq(words, "rim") {
+    i = 0
+    loop {
+      if i == array.len(struct.borrow(c, field=sides)) { break }
+      if (array.get(struct.borrow(c, field=wings), i / 2 * 2 + 1) == touch.NONE) { array.set(out, array.get(struct.borrow(c, field=sides), i), true) }
+      i = i + 1
+    }
+    return out
+  }
+  let near: f64 = 0.6 * c.spacing
+  let wide: f64 = most_of(high.x - low.x, 1.0e-9)
+  let deep: f64 = most_of(high.z - low.z, 1.0e-9)
+  i = 0
+  loop {
+    if i == cloth.count(c) { break }
+    let p: space.Vec = space.point(undo, array.get(struct.borrow(c, field=x), i))
+    let yes: bool = if str.eq(words, "top") { p.y > high.y - near } else if str.eq(words, "bottom") { p.y < low.y + near } else {
+      match setup.pin_covers(words, (p.x - low.x) / wide, (p.z - low.z) / deep, near / wide, near / deep) { some(covers) => covers, none => false, } }
+    array.set(out, i, yes)
+    i = i + 1
+  }
+  out
+}
+fn most_of(a: f64, b: f64) -> f64 effects {} { if a > b { a } else { b } }
+fn add_cloths(run: ref<Run>, world: ref<scene.Scene>, lib: ref<library.Library>, picture: ref<frame.Frame>, start: f64) -> result<unit, codec.Error> effects {alloc} {
+  var slot: u64 = 0
+  loop {
+    if slot == scene.count(world, scene.OBJECTS) { break }
+    let id: u64 = scene.id_at(world, scene.OBJECTS, slot)
+    let here: u64 = slot
+    slot = slot + 1
+    match try setup.cloth_of(world, id) {
+      some(found) => {
+        var said: setup.Cloth = found
+        let size: space.Vec = array.borrow(struct.borrow(world, field=objects), here).size
+        let place: space.Place = motion.object_place(world, here, start)
+        let longer: f64 = if size.x > size.z { size.x } else { size.z }
+        let spacing: f64 = if said.spacing > 0.0 { said.spacing } else { longer / 40.0 }
+        let fabric: cloth.Fabric = try setup.fabric_of(said)
+        let is_net: bool = not str.eq(str.view(kind_of(world, here)), "plane") or seen.is_shaped(world, lib, here)
+        var drawn: net.Net = if is_net { seen.net_of(picture, id, space.here(), not seen.is_shaped(world, lib, here)) } else { net.empty() }
+        var made: cloth.Cloth = try told(world, id, if is_net { cloth.from_net(id, drawn, spacing, fabric, if said.full { said.filling } else { 0.0 }, said.firm) }
+          else if said.sides > 0.0 { cloth.box_cushion(id, place, size.x, size.z, spacing, fabric, said.sides, said.filling, said.firm) } else if said.high > 0.0 { cloth.cushion(id, place, size.x, size.z, spacing, fabric, said.high, said.filling, said.firm) } else { cloth.sheet(id, place, size.x, size.z, spacing, fabric) })
+        made.apart = said.apart
+        made.piping = said.piping
+        made.tear = said.tear
+        let item: u64 = array.len(struct.borrow(run, field=cloths))
+        let across: u64 = made.across
+        let rows: u64 = made.along
+        // Half a spacing, as a share of each side, so that "u,v" means its nearest point.
+        let nx: f64 = cast.float(across)
+        let nz: f64 = cast.float(rows)
+        var done: array<bool> = array.repeat(false, cloth.count(made))
+        var p: u64 = 0
+        loop {
+          if p == array.len(struct.borrow(said, field=pins)) { break }
+          let pin: ref<setup.Pin> = array.borrow(struct.borrow(said, field=pins), p)
+          let words: string = string.copy(str.view(struct.borrow(pin, field=at)))
+          let to: u64 = pin.to
+          let strength: f64 = pin.strength
+          let chosen: array<bool> = if is_net { net_pins(made, undone(place), str.view(words)) } else { array.new() }
+          var i: u64 = 0
+          loop {
+            if i == (if is_net { cloth.count(made) } else { (across + 1) * (rows + 1) }) { break }
+            let u: f64 = cast.float(i % (across + 1))
+            let v: f64 = cast.float(i / (across + 1))
+            if not array.get(done, i) and (if is_net { array.get(chosen, i) } else { match setup.pin_covers(str.view(words), u / nx, v / nz, 0.5 / nx, 0.5 / nz) { some(yes) => yes, none => false, } }) {
+              array.set(done, i, true)
+              let at: space.Vec = array.get(struct.borrow(made, field=x), i)
+              let _ = cloth.pin(made, i, strength)
+              let holds: Anchor = anchor(run, world, if to == 0 { id } else { to }, space.place(space.still(), at), start)
+              array.push(struct.borrow(run, field=cloth_holds), Held {item: item, pin: i, at: holds})
+            }
+            i = i + 1
+          }
+          p = p + 1
+        }
+        array.push(struct.borrow(run, field=cloths), made)
+      },
+      none => {},
+    }
+  }
+  result.ok(())
+}
+// Is there anything soft in the scene that a person's surface matters to?
+fn has_soft(world: ref<scene.Scene>) -> bool effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(world, field=notes)) { return false }
+    let name: str = str.view(struct.borrow(array.borrow(struct.borrow(world, field=notes), i), field=name))
+    if str.eq(name, "sim.cloth") or str.eq(name, "sim.wear") or str.eq(name, "sim.hair") or str.eq(name, "sim.rope") { return true }
+    i = i + 1
+  }
+  false
+}
+// People with a surface: cloth and hair meet that, and pass the plain parts that solids bump into.
+fn add_dressed(run: ref<Run>, world: ref<scene.Scene>, lib: ref<library.Library>, start: f64) -> result<unit, codec.Error> effects {alloc} {
+  if not has_soft(world) { return result.ok(()) }
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(run, field=people)) { break }
+    let slot: u64 = array.borrow(struct.borrow(run, field=people), i).slot
+    let solid_one: bool = array.borrow(struct.borrow(run, field=people), i).solid
+    i = i + 1
+    if not solid_one { continue }
+    match wearer.wearer(struct.borrow(lib, field=people), world, slot) {
+      some(found) => {
+        var body: wearer.Wearer = found
+        wearer.go_to(body, world, start, 1.0)
+        wearer.stop(body)
+        let id: u64 = scene.id_at(world, scene.ACTORS, slot)
+        let friction: f64 = match try setup.body_of(world, id) { some(b) => b.friction, none => 0.5, }
+        array.push(struct.borrow(run, field=dressed), Dressed {body: body, id: id, friction: friction})
+        var n: u64 = 0
+        loop {
+          if n == rigid.count(struct.borrow(run, field=world)) { break }
+          if array.borrow(struct.borrow(struct.borrow(run, field=world), field=bodies), n).id == id { rigid.hide_from_soft(struct.borrow(run, field=world), n) }
+          n = n + 1
+        } },
+      none => {},
+    }
+  }
+  result.ok(())
+}
+const LINED: f64 = 0.15
+// Cut the clothes and put them around who is to wear them, standing at rest where she begins; `begin` lets them fall.
+fn add_wears(run: ref<Run>, world: ref<scene.Scene>, start: f64) -> result<unit, codec.Error> effects {alloc} {
+  var slot: u64 = 0
+  loop {
+    if slot == scene.count(world, scene.OBJECTS) { break }
+    let id: u64 = scene.id_at(world, scene.OBJECTS, slot)
+    let entry: ref<scene.Object> = array.borrow(struct.borrow(world, field=objects), slot)
+    let r: u8 = entry.r
+    let g: u8 = entry.g
+    let b: u8 = entry.b
+    slot = slot + 1
+    match try setup.wear_of(world, id) {
+      some(found) => {
+        var said: setup.Wear = found
+        var who: option<u64> = option.none()
+        var i: u64 = 0
+        loop {
+          if i == array.len(struct.borrow(run, field=dressed)) { break }
+          if array.borrow(struct.borrow(run, field=dressed), i).id == said.on { who = option.some(i) }
+          i = i + 1
+        }
+        let which: u64 = match who { some(value) => value, none => { return result.err(bad(str.view(named(world, id)), "clothes on a person of style Person, who is in the way of things", str.view(named(world, said.on)))) }, }
+        let body: ref<wearer.Wearer> = struct.borrow(array.borrow(struct.borrow(run, field=dressed), which), field=body)
+        let person: u64 = body.slot
+        var fabric: cloth.Fabric = try setup.named_fabric(str.view(struct.borrow(said, field=fabric)))
+        // Clothes are lined, so that they slip over what is worn below.
+        if fabric.friction > LINED { fabric.friction = LINED }
+        let outcome: result<tailor.Made, string> = tailor.make(body, id, setup.cut_of(said), fabric)
+        var made: tailor.Made = try told(world, id, outcome)
+        let item: u64 = array.len(struct.borrow(run, field=cloths))
+        i = 0
+        loop {
+          if i == array.len(struct.borrow(made, field=held)) { break }
+          let point: u64 = array.get(struct.borrow(made, field=held), i)
+          let at: space.Vec = array.get(struct.borrow(struct.borrow(made, field=cloth), field=x), point)
+          let spot: wearer.Spot = wearer.nearest(body, at, false)
+          array.push(struct.borrow(run, field=stitches), Stitch {who: which, spot: spot})
+          array.push(struct.borrow(run, field=cloth_holds), Held {item: item, pin: point, at: Anchor {kind: STITCH, slot: array.len(struct.borrow(run, field=stitches)) - 1, part: 0, local: space.here()}})
+          i = i + 1
+        }
+        // The fold of a collar goes with the chest.
+        match wearer.bone_place(body, "chest") {
+          some(chest) => {
+            i = 0
+            loop {
+              if i == array.len(struct.borrow(made, field=stands)) { break }
+              let point: u64 = array.get(struct.borrow(made, field=stands), i)
+              let at: space.Place = space.place(space.still(), array.get(struct.borrow(struct.borrow(made, field=cloth), field=x), point))
+              array.push(struct.borrow(run, field=cloth_holds), Held {item: item, pin: point, at: Anchor {kind: BONE, slot: which, part: chest.bone, local: space.inside(undone(chest.at), at)}})
+              array.push(struct.borrow(made, field=held), point)
+              i = i + 1
+            } },
+          none => {},
+        }
+        // From her own origin to where she stands.
+        cloth.carry_to(struct.borrow(made, field=cloth), motion.figure_at(world, person, start).root)
+        i = 0
+        loop {
+          if i == array.len(struct.borrow(made, field=held)) { break }
+          let _ = cloth.pin(struct.borrow(made, field=cloth), array.get(struct.borrow(made, field=held), i), 0.0)
+          i = i + 1
+        }
+        wearer.go_to(body, world, start, 0.0)
+        wearer.stop(body)
+        let sewn: cloth.Cloth = struct.replace(made, cloth.nothing(), field=cloth)
+        array.push(struct.borrow(run, field=cloths), sewn)
+        array.push(struct.borrow(run, field=wears), Worn {item: item, person: person, id: id, settle: said.settle, r: r, g: g, b: b})
+      },
+      none => {},
+    }
+  }
+  result.ok(())
+}
+fn add_ropes(run: ref<Run>, world: ref<scene.Scene>, start: f64) -> result<unit, codec.Error> effects {alloc} {
+  var slot: u64 = 0
+  loop {
+    if slot == scene.count(world, scene.OBJECTS) { break }
+    let id: u64 = scene.id_at(world, scene.OBJECTS, slot)
+    let entry: ref<scene.Object> = array.borrow(struct.borrow(world, field=objects), slot)
+    let r: u8 = entry.r
+    let g: u8 = entry.g
+    let b: u8 = entry.b
+    slot = slot + 1
+    match try setup.rope_of(world, id) {
+      some(found) => {
+        var said: setup.Rope = found
+        let from_here: space.Vec = space.vec(said.ax, said.ay, said.az)
+        let to: space.Vec = space.vec(said.bx, said.by, said.bz)
+        let way: f64 = space.distance(from_here, to)
+        let long: f64 = if said.length > way { said.length } else { way }
+        var made: strand.Lines = strand.create(id, strand.Fibre {weight: said.weight, bend: said.bend, radius: 0.5 * said.width, friction: said.friction, drag: 0.3, damping: 2.0})
+        made.shaped = false
+        // It starts as two straight halves that hang down as far as its spare length lets them.
+        let sag: f64 = 0.5 * fl.sqrt(if long * long > way * way { long * long - way * way } else { 0.0 })
+        var points: array<space.Vec> = array.new()
+        var i: u64 = 0
+        loop {
+          if i == said.points { break }
+          let n: f64 = cast.float(i)
+          let all: f64 = cast.float(said.points - 1)
+          let t: f64 = n / all
+          let down: f64 = sag * (1.0 - fl.abs(2.0 * t - 1.0))
+          array.push(points, space.plus(space.between(from_here, to, t), space.vec(0.0, -down, 0.0)))
+          i = i + 1
+        }
+        let _ = try told(world, id, strand.add(made, array.view(points), space.here(), 0))
+        // A rope has no shape of its own to go back to but straight.
+        made.shaped = false
+        let item: u64 = array.len(struct.borrow(run, field=lines))
+        var end: u64 = 0
+        loop {
+          if end == 2 or (end == 1 and said.loose) { break }
+          let at: space.Vec = if end == 0 { from_here } else { to }
+          let point: u64 = if end == 0 { 0 } else { said.points - 1 }
+          let where_to: Anchor = anchor(run, world, if end == 0 { said.a } else { said.b }, space.place(space.still(), at), start)
+          let pin: u64 = if where_to.kind == BODY { strand.hold_body(made, point, where_to.slot) } else { strand.hold(made, point, at) }
+          array.push(struct.borrow(run, field=line_holds), Held {item: item, pin: pin, at: where_to})
+          end = end + 1
+        }
+        array.push(struct.borrow(run, field=lines), made)
+        array.push(struct.borrow(run, field=tresses), Tress {id: id, is_rope: true, on: Anchor {kind: NOWHERE, slot: 0, part: 0, local: space.here()}, fill: no_fill(), width: said.width, r: r, g: g, b: b})
+      },
+      none => {},
+    }
+  }
+  result.ok(())
+}
+fn no_fill() -> strand.Fill effects {} {
+  strand.Fill {count: 0, clump: 0.0, stray: 0.0, seed: 0, flat: false, half: space.zero(), middle: space.zero(), up: space.vec(0.0, 1.0, 0.0), cap: 0.0, root_radius: 0.0, tip_radius: 0.0}
+}
+fn add_hair(run: ref<Run>, world: ref<scene.Scene>, start: f64) -> result<unit, codec.Error> effects {alloc} {
+  var list: u64 = 0
+  loop {
+    if list == 2 { break }
+    let which: u64 = if list == 0 { scene.OBJECTS } else { scene.ACTORS }
+    list = list + 1
+    var slot: u64 = 0
+    loop {
+      if slot == scene.count(world, which) { break }
+      let id: u64 = scene.id_at(world, which, slot)
+      let here: u64 = slot
+      slot = slot + 1
+      match try setup.hair_of(world, id) {
+        some(found) => {
+          var held: setup.Hair = found
+          var h: setup.Hair = try setup.styled(held)
+          var half: space.Vec = space.vec(0.1, 0.1, 0.1)
+          var middle: space.Vec = space.zero()
+          var flat: bool = false
+          var on: Anchor = Anchor {kind: NOWHERE, slot: 0, part: 0, local: space.here()}
+          if (which == scene.OBJECTS) {
+            let size: space.Vec = array.borrow(struct.borrow(world, field=objects), here).size
+            half = space.times(size, 0.5)
+            flat = str.eq(kind_of(world, here), "plane")
+            on = anchor(run, world, id, motion.object_place(world, here, start), start)
+          } else {
+            let p: ref<Person> = array.borrow(struct.borrow(run, field=people), here)
+            let style: string = string.copy(str.view(struct.borrow(p, field=style)))
+            // The head is the second part of a block figure and part number HEAD of the others.
+            let part: u64 = if str.eq(style, "Block") { 1 } else { actor.HEAD }
+            let head: actor.Part = actor.part(part, p.height, str.view(style))
+            // A ball that goes a little through a square head's sides and stays under its corners.
+            half = space.times(head.size, if head.round { 0.51 } else { 0.56 })
+            on = Anchor {kind: PERSON, slot: here, part: part, local: space.here()}
+            // On a head with a surface it grows on that.
+            var n: u64 = 0
+            loop {
+              if n == array.len(struct.borrow(run, field=dressed)) { break }
+              let one: ref<Dressed> = array.borrow(struct.borrow(run, field=dressed), n)
+              if one.id == id {
+                match wearer.skull(struct.borrow(one, field=body)) {
+                  some(skull) => {
+                    half = skull.half
+                    middle = skull.middle
+                    on = Anchor {kind: BONE, slot: n, part: skull.bone, local: space.here()} },
+                  none => {},
+                }
+              }
+              n = n + 1
+            }
+          }
+          let up: space.Vec = space.turned(space.about(space.vec(1.0, 0.0, 0.0), space.radians(-h.tilt)), space.vec(0.0, 1.0, 0.0))
+          var made: strand.Lines = strand.create(id, strand.Fibre {weight: 0.0003, bend: h.bend, radius: 0.003, friction: 0.3, drag: h.drag, damping: 6.0})
+          made.skip = 2
+          let fill: strand.Fill = strand.Fill {count: h.hairs, clump: h.clump, stray: h.stray, seed: h.seed, flat: flat, half: half, middle: middle, up: up, cap: h.cap,
+            root_radius: 0.5 * h.width, tip_radius: 0.15 * h.width}
+          mane.give(made, try mane.push_of(world, id), fill, h.guides)
+          let place: space.Place = stands(run, world, on, start)
+          let item: u64 = array.len(struct.borrow(run, field=lines))
+          var i: u64 = 0
+          loop {
+            if i == h.guides { break }
+            let grown: space.Place = strand.root_on(fill, i, h.guides, h.seed)
+            let root: space.Place = if flat { grown } else { strand.combed(grown, h.comb) }
+            var points: array<space.Vec> = strand.hair_shape(h.length, h.points, h.curl, h.coil, 6.283185307179586 * air.number(h.seed + 9, i))
+            let _ = try told(world, id, strand.add(made, array.view(points), space.inside(place, root), 2))
+            array.push(struct.borrow(run, field=line_holds), Held {item: item, pin: 2 * i, at: on_top(on, root)})
+            array.push(struct.borrow(run, field=line_holds), Held {item: item, pin: 2 * i + 1, at: on_top(on, space.inside(root, space.place(space.still(), array.get(points, 1))))})
+            i = i + 1
+          }
+          let r: u8 = cast.wrap(h.r)
+          let g: u8 = cast.wrap(h.g)
+          let b: u8 = cast.wrap(h.b)
+          array.push(struct.borrow(run, field=lines), made)
+          array.push(struct.borrow(run, field=tresses), Tress {id: id, is_rope: false, on: on, fill: fill, width: h.width, r: r, g: g, b: b})
+        },
+        none => {},
+      }
+    }
+  }
+  result.ok(())
+}
+fn on_top(on: Anchor, more: space.Place) -> Anchor effects {} { Anchor {kind: on.kind, slot: on.slot, part: on.part, local: space.inside(on.local, more)} }
+
+// A stage with nothing on it yet.
+fn bare(world: ref<scene.Scene>) -> result<Run, codec.Error> effects {alloc} {
+  try setup.problem(world)
+  let set: setup.World = try setup.world_of(world)
+  let start: f64 = set.start
+  var run: Run = Run {set: set, world: rigid.create(space.vec(0.0, -set.gravity, 0.0)), moved: array.new(), led: array.new(), people: array.new(), cloths: array.new(),
+    cloth_holds: array.new(), lines: array.new(), tresses: array.new(), line_holds: array.new(), joints: array.new(), bodies: array.new(), owners: array.new(), frame: 0, step: 0, begun: false,
+    heap: touch.heap(), veils: [veil.none(), veil.none()], dressed: array.new(), stitches: array.new(), wears: array.new(), put_on: 0, settled: 0, falls: array.new()}
+  // Body 0 is the world itself, for joints that hold on to nothing else.
+  var none_at_all: array<shape.Shape> = array.new()
+  var nothing: array<rigid.Matter> = array.new()
+  let _ = try told(world, 0, rigid.add(struct.borrow(run, field=world), rigid.body(0, rigid.FIXED, space.zero(), space.still()), none_at_all, nothing))
+  result.ok(run)
+}
+// What a picture of a bake needs besides its frames: how each cloth is cut, and the head each row of hair grows on. It is kept with the bake, so
+// that showing one takes neither the scene's models nor a tailor.
+// wide: for every cloth its uvs, piping; for every hair the egg its roots are on. small: for every cloth its thing, points, triangles, panels and tones.
+pub type Pattern = struct { wide: array<f64>, small: array<u32> }
+pub fn pattern_of(run: ref<Run>) -> Pattern effects {alloc} {
+  var out: Pattern = Pattern {wide: array.new(), small: array.new()}
+  let small: ref<array<u32>> = struct.borrow(out, field=small)
+  let wide: ref<array<f64>> = struct.borrow(out, field=wide)
+  array.push(small, cast.wrap(array.len(struct.borrow(run, field=cloths))))
+  array.push(small, cast.wrap(array.len(struct.borrow(run, field=tresses))))
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(run, field=cloths)) { break }
+    let c: ref<cloth.Cloth> = array.borrow(struct.borrow(run, field=cloths), i)
+    let tris: u64 = array.len(struct.borrow(c, field=tris))
+    array.push(small, cast.wrap(c.id))
+    array.push(small, cast.wrap(cloth.count(c)))
+    array.push(small, cast.wrap(tris / 3))
+    array.push(wide, c.piping)
+    var k: u64 = 0
+    loop {
+      if k == tris { break }
+      array.push(small, cast.wrap(array.get(struct.borrow(c, field=tris), k)))
+      array.push(wide, array.get(struct.borrow(c, field=uvs), 2 * k))
+      array.push(wide, array.get(struct.borrow(c, field=uvs), 2 * k + 1))
+      if k % 3 == 0 {
+        array.push(small, cast.wrap(array.get(struct.borrow(c, field=panel), k / 3)))
+        array.push(small, cast.wrap(array.get(struct.borrow(c, field=tone), k / 3)))
+      }
+      k = k + 1
+    }
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(run, field=tresses)) { break }
+    let f: strand.Fill = array.borrow(struct.borrow(run, field=tresses), i).fill
+    array.push(wide, f.half.x)
+    array.push(wide, f.half.y)
+    array.push(wide, f.half.z)
+    array.push(wide, f.middle.x)
+    array.push(wide, f.middle.y)
+    array.push(wide, f.middle.z)
+    i = i + 1
+  }
+  out
+}
+type Reading = struct { w: u64, s: u64, good: bool }
+fn next_small(p: ref<Pattern>, r: ref<Reading>, most: u64) -> u64 effects {} {
+  if r.s >= array.len(struct.borrow(p, field=small)) {
+    r.good = false
+    return 0
+  }
+  let v: u64 = cast.wrap(array.get(struct.borrow(p, field=small), r.s))
+  r.s = r.s + 1
+  if v > most { r.good = false }
+  if r.good { v } else { 0 }
+}
+fn next_wide(p: ref<Pattern>, r: ref<Reading>) -> f64 effects {} {
+  if r.w >= array.len(struct.borrow(p, field=wide)) {
+    r.good = false
+    return 0.0
+  }
+  let v: f64 = array.get(struct.borrow(p, field=wide), r.w)
+  r.w = r.w + 1
+  if not fl.is_finite(v) { r.good = false }
+  v
+}
+// The stage as pictures of a bake need it: who owns what, the cut of the cloth, where hair grows. It cannot go on from there.
+// none: the pattern does not fit the scene.
+pub fn open_shown(world: ref<scene.Scene>, p: ref<Pattern>) -> result<option<Run>, codec.Error> effects {alloc} {
+  var run: Run = try bare(world)
+  let start: f64 = struct.borrow(run, field=set).start
+  var lib: library.Library = library.empty()
+  var picture: frame.Frame = seen.look(world, lib, start)
+  try add_things(run, world, lib, picture, start)
+  try add_people(run, world, start)
+  var r: Reading = Reading {w: 0, s: 0, good: true}
+  let cloths: u64 = next_small(p, r, 100000)
+  let tresses: u64 = next_small(p, r, 100000)
+  var i: u64 = 0
+  loop {
+    if i == cloths or not r.good { break }
+    let id: u64 = next_small(p, r, 4294967295)
+    let points: u64 = next_small(p, r, cloth.MOST_POINTS)
+    let tris: u64 = next_small(p, r, 4000000)
+    var c: cloth.Cloth = cloth.nothing()
+    c.id = id
+    c.piping = next_wide(p, r)
+    var k: u64 = 0
+    loop {
+      if k == 3 * tris or not r.good { break }
+      let corner: u64 = next_small(p, r, 4294967295)
+      if corner >= points { r.good = false }
+      array.push(struct.borrow(c, field=tris), corner)
+      array.push(struct.borrow(c, field=uvs), next_wide(p, r))
+      array.push(struct.borrow(c, field=uvs), next_wide(p, r))
+      if k % 3 == 0 {
+        array.push(struct.borrow(c, field=panel), next_small(p, r, 4294967295))
+        array.push(struct.borrow(c, field=tone), next_small(p, r, 4294967295))
+      }
+      k = k + 1
+    }
+    c.x = array.repeat(space.zero(), if r.good { points } else { 0 })
+    array.push(struct.borrow(run, field=cloths), c)
+    i = i + 1
+  }
+  if not r.good { return result.ok(option.none()) }
+  // Which of them are clothes, and whose.
+  var slot: u64 = 0
+  loop {
+    if slot == scene.count(world, scene.OBJECTS) { break }
+    let id: u64 = scene.id_at(world, scene.OBJECTS, slot)
+    let entry: ref<scene.Object> = array.borrow(struct.borrow(world, field=objects), slot)
+    let red: u8 = entry.r
+    let green: u8 = entry.g
+    let blue: u8 = entry.b
+    slot = slot + 1
+    match try setup.wear_of(world, id) {
+      some(found) => {
+        var said: setup.Wear = found
+        var item: option<u64> = option.none()
+        i = 0
+        loop {
+          if i == cloths { break }
+          if array.borrow(struct.borrow(run, field=cloths), i).id == id { item = option.some(i) }
+          i = i + 1
+        }
+        match item {
+          some(at) => { match scene.slot_of(world, scene.ACTORS, said.on) { some(person) => { array.push(struct.borrow(run, field=wears), Worn {item: at, person: person, id: id, settle: said.settle, r: red, g: green, b: blue}) }, none => {}, } },
+          none => { return result.ok(option.none()) },
+        }
+      },
+      none => {},
+    }
+  }
+  try add_ropes(run, world, start)
+  try add_hair(run, world, start)
+  if array.len(struct.borrow(run, field=tresses)) != tresses { return result.ok(option.none()) }
+  i = 0
+  loop {
+    if i == tresses { break }
+    let half: space.Vec = space.vec(next_wide(p, r), next_wide(p, r), next_wide(p, r))
+    let middle: space.Vec = space.vec(next_wide(p, r), next_wide(p, r), next_wide(p, r))
+    var t: Tress = array.get(struct.borrow(run, field=tresses), i)
+    t.fill.half = half
+    t.fill.middle = middle
+    array.set(struct.borrow(run, field=tresses), i, t)
+    i = i + 1
+  }
+  if not r.good or r.w != array.len(struct.borrow(p, field=wide)) or r.s != array.len(struct.borrow(p, field=small)) { return result.ok(option.none()) }
+  result.ok(option.some(run))
+}
+// Set the stage for frame 0. The scene must have passed scene.problem.
+pub fn open(world: ref<scene.Scene>) -> result<Run, codec.Error> effects {alloc} {
+  var lib: library.Library = library.empty()
+  open_with(world, lib)
+}
+// The same with the scene's models, shaped bodies and people as they are drawn, not as boxes.
+pub fn open_with(world: ref<scene.Scene>, lib: ref<library.Library>) -> result<Run, codec.Error> effects {alloc} {
+  var run: Run = try bare(world)
+  let start: f64 = struct.borrow(run, field=set).start
+  var picture: frame.Frame = seen.look(world, lib, start)
+  try add_things(run, world, lib, picture, start)
+  try add_people(run, world, start)
+  try add_dressed(run, world, lib, start)
+  try add_joints(run, world)
+  try add_cloths(run, world, lib, picture, start)
+  try add_wears(run, world, start)
+  try add_ropes(run, world, start)
+  try add_hair(run, world, start)
+  result.ok(run)
+}
+fn air_of(run: ref<Run>) -> air.Air effects {} {
+  let set: ref<setup.World> = struct.borrow(run, field=set)
+  air.Air {way: space.vec(set.wind_x, set.wind_y, set.wind_z), gust: set.gust, density: set.air, seed: set.seed}
+}
+// Where everything that is held is to be at `time`.
+fn lead_all(run: ref<Run>, world: ref<scene.Scene>, time: f64) -> unit effects {alloc} {
+  pose_people(run, world, time)
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(run, field=falls)) { break }
+    let hips: u64 = array.borrow(struct.borrow(run, field=falls), i).made.body
+    if has_fallen(run, i, time) and (rigid.mode_of(struct.borrow(run, field=world), hips) == rigid.LED) { rigid.untangle(struct.borrow(run, field=world), hips, actor.JOINTS) }
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(run, field=falls)) { break }
+    if is_led_again(run, i) { stand_up(run, world, i, time) }
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(run, field=led)) { break }
+    var l: Led = array.get(struct.borrow(run, field=led), i)
+    var again: bool = false
+    if (l.at.kind == LIMB) { match array.borrow(struct.borrow(run, field=people), l.at.slot).fall { some(number) => { again = is_led_again(run, number) }, none => {}, } }
+    if again or l.release == 0.0 or time <= l.release + 1.0e-9 {
+      if l.at.kind == PERSON {
+        let now: Plain = plain(array.get(struct.borrow(array.borrow(struct.borrow(run, field=people), l.at.slot), field=places), l.at.part))
+        if fl.abs(now.tall - l.tall) > 1.0e-9 {
+          let p: ref<Person> = array.borrow(struct.borrow(run, field=people), l.at.slot)
+          let part: actor.Part = actor.part(l.at.part, p.height, str.view(struct.borrow(p, field=style)))
+          rigid.stretch(struct.borrow(run, field=world), l.body, 0, space.vec(part.size.x, part.size.y * now.tall, part.size.z))
+          l.tall = now.tall
+          array.set(struct.borrow(run, field=led), i, l)
+        }
+        rigid.lead(struct.borrow(run, field=world), l.body, now.place.at, space.rotation(now.place))
+      } else {
+        let place: space.Place = stands(run, world, l.at, time)
+        rigid.lead(struct.borrow(run, field=world), l.body, place.at, space.rotation(place))
+      }
+    } else { if rigid.mode_of(struct.borrow(run, field=world), l.body) == rigid.LED and l.release > 0.0 { rigid.let_go(struct.borrow(run, field=world), l.body) } }
+    i = i + 1
+  }
+  ()
+}
+// The same for what holds cloth and strands; those that hang on bodies go where the bodies have just gone.
+fn lead_soft(run: ref<Run>, world: ref<scene.Scene>, time: f64) -> unit effects {alloc} {
+  var i: u64 = 0
+  var item: u64 = 18446744073709551615
+  var pin: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(run, field=cloth_holds)) { break }
+    let h: Held = array.get(struct.borrow(run, field=cloth_holds), i)
+    i = i + 1
+    let at: space.Vec = stands(run, world, h.at, time).at
+    // A pin that let go is gone from the cloth's own list, so it is looked up by its point.
+    let c: ref<cloth.Cloth> = array.borrow(struct.borrow(run, field=cloths), h.item)
+    let pins: u64 = array.len(struct.borrow(c, field=pins))
+    if h.item != item {
+      item = h.item
+      pin = 0
+    }
+    var tried: u64 = 0
+    loop {
+      if tried == pins { break }
+      let n: u64 = (pin + tried) % pins
+      if array.borrow(struct.borrow(c, field=pins), n).point == h.pin {
+        cloth.lead(c, n, at)
+        pin = n + 1
+        break
+      }
+      tried = tried + 1
+    }
+  }
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(run, field=line_holds)) { break }
+    let h: Held = array.get(struct.borrow(run, field=line_holds), i)
+    let place: space.Place = stands(run, world, h.at, time)
+    let l: ref<strand.Lines> = array.borrow(struct.borrow(run, field=lines), h.item)
+    strand.lead(l, h.pin, place.at)
+    // Hair is held by two points for each row; the first says how its root is turned.
+    if l.skip == 2 and h.pin % 2 == 0 { strand.turn_root(l, h.pin / 2, space.rotation(place)) }
+    i = i + 1
+  }
+  ()
+}
+// What moves as it is told for soft things: people are SKIN, and to hair and ropes the cloth that has just made its step is one too.
+const SKIN: u64 = 0
+const LAID: u64 = 1
+fn lay_cloths(run: ref<Run>, still_here: bool) -> unit effects {alloc} {
+  let v: ref<veil.Veil> = array.borrow(struct.borrow(run, field=veils), LAID)
+  veil.empty(v)
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(run, field=cloths)) { break }
+    let c: ref<cloth.Cloth> = array.borrow(struct.borrow(run, field=cloths), i)
+    let to: view<space.Vec> = array.view(struct.borrow(c, field=x))
+    let tris: view<u64> = array.view(struct.borrow(c, field=tris))
+    if still_here { veil.lay(v, to, to, tris, false, 0.5 * c.fabric.thickness, c.fabric.friction) } else { veil.lay(v, array.view(struct.borrow(c, field=start)), to, tris, false, 0.5 * c.fabric.thickness, c.fabric.friction) }
+    i = i + 1
+  }
+  ()
+}
+// Everybody with a surface goes on to a moment. dressed: see wearer.go_to; only while clothes are put on is it below 1.
+fn lead_dressed(run: ref<Run>, world: ref<scene.Scene>, time: f64, dressed: f64) -> unit effects {alloc} {
+  let v: ref<veil.Veil> = array.borrow(struct.borrow(run, field=veils), SKIN)
+  veil.empty(v)
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(run, field=dressed)) { break }
+    let one: ref<Dressed> = array.borrow(struct.borrow(run, field=dressed), i)
+    let friction: f64 = one.friction
+    var share: f64 = 1.0
+    if dressed < 1.0 {
+      var k: u64 = 0
+      loop {
+        if k == array.len(struct.borrow(run, field=wears)) { break }
+        if array.get(struct.borrow(run, field=wears), k).person == struct.borrow(one, field=body).slot { share = dressed }
+        k = k + 1
+      }
+    }
+    wearer.go_to(struct.borrow(one, field=body), world, time, share)
+    wearer.lay(struct.borrow(one, field=body), v, friction)
+    i = i + 1
+  }
+  ()
+}
+// Putting the clothes on: they fall for a while around someone who stands at rest, who then takes the pose she begins with. How many steps
+// that takes, and one of them.
+fn dress_steps(run: ref<Run>, dt: f64) -> u64 effects {} {
+  var longest: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(run, field=wears)) { break }
+    let settle_for: f64 = array.get(struct.borrow(run, field=wears), i).settle
+    if settle_for > longest { longest = settle_for }
+    i = i + 1
+  }
+  whole_steps(longest / dt)
+}
+fn dress(run: ref<Run>, world: ref<scene.Scene>, dt: f64, step: u64, steps: u64) -> result<unit, codec.Error> effects {alloc} {
+  let start: f64 = struct.borrow(run, field=set).start
+  // The clothes stand last in the list; what else is cloth waits for the start.
+  var others: array<cloth.Cloth> = array.new()
+  var mine: array<cloth.Cloth> = array.new()
+  let first: u64 = array.get(struct.borrow(run, field=wears), 0).item
+  var every: array<cloth.Cloth> = ref.swap(struct.borrow(run, field=cloths), array.new())
+  loop {
+    if array.len(every) == 0 { break }
+    let one: cloth.Cloth = option.unwrap(array.pop(every))
+    if array.len(every) >= first { array.push(mine, one) } else { array.push(others, one) }
+  }
+  turn_round(mine)
+  turn_round(others)
+  let many: f64 = cast.float(steps)
+  let done: f64 = cast.float(step + 1)
+  lead_dressed(run, world, start, space.smooth((done / many - 0.25) / 0.55))
+  var k: u64 = 0
+  loop {
+    if k == array.len(struct.borrow(run, field=cloth_holds)) { break }
+    let h: Held = array.get(struct.borrow(run, field=cloth_holds), k)
+    if h.item >= first { lead_pin(array.borrow(mine, h.item - first), h.pin, stands(run, world, h.at, start).at) }
+    k = k + 1
+  }
+  var pushes: array<cloth.Push> = array.new()
+  let setting: cloth.Setting = cloth.Setting {gravity: struct.borrow(run, field=world).gravity, air: air.Air {way: space.zero(), gust: 0.0, density: struct.borrow(run, field=set).air, seed: 1}, time: start - (many - done + 1.0) * dt}
+  let skin: ref<veil.Veil> = array.borrow(struct.borrow(run, field=veils), SKIN)
+  var failed: option<codec.Error> = option.none()
+  match cloth.step_all(mine, struct.borrow(run, field=heap), skin, struct.borrow(run, field=world), setting, dt, struct.borrow(run, field=set).fine, pushes) {
+    ok(_) => {},
+    err(why) => { failed = option.some(bad(str.view(named(world, array.borrow(mine, why.which).id)), "a movement that can be followed", why.words)) },
+  }
+  turn_round(mine)
+  loop {
+    if array.len(mine) == 0 { break }
+    array.push(others, option.unwrap(array.pop(mine)))
+  }
+  let _ = ref.swap(struct.borrow(run, field=cloths), others)
+  match failed { some(why) => { return result.err(why) }, none => {}, }
+  if step + 1 == steps { lead_dressed(run, world, start, 1.0) }
+  result.ok(())
+}
+fn turn_round(list: ref<array<cloth.Cloth>>) -> unit effects {} {
+  var i: u64 = 0
+  let many: u64 = array.len(list)
+  loop {
+    if 2 * i + 1 >= many { break }
+    array.swap(list, i, many - 1 - i)
+    i = i + 1
+  }
+  ()
+}
+fn whole_steps(v: f64) -> u64 effects {} { cast.sat(fl.round(v)) }
+fn lead_pin(c: ref<cloth.Cloth>, point: u64, at: space.Vec) -> unit effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(c, field=pins)) { break }
+    if array.borrow(struct.borrow(c, field=pins), i).point == point {
+      cloth.lead(c, i, at)
+      break
+    }
+    i = i + 1
+  }
+  ()
+}
+fn soft_step(run: ref<Run>, world: ref<scene.Scene>, time: f64, dt: f64, hair_only: bool) -> result<unit, codec.Error> effects {alloc} {
+  var pushes: array<cloth.Push> = array.new()
+  let fine: u64 = struct.borrow(run, field=set).fine
+  let setting: cloth.Setting = cloth.Setting {gravity: struct.borrow(run, field=world).gravity, air: air_of(run), time: time}
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(run, field=cloths)) or hair_only { break }
+    i = i + 1
+  }
+  // All cloths go on together, as they lie on each other.
+  if i > 0 {
+    let skin: ref<veil.Veil> = array.borrow(struct.borrow(run, field=veils), SKIN)
+    match cloth.step_all(struct.borrow(run, field=cloths), struct.borrow(run, field=heap), skin, struct.borrow(run, field=world), setting, dt, fine, pushes) {
+      ok(_) => {},
+      err(why) => {
+        let id: u64 = array.borrow(struct.borrow(run, field=cloths), why.which).id
+        let gone: result<unit, string> = result.err(string.copy(why.words))
+        let _ = try told(world, id, gone)
+      },
+    }
+  }
+  if array.len(struct.borrow(run, field=lines)) > 0 { lay_cloths(run, hair_only) }
+  let joined: bool = try told(world, 0, mane.together(struct.borrow(run, field=lines), struct.borrow(run, field=world), struct.borrow(run, field=veils), setting, dt, fine))
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(run, field=lines)) { break }
+    let id: u64 = array.borrow(struct.borrow(run, field=lines), i).id
+    if not (hair_only and array.borrow(struct.borrow(run, field=tresses), i).is_rope) and not (joined and mane.pushes(array.borrow(struct.borrow(run, field=lines), i))) {
+      let _ = try told(world, id, strand.step(array.borrow(struct.borrow(run, field=lines), i), struct.borrow(run, field=world), struct.borrow(run, field=veils), setting, dt, fine, pushes))
+    }
+    i = i + 1
+  }
+  if hair_only { return result.ok(()) }
+  i = 0
+  loop {
+    if i == array.len(pushes) { break }
+    let p: cloth.Push = array.get(pushes, i)
+    rigid.push_on(struct.borrow(run, field=world), p.body, p.push, p.twist, p.shift, p.tilt)
+    i = i + 1
+  }
+  result.ok(())
+}
+// Before anything moves clothes are put on and hair hangs for a while. Called before the first still is taken; again does nothing.
+pub fn begin(run: ref<Run>, world: ref<scene.Scene>) -> result<unit, codec.Error> effects {alloc} {
+  loop { if try begin_on(run, world) { break } }
+  result.ok(())
+}
+// The same a step at a time, some hundredths of a second each: true when all of it is done.
+pub fn begin_on(run: ref<Run>, world: ref<scene.Scene>) -> result<bool, codec.Error> effects {alloc} {
+  if run.begun { return result.ok(true) }
+  let rate: f64 = cast.float(struct.borrow(run, field=set).rate * struct.borrow(run, field=set).steps)
+  let dt: f64 = 1.0 / rate
+  let dressing: u64 = dress_steps(run, dt)
+  if run.put_on < dressing {
+    let step: u64 = run.put_on
+    try dress(run, world, dt, step, dressing)
+    run.put_on = step + 1
+    return result.ok(false)
+  }
+  let settling: u64 = try settle_steps(run, world, dt)
+  if run.settled < settling {
+    let step: u64 = run.settled
+    if step == 0 and array.len(struct.borrow(run, field=dressed)) > 0 { stand_still(run) }
+    let left: f64 = cast.float(settling - step)
+    try soft_step(run, world, struct.borrow(run, field=set).start - left * dt, dt, true)
+    run.settled = step + 1
+    return result.ok(false)
+  }
+  run.begun = true
+  result.ok(true)
+}
+// Go on by one step of the time line.
+pub fn one_step(run: ref<Run>, world: ref<scene.Scene>) -> result<unit, codec.Error> effects {alloc} {
+  let rate: f64 = cast.float(struct.borrow(run, field=set).rate * struct.borrow(run, field=set).steps)
+  let dt: f64 = 1.0 / rate
+  let start: f64 = struct.borrow(run, field=set).start
+  try begin(run, world)
+  let done: f64 = cast.float(run.step + 1)
+  let time: f64 = start + done / rate
+  lead_all(run, world, time)
+  drive(run, world, time, dt)
+  match rigid.step(struct.borrow(run, field=world), dt, struct.borrow(run, field=set).small) { ok(_) => {}, err(why) => { return result.err(bad("simulation", "motion that can be followed", str.view(why))) }, }
+  let fallen: option<scene.Scene> = with_fallen(run, world, time)
+  match fallen {
+    some(changed) => { let _ = try soft_after(run, changed, time, dt) },
+    none => { let _ = try soft_after(run, world, time, dt) },
+  }
+  run.step = run.step + 1
+  result.ok(())
+}
+fn soft_after(run: ref<Run>, world: ref<scene.Scene>, time: f64, dt: f64) -> result<unit, codec.Error> effects {alloc} {
+  if array.len(struct.borrow(run, field=dressed)) > 0 { lead_dressed(run, world, time, 1.0) }
+  lead_soft(run, world, time)
+  soft_step(run, world, time - dt, dt, false)
+}
+// While hair settles its people stand as they begin.
+fn stand_still(run: ref<Run>) -> unit effects {alloc} {
+  let v: ref<veil.Veil> = array.borrow(struct.borrow(run, field=veils), SKIN)
+  veil.empty(v)
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(run, field=dressed)) { break }
+    let one: ref<Dressed> = array.borrow(struct.borrow(run, field=dressed), i)
+    wearer.stop(struct.borrow(one, field=body))
+    wearer.lay(struct.borrow(one, field=body), v, one.friction)
+    i = i + 1
+  }
+  ()
+}
+fn settle_steps(run: ref<Run>, world: ref<scene.Scene>, dt: f64) -> result<u64, codec.Error> effects {alloc} {
+  var longest: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(run, field=tresses)) { break }
+    let t: ref<Tress> = array.borrow(struct.borrow(run, field=tresses), i)
+    if not t.is_rope {
+      let id: u64 = t.id
+      match try setup.hair_of(world, id) { some(h) => { var held: setup.Hair = h
+          if held.settle > longest { longest = held.settle } }, none => {}, }
+    }
+    i = i + 1
+  }
+  result.ok(whole_steps(longest / dt))
+}
+// Go on by one whole frame.
+pub fn next(run: ref<Run>, world: ref<scene.Scene>) -> result<unit, codec.Error> effects {alloc} {
+  var i: u64 = 0
+  loop {
+    if i == struct.borrow(run, field=set).steps { break }
+    try one_step(run, world)
+    i = i + 1
+  }
+  run.frame = run.frame + 1
+  result.ok(())
+}
+// The moment on the scene's time line of a frame.
+pub fn frame_time(set: ref<setup.World>, number: u64) -> f64 effects {} {
+  let n: f64 = cast.float(number)
+  let rate: f64 = cast.float(set.rate)
+  set.start + n / rate
+}
+// How many frames the scene asks for, the first one, before anything has moved, included.
+pub fn frames(set: ref<setup.World>) -> u64 effects {} {
+  let rate: f64 = cast.float(set.rate)
+  let whole: u64 = cast.sat(fl.round(set.length * rate))
+  whole + 1
+}
+
+// ---------------------------------------------------------------- stills and states
+fn narrow(points: ref<array<space.Vec>>) -> array<f32> effects {alloc} {
+  var out: array<f32> = array.new()
+  array.reserve(out, array.len(points) * 3)
+  var i: u64 = 0
+  loop {
+    if i == array.len(points) { break }
+    let p: space.Vec = array.get(points, i)
+    array.push(out, cast.float(p.x))
+    array.push(out, cast.float(p.y))
+    array.push(out, cast.float(p.z))
+    i = i + 1
+  }
+  out
+}
+pub fn still(run: ref<Run>, world: ref<scene.Scene>) -> Still effects {alloc} {
+  let time: f64 = frame_time(struct.borrow(run, field=set), run.frame)
+  var out: Still = Still {number: run.frame, bodies: array.new(), cloths: array.new(), lines: array.new(), tops: array.new()}
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(run, field=moved)) { break }
+    let body: u64 = array.get(struct.borrow(run, field=moved), i).body
+    let at: space.Vec = rigid.owner_place(struct.borrow(run, field=world), body).at
+    let q: space.Quat = rigid.owner_turn(struct.borrow(run, field=world), body)
+    let b: ref<array<f64>> = struct.borrow(out, field=bodies)
+    array.push(b, at.x)
+    array.push(b, at.y)
+    array.push(b, at.z)
+    array.push(b, q.x)
+    array.push(b, q.y)
+    array.push(b, q.z)
+    array.push(b, q.w)
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(run, field=falls)) { break }
+    let first: u64 = struct.get(array.borrow(struct.borrow(run, field=falls), i), field=made).body
+    var k: u64 = 0
+    loop {
+      if (k == actor.JOINTS) { break }
+      let at: space.Vec = rigid.owner_place(struct.borrow(run, field=world), first + k).at
+      let q: space.Quat = rigid.owner_turn(struct.borrow(run, field=world), first + k)
+      var parts: array<f64> = [at.x, at.y, at.z, q.x, q.y, q.z, q.w]
+      var n: u64 = 0
+      loop {
+        if n == 7 { break }
+        array.push(struct.borrow(out, field=bodies), array.get(parts, n))
+        n = n + 1
+      }
+      k = k + 1
+    }
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(run, field=cloths)) { break }
+    let c: ref<cloth.Cloth> = array.borrow(struct.borrow(run, field=cloths), i)
+    var tris: array<u32> = array.new()
+    if c.version > 0 { tris = corners(c) }
+    array.push(struct.borrow(out, field=cloths), Sheet {points: narrow(struct.borrow(c, field=x)), tris: tris})
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(run, field=lines)) { break }
+    array.push(struct.borrow(out, field=lines), narrow(struct.borrow(array.borrow(struct.borrow(run, field=lines), i), field=x)))
+    let on: Anchor = array.borrow(struct.borrow(run, field=tresses), i).on
+    let place: space.Place = stands(run, world, on, time)
+    var parts: array<space.Vec> = [place.x, place.y, place.z, place.at]
+    var k: u64 = 0
+    loop {
+      if k == 4 { break }
+      array.push(struct.borrow(out, field=tops), array.get(parts, k).x)
+      array.push(struct.borrow(out, field=tops), array.get(parts, k).y)
+      array.push(struct.borrow(out, field=tops), array.get(parts, k).z)
+      k = k + 1
+    }
+    i = i + 1
+  }
+  out
+}
+// How many times cloth goes through cloth in a still, torn pieces left out. It puts the still's places into the run, which must be one that
+// is only looked at.
+pub fn crossings_in(run: ref<Run>, now: ref<Still>) -> u64 effects {alloc} {
+  var whole: array<cloth.Cloth> = array.new()
+  let _ = ref.swap(whole, ref.swap(struct.borrow(run, field=cloths), array.new()))
+  var kept: array<cloth.Cloth> = array.new()
+  var n: u64 = 0
+  loop {
+    if array.len(whole) == 0 { break }
+    var c: cloth.Cloth = option.unwrap(array.pop(whole))
+    let sheet: ref<Sheet> = array.borrow(struct.borrow(now, field=cloths), array.len(whole))
+    if array.len(struct.borrow(sheet, field=tris)) > 0 { continue }
+    let p: ref<array<f32>> = struct.borrow(sheet, field=points)
+    n = 0
+    loop {
+      if n == cloth.count(c) { break }
+      array.set(struct.borrow(c, field=x), n, space.vec(cast.float(array.get(p, 3 * n)), cast.float(array.get(p, 3 * n + 1)), cast.float(array.get(p, 3 * n + 2))))
+      n = n + 1
+    }
+    array.push(kept, c)
+  }
+  if array.len(kept) == 0 { return 0 }
+  cloth.crossings_of(kept)
+}
+pub fn corners(c: ref<cloth.Cloth>) -> array<u32> effects {alloc} {
+  var out: array<u32> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(c, field=tris)) { break }
+    array.push(out, cast.wrap(array.get(struct.borrow(c, field=tris), i)))
+    i = i + 1
+  }
+  out
+}
+pub fn pack(run: ref<Run>) -> array<f64> effects {alloc} {
+  var out: array<f64> = array.new()
+  array.push(out, cast.float(run.frame))
+  array.push(out, cast.float(run.step))
+  rigid.pack(struct.borrow(run, field=world), out)
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(run, field=falls)) { break }
+    alive.put(array.borrow(struct.borrow(run, field=falls), i).mind, out)
+    risen.put(struct.borrow(array.borrow(struct.borrow(run, field=falls), i), field=up), out)
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(run, field=cloths)) { break }
+    cloth.pack(array.borrow(struct.borrow(run, field=cloths), i), out)
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(run, field=lines)) { break }
+    strand.pack(array.borrow(struct.borrow(run, field=lines), i), out)
+    i = i + 1
+  }
+  out
+}
+// Into a run opened from the same scene. false: the numbers do not fit it.
+pub fn unpack(run: ref<Run>, world: ref<scene.Scene>, values: view<f64>) -> bool effects {alloc} {
+  var r: rigid.Reader = rigid.Reader {at: 0, good: true}
+  let frame_number: u64 = rigid.next_count(values, r, 9007199254740992)
+  let step: u64 = rigid.next_count(values, r, 9007199254740992)
+  if not r.good or step != frame_number * struct.borrow(run, field=set).steps { return false }
+  // Body parts stretch with the pose, so the people take the pose of that moment first.
+  let rate: f64 = cast.float(struct.borrow(run, field=set).rate * struct.borrow(run, field=set).steps)
+  let done: f64 = cast.float(step)
+  lead_all(run, world, struct.borrow(run, field=set).start + done / rate)
+  if not rigid.unpack(struct.borrow(run, field=world), values, r) { return false }
+  var n: u64 = 0
+  loop {
+    if n == array.len(struct.borrow(run, field=falls)) { break }
+    let mind: alive.Mind = alive.take(values, r)
+    let one: ref<Fall> = array.borrow(struct.borrow(run, field=falls), n)
+    one.mind = mind
+    let _ = struct.replace(one, risen.take(values, r), field=up)
+    let _ = struct.replace(one, option.none(), field=planned)
+    n = n + 1
+  }
+  let now: f64 = struct.borrow(run, field=set).start + done / rate
+  let fallen: option<scene.Scene> = with_fallen(run, world, now)
+  if array.len(struct.borrow(run, field=dressed)) > 0 { match fallen { some(changed) => { lead_dressed(run, changed, now, 1.0) }, none => { lead_dressed(run, world, now, 1.0) }, } }
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(run, field=cloths)) { break }
+    if not cloth.unpack(array.borrow(struct.borrow(run, field=cloths), i), values, r) { return false }
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(run, field=lines)) { break }
+    if not strand.unpack(array.borrow(struct.borrow(run, field=lines), i), values, r) { return false }
+    i = i + 1
+  }
+  run.frame = frame_number
+  run.step = step
+  run.begun = true
+  r.good and r.at == view.len(values)
+}

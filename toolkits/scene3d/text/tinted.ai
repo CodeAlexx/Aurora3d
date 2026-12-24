@@ -1,0 +1,612 @@
+// Runs of colour and mixed colours on a solid that was made from a drawing.
+//
+// A frame carries a colour at each corner of a mesh (frame.Mesh.inks), and every renderer blends them across the triangle in linear light. So the
+// triangles are cut along the lines where a run of colour has one and the same colour, close enough that what lies between two lines
+// differs by no more than a few of 255 steps, and cut exactly where it bends or jumps. What comes out has the colours of the file at every
+// corner and passes evenly between them; no renderer needs to know of it. Front, back, sides and edges are cut alike and stay closed.
+//
+// See-through is not in a frame. A half-clear part therefore shows what it comes to over the parts below it in the same drawing, worked out
+// here as a picture program would; where nothing lies below it is solid.
+module toolkit.scene3d.text.tinted
+import "../frame.ai" as frame
+import "../model/body.ai" as body
+import "../scene.ai" as scene
+import "../space.ai" as space
+import "region.ai" as region
+import std.draw as draw
+import std.float as fl
+import std.format.svg as svg
+
+// A run that repeats goes round so often within one part at most.
+pub const MOST_ROUNDS: u64 = 100
+// A part with more triangles than this is cut again, twice as coarsely: many half-clear runs over each other cross in very many places.
+const MOST_TRIANGLES: u64 = 50000
+// Between two lines a colour changes by this many of 255 steps at most. Blending in linear light instead of on the screen's own scale is off by less
+// than one step then.
+const STEP: f64 = 10.0
+
+// Parts that are drawn together before they are laid over what is below.
+pub type Group = struct { id: u32, clear: f64 }
+// One part of a drawing under a place, the lowest first. ink: 0xFFRRGGBB, 0 for that of the object; run: none, or one that is used instead, in
+// the space of the mesh. clear: 0 to 1. groups: the outermost first. where_: what it covers, in the space of the mesh; not asked of the last one, which is the
+// part the mesh was made from.
+pub type Layer = struct { ink: u32, clear: f64, run: array<svg.Gradient>, groups: array<Group>, where_: region.Loops }
+
+// at: the place, way: of the surface, u, v: on a picture, t: how far along the run in hand.
+type Corner = struct { at: space.Vec, way: space.Vec, u: f64, v: f64, t: f64 }
+// who: which set of layers lies there.
+type Tri = struct { a: Corner, b: Corner, c: Corner, who: u32 }
+
+fn mixed(a: Corner, b: Corner, s: f64, t: f64) -> Corner effects {} {
+  Corner {at: space.between(a.at, b.at, s), way: space.between(a.way, b.way, s), u: a.u + (b.u - a.u) * s, v: a.v + (b.v - a.v) * s, t: t}
+}
+fn before(a: space.Vec, b: space.Vec) -> bool effects {} { if a.x != b.x { a.x < b.x } else if a.y != b.y { a.y < b.y } else { a.z < b.z } }
+
+// ---------------------------------------------------------------- what a run needs
+// bends: where the colour bends or jumps. lines: along these it is cut. near: places this close to a line are on it. off: how far from straight t
+// may run along a side.
+type Plan = struct { bends: array<f64>, lines: array<f64>, near: f64, off: f64 }
+fn size_of(g: ref<svg.Gradient>) -> f64 effects {} { fl.hypot(fl.hypot(g.place.a, g.place.b), fl.hypot(g.place.c, g.place.d)) }
+// How much a run can change what is seen, in steps of 255: colour, how solid it is at most; clear, how far its colours are from those below it.
+type Weight = struct { colour: f64, clear: f64 }
+fn differ(a: svg.Shade, b: svg.Shade, w: Weight) -> f64 effects {} {
+  body.greater(fl.abs(a.r - b.r), body.greater(fl.abs(a.g - b.g), fl.abs(a.b - b.b))) * w.colour + fl.abs(a.opacity - b.opacity) * w.clear
+}
+type Span = struct { low: space.Vec, high: space.Vec, unknown: bool }
+fn reach(s: Span, l: ref<Layer>) -> Span effects {} {
+  var out: Span = s
+  if array.len(l.run) == 0 {
+    if l.ink == 0 { out.unknown = true }
+    let c: space.Vec = space.vec(cast.float((l.ink >> 16) & 255), cast.float((l.ink >> 8) & 255), cast.float(l.ink & 255))
+    return Span {low: body.low_of(out.low, c), high: body.high_of(out.high, c), unknown: out.unknown}
+  }
+  let g: ref<svg.Gradient> = array.borrow(l.run, 0)
+  var i: u64 = 0
+  loop {
+    if i == array.len(g.stops) { return out }
+    let k: draw.Color = array.get(g.stops, i).colour
+    let c: space.Vec = space.vec(cast.float(k.r), cast.float(k.g), cast.float(k.b))
+    out = Span {low: body.low_of(out.low, c), high: body.high_of(out.high, c), unknown: out.unknown}
+    i += 1
+  }
+  out
+}
+fn weight_of(layers: ref<array<Layer>>, k: u64) -> Weight effects {} {
+  var s: Span = Span {low: space.vec(255.0, 255.0, 255.0), high: space.zero(), unknown: false}
+  var i: u64 = 0
+  loop {
+    if i > k { break }
+    s = reach(s, array.borrow(layers, i))
+    i += 1
+  }
+  let d: space.Vec = space.minus(s.high, s.low)
+  let clear: f64 = array.borrow(layers, k).clear
+  Weight {colour: clear, clear: clear * (if s.unknown { 255.0 } else { body.greater(d.x, body.greater(d.y, d.z)) })}
+}
+// Whether nothing below a layer is seen.
+fn is_solid(l: ref<Layer>) -> bool effects {} {
+  if l.clear < 1.0 or array.len(l.groups) > 0 { return false }
+  if array.len(l.run) == 0 { return true }
+  let g: ref<svg.Gradient> = array.borrow(l.run, 0)
+  var i: u64 = 0
+  loop {
+    if i == array.len(g.stops) { return true }
+    if array.get(g.stops, i).opacity < 1.0 { return false }
+    i += 1
+  }
+  true
+}
+// wide: how large the mesh is.
+fn plan(g: ref<svg.Gradient>, low: f64, high: f64, wide: f64, w: Weight, coarse: f64) -> result<Plan, string> effects {alloc} {
+  var found: array<f64> = match svg.gradient_bends(g, low, high, MOST_ROUNDS) { some(list) => list, none => { return result.err("a run of colour repeats too often in one part of the drawing") }, }
+  // The part need not reach as far as the first and the last of them.
+  var bends: array<f64> = [low]
+  var j: u64 = 0
+  loop {
+    if j == array.len(found) { break }
+    if array.get(found, j) > low { array.push(bends, array.get(found, j)) }
+    j += 1
+  }
+  if high > array.get(bends, array.len(bends) - 1) { array.push(bends, high) }
+  var out: Plan = Plan {bends: bends, lines: array.new(), near: 0.0000004 * wide * size_of(g), off: 1.0e300}
+  let n: u64 = array.len(out.bends)
+  var jumps: bool = false
+  var i: u64 = 0
+  loop {
+    if i == n { break }
+    let from: f64 = array.get(out.bends, i)
+    array.push(out.lines, from)
+    if differ(svg.gradient_shade(g, from, true), svg.gradient_shade(g, from, false), w) > 1.0 { jumps = true }
+    if i + 1 < n {
+      let to: f64 = array.get(out.bends, i + 1)
+      let much: f64 = differ(svg.gradient_shade(g, from, false), svg.gradient_shade(g, to, true), w)
+      // Many rounds of a run are small ones, where fewer lines do.
+      let parts: f64 = body.lesser(fl.ceil(much / (STEP * coarse)), body.greater(2.0, fl.ceil(1200.0 / body.count_f(n))))
+      if much > 1.0 { out.off = body.lesser(out.off, 1.5 * (to - from) / much) }
+      var k: f64 = 1.0
+      loop {
+        if k >= parts { break }
+        array.push(out.lines, from + (to - from) * k / parts)
+        k += 1.0
+      }
+    }
+    i += 1
+  }
+  // The line along which a colour jumps is seen itself, and is to look round.
+  // Nothing needs to be finer than that.
+  let round: f64 = 0.0004 * wide * size_of(g)
+  out.off = coarse * (if jumps { round } else { body.greater(out.off, round) })
+  result.ok(out)
+}
+// The line a value is on, or the value.
+fn settled(p: ref<Plan>, t: f64) -> f64 effects {} {
+  let i: u64 = beyond(p.lines, t)
+  if i < array.len(p.lines) { if array.get(p.lines, i) - t <= p.near { return array.get(p.lines, i) } }
+  if i > 0 { if t - array.get(p.lines, i - 1) <= p.near { return array.get(p.lines, i - 1) } }
+  t
+}
+// The first of a rising list that is more than t.
+fn beyond(list: ref<array<f64>>, t: f64) -> u64 effects {} {
+  var low: u64 = 0
+  var high: u64 = array.len(list)
+  loop {
+    if low == high { return low }
+    let m: u64 = (low + high) / 2
+    if array.get(list, m) > t { high = m } else { low = m + 1 }
+  }
+  low
+}
+
+// ---------------------------------------------------------------- cutting
+// Whether the run along a side is too far from an even one. It is asked of a side alone, so that two triangles always agree about theirs.
+fn bowed(g: ref<svg.Gradient>, p: ref<Plan>, one: Corner, two: Corner) -> bool effects {} {
+  let first: bool = before(one.at, two.at)
+  let a: Corner = if first { one } else { two }
+  let b: Corner = if first { two } else { one }
+  if a.at.x == b.at.x and a.at.y == b.at.y { return false }
+  var most: f64 = 0.0
+  var least: f64 = body.lesser(a.t, b.t)
+  var i: u64 = 1
+  loop {
+    if i == 4 { break }
+    let s: f64 = 0.25 * body.count_f(i)
+    let q: space.Vec = space.between(a.at, b.at, s)
+    let t: f64 = svg.gradient_at(g, q.x, q.y)
+    most = body.greater(most, fl.abs(t - (a.t + (b.t - a.t) * s)))
+    least = body.lesser(least, t)
+    i += 1
+  }
+  // Beyond its end a run that does not repeat has one colour, and the further out a side lies the less of its error reaches in to there.
+  most > p.off * (if g.spread == svg.Spread.Pad { body.greater(1.0, least) } else { 1.0 })
+}
+fn halved(g: ref<svg.Gradient>, a: Corner, b: Corner) -> Corner effects {} {
+  let first: bool = before(a.at, b.at)
+  var m: Corner = mixed(if first { a } else { b }, if first { b } else { a }, 0.5, 0.0)
+  m.t = svg.gradient_at(g, m.at.x, m.at.y)
+  m
+}
+fn tri(a: Corner, b: Corner, c: Corner, who: u32) -> Tri effects {} { Tri {a: a, b: b, c: c, who: who} }
+// Triangles small enough that a radial run is as good as even along each side. false: there would be more than `most`.
+fn refined(g: ref<svg.Gradient>, p: ref<Plan>, list: ref<array<Tri>>, most: u64) -> bool effects {alloc} {
+  if not g.radial { return true }
+  var todo: array<Tri> = array.new()
+  let _ = ref.swap(todo, ref.swap(list, array.new()))
+  loop {
+    let one: Tri = match array.pop(todo) { some(value) => value, none => { return true }, }
+    var ab: bool = bowed(g, p, one.a, one.b)
+    var bc: bool = bowed(g, p, one.b, one.c)
+    var ca: bool = bowed(g, p, one.c, one.a)
+    let many: u64 = (if ab { 1 } else { 0 }) + (if bc { 1 } else { 0 }) + (if ca { 1 } else { 0 })
+    if many == 0 {
+      array.push(list, one)
+      continue
+    }
+    if array.len(list) + array.len(todo) > most { return false }
+    // Turned so that one cut is on the first side, and with two the uncut one is the last.
+    var a: Corner = one.a
+    var b: Corner = one.b
+    var c: Corner = one.c
+    if (many == 1 and bc) or (many == 2 and not ab) {
+      a = one.b
+      b = one.c
+      c = one.a
+    } else if (many == 1 and ca) or (many == 2 and not bc) {
+      a = one.c
+      b = one.a
+      c = one.b
+    }
+    let m: Corner = halved(g, a, b)
+    if many == 1 {
+      array.push(todo, tri(a, m, c, one.who))
+      array.push(todo, tri(m, b, c, one.who))
+      continue
+    }
+    let n: Corner = halved(g, b, c)
+    array.push(todo, tri(m, b, n, one.who))
+    if many == 2 {
+      array.push(todo, tri(a, m, n, one.who))
+      array.push(todo, tri(a, n, c, one.who))
+      continue
+    }
+    let o: Corner = halved(g, c, a)
+    array.push(todo, tri(a, m, o, one.who))
+    array.push(todo, tri(m, n, o, one.who))
+    array.push(todo, tri(o, n, c, one.who))
+  }
+  true
+}
+fn fan(out: ref<array<Tri>>, ring: ref<array<Corner>>, who: u32) -> unit effects {alloc} {
+  var i: u64 = 2
+  loop {
+    if i >= array.len(ring) { return () }
+    array.push(out, tri(array.get(ring, 0), array.get(ring, i - 1), array.get(ring, i), who))
+    i += 1
+  }
+}
+// Every triangle cut along the lines of a plan. A side is always cut from its lower end up, so that both its triangles get the same
+// places. false: there would be more than `most`.
+fn sliced(p: ref<Plan>, list: ref<array<Tri>>, most: u64) -> bool effects {alloc} {
+  var from: array<Tri> = array.new()
+  let _ = ref.swap(from, ref.swap(list, array.new()))
+  var i: u64 = 0
+  loop {
+    if i == array.len(from) { return true }
+    let one: Tri = array.get(from, i)
+    i += 1
+    let low: f64 = body.lesser(one.a.t, body.lesser(one.b.t, one.c.t))
+    let high: f64 = body.greater(one.a.t, body.greater(one.b.t, one.c.t))
+    var k: u64 = beyond(p.lines, low)
+    var ring: array<Corner> = [one.a, one.b, one.c]
+    loop {
+      if k == array.len(p.lines) { break }
+      let l: f64 = array.get(p.lines, k)
+      k += 1
+      if l >= high { break }
+      var below: array<Corner> = array.new()
+      var above: array<Corner> = array.new()
+      var j: u64 = 0
+      loop {
+        if j == array.len(ring) { break }
+        let a: Corner = array.get(ring, j)
+        let b: Corner = array.get(ring, (j + 1) % array.len(ring))
+        if a.t <= l { array.push(below, a) }
+        if a.t >= l { array.push(above, a) }
+        if (a.t < l and b.t > l) or (a.t > l and b.t < l) {
+          let c: Corner = if a.t < b.t { mixed(a, b, (l - a.t) / (b.t - a.t), l) } else { mixed(b, a, (l - b.t) / (a.t - b.t), l) }
+          array.push(below, c)
+          array.push(above, c)
+        }
+        j += 1
+      }
+      fan(list, below, one.who)
+      let _ = ref.swap(ring, above)
+      if array.len(list) > most { return false }
+    }
+    fan(list, ring, one.who)
+  }
+  true
+}
+fn measured(g: ref<svg.Gradient>, c: Corner) -> Corner effects {} {
+  var out: Corner = c
+  out.t = svg.gradient_at(g, c.at.x, c.at.y)
+  out
+}
+fn put_on(p: ref<Plan>, c: Corner) -> Corner effects {} {
+  var out: Corner = c
+  out.t = settled(p, c.t)
+  out
+}
+
+// ---------------------------------------------------------------- colours
+// own: how much of it is the colour of the object, which nobody knows here. The parts are already multiplied by `much`, the opacity.
+type Mix = struct { r: f64, g: f64, b: f64, much: f64, own_part: f64 }
+fn nothing() -> Mix effects {} { Mix {r: 0.0, g: 0.0, b: 0.0, much: 0.0, own_part: 0.0} }
+fn over(top: Mix, below: Mix, clear: f64) -> Mix effects {} {
+  let k: f64 = 1.0 - top.much * clear
+  Mix {r: top.r * clear + below.r * k, g: top.g * clear + below.g * k, b: top.b * clear + below.b * k, much: top.much * clear + below.much * k, own_part: top.own_part * clear + below.own_part * k}
+}
+fn flat(r: f64, g: f64, b: f64, much: f64) -> Mix effects {} { Mix {r: r * much, g: g * much, b: b * much, much: much, own_part: 0.0} }
+fn along(g: ref<svg.Gradient>, p: ref<Plan>, at: space.Vec) -> f64 effects {} { settled(p, svg.gradient_at(g, at.x, at.y)) }
+// A layer at a corner of a triangle. The triangle lies between two lines of the run, as a whole: a corner on one of them has the colour of that
+// side, where it jumps, and one that a later cut has put on the straight way between two places of a round line is taken as on the line.
+fn shade(l: ref<Layer>, p: ref<Plan>, at: space.Vec, one: Tri, clear: f64) -> Mix effects {} {
+  if array.len(l.run) > 0 {
+    let g: ref<svg.Gradient> = array.borrow(l.run, 0)
+    let middle: f64 = (along(g, p, one.a.at) + along(g, p, one.b.at) + along(g, p, one.c.at)) / 3.0
+    let k: u64 = beyond(p.lines, middle)
+    let low: f64 = if k > 0 { array.get(p.lines, k - 1) } else { -1.0e300 }
+    let high: f64 = if k < array.len(p.lines) { array.get(p.lines, k) } else { 1.0e300 }
+    let t: f64 = body.greater(low, body.lesser(high, along(g, p, at)))
+    let s: svg.Shade = svg.gradient_shade(g, t, t == high)
+    return flat(s.r, s.g, s.b, if clear > 0.0 { s.opacity * clear } else { 1.0 })
+  }
+  let much: f64 = if clear > 0.0 { clear } else { 1.0 }
+  if l.ink == 0 { return Mix {r: 0.0, g: 0.0, b: 0.0, much: much, own_part: much} }
+  flat(cast.float((l.ink >> 16) & 255), cast.float((l.ink >> 8) & 255), cast.float(l.ink & 255), much)
+}
+fn byte_of(v: f64) -> u32 effects {} {
+  let b: u8 = cast.sat(fl.round(v))
+  cast.wrap(b)
+}
+fn ink_at(layers: ref<array<Layer>>, plans: ref<array<Plan>>, set: ref<array<u32>>, at: space.Vec, one: Tri) -> u32 effects {alloc} {
+  // What has been drawn so far in each group that is open, the whole picture first.
+  var held: array<Mix> = [nothing()]
+  var open: array<Group> = array.new()
+  var i: u64 = 0
+  loop {
+    let over_all: bool = i == array.len(set)
+    let which: u64 = if over_all { 0 } else { body.at32(set, i) }
+    var same: u64 = 0
+    if not over_all {
+      let groups: ref<array<Group>> = struct.borrow(array.borrow(layers, which), field=groups)
+      loop {
+        if same == array.len(groups) or same == array.len(open) { break }
+        if array.get(groups, same).id != array.get(open, same).id { break }
+        same += 1
+      }
+    }
+    loop {
+      if array.len(open) == same { break }
+      let g: Group = option.unwrap(array.pop(open))
+      let top: Mix = option.unwrap(array.pop(held))
+      let last: u64 = array.len(held) - 1
+      array.set(held, last, over(top, array.get(held, last), g.clear))
+    }
+    if over_all { break }
+    let l: ref<Layer> = array.borrow(layers, which)
+    loop {
+      if same == array.len(l.groups) { break }
+      array.push(open, array.get(l.groups, same))
+      array.push(held, nothing())
+      same += 1
+    }
+    let last: u64 = array.len(held) - 1
+    array.set(held, last, over(shade(l, array.borrow(plans, which), at, one, l.clear), array.get(held, last), 1.0))
+    i += 1
+  }
+  var m: Mix = array.get(held, 0)
+  // Where it is wholly clear and nothing lies below, its colour without that.
+  if not (m.much > 0.000001) {
+    let which: u64 = body.at32(set, array.len(set) - 1)
+    m = shade(array.borrow(layers, which), array.borrow(plans, which), at, one, 0.0)
+  }
+  // The colour of the object cannot be mixed: the larger part decides.
+  if m.own_part * 2.0 > m.much { return 0 }
+  let k: f64 = 1.0 / (m.much - m.own_part)
+  0xFF000000 | (byte_of(m.r * k) << 16) | (byte_of(m.g * k) << 8) | byte_of(m.b * k)
+}
+
+// ---------------------------------------------------------------- the whole
+fn corner_of(m: ref<frame.Mesh>, i: u64) -> Corner effects {} {
+  let v: u64 = body.at32(m.indices, i)
+  Corner {at: space.vec(cast.float(array.get(m.positions, v * 3)), cast.float(array.get(m.positions, v * 3 + 1)), cast.float(array.get(m.positions, v * 3 + 2))),
+    way: space.vec(cast.float(array.get(m.normals, v * 3)), cast.float(array.get(m.normals, v * 3 + 1)), cast.float(array.get(m.normals, v * 3 + 2))),
+    u: cast.float(array.get(m.uvs, v * 2)), v: cast.float(array.get(m.uvs, v * 2 + 1)), t: 0.0}
+}
+fn middle_of(t: Tri) -> space.Vec effects {} { space.vec((t.a.at.x + t.b.at.x + t.c.at.x) / 3.0, (t.a.at.y + t.b.at.y + t.c.at.y) / 3.0, 0.0) }
+fn same_set(a: ref<array<u32>>, b: ref<array<u32>>) -> bool effects {} {
+  if array.len(a) != array.len(b) { return false }
+  var i: u64 = 0
+  loop {
+    if i == array.len(a) { return true }
+    if array.get(a, i) != array.get(b, i) { return false }
+    i += 1
+  }
+  true
+}
+// Triangles cut for one run after another. false: they are too many.
+fn cut_all(list: ref<array<Tri>>, layers: ref<array<Layer>>, used: ref<array<bool>>, plans: ref<array<Plan>>, wide: f64, coarse: f64, most: u64) -> result<bool, string> effects {alloc} {
+  var good: bool = true
+  var k: u64 = 0
+  loop {
+    if k == array.len(layers) { return result.ok(good) }
+    let runs: ref<array<svg.Gradient>> = struct.borrow(array.borrow(layers, k), field=run)
+    var p: Plan = Plan {bends: array.new(), lines: array.new(), near: 0.0, off: 1.0e300}
+    if array.len(runs) > 0 and array.get(used, k) {
+      let g: ref<svg.Gradient> = array.borrow(runs, 0)
+      var from: f64 = 1.0e300
+      var to: f64 = -1.0e300
+      var i: u64 = 0
+      loop {
+        if i == array.len(list) { break }
+        let one: Tri = array.get(list, i)
+        let now: Tri = tri(measured(g, one.a), measured(g, one.b), measured(g, one.c), one.who)
+        from = body.lesser(from, body.lesser(now.a.t, body.lesser(now.b.t, now.c.t)))
+        to = body.greater(to, body.greater(now.a.t, body.greater(now.b.t, now.c.t)))
+        array.set(list, i, now)
+        i += 1
+      }
+      // The middle of a round one may lie inside a triangle.
+      if g.radial { from = body.lesser(from, -g.fr / (1.0 - g.fr)) }
+      if not fl.is_finite(from) or not fl.is_finite(to) { return result.err("a run of colour has no size") }
+      p = try plan(g, from, to, wide, weight_of(layers, k), coarse)
+      if good { good = refined(g, p, list, most) }
+      i = 0
+      loop {
+        if i == array.len(list) or not good { break }
+        let one: Tri = array.get(list, i)
+        array.set(list, i, tri(put_on(p, one.a), put_on(p, one.b), put_on(p, one.c), one.who))
+        i += 1
+      }
+      if good { good = sliced(p, list, most) }
+    }
+    array.push(plans, p)
+    k += 1
+  }
+  result.ok(good)
+}
+// A mesh of solid.marked with the colours of the layers. Its triangles lie wholly inside or outside of what each layer covers.
+pub fn painted(m: ref<frame.Mesh>, layers: ref<array<Layer>>) -> result<frame.Mesh, string> effects {alloc} {
+  let many: u64 = array.len(m.indices) / 3
+  let last: u64 = array.len(layers) - 1
+  var low: space.Vec = space.vec(1.0e300, 1.0e300, 0.0)
+  var high: space.Vec = space.vec(-1.0e300, -1.0e300, 0.0)
+  var list: array<Tri> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == many { break }
+    let t: Tri = tri(corner_of(m, i * 3), corner_of(m, i * 3 + 1), corner_of(m, i * 3 + 2), 0)
+    low = body.low_of(body.low_of(body.low_of(low, t.a.at), t.b.at), t.c.at)
+    high = body.high_of(body.high_of(body.high_of(high, t.a.at), t.b.at), t.c.at)
+    array.push(list, t)
+    i += 1
+  }
+  let wide: f64 = body.greater(high.x - low.x, high.y - low.y)
+  // Which layers lie at each triangle. Sides are asked a little further in.
+  var sets: array<array<u32>> = array.new()
+  var used: array<bool> = array.repeat(false, last + 1)
+  array.set(used, last, true)
+  i = 0
+  loop {
+    if i == many { break }
+    var one: Tri = array.get(list, i)
+    let p: space.Vec = middle_of(one)
+    let x: f64 = p.x - (one.a.way.x + one.b.way.x + one.c.way.x) * 0.0000015 * wide
+    let y: f64 = p.y - (one.a.way.y + one.b.way.y + one.c.way.y) * 0.0000015 * wide
+    var set: array<u32> = array.new()
+    var k: u64 = 0
+    loop {
+      if k == last { break }
+      if region.holds(struct.borrow(array.borrow(layers, k), field=where_), x, y) {
+        if is_solid(array.borrow(layers, k)) { set = array.new() }
+        array.push(set, body.slim(k))
+        array.set(used, k, true)
+      }
+      k += 1
+    }
+    if is_solid(array.borrow(layers, last)) { set = array.new() }
+    array.push(set, body.slim(last))
+    k = 0
+    loop {
+      if k == array.len(sets) { break }
+      if same_set(array.borrow(sets, k), set) { break }
+      k += 1
+    }
+    if k == array.len(sets) { array.push(sets, set) }
+    one.who = body.slim(k)
+    array.set(list, i, one)
+    i += 1
+  }
+  // Finely if that is not too much, else more and more coarsely; at the very last not at all.
+  var plans: array<Plan> = array.new()
+  let most: u64 = if many > MOST_TRIANGLES / 4 { 4 * many } else { MOST_TRIANGLES }
+  var coarse: f64 = 1.0
+  loop {
+    var tried: array<Tri> = array.copy(array.view(list))
+    plans = array.new()
+    if try cut_all(tried, layers, used, plans, wide, coarse, most) {
+      list = tried
+      break
+    }
+    coarse = coarse * 2.0
+    if coarse > 100.0 { break }
+  }
+  var out: Maker = Maker {m: frame.mesh(array.new(), array.new(), array.new()), uvs: array.new(), inks: array.new(), held: body.pairs(array.len(list)), chain: array.new()}
+  i = 0
+  loop {
+    if i == array.len(list) { break }
+    let one: Tri = array.get(list, i)
+    let set: ref<array<u32>> = array.borrow(sets, body.wide(one.who))
+    put(out, one.a, ink_at(layers, plans, set, one.a.at, one))
+    put(out, one.b, ink_at(layers, plans, set, one.b.at, one))
+    put(out, one.c, ink_at(layers, plans, set, one.c.at, one))
+    i += 1
+  }
+  var made: frame.Mesh = struct.replace(out, frame.mesh(array.new(), array.new(), array.new()), field=m)
+  made.uvs = struct.replace(out, array.new(), field=uvs)
+  made.inks = struct.replace(out, array.new(), field=inks)
+  result.ok(made)
+}
+type Maker = struct { m: frame.Mesh, uvs: array<f32>, inks: array<u32>, held: body.Pairs, chain: array<u32> }
+fn put(o: ref<Maker>, c: Corner, ink: u32) -> unit effects {alloc} {
+  let n: space.Vec = space.unit_or(c.way, space.vec(0.0, 0.0, 1.0))
+  let v: array<f32> = [cast.float(c.at.x), cast.float(c.at.y), cast.float(c.at.z), cast.float(n.x), cast.float(n.y), cast.float(n.z), cast.float(c.u), cast.float(c.v)]
+  var name: u64 = body.wide(ink)
+  var i: u64 = 0
+  loop {
+    if i == 8 { break }
+    let bits: u32 = cast.bits(array.get(v, i))
+    name = body.spread(name ^ body.wide(bits))
+    i += 1
+  }
+  name = name >> 1
+  var last: u32 = body.NONE
+  match body.find_key(o.held, name) {
+    some(first) => {
+      var k: u32 = body.slim(first)
+      loop {
+        let j: u64 = body.wide(k)
+        if array.get(o.inks, j) == ink and array.get(o.m.positions, j * 3) == array.get(v, 0) and array.get(o.m.positions, j * 3 + 1) == array.get(v, 1) and array.get(o.m.positions, j * 3 + 2) == array.get(v, 2) and
+          array.get(o.m.normals, j * 3) == array.get(v, 3) and array.get(o.m.normals, j * 3 + 1) == array.get(v, 4) and array.get(o.m.normals, j * 3 + 2) == array.get(v, 5) and array.get(o.uvs, j * 2) == array.get(v, 6) and array.get(o.uvs, j * 2 + 1) == array.get(v, 7) {
+          array.push(o.m.indices, k)
+          return ()
+        }
+        last = k
+        k = array.get(o.chain, j)
+        if (k == body.NONE) { break }
+      } },
+    none => {},
+  }
+  let fresh: u32 = body.slim(array.len(o.inks))
+  if (last == body.NONE) { body.put_key(struct.borrow(o, field=held), name, body.wide(fresh)) } else { array.set(o.chain, body.wide(last), fresh) }
+  array.push(o.chain, body.NONE)
+  i = 0
+  loop {
+    if i == 3 { break }
+    array.push(o.m.positions, array.get(v, i))
+    array.push(o.m.normals, array.get(v, i + 3))
+    i += 1
+  }
+  array.push(o.uvs, array.get(v, 6))
+  array.push(o.uvs, array.get(v, 7))
+  array.push(o.inks, ink)
+  array.push(o.m.indices, fresh)
+}
+// One colour for all of a painted mesh, for whoever shows it in one: the middle of its corners. 0 where some of it has the colour of the object.
+pub fn one_ink(m: ref<frame.Mesh>) -> u32 effects {} {
+  var r: u64 = 0
+  var g: u64 = 0
+  var b: u64 = 0
+  let n: u64 = array.len(m.indices)
+  if n == 0 { return 0 }
+  var i: u64 = 0
+  loop {
+    if i == n { break }
+    let ink: u64 = body.at32(m.inks, body.at32(m.indices, i))
+    if ink == 0 { return 0 }
+    r += (ink >> 16) & 255
+    g += (ink >> 8) & 255
+    b += ink & 255
+    i += 1
+  }
+  body.slim(0xFF000000 | ((r / n) << 16) | ((g / n) << 8) | (b / n))
+}
+// The same mesh without colour, for a block picture, or on its way to the background.
+pub fn faded(m: ref<frame.Mesh>, grey: bool, r: u8, g: u8, b: u8, pale: f64) -> frame.Mesh effects {alloc} {
+  var out: frame.Mesh = frame.named(frame.copy_of(m), 0, 0)
+  var i: u64 = 0
+  loop {
+    if i == array.len(out.inks) { return out }
+    let ink: u32 = array.get(out.inks, i)
+    if ink != 0 {
+      var tone: scene.Tone = scene.Tone {r: cast.wrap((ink >> 16) & 255), g: cast.wrap((ink >> 8) & 255), b: cast.wrap(ink & 255)}
+      if grey { tone = scene.greyed(tone) }
+      array.set(out.inks, i, 0xFF000000 | (toward(tone.r, r, pale) << 16) | (toward(tone.g, g, pale) << 8) | toward(tone.b, b, pale))
+    }
+    i += 1
+  }
+  out
+}
+fn toward(a: u8, b: u8, t: f64) -> u32 effects {} {
+  let x: f64 = cast.float(a)
+  let y: f64 = cast.float(b)
+  byte_of(x + (y - x) * t)
+}
+
+// ---------------------------------------------------------------- a run as a word of the note
+// The same run seen from a space whose places p lie at p * by + (x, y) in the one it was written for; down: with y the other way round.
+pub fn moved(g: ref<svg.Gradient>, by: f64, x: f64, y: f64, down: bool) -> svg.Gradient effects {alloc} {
+  var out: svg.Gradient = svg.copy_gradient(g)
+  out.place = draw.multiply(g.place, draw.Transform {a: by, b: 0.0, c: 0.0, d: if down { -by } else { by }, e: x, f: y})
+  out
+}

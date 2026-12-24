@@ -1,0 +1,563 @@
+// BVH motion files: a skeleton of offsets and one line of numbers a frame. Nothing in a file is trusted: every size
+// is checked before it is used, and what is wrong is said with its line.
+//
+// The format does not say how long its unit is, nor whether a joint's position channels hold its place or how far it
+// is from its offset. Both are told from the numbers (`unit_for`, `is_place`), and can be set by hand.
+module toolkit.scene3d.rig.bvh
+import "../space.ai" as space
+import "skeleton.ai" as skeleton
+import "pose.ai" as pose
+import "clip.ai" as clip
+import std.files as files
+import std.float as fl
+import std.text as text
+
+pub const MOST_BYTES: u64 = 268435456
+pub const MOST_FRAMES: u64 = 1000000
+pub const MOST_NUMBERS: u64 = 60000000
+pub const DEEPEST: u64 = 256
+
+// clip's bones are those of `bones`. notes: what was guessed or passed over.
+pub type Motion = struct { bones: skeleton.Skeleton, clip: clip.Clip, notes: array<string> }
+
+type Reader = struct { source: string, at: u64, line: u64 }
+fn wrong(r: ref<Reader>, words: str) -> string effects {alloc} {
+  var out: string = string.copy("Line ")
+  string.append(out, string.from_int(r.line))
+  string.append(out, " of the motion file: ")
+  string.append(out, words)
+  out
+}
+fn code(r: ref<Reader>, i: u64) -> u8 effects {} { cast.bits(view.get(str.bytes(str.view(struct.borrow(r, field=source))), i)) }
+fn is_space(c: u8) -> bool effects {} { c == 32 or (c >= 9 and c <= 13) }
+fn size_of(r: ref<Reader>) -> u64 effects {} { str.len(str.view(struct.borrow(r, field=source))) }
+fn skip(r: ref<Reader>) -> unit effects {} {
+  let size: u64 = size_of(r)
+  loop {
+    if r.at >= size { break }
+    let c: u8 = code(r, r.at)
+    if not is_space(c) { break }
+    if c == 10 { r.line = r.line + 1 }
+    r.at = r.at + 1
+  }
+  ()
+}
+// The next word; empty at the end of the file.
+fn word(r: ref<Reader>) -> string effects {alloc} {
+  skip(r)
+  let from: u64 = r.at
+  let size: u64 = size_of(r)
+  loop {
+    if r.at >= size { break }
+    if is_space(code(r, r.at)) { break }
+    r.at = r.at + 1
+  }
+  string.copy(str.slice(str.view(struct.borrow(r, field=source)), from, r.at))
+}
+fn rest_of_line(r: ref<Reader>) -> string effects {alloc} {
+  let from: u64 = r.at
+  let size: u64 = size_of(r)
+  loop {
+    if r.at >= size { break }
+    let c: u8 = code(r, r.at)
+    if c == 10 or c == 13 or c == 123 { break }
+    r.at = r.at + 1
+  }
+  text.trim(str.slice(str.view(struct.borrow(r, field=source)), from, r.at))
+}
+fn expect(r: ref<Reader>, what: str) -> result<unit, string> effects {alloc} {
+  let got: string = word(r)
+  if str.eq(str.view(text.upper_ascii(str.view(got))), what) { return result.ok(()) }
+  result.err(wrong(r, str.view(text.concat("expected ", what))))
+}
+fn number(r: ref<Reader>) -> result<f64, string> effects {alloc} {
+  let got: string = word(r)
+  match text.parse_f64(str.view(got)) {
+    some(value) => { if fl.is_finite(value) and fl.abs(value) <= 1.0e9 { return result.ok(value) } },
+    none => {},
+  }
+  result.err(wrong(r, if str.len(str.view(got)) == 0 { "the file ends where a number should be" } else { "this is not a number, or far too large a one" }))
+}
+fn channel_kind(name: str) -> u64 effects {alloc} {
+  let n: string = text.lower_ascii(name)
+  let s: str = str.view(n)
+  if str.eq(s, "xposition") { return 0 }
+  if str.eq(s, "yposition") { return 1 }
+  if str.eq(s, "zposition") { return 2 }
+  if str.eq(s, "xrotation") { return 3 }
+  if str.eq(s, "yrotation") { return 4 }
+  if str.eq(s, "zrotation") { return 5 }
+  9
+}
+
+// unit: metres in one of the file's units; 0 to tell it from the size of the skeleton.
+pub fn read(source: string own, name: str, unit: f64) -> result<Motion, string> effects {alloc} {
+  if str.len(str.view(source)) > MOST_BYTES { return result.err(string.copy("A motion file is at most 256 MB.")) }
+  if not (unit >= 0.0 and unit <= 1000.0) { return result.err(string.copy("The unit must be a length in metres.")) }
+  var r: Reader = Reader {source: source, at: 0, line: 1}
+  var out: Motion = Motion {bones: skeleton.create(), clip: clip.create(name, 0.0), notes: array.new()}
+  // For every channel in the order of the numbers: whose it is and what it does.
+  var owners: array<u64> = array.new()
+  var kinds: array<u64> = array.new()
+  var tailed: array<bool> = array.new()
+  try expect(r, "HIERARCHY")
+  var above: array<u64> = array.new()
+  var roots: u64 = 0
+  loop {
+    let got: string = word(r)
+    let upper: string = text.upper_ascii(str.view(got))
+    let w: str = str.view(upper)
+    if str.eq(w, "ROOT") or str.eq(w, "JOINT") {
+      if str.eq(w, "ROOT") != (array.len(above) == 0) { return result.err(wrong(r, "a ROOT belongs outside all braces and a JOINT inside")) }
+      if (skeleton.count(struct.borrow(out, field=bones)) >= skeleton.MOST_BONES) { return result.err(wrong(r, "more than 4096 joints")) }
+      if (array.len(above) >= DEEPEST) { return result.err(wrong(r, "joints nested deeper than 256")) }
+      if str.eq(w, "ROOT") { roots = roots + 1 }
+      var title: string = rest_of_line(r)
+      if str.len(str.view(title)) == 0 or str.len(str.view(title)) > 1000 { return result.err(wrong(r, "a joint needs a name")) }
+      try expect(r, "{")
+      try expect(r, "OFFSET")
+      let x: f64 = try number(r)
+      let y: f64 = try number(r)
+      let z: f64 = try number(r)
+      let offset: space.Vec = space.vec(x, y, z)
+      let parent: u64 = if array.len(above) == 0 { skeleton.NONE } else { array.get(above, array.len(above) - 1) }
+      if (parent != skeleton.NONE) and not array.get(tailed, parent) and space.length(offset) > 0.0 {
+        // A bone goes to its first child that is not at its own place.
+        let b: ref<skeleton.Bone> = array.borrow(struct.borrow(struct.borrow(out, field=bones), field=bones), parent)
+        b.tail = offset
+        array.set(tailed, parent, true)
+      }
+      let slot: u64 = skeleton.add(struct.borrow(out, field=bones), parent, skeleton.bone(str.view(title), offset, space.still(), space.zero()))
+      array.push(tailed, false)
+      array.push(above, slot)
+      try expect(r, "CHANNELS")
+      let many: f64 = try number(r)
+      if not (many >= 0.0 and many <= 9.0) or fl.floor(many) != many { return result.err(wrong(r, "a joint has 0 to 9 channels")) }
+      var i: f64 = 0.0
+      loop {
+        if i >= many { break }
+        let kind: u64 = channel_kind(str.view(word(r)))
+        if kind == 9 { return result.err(wrong(r, "a channel is Xposition, Yposition, Zposition, Xrotation, Yrotation or Zrotation")) }
+        array.push(owners, slot)
+        array.push(kinds, kind)
+        i = i + 1.0
+      }
+      continue
+    }
+    if str.eq(w, "END") {
+      if array.len(above) == 0 { return result.err(wrong(r, "an End Site outside all joints")) }
+      try expect(r, "SITE")
+      try expect(r, "{")
+      try expect(r, "OFFSET")
+      let x: f64 = try number(r)
+      let y: f64 = try number(r)
+      let z: f64 = try number(r)
+      let owner: u64 = array.get(above, array.len(above) - 1)
+      if not array.get(tailed, owner) {
+        let b: ref<skeleton.Bone> = array.borrow(struct.borrow(struct.borrow(out, field=bones), field=bones), owner)
+        b.tail = space.vec(x, y, z)
+        array.set(tailed, owner, true)
+      }
+      try expect(r, "}")
+      continue
+    }
+    if str.eq(w, "}") {
+      if not option.is_some(array.pop(above)) { return result.err(wrong(r, "a closing brace too many")) }
+      continue
+    }
+    if str.eq(w, "MOTION") {
+      if array.len(above) > 0 { return result.err(wrong(r, "the skeleton is not closed before MOTION")) }
+      break
+    }
+    return result.err(wrong(r, if str.len(w) == 0 { "the file ends inside the skeleton" } else { "expected ROOT, JOINT, End Site, a brace or MOTION" }))
+  }
+  if roots == 0 { return result.err(wrong(r, "there is no skeleton")) }
+  if roots > 1 { array.push(struct.borrow(out, field=notes), string.copy("The file holds several skeletons; all of them were read as one.")) }
+  try expect(r, "FRAMES:")
+  let said: f64 = try number(r)
+  if not (said >= 0.0) or fl.floor(said) != said { return result.err(wrong(r, "the number of frames is a whole number")) }
+  let frames: u64 = cast.sat(said)
+  let width: u64 = array.len(owners)
+  if frames > MOST_FRAMES or frames * width > MOST_NUMBERS { return result.err(wrong(r, "more than a million frames, or too many numbers")) }
+  try expect(r, "FRAME")
+  try expect(r, "TIME:")
+  let each: f64 = try number(r)
+  if not (each > 0.0 and each <= 1000.0) { return result.err(wrong(r, "the time of a frame is more than 0 seconds")) }
+  // Every number takes two letters at least: a file that promises more than it holds is caught before memory is asked for.
+  if frames * width > (size_of(r) - r.at + 1) / 2 + 1 { return result.err(wrong(r, "fewer numbers than the frames need")) }
+  var numbers: array<f32> = array.new()
+  array.reserve(numbers, frames * width)
+  var i: u64 = 0
+  loop {
+    if i == frames * width { break }
+    let value: f64 = try number(r)
+    array.push(numbers, cast.float(value))
+    i = i + 1
+  }
+  skip(r)
+  if r.at < size_of(r) { array.push(struct.borrow(out, field=notes), string.copy("There is more in the file than its frames; that was passed over.")) }
+  finish(out, owners, kinds, numbers, frames, each, unit)
+  match skeleton.problem(struct.borrow(out, field=bones)) { some(words) => { return result.err(words) }, none => {}, }
+  let words: str = clip.problem(struct.borrow(out, field=clip))
+  if str.len(words) > 0 { return result.err(text.concat("The motion ", words)) }
+  result.ok(out)
+}
+fn tallness(s: ref<skeleton.Skeleton>) -> f64 effects {alloc} {
+  var places: array<space.Place> = skeleton.rest_places(s)
+  var low: space.Vec = space.vec(1.0e300, 1.0e300, 1.0e300)
+  var high: space.Vec = space.vec(-1.0e300, -1.0e300, -1.0e300)
+  var i: u64 = 0
+  loop {
+    if i == array.len(places) * 2 { break }
+    let place: space.Place = array.get(places, i / 2)
+    let v: space.Vec = if i % 2 == 0 { place.at } else { space.point(place, array.borrow(struct.borrow(s, field=bones), i / 2).tail) }
+    low = space.vec(if v.x < low.x { v.x } else { low.x }, if v.y < low.y { v.y } else { low.y }, if v.z < low.z { v.z } else { low.z })
+    high = space.vec(if v.x > high.x { v.x } else { high.x }, if v.y > high.y { v.y } else { high.y }, if v.z > high.z { v.z } else { high.z })
+    i = i + 1
+  }
+  let size: space.Vec = space.minus(high, low)
+  if size.x > size.y and size.x > size.z { size.x } else if size.y > size.z { size.y } else { size.z }
+}
+fn lowest(s: ref<skeleton.Skeleton>) -> f64 effects {alloc} {
+  var places: array<space.Place> = skeleton.rest_places(s)
+  var low: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == array.len(places) { return low }
+    let place: space.Place = array.get(places, i)
+    if place.at.y < low { low = place.at.y }
+    let end: space.Vec = space.point(place, array.borrow(struct.borrow(s, field=bones), i).tail)
+    if end.y < low { low = end.y }
+    i = i + 1
+  }
+  low
+}
+// The unit that makes a skeleton as large as people and animals are: metres, centimetres, inches or millimetres; when
+// none does, whatever makes it 1.7 metres.
+pub fn unit_for(size: f64) -> f64 effects {} {
+  if not (size > 0.0) { return 1.0 }
+  if size >= 0.5 and size <= 3.5 { return 1.0 }
+  if size >= 90.0 and size <= 350.0 { return 0.01 }
+  if size >= 35.0 and size < 90.0 { return 0.0254 }
+  if size >= 900.0 and size <= 3500.0 { return 0.001 }
+  1.7 / size
+}
+fn finish(m: ref<Motion>, owners: ref<array<u64>>, kinds: ref<array<u64>>, numbers: ref<array<f32>>, frames: u64, each: f64, unit: f64) -> unit effects {alloc} {
+  let width: u64 = array.len(owners)
+  let s: ref<skeleton.Skeleton> = struct.borrow(m, field=bones)
+  let size: f64 = tallness(s)
+  let k: f64 = if unit > 0.0 { unit } else { unit_for(size) }
+  var i: u64 = 0
+  loop {
+    if i == skeleton.count(s) { break }
+    let b: ref<skeleton.Bone> = array.borrow(struct.borrow(s, field=bones), i)
+    b.at = space.times(b.at, k)
+    b.tail = space.times(b.tail, k)
+    i = i + 1
+  }
+  // Most files hang the skeleton from a root at nothing and let its channels lift it: then it rests with its lowest point on the
+  // ground, which is what a rest is good for when the motion is put on somebody else.
+  let hung: bool = space.length(array.borrow(struct.borrow(s, field=bones), 0).at) < 0.000001
+  if hung {
+    let low: f64 = lowest(s)
+    let first: ref<skeleton.Bone> = array.borrow(struct.borrow(s, field=bones), 0)
+    first.at = space.vec(0.0, -low, 0.0)
+  }
+  let root_id: u64 = array.borrow(struct.borrow(s, field=bones), 0).id
+  let made: ref<clip.Clip> = struct.borrow(m, field=clip)
+  let last: f64 = cast.float(if frames > 0 { frames - 1 } else { 0 })
+  made.seconds = last * each
+  made.traveller = root_id
+  if frames == 0 { return () }
+  // Channels of one joint stand together.
+  var first: u64 = 0
+  loop {
+    if first >= width { break }
+    let owner: u64 = array.get(owners, first)
+    var end: u64 = first
+    var moves: bool = false
+    var turns: bool = false
+    loop {
+      if end >= width { break }
+      if array.get(owners, end) != owner { break }
+      if array.get(kinds, end) < 3 { moves = true } else { turns = true }
+      end = end + 1
+    }
+    let b: ref<skeleton.Bone> = array.borrow(struct.borrow(struct.borrow(m, field=bones), field=bones), owner)
+    let id: u64 = b.id
+    let offset: space.Vec = if hung and owner == 0 { space.zero() } else { b.at }
+    let absolute: bool = moves and is_place(offset, places_of(kinds, numbers, first, end, 0, k))
+    var times: array<f32> = array.new()
+    var going: clip.Channel = clip.Channel {bone: id, path: 0, way: 1, width: 3, times: array.new(), values: array.new()}
+    var turning: clip.Channel = clip.Channel {bone: id, path: 1, way: 1, width: 4, times: array.new(), values: array.new()}
+    var before: space.Quat = space.still()
+    var f: u64 = 0
+    loop {
+      if f == frames { break }
+      let n: f64 = cast.float(f)
+      let when: f32 = cast.float(n * each)
+      if moves {
+        let v: space.Vec = places_of(kinds, numbers, first, end, f * width, k)
+        let at: space.Vec = if absolute { v } else { space.plus(offset, v) }
+        array.push(struct.borrow(going, field=times), when)
+        array.push(struct.borrow(going, field=values), cast.float(at.x))
+        array.push(struct.borrow(going, field=values), cast.float(at.y))
+        array.push(struct.borrow(going, field=values), cast.float(at.z))
+      }
+      if turns {
+        // The first turn named is the outermost.
+        var q: space.Quat = space.still()
+        var c: u64 = first
+        loop {
+          if c == end { break }
+          let kind: u64 = array.get(kinds, c)
+          if kind >= 3 {
+            let degrees: f64 = cast.float(array.get(numbers, f * width + c))
+            let axis: space.Vec = space.vec(if kind == 3 { 1.0 } else { 0.0 }, if kind == 4 { 1.0 } else { 0.0 }, if kind == 5 { 1.0 } else { 0.0 })
+            q = space.then_by(q, space.about(axis, space.radians(space.wrap_degrees(degrees))))
+          }
+          c = c + 1
+        }
+        q = space.quat_unit(q)
+        if q.x * before.x + q.y * before.y + q.z * before.z + q.w * before.w < 0.0 { q = space.quat(-q.x, -q.y, -q.z, -q.w) }
+        before = q
+        array.push(struct.borrow(turning, field=times), when)
+        array.push(struct.borrow(turning, field=values), cast.float(q.x))
+        array.push(struct.borrow(turning, field=values), cast.float(q.y))
+        array.push(struct.borrow(turning, field=values), cast.float(q.z))
+        array.push(struct.borrow(turning, field=values), cast.float(q.w))
+      }
+      f = f + 1
+    }
+    if moves { array.push(struct.borrow(struct.borrow(m, field=clip), field=channels), going) }
+    if turns { array.push(struct.borrow(struct.borrow(m, field=clip), field=channels), turning) }
+    first = end
+  }
+  if unit == 0.0 and k != 1.0 {
+    var words: string = string.copy("The file does not say its unit; one unit was taken for ")
+    string.append(words, string.from_float(k))
+    string.append(words, " metres, because of the skeleton's size.")
+    array.push(struct.borrow(m, field=notes), words)
+  }
+  ()
+}
+fn places_of(kinds: ref<array<u64>>, numbers: ref<array<f32>>, first: u64, end: u64, row: u64, unit: f64) -> space.Vec effects {} {
+  var out: space.Vec = space.zero()
+  var c: u64 = first
+  loop {
+    if c == end { return out }
+    let kind: u64 = array.get(kinds, c)
+    let v: f64 = cast.float(array.get(numbers, row + c))
+    if kind == 0 { out = space.vec(v * unit, out.y, out.z) }
+    if kind == 1 { out = space.vec(out.x, v * unit, out.z) }
+    if kind == 2 { out = space.vec(out.x, out.y, v * unit) }
+    c = c + 1
+  }
+  out
+}
+// Position channels that begin near the joint's own offset are its place; others are added to the offset.
+fn is_place(offset: space.Vec, first: space.Vec) -> bool effects {} {
+  let size: f64 = space.length(offset)
+  size > 0.0 and space.distance(offset, first) < 0.5 * size
+}
+pub fn load(path: str, unit: f64) -> result<Motion, string> effects {alloc, fs.read} {
+  let data: bytes = match files.read_limited(path, MOST_BYTES) {
+    ok(value) => value,
+    err(failure) => { return match failure {
+      TooLarge => result.err(string.copy("A motion file is at most 256 MB.")),
+      Io(problem) => result.err(text.concat("The motion file cannot be read: ", str.view(files.error_text(problem)))),
+    } },
+  }
+  match str.from_bytes(bytes.view(data)) {
+    some(words) => read(string.copy(words), "motion", unit),
+    none => result.err(string.copy("This is not a motion file: it is not text.")),
+  }
+}
+
+// ---------------------------------------------------------------- writing
+fn put_number(out: ref<string>, value: f64) -> unit effects {alloc} {
+  // Six places are a micrometre and a millionth of a degree.
+  var v: f64 = fl.round(value * 1000000.0)
+  if v == 0.0 { v = 0.0 }
+  if v < 0.0 { string.append(out, "-") }
+  let whole: u64 = cast.sat(fl.abs(v))
+  string.append(out, string.from_int(whole / 1000000))
+  string.append(out, ".")
+  string.append(out, text.pad_decimal(whole % 1000000, 6))
+}
+fn put_vec(out: ref<string>, v: space.Vec) -> unit effects {alloc} {
+  string.append(out, " ")
+  put_number(out, v.x)
+  string.append(out, " ")
+  put_number(out, v.y)
+  string.append(out, " ")
+  put_number(out, v.z)
+}
+fn indent(out: ref<string>, depth: u64) -> unit effects {alloc} {
+  var i: u64 = 0
+  loop {
+    if i == depth { break }
+    string.append(out, "  ")
+    i = i + 1
+  }
+  ()
+}
+// Angles about Z, X and Y, in the order they are written: the turn is Z, then X inside it, then Y.
+type Angles = struct { z: f64, x: f64, y: f64 }
+fn angles_of(q: space.Quat) -> Angles effects {} {
+  let m: space.Place = space.place(q, space.zero())
+  let s: f64 = space.clamp(m.y.z, -1.0, 1.0)
+  if fl.abs(s) > 0.9999999 {
+    return Angles {z: space.degrees(fl.atan2(m.x.y, m.x.x)), x: space.degrees(fl.asin(s)), y: 0.0}
+  }
+  Angles {z: space.degrees(fl.atan2(-m.y.x, m.y.y)), x: space.degrees(fl.asin(s)), y: space.degrees(fl.atan2(-m.x.z, m.z.z))}
+}
+fn near_to(value: f64, before: f64) -> f64 effects {} { before + space.wrap_degrees(value - before) }
+fn from_before(a: Angles, b: Angles) -> f64 effects {} { fl.abs(a.z - b.z) + fl.abs(a.x - b.x) + fl.abs(a.y - b.y) }
+// The one of the two ways to say a turn, and the round of each angle, that is nearest to the frame before: no jumps by 360.
+fn steady(a: Angles, before: Angles) -> Angles effects {} {
+  let one: Angles = Angles {z: near_to(a.z, before.z), x: near_to(a.x, before.x), y: near_to(a.y, before.y)}
+  let two: Angles = Angles {z: near_to(a.z + 180.0, before.z), x: near_to(180.0 - a.x, before.x), y: near_to(a.y + 180.0, before.y)}
+  if from_before(one, before) <= from_before(two, before) { one } else { two }
+}
+// A clip as a motion file, `rate` frames a second, `per_metre` units a metre (100 for centimetres). The format knows no turned bones at rest and
+// no scale: bones are written along the world's axes, and scale is left out. Bones that move against their parents, or
+// stretch, get position channels. Of several trees of bones only the first is written; `left_out` counts the others' bones.
+pub type Written = struct { words: string, left_out: u64 }
+pub fn write(c: ref<clip.Clip>, s: ref<skeleton.Skeleton>, rate: f64, per_metre: f64) -> result<Written, string> effects {alloc} {
+  if skeleton.count(s) == 0 { return result.err(string.copy("There is no skeleton to write.")) }
+  if not (rate > 0.0 and rate <= 1000.0) or not (per_metre > 0.0 and per_metre <= 100000.0) or c.seconds * rate > 1000000.0 { return result.err(string.copy("A motion file needs up to 1000 frames a second and at most a million frames.")) }
+  let steps: u64 = cast.sat(fl.ceil(c.seconds * rate - 0.000001))
+  let every: f64 = cast.float(steps)
+  let each: f64 = if steps > 0 and c.seconds > 0.0 { c.seconds / every } else { 1.0 / rate }
+  var resting: array<space.Place> = skeleton.rest_places(s)
+  var rest_turns: array<space.Quat> = skeleton.rest_turns(s)
+  // Children directly after their parents, as the braces need them.
+  var order: array<u64> = array.new()
+  var depths: array<u64> = array.new()
+  var waiting: array<u64> = [0]
+  loop {
+    let slot: u64 = match array.pop(waiting) { some(value) => value, none => { break }, }
+    array.push(order, slot)
+    let parent: u64 = array.borrow(struct.borrow(s, field=bones), slot).parent
+    var depth: u64 = 0
+    var up: u64 = parent
+    loop {
+      if (up == skeleton.NONE) { break }
+      depth = depth + 1
+      up = array.borrow(struct.borrow(s, field=bones), up).parent
+    }
+    array.push(depths, depth)
+    var i: u64 = skeleton.count(s)
+    loop {
+      if i == 0 { break }
+      i = i - 1
+      if array.borrow(struct.borrow(s, field=bones), i).parent == slot { array.push(waiting, i) }
+    }
+  }
+  // Which bones move against their parents.
+  var moving: array<bool> = array.repeat(false, skeleton.count(s))
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(c, field=channels)) { break }
+    let ch: ref<clip.Channel> = array.borrow(struct.borrow(c, field=channels), i)
+    match skeleton.slot_of(s, ch.bone) {
+      some(slot) => {
+        if ch.path == 0 { array.set(moving, slot, true) }
+        if ch.path == 5 {
+          var j: u64 = slot + 1
+          loop {
+            if j == skeleton.count(s) { break }
+            if array.borrow(struct.borrow(s, field=bones), j).parent == slot { array.set(moving, j, true) }
+            j = j + 1
+          }
+        } },
+      none => {},
+    }
+    i = i + 1
+  }
+  var out: string = string.copy("HIERARCHY\n")
+  i = 0
+  loop {
+    if i == array.len(order) { break }
+    let slot: u64 = array.get(order, i)
+    let depth: u64 = array.get(depths, i)
+    let parent: u64 = array.borrow(struct.borrow(s, field=bones), slot).parent
+    let here: space.Vec = array.get(resting, slot).at
+    let root: bool = parent == skeleton.NONE
+    indent(out, depth)
+    string.append(out, if root { "ROOT " } else { "JOINT " })
+    var title: string = text.replace(str.view(text.replace(str.view(skeleton.name_of(s, slot)), " ", "_")), "{", "_")
+    title = text.trim(str.view(text.replace(str.view(title), "\n", "_")))
+    if str.len(str.view(title)) == 0 { title = string.copy("bone") }
+    string.append(out, title)
+    string.append(out, "\n")
+    indent(out, depth)
+    string.append(out, "{\n")
+    indent(out, depth + 1)
+    string.append(out, "OFFSET")
+    // The place of the first bone is all in its channels, so no reader can count its offset twice.
+    put_vec(out, space.times(if root { space.zero() } else { space.minus(here, array.get(resting, parent).at) }, per_metre))
+    string.append(out, "\n")
+    indent(out, depth + 1)
+    string.append(out, if root or array.get(moving, slot) { "CHANNELS 6 Xposition Yposition Zposition Zrotation Xrotation Yrotation\n" } else { "CHANNELS 3 Zrotation Xrotation Yrotation\n" })
+    let next: u64 = if i + 1 < array.len(order) { array.get(depths, i + 1) } else { 0 }
+    if next <= depth or i + 1 == array.len(order) {
+      indent(out, depth + 1)
+      string.append(out, "End Site\n")
+      indent(out, depth + 1)
+      string.append(out, "{\n")
+      indent(out, depth + 2)
+      string.append(out, "OFFSET")
+      put_vec(out, space.times(space.along(array.get(resting, slot), array.borrow(struct.borrow(s, field=bones), slot).tail), per_metre))
+      string.append(out, "\n")
+      indent(out, depth + 1)
+      string.append(out, "}\n")
+      var close: u64 = depth + 1
+      loop {
+        if close == next and i + 1 < array.len(order) { break }
+        if close == 0 { break }
+        close = close - 1
+        indent(out, close)
+        string.append(out, "}\n")
+      }
+    }
+    i = i + 1
+  }
+  string.append(out, "MOTION\nFrames: ")
+  string.append(out, string.from_int(steps + 1))
+  string.append(out, "\nFrame Time: ")
+  string.append(out, string.from_float(each))
+  string.append(out, "\n")
+  var before: array<Angles> = array.repeat(Angles {z: 0.0, x: 0.0, y: 0.0}, skeleton.count(s))
+  var f: u64 = 0
+  loop {
+    if f > steps { break }
+    let n: f64 = cast.float(f)
+    var p: pose.Pose = clip.at(c, s, n * each)
+    var places: array<space.Place> = pose.places(s, p, space.here())
+    var turns: array<space.Quat> = pose.turns(s, p, space.still())
+    i = 0
+    loop {
+      if i == array.len(order) { break }
+      let slot: u64 = array.get(order, i)
+      let parent: u64 = array.borrow(struct.borrow(s, field=bones), slot).parent
+      let root: bool = parent == skeleton.NONE
+      // How the bone is turned away from rest in the world, seen from how its parent is.
+      let away: space.Quat = space.then_by(array.get(turns, slot), space.back(array.get(rest_turns, slot)))
+      let above: space.Quat = if root { space.still() } else { space.then_by(array.get(turns, parent), space.back(array.get(rest_turns, parent))) }
+      let q: space.Quat = space.quat_unit(space.then_by(space.back(above), away))
+      let a: Angles = steady(angles_of(q), array.get(before, slot))
+      array.set(before, slot, a)
+      if root or array.get(moving, slot) {
+        let v: space.Vec = if root { array.get(places, slot).at } else { space.turned(space.back(above), space.minus(array.get(places, slot).at, array.get(places, parent).at)) }
+        put_vec(out, space.times(v, per_metre))
+      }
+      put_vec(out, space.vec(a.z, a.x, a.y))
+      i = i + 1
+    }
+    string.append(out, "\n")
+    f = f + 1
+  }
+  result.ok(Written {words: out, left_out: skeleton.count(s) - array.len(order)})
+}

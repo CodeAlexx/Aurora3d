@@ -1,0 +1,464 @@
+// A scene next to a photo: which thing, how far and in what tone at every pixel, worked out on the processor for the camera and
+// size of the photo. From that come the picture that shows how well blocks fit (`overlay`), the photo laid onto the blocks and
+// seen from another camera (`dressed`), and flat pictures of single sides of blocks for the realistic renderer (`side_picture`).
+// All cameras here have a straight lens: a photo whose lens bends lines is straightened first (picture.straightened).
+module toolkit.scene3d.match.layer
+import "../space.ai" as space
+import "../frame.ai" as frame
+import "numbers.ai" as numbers
+import "lens.ai" as lens
+import "picture.ai" as picture
+import std.draw as draw
+import std.float as fl
+import std.geometry as geometry
+import std.math as math
+
+// over: one over the distance along the camera's direction, 0 where nothing is. who: the id of the thing. side: a number that is the
+// same all over one flat side of one thing. tone: 0xRRGGBB with the light on it.
+pub type Layer = struct { wide: u64, high: u64, over: array<f64>, who: array<u32>, side: array<u32>, tone: array<u32> }
+
+fn f64_of(v: f32) -> f64 effects {} { cast.float(v) }
+fn through(m: ref<array<f32>>, p: space.Vec) -> space.Vec effects {} {
+  space.vec(f64_of(array.get(m, 0)) * p.x + f64_of(array.get(m, 1)) * p.y + f64_of(array.get(m, 2)) * p.z + f64_of(array.get(m, 3)),
+    f64_of(array.get(m, 4)) * p.x + f64_of(array.get(m, 5)) * p.y + f64_of(array.get(m, 6)) * p.z + f64_of(array.get(m, 7)),
+    f64_of(array.get(m, 8)) * p.x + f64_of(array.get(m, 9)) * p.y + f64_of(array.get(m, 10)) * p.z + f64_of(array.get(m, 11)))
+}
+fn lighten(c: u8, level: f64) -> u32 effects {} {
+  let v: f64 = cast.float(c)
+  let b: u8 = cast.sat(fl.round(v * math.pow(level, 1.0 / 2.2)))
+  cast.wrap(b)
+}
+type Ink = struct { tone: u32, who: u32, side: u32 }
+fn fill(c: ref<Layer>, a: space.Vec, b: space.Vec, d: space.Vec, ink: Ink) -> unit effects {} {
+  // x, y in pixels, z one over the distance.
+  let area: f64 = (b.x - a.x) * (d.y - a.y) - (d.x - a.x) * (b.y - a.y)
+  if fl.abs(area) < 1.0e-9 or not fl.is_finite(area) { return () }
+  let w: f64 = numbers.whole(c.wide)
+  let h: f64 = numbers.whole(c.high)
+  let top: f64 = space.clamp(fl.floor(numbers.least(a.y, numbers.least(b.y, d.y)) - 0.5), 0.0, h)
+  let low: f64 = space.clamp(fl.ceil(numbers.most(a.y, numbers.most(b.y, d.y)) + 0.5), 0.0, h)
+  let left: f64 = space.clamp(fl.floor(numbers.least(a.x, numbers.least(b.x, d.x)) - 0.5), 0.0, w)
+  let right: f64 = space.clamp(fl.ceil(numbers.most(a.x, numbers.most(b.x, d.x)) + 0.5), 0.0, w)
+  let x0: u64 = cast.sat(left)
+  let x1: u64 = cast.sat(right)
+  let y1: u64 = cast.sat(low)
+  var y: u64 = cast.sat(top)
+  // Shares of the corners change evenly along a row.
+  let du: f64 = -(d.y - b.y) / area
+  let dv: f64 = -(a.y - d.y) / area
+  loop {
+    if y >= y1 { break }
+    let py: f64 = numbers.whole(y) + 0.5
+    let px: f64 = numbers.whole(x0) + 0.5
+    var u: f64 = ((b.x - px) * (d.y - py) - (d.x - px) * (b.y - py)) / area
+    var v: f64 = ((d.x - px) * (a.y - py) - (a.x - px) * (d.y - py)) / area
+    var x: u64 = x0
+    loop {
+      if x >= x1 { break }
+      let o: f64 = 1.0 - u - v
+      if u >= -1.0e-12 and v >= -1.0e-12 and o >= -1.0e-12 {
+        let z: f64 = u * a.z + v * b.z + o * d.z
+        let at: u64 = y * c.wide + x
+        if z > array.get(c.over, at) {
+          array.set(c.over, at, z)
+          array.set(c.who, at, ink.who)
+          array.set(c.side, at, ink.side)
+          array.set(c.tone, at, ink.tone)
+        }
+      }
+      u = u + du
+      v = v + dv
+      x += 1
+    }
+    y += 1
+  }
+}
+pub const NEAR: f64 = 0.03
+// `l` gives the size and the lens; the camera's place is the frame's.
+pub fn work_out(of: ref<frame.Frame>, l: lens.Lens) -> Layer effects {alloc} {
+  let w: u64 = cast.sat(l.width)
+  let h: u64 = cast.sat(l.height)
+  var c: Layer = Layer {wide: w, high: h, over: array.repeat(0.0, w * h), who: array.repeat(0, w * h), side: array.repeat(0, w * h),
+    tone: array.repeat(cast.wrap(of.background_r) * 65536 + cast.wrap(of.background_g) * 256 + cast.wrap(of.background_b), w * h)}
+  let sun: space.Vec = space.vec(f64_of(of.light.x), f64_of(of.light.y), f64_of(of.light.z))
+  let ambient: f64 = f64_of(of.light.ambient)
+  var n: u64 = 0
+  loop {
+    if n == array.len(of.instances) { break }
+    let it: ref<frame.Instance> = array.borrow(of.instances, n)
+    n += 1
+    let mesh: ref<frame.Mesh> = array.borrow(of.meshes, cast.wrap(it.mesh))
+    var world: array<space.Vec> = array.new()
+    var seen: array<space.Vec> = array.new()
+    var i: u64 = 0
+    loop {
+      if i + 2 >= array.len(mesh.positions) { break }
+      let p: space.Vec = through(it.model, space.vec(f64_of(array.get(mesh.positions, i)), f64_of(array.get(mesh.positions, i + 1)), f64_of(array.get(mesh.positions, i + 2))))
+      array.push(world, p)
+      array.push(seen, through(of.camera.view, p))
+      i += 3
+    }
+    i = 0
+    loop {
+      if i + 2 >= array.len(mesh.indices) { break }
+      let ia: u64 = cast.wrap(array.get(mesh.indices, i))
+      let ib: u64 = cast.wrap(array.get(mesh.indices, i + 1))
+      let id: u64 = cast.wrap(array.get(mesh.indices, i + 2))
+      i += 3
+      let a: space.Vec = array.get(seen, ia)
+      let b: space.Vec = array.get(seen, ib)
+      let d: space.Vec = array.get(seen, id)
+      if a.z > -NEAR and b.z > -NEAR and d.z > -NEAR { continue }
+      var face: space.Vec = space.unit_or(space.cross(space.minus(array.get(world, ib), array.get(world, ia)), space.minus(array.get(world, id), array.get(world, ia))), space.vec(0.0, 1.0, 0.0))
+      if space.dot(space.cross(space.minus(b, a), space.minus(d, a)), a) > 0.0 { face = space.times(face, -1.0) }
+      let level: f64 = if it.lit { ambient + (1.0 - ambient) * space.clamp(space.dot(face, sun), 0.0, 1.0) } else { 1.0 }
+      let nx: u32 = cast.sat(fl.round((face.x + 1.0) * 100.0))
+      let ny: u32 = cast.sat(fl.round((face.y + 1.0) * 100.0))
+      let nz: u32 = cast.sat(fl.round((face.z + 1.0) * 100.0))
+      var red: u8 = it.r
+      var green: u8 = it.g
+      var blue: u8 = it.b
+      if array.len(mesh.inks) > ia {
+        let own_ink: u32 = array.get(mesh.inks, ia)
+        if own_ink != 0 {
+          red = cast.wrap(own_ink >> 16)
+          green = cast.wrap(own_ink >> 8)
+          blue = cast.wrap(own_ink)
+        }
+      }
+      let ink: Ink = Ink {tone: lighten(red, level) * 65536 + lighten(green, level) * 256 + lighten(blue, level), who: it.object_id,
+        side: add.wrap(mul.wrap(it.object_id, 2654435761), nx * 65536 + ny * 256 + nz)}
+      var kept: array<space.Vec> = array.new()
+      var k: u64 = 0
+      loop {
+        if k == 3 { break }
+        let here: space.Vec = if k == 0 { a } else if k == 1 { b } else { d }
+        let next: space.Vec = if k == 0 { b } else if k == 1 { d } else { a }
+        if here.z <= -NEAR { array.push(kept, here) }
+        if (here.z <= -NEAR) != (next.z <= -NEAR) { array.push(kept, space.between(here, next, (-NEAR - here.z) / (next.z - here.z))) }
+        k += 1
+      }
+      k = 2
+      loop {
+        if k >= array.len(kept) { break }
+        fill(c, on_screen(l, array.get(kept, 0)), on_screen(l, array.get(kept, k - 1)), on_screen(l, array.get(kept, k)), ink)
+        k += 1
+      }
+    }
+  }
+  c
+}
+fn on_screen(l: lens.Lens, p: space.Vec) -> space.Vec effects {} {
+  let o: f64 = -1.0 / p.z
+  space.vec(l.mid_x + l.focal * p.x * o, l.mid_y - l.focal * p.y * o, o)
+}
+fn ink_of(tone: u32) -> picture.Ink effects {} {
+  let r: u32 = (tone >> 16) & 255
+  let g: u32 = (tone >> 8) & 255
+  let b: u32 = tone & 255
+  picture.Ink {r: cast.float(r), g: cast.float(g), b: cast.float(b), a: 255.0}
+}
+pub fn plain(c: ref<Layer>) -> draw.Surface effects {alloc} {
+  var out: draw.Surface = option.unwrap(draw.surface(cast.wrap(c.wide), cast.wrap(c.high)))
+  var i: u64 = 0
+  loop {
+    if i == c.wide * c.high { break }
+    picture.put_ink(out, i % c.wide, i / c.wide, ink_of(array.get(c.tone, i)))
+    i += 1
+  }
+  out
+}
+// Which way the side at a pixel looks, in the world, toward the camera's side of it.
+pub fn facing_at(c: ref<Layer>, i: u64) -> space.Vec effects {} {
+  let packed: u32 = sub.wrap(array.get(c.side, i), mul.wrap(array.get(c.who, i), 2654435761))
+  let x: u32 = packed >> 16
+  let y: u32 = (packed >> 8) & 255
+  let z: u32 = packed & 255
+  space.unit_or(space.vec(cast.float(x) * 0.01 - 1.0, cast.float(y) * 0.01 - 1.0, cast.float(z) * 0.01 - 1.0), space.vec(0.0, 1.0, 0.0))
+}
+// Is there an outline between two neighbours: another side, or a step in distance.
+fn border(c: ref<Layer>, a: u64, b: u64) -> bool effects {} {
+  if array.get(c.side, a) != array.get(c.side, b) { return true }
+  let p: f64 = array.get(c.over, a)
+  let q: f64 = array.get(c.over, b)
+  fl.abs(p - q) > 0.08 * numbers.most(p, q)
+}
+// The blocks over the photo: `strength` 0 to 1 of their own tone, and their outlines in a bright colour. The photo has the layer's size.
+pub fn overlay(photo: ref<draw.Surface>, c: ref<Layer>, strength: f64) -> draw.Surface effects {alloc} {
+  var out: draw.Surface = option.unwrap(draw.surface(cast.wrap(c.wide), cast.wrap(c.high)))
+  let thick: u64 = if c.wide > 1400 { 3 } else { 2 }
+  var i: u64 = 0
+  loop {
+    if i == c.wide * c.high { break }
+    let x: u64 = i % c.wide
+    let y: u64 = i / c.wide
+    var ink: picture.Ink = picture.ink_at(photo, x, y)
+    if array.get(c.over, i) > 0.0 { ink = picture.blend(ink, ink_of(array.get(c.tone, i)), strength) }
+    var line: bool = false
+    var k: u64 = 1
+    loop {
+      if k == thick { break }
+      if x + k < c.wide { if border(c, i + k - 1, i + k) { line = true } }
+      if y + k < c.high { if border(c, i + (k - 1) * c.wide, i + k * c.wide) { line = true } }
+      k += 1
+    }
+    if line { ink = picture.Ink {r: 255.0, g: 60.0, b: 200.0, a: 255.0} }
+    picture.put_ink(out, x, y, ink)
+    i += 1
+  }
+  out
+}
+pub fn spot_mark(s: ref<draw.Surface>, x: f64, y: f64, r: u8, g: u8, b: u8) -> unit effects {} {
+  // A small cross with a dark rim.
+  let w: i64 = cast.wrap(s.width)
+  let h: i64 = cast.wrap(s.height)
+  let cx: i64 = cast.sat(fl.floor(x))
+  let cy: i64 = cast.sat(fl.floor(y))
+  var j: i64 = -6
+  loop {
+    if j == 7 { break }
+    var i: i64 = -6
+    loop {
+      if i == 7 { break }
+      let on: bool = (i == 0 or j == 0) and i > -6 and i < 6 and j > -6 and j < 6
+      let rim: bool = (i > -2 and i < 2) or (j > -2 and j < 2)
+      let px: i64 = cx + i
+      let py: i64 = cy + j
+      if rim and px >= 0 and py >= 0 and px < w and py < h {
+        picture.put_ink(s, cast.wrap(px), cast.wrap(py), if on { picture.Ink {r: cast.float(r), g: cast.float(g), b: cast.float(b), a: 255.0} } else { picture.Ink {r: 0.0, g: 0.0, b: 0.0, a: 255.0} })
+      }
+      i += 1
+    }
+    j += 1
+  }
+}
+
+// ---------------------------------------------------------------- the photo laid onto the blocks
+// A photo and where it was taken from. near: the scene from there, for what hides what.
+// round: empty, or the nearest thing around each pixel (1 / distance); a place that lies clearly behind it gets no colour.
+pub type Slide = struct { photo: draw.Surface, lens: lens.Lens, undo: space.Place, near: Layer, round: array<f64> }
+pub fn slide(photo: draw.Surface own, l: lens.Lens, eye: space.Place, of: ref<frame.Frame>) -> Slide effects {alloc} {
+  Slide {photo: photo, lens: l, undo: space.view_of(eye), near: work_out(of, l), round: array.new()}
+}
+// The largest 1 / distance in a square of 2 * reach + 1 pixels around each one, along and then down (van Herk, 1992: three comparisons a pixel for any size).
+// left_out: these pixels are of nothing that stands before anything.
+pub fn nearest_around(c: ref<Layer>, left_out: ref<array<bool>>, reach: u64) -> array<f64> effects {alloc} {
+  var out: array<f64> = array.copy(array.view(c.over))
+  var n: u64 = 0
+  loop {
+    if n == array.len(out) { break }
+    if array.get(left_out, n) { array.set(out, n, 0.0) }
+    n += 1
+  }
+  let size: u64 = 2 * reach + 1
+  var pass: u64 = 0
+  loop {
+    if pass == 2 { break }
+    let lines: u64 = if pass == 0 { c.high } else { c.wide }
+    let long: u64 = if pass == 0 { c.wide } else { c.high }
+    let step: u64 = if pass == 0 { 1 } else { c.wide }
+    let next: u64 = if pass == 0 { c.wide } else { 1 }
+    let all: u64 = long + 2 * reach
+    var before: array<f64> = array.repeat(0.0, all)
+    var after: array<f64> = array.repeat(0.0, all)
+    var k: u64 = 0
+    loop {
+      if k == lines { break }
+      var i: u64 = 0
+      loop {
+        if i == all { break }
+        let v: f64 = if i >= reach and i - reach < long { array.get(out, k * next + (i - reach) * step) } else { 0.0 }
+        array.set(before, i, if i % size == 0 { v } else { numbers.most(v, array.get(before, i - 1)) })
+        i += 1
+      }
+      i = all
+      loop {
+        if i == 0 { break }
+        i -= 1
+        let v: f64 = if i >= reach and i - reach < long { array.get(out, k * next + (i - reach) * step) } else { 0.0 }
+        array.set(after, i, if i + 1 == all or i % size == size - 1 { v } else { numbers.most(v, array.get(after, i + 1)) })
+      }
+      i = 0
+      loop {
+        if i == long { break }
+        array.set(out, k * next + i * step, numbers.most(array.get(after, i), array.get(before, i + 2 * reach)))
+        i += 1
+      }
+      k += 1
+    }
+    pass += 1
+  }
+  out
+}
+// The photo's colour of a place in the world; none when the photo does not show it, or something stands before it.
+pub fn colour_of(s: ref<Slide>, p: space.Vec) -> option<picture.Ink> effects {} {
+  let v: space.Vec = space.point(s.undo, p)
+  let q: lens.Spot = match lens.seen(s.lens, v) { some(value) => value, none => { return option.none() }, }
+  if not lens.inside(s.lens, q, 0.0) { return option.none() }
+  let x: u64 = cast.sat(numbers.least(q.x, s.lens.width - 1.0))
+  let y: u64 = cast.sat(numbers.least(q.y, s.lens.height - 1.0))
+  let over: f64 = -1.0 / v.z
+  if array.len(s.round) > 0 { if over < 0.88 * array.get(s.round, y * s.near.wide + x) { return option.none() } }
+  // The nearest thing of the pixel and its neighbours: at a grazing look distances change fast from pixel to pixel.
+  var best: f64 = 1.0e9
+  var k: u64 = 0
+  loop {
+    if k == 9 { break }
+    let nx: u64 = x + k % 3
+    let ny: u64 = y + k / 3
+    if nx > 0 and ny > 0 and nx <= s.near.wide and ny <= s.near.high {
+      best = numbers.least(best, fl.abs(array.get(s.near.over, (ny - 1) * s.near.wide + nx - 1) - over))
+    }
+    k += 1
+  }
+  if best > 0.015 * over { return option.none() }
+  option.some(picture.sample(s.photo, q.x, q.y))
+}
+// The blocks from another camera with the photo on them. What the photo does not show keeps the plain tone of its block; `share` is
+// how much of the picture the photo did cover.
+pub type Dressed = struct { picture: draw.Surface, covered: array<bool>, share: f64 }
+pub fn dressed(s: ref<Slide>, of: ref<frame.Frame>, eye: space.Place, l: lens.Lens) -> Dressed effects {alloc} {
+  var c: Layer = work_out(of, l)
+  var out: Dressed = Dressed {picture: plain(c), covered: array.repeat(false, c.wide * c.high), share: 0.0}
+  var n: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i == c.wide * c.high { break }
+    let over: f64 = array.get(c.over, i)
+    if over > 0.0 {
+      let way: space.Vec = lens.toward(l, lens.spot(numbers.whole(i % c.wide) + 0.5, numbers.whole(i / c.wide) + 0.5))
+      match colour_of(s, space.point(eye, space.times(way, 1.0 / over))) {
+        some(ink) => { picture.put_ink(out.picture, i % c.wide, i / c.wide, ink)
+          array.set(out.covered, i, true)
+          n += 1 },
+        none => {},
+      }
+    }
+    i += 1
+  }
+  out.share = numbers.whole(n) / numbers.whole(c.wide * c.high)
+  out
+}
+
+// Holes filled from what lies around them, coarse to fine: each level is the mean of the known pixels of the one below (Burt, 1988,
+// "pull and push").
+pub fn fill_holes(s: ref<draw.Surface>, known: ref<array<bool>>) -> bool effects {alloc} {
+  let w: u64 = picture.across(s)
+  let h: u64 = picture.down(s)
+  var any: bool = false
+  var i: u64 = 0
+  loop {
+    if i == w * h { break }
+    if array.get(known, i) { any = true }
+    i += 1
+  }
+  if not any { return false }
+  if w == 1 and h == 1 { return true }
+  let hw: u64 = (w + 1) / 2
+  let hh: u64 = (h + 1) / 2
+  var half: draw.Surface = option.unwrap(draw.surface(cast.wrap(hw), cast.wrap(hh)))
+  var held: array<bool> = array.repeat(false, hw * hh)
+  i = 0
+  loop {
+    if i == hw * hh { break }
+    var sum: picture.Ink = picture.Ink {r: 0.0, g: 0.0, b: 0.0, a: 255.0}
+    var n: f64 = 0.0
+    var k: u64 = 0
+    loop {
+      if k == 4 { break }
+      let x: u64 = i % hw * 2 + k % 2
+      let y: u64 = i / hw * 2 + k / 2
+      if x < w and y < h { if array.get(known, y * w + x) {
+        let c: picture.Ink = picture.ink_at(s, x, y)
+        sum = picture.Ink {r: sum.r + c.r, g: sum.g + c.g, b: sum.b + c.b, a: 255.0}
+        n = n + 1.0
+      } }
+      k += 1
+    }
+    if n > 0.0 {
+      picture.put_ink(half, i % hw, i / hw, picture.Ink {r: sum.r / n, g: sum.g / n, b: sum.b / n, a: 255.0})
+      array.set(held, i, true)
+    }
+    i += 1
+  }
+  let _ = fill_holes(half, held)
+  i = 0
+  loop {
+    if i == w * h { break }
+    if not array.get(known, i) { picture.put_ink(s, i % w, i / w, picture.sample(half, 0.5 * (numbers.whole(i % w) + 0.5), 0.5 * (numbers.whole(i / w) + 0.5))) }
+    i += 1
+  }
+  true
+}
+
+// ---------------------------------------------------------------- one side of a block, seen from straight in front
+// Sides of a box as the realistic renderer counts them: 0 +X, 1 -X, 2 +Y, 3 -Y, 4 +Z, 5 -Z; right and up as someone in front of it
+// sees them (on top, up is -Z).
+pub type Side = struct { right: space.Vec, up: space.Vec, out: space.Vec }
+pub fn side_axes(side: u64) -> Side effects {} {
+  if side == 0 { return Side {right: space.vec(0.0, 0.0, -1.0), up: space.vec(0.0, 1.0, 0.0), out: space.vec(1.0, 0.0, 0.0)} }
+  if side == 1 { return Side {right: space.vec(0.0, 0.0, 1.0), up: space.vec(0.0, 1.0, 0.0), out: space.vec(-1.0, 0.0, 0.0)} }
+  if side == 2 { return Side {right: space.vec(1.0, 0.0, 0.0), up: space.vec(0.0, 0.0, -1.0), out: space.vec(0.0, 1.0, 0.0)} }
+  if side == 3 { return Side {right: space.vec(1.0, 0.0, 0.0), up: space.vec(0.0, 0.0, 1.0), out: space.vec(0.0, -1.0, 0.0)} }
+  if side == 4 { return Side {right: space.vec(1.0, 0.0, 0.0), up: space.vec(0.0, 1.0, 0.0), out: space.vec(0.0, 0.0, 1.0)} }
+  Side {right: space.vec(-1.0, 0.0, 0.0), up: space.vec(0.0, 1.0, 0.0), out: space.vec(0.0, 0.0, -1.0)}
+}
+// share: how much of the side the photo shows; holes are filled from around them.
+pub type Flat = struct { picture: draw.Surface, share: f64, r: f64, g: f64, b: f64 }
+pub fn side_picture(s: ref<Slide>, place: space.Place, size: space.Vec, side: u64, longest: u64) -> option<Flat> effects {alloc} {
+  let a: Side = side_axes(side)
+  let half: space.Vec = space.times(size, 0.5)
+  let wide: f64 = fl.abs(space.dot(a.right, size))
+  let high: f64 = fl.abs(space.dot(a.up, size))
+  if not (wide > 1.0e-6 and high > 1.0e-6) { return option.none() }
+  let per: f64 = numbers.whole(longest) / numbers.most(wide, high)
+  let w: u64 = cast.sat(numbers.most(2.0, fl.round(wide * per)))
+  let h: u64 = cast.sat(numbers.most(2.0, fl.round(high * per)))
+  let middle: space.Vec = space.vec(a.out.x * half.x, a.out.y * half.y, a.out.z * half.z)
+  var out: draw.Surface = option.unwrap(draw.surface(cast.wrap(w), cast.wrap(h)))
+  var known: array<bool> = array.repeat(false, w * h)
+  var n: f64 = 0.0
+  var r: f64 = 0.0
+  var g: f64 = 0.0
+  var b: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == w * h { break }
+    let u: f64 = ((numbers.whole(i % w) + 0.5) / numbers.whole(w) - 0.5) * wide
+    let v: f64 = (0.5 - (numbers.whole(i / w) + 0.5) / numbers.whole(h)) * high
+    match colour_of(s, space.point(place, space.plus(middle, space.plus(space.times(a.right, u), space.times(a.up, v))))) {
+      some(ink) => {
+        picture.put_ink(out, i % w, i / w, ink)
+        array.set(known, i, true)
+        n = n + 1.0
+        r = r + ink.r
+        g = g + ink.g
+        b = b + ink.b },
+      none => {},
+    }
+    i += 1
+  }
+  if n < 1.0 { return option.none() }
+  let _ = fill_holes(out, known)
+  option.some(Flat {picture: out, share: n / numbers.whole(w * h), r: r / n, g: g / n, b: b / n})
+}
+// The side of a box that turns most of itself toward a camera, by how large it looks.
+pub fn facing_side(place: space.Place, size: space.Vec, eye: space.Vec) -> u64 effects {} {
+  var best: u64 = 4
+  var top: f64 = -1.0
+  var side: u64 = 0
+  loop {
+    if side == 6 { break }
+    let a: Side = side_axes(side)
+    let middle: space.Vec = space.point(place, space.vec(a.out.x * size.x * 0.5, a.out.y * size.y * 0.5, a.out.z * size.z * 0.5))
+    let to: space.Vec = space.minus(eye, middle)
+    let far: f64 = numbers.most(space.length(to), 1.0e-6)
+    let look: f64 = space.dot(space.along(place, a.out), to) / far * fl.abs(space.dot(a.right, size)) * fl.abs(space.dot(a.up, size)) / (far * far)
+    if look > top {
+      top = look
+      best = side
+    }
+    side += 1
+  }
+  best
+}

@@ -1,0 +1,524 @@
+// aurora-mcp [--folder DIR] [--also DIR]... [--programs DIR] : Aurora 3D for an assistant, as an MCP server on stdin and stdout.
+//   --folder    where the scenes are; everything it writes stays in here. Without it AURORA_FOLDER, else Documents/Aurora 3D
+//   --also      a folder that commands may name as well, such as one with photos or models; may be given again
+//   --programs  where scene3d and the others are; without it beside this program
+// One JSON-RPC message in a line, nothing else is ever written to stdout. README.md in this folder tells the rest.
+module toolkit.scene3d.mcp.server
+import "work.ai" as work
+import std.codec as codec
+import std.files as files
+import std.json as json
+import std.path as path
+import std.process as proc
+import std.system as system
+import std.text as text
+
+const LONGEST_LINE: u64 = 8388608
+const MOST_STEPS: u64 = 200
+
+// ---------------------------------------------------------------- answers
+// The scenes that were opened in the window from here: what is done to them is done slowly enough to be watched.
+type Answer = struct { words: string, picture: string, wrong: bool }
+fn said(words: str) -> Answer effects {alloc} { Answer {words: text.copy(words), picture: string.new(), wrong: false} }
+fn wrong(words: str) -> Answer effects {alloc} { Answer {words: text.copy(words), picture: string.new(), wrong: true} }
+
+fn put(line: result<string, codec.Error> own) -> unit effects {alloc, io.write} {
+  match line {
+    ok(value) => { io.write(str.view(value))
+      io.write("\n") },
+    err(_) => { io.write("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"the answer could not be written\"}}\n") },
+  }
+}
+fn respond(id: str, fragment: str) -> unit effects {alloc, io.write} {
+  var w: codec.Writer = codec.writer()
+  codec.begin_object(w)
+  codec.field_text(w, "jsonrpc", "2.0")
+  codec.field_json(w, "id", id)
+  codec.field_json(w, "result", fragment)
+  codec.end_object(w)
+  put(codec.finish(w))
+}
+fn fail(id: str, code: i64, message: str) -> unit effects {alloc, io.write} {
+  var w: codec.Writer = codec.writer()
+  codec.begin_object(w)
+  codec.field_text(w, "jsonrpc", "2.0")
+  codec.field_json(w, "id", id)
+  codec.key(w, "error")
+  codec.begin_object(w)
+  codec.field_i64(w, "code", code)
+  codec.field_text(w, "message", message)
+  codec.end_object(w)
+  codec.end_object(w)
+  put(codec.finish(w))
+}
+fn answer(id: str, a: ref<Answer>) -> unit effects {alloc, io.write} {
+  var w: codec.Writer = codec.writer()
+  codec.begin_object(w)
+  codec.key(w, "content")
+  codec.begin_array(w)
+  if str.len(str.view(struct.borrow(a, field=picture))) > 0 {
+    codec.begin_object(w)
+    codec.field_text(w, "type", "image")
+    codec.field_text(w, "data", str.view(struct.borrow(a, field=picture)))
+    codec.field_text(w, "mimeType", "image/jpeg")
+    codec.end_object(w)
+  }
+  codec.begin_object(w)
+  codec.field_text(w, "type", "text")
+  codec.field_text(w, "text", str.view(struct.borrow(a, field=words)))
+  codec.end_object(w)
+  codec.end_array(w)
+  codec.field_bool(w, "isError", a.wrong)
+  codec.end_object(w)
+  match codec.finish(w) { ok(value) => { respond(id, str.view(value)) }, err(_) => { fail(id, 0 - 32603, "the answer could not be written") }, }
+}
+
+// ---------------------------------------------------------------- what a call gives
+fn given(d: ref<json.Document>, args: option<u64>, name: str) -> string effects {alloc} {
+  let object: u64 = match args { some(value) => value, none => { return string.new() }, }
+  match json.get(d, object, name) {
+    some(at) => match json.as_string(d, at) {
+      some(value) => value,
+      none => match json.number_text(d, at) {
+        some(value) => value,
+        none => match json.as_bool(d, at) { some(yes) => text.copy(if yes { "yes" } else { "no" }), none => string.new(), },
+      },
+    },
+    none => string.new(),
+  }
+}
+fn option_of(words: ref<array<string>>, name: str, value: string own) -> unit effects {alloc} {
+  if str.len(str.view(value)) > 0 {
+    array.push(words, text.copy(name))
+    array.push(words, value)
+  }
+}
+fn tool_words(at: ref<work.Place>) -> result<array<string>, string> effects {alloc, fs.meta} {
+  let program: string = try work.program(at, "scene3d")
+  var words: array<string> = array.new()
+  array.push(words, program)
+  result.ok(words)
+}
+fn simply(at: ref<work.Place>, words: ref<array<string>>, seconds: u64) -> Answer effects {alloc, process, time} {
+  var none_changed: array<string> = array.new()
+  var one: work.Said = match work.run(at, words, none_changed, seconds) { ok(value) => value, err(why) => { return wrong(str.view(why)) }, }
+  if str.len(str.view(struct.borrow(one, field=words))) == 0 {
+    return if one.code == 0 { said("done") } else { wrong("refused, without a reason") }
+  }
+  if one.code == 0 { said(str.view(struct.borrow(one, field=words))) } else { wrong(str.view(struct.borrow(one, field=words))) }
+}
+
+// ---------------------------------------------------------------- the tools
+fn help(at: ref<work.Place>, topic: str) -> Answer effects {alloc, fs.meta, process, time} {
+  var words: array<string> = match tool_words(at) { ok(value) => value, err(why) => { return wrong(str.view(why)) }, }
+  if str.len(topic) > 0 {
+    match work.refused(at, topic) { some(why) => { return wrong(str.view(why)) }, none => {}, }
+    if str.starts_with(topic, "-") { return wrong("a topic is one word, such as camera") }
+    array.push(words, text.copy(topic))
+  }
+  array.push(words, text.copy("help"))
+  simply(at, words, 60)
+}
+fn scenes_in(at: ref<work.Place>) -> Answer effects {alloc, fs.meta, fs.read} {
+  let folder: string = string.copy(struct.borrow(at, field=folder))
+  var names: array<string> = match files.list_dir(str.view(folder)) { ok(value) => value, err(problem) => { return wrong(str.view(files.error_text(problem))) }, }
+  codec.sort_keys(names)
+  var out: string = text.concat("Scenes in ", str.view(folder))
+  string.append(out, "\n")
+  var count: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i == array.len(names) { break }
+    let name: str = str.view(array.borrow(names, i))
+    if text.ends_with(name, ".json") and work.is_scene(str.view(path.join(str.view(folder), name))) {
+      string.append(out, "  ")
+      string.append(out, name)
+      string.append(out, "\n")
+      count = count + 1
+    }
+    i = i + 1
+  }
+  if count == 0 { string.append(out, "  none yet. Make one with aurora_run, for example [\"new\",\"cafe.json\",\"--place\",\"cafe\",\"--people\",\"yes\"]\n") }
+  said(str.view(out))
+}
+fn at_step(number: u64, words: str) -> Answer effects {alloc} {
+  var out: string = text.concat("step ", str.view(string.from_int(number)))
+  string.append(out, ", and nothing was done: ")
+  string.append(out, words)
+  wrong(str.view(out))
+}
+// The commands of one call, one after another, up to the first that is refused. All of them are looked at before anything is done.
+fn steps(at: ref<work.Place>, d: ref<json.Document>, args: option<u64>) -> Answer effects {alloc, fs.meta, fs.read, fs.write, process, time} {
+  let object: u64 = match args { some(value) => value, none => { return wrong("steps is missing: a list of commands, each a list of words") }, }
+  let list: u64 = match json.get(d, object, "steps") { some(value) => value, none => { return wrong("steps is missing: a list of commands, each a list of words") }, }
+  let many: u64 = match json.len(d, list) { some(value) => value, none => { return wrong("steps is a list of commands, each a list of words") }, }
+  if many == 0 { return wrong("steps is empty") }
+  if many > MOST_STEPS { return wrong("too many steps for one call; at most 200") }
+  let asked: string = given(d, args, "pause")
+  let pause: f64 = if str.len(str.view(asked)) == 0 { -1.0 } else { match text.parse_f64(str.view(asked)) { some(value) => value, none => { return wrong("pause is a number of seconds from 0 to 5") }, } }
+  if str.len(str.view(asked)) > 0 and not (pause >= 0.0 and pause <= 5.0) { return wrong("pause is a number of seconds from 0 to 5") }
+  var all: array<array<string>> = array.new()
+  var before: array<work.Before> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == many { break }
+    let step: u64 = match json.at(d, list, i) { some(value) => value, none => { return at_step(i + 1, "it is missing") }, }
+    let long: u64 = match json.len(d, step) { some(value) => value, none => { return at_step(i + 1, "it is not a list of words") }, }
+    if long == 0 or option.is_some(json.as_string(d, step)) { return at_step(i + 1, "it is not a list of words") }
+    var words: array<string> = match tool_words(at) { ok(value) => value, err(why) => { return wrong(str.view(why)) }, }
+    var k: u64 = 0
+    loop {
+      if k == long { break }
+      let item: u64 = match json.at(d, step, k) { some(value) => value, none => { return at_step(i + 1, "it is not a list of words") }, }
+      let word: string = match json.as_string(d, item) {
+        some(value) => value,
+        none => match json.number_text(d, item) { some(value) => value, none => { return at_step(i + 1, "every word is a text or a number") }, },
+      }
+      match work.refused(at, str.view(word)) { some(why) => { return at_step(i + 1, str.view(why)) }, none => {}, }
+      if k > 0 and text.ends_with(str.view(word), ".json") {
+        match work.file_of(at, str.view(word)) {
+          ok(file) => {
+            var known: bool = false
+            var b: u64 = 0
+            loop {
+              if b == array.len(before) { break }
+              if str.eq(str.view(struct.borrow(array.borrow(before, b), field=file)), str.view(file)) { known = true }
+              b = b + 1
+            }
+            if not known and work.is_scene(str.view(file)) { array.push(before, work.remember(str.view(file))) }
+          },
+          err(_) => {},
+        }
+      }
+      array.push(words, word)
+      k = k + 1
+    }
+    array.push(all, words)
+    i = i + 1
+  }
+  // Somebody watches: some time between the steps, so that each can be seen.
+  var watched: bool = false
+  var seen_by: u64 = 0
+  loop {
+    if seen_by == array.len(before) { break }
+    if work.is_watched(at, str.view(struct.borrow(array.borrow(before, seen_by), field=file))) { watched = true }
+    seen_by = seen_by + 1
+  }
+  let wait: f64 = if pause >= 0.0 { pause } else if watched { 0.7 } else { 0.0 }
+  var out: string = string.new()
+  var bad: bool = false
+  var done: u64 = 0
+  loop {
+    if done == array.len(all) or bad { break }
+    // Before the first as well when somebody watches: the last step of the call before has to be seen too.
+    if (done > 0 or watched) and wait > 0.0 { time.sleep_ms(cast.sat(wait * 1000.0)) }
+    var one: Answer = simply(at, array.borrow(all, done), 600)
+    string.append(out, str.view(string.from_int(done + 1)))
+    string.append(out, ". ")
+    string.append(out, str.view(array.borrow(array.borrow(all, done), 1)))
+    string.append(out, ": ")
+    string.append(out, str.view(struct.borrow(one, field=words)))
+    string.append(out, "\n")
+    if one.wrong { bad = true } else { done = done + 1 }
+  }
+  if bad {
+    string.append(out, "Refused at step ")
+    string.append(out, str.view(string.from_int(done + 1)))
+    string.append(out, " of ")
+    string.append(out, str.view(string.from_int(many)))
+    string.append(out, "; the steps before it are done, those after it are not.\n")
+  }
+  var b: u64 = 0
+  loop {
+    if b == array.len(before) { break }
+    match work.keep(at, array.borrow(before, b)) {
+      ok(_) => {},
+      err(why) => {
+        string.append(out, "The scene as it was before could not be kept, so aurora_back does not know it: ")
+        string.append(out, str.view(why))
+        string.append(out, "\n")
+      },
+    }
+    b = b + 1
+  }
+  Answer {words: out, picture: string.new(), wrong: bad}
+}
+// A picture that another program draws: only looked at, unless keep says that it stays.
+fn drawn(at: ref<work.Place>, words: ref<array<string>>, changes: ref<array<string>>, file: str, seconds: u64, note: str, keep: bool) -> Answer effects {alloc, fs.meta, fs.read, fs.write, process, time} {
+  var one: work.Said = match work.run(at, words, changes, seconds) { ok(value) => value, err(why) => {
+      let _ = files.remove(file)
+      return wrong(str.view(why)) }, }
+  if one.code == 77 { return wrong("this needs a graphics card, and none was found") }
+  if one.code != 0 or not work.there(file) {
+    if work.there(file) { let _ = files.remove(file) }
+    if str.len(str.view(struct.borrow(one, field=words))) == 0 { return wrong("no picture was made") }
+    return wrong(str.view(struct.borrow(one, field=words)))
+  }
+  let packed: result<string, string> = work.picture(file)
+  if not keep { let _ = files.remove(file) }
+  match packed {
+    ok(value) => Answer {words: text.copy(note), picture: value, wrong: false},
+    err(why) => wrong(str.view(why)),
+  }
+}
+fn or_else(value: string own, usual: str) -> string effects {alloc} { if str.len(str.view(value)) == 0 { text.copy(usual) } else { value } }
+fn look(at: ref<work.Place>, d: ref<json.Document>, args: option<u64>, map: bool) -> Answer effects {alloc, fs.meta, fs.read, fs.write, process, time} {
+  let scene: string = match work.file_of(at, str.view(given(d, args, "scene"))) { ok(value) => value, err(why) => { return wrong(str.view(why)) }, }
+  let file: string = match work.passing(at) { ok(value) => value, err(why) => { return wrong(str.view(why)) }, }
+  var words: array<string> = match tool_words(at) { ok(value) => value, err(why) => { return wrong(str.view(why)) }, }
+  array.push(words, text.copy(if map { "map" } else { "look" }))
+  array.push(words, scene)
+  array.push(words, string.copy(file))
+  if map {
+    option_of(words, "--room", given(d, args, "room"))
+    option_of(words, "--time", given(d, args, "time"))
+    option_of(words, "--below", given(d, args, "below"))
+    option_of(words, "--size", or_else(given(d, args, "pixels"), "800"))
+  } else {
+    option_of(words, "--shots", given(d, args, "shots"))
+    option_of(words, "--count", or_else(given(d, args, "count"), "3"))
+    option_of(words, "--high", or_else(given(d, args, "pixels"), "240"))
+  }
+  var none_changed: array<string> = array.new()
+  let note: str = if map { "The floor from above with a grid of metres: x along the top, z down the side." } else { "A row for each shot, its moments from left to right, with the time on each. Block figures: this is what a guide clip shows." }
+  drawn(at, words, none_changed, str.view(file), 300, note, false)
+}
+// A new file in the scenes folder.
+fn new_file(at: ref<work.Place>, asked: str, ending: str) -> result<string, string> effects {alloc, fs.meta} {
+  match work.refused(at, asked) { some(why) => { return result.err(why) }, none => {}, }
+  if path.is_absolute(asked) or not text.ends_with(asked, ending) or str.starts_with(asked, "-") {
+    return result.err(text.concat("save_as is a name in the scenes folder that ends in ", ending))
+  }
+  let file: string = path.join(str.view(struct.borrow(at, field=folder)), asked)
+  if work.there(str.view(file)) { return result.err(text.concat("there is already a file of this name: ", asked)) }
+  result.ok(file)
+}
+fn picture(at: ref<work.Place>, d: ref<json.Document>, args: option<u64>) -> Answer effects {alloc, env, fs.meta, fs.read, fs.write, process, time} {
+  let scene: string = match work.file_of(at, str.view(given(d, args, "scene"))) { ok(value) => value, err(why) => { return wrong(str.view(why)) }, }
+  let shot: string = given(d, args, "shot")
+  if not option.is_some(text.parse_u64(str.view(shot))) { return wrong("shot is the shot's number in the scene, from 1") }
+  let program: string = match work.program(at, "studio-shoot") { ok(value) => value, err(why) => { return wrong(str.view(why)) }, }
+  let asked: string = given(d, args, "save_as")
+  let keep: bool = str.len(str.view(asked)) > 0
+  let place: result<string, string> = if keep { new_file(at, str.view(asked), ".png") } else { work.passing(at) }
+  let file: string = match place { ok(value) => value, err(why) => { return wrong(str.view(why)) }, }
+  var changes: array<string> = match work.with_card(at) { ok(value) => value, err(why) => { return wrong(str.view(why)) }, }
+  var words: array<string> = array.new()
+  array.push(words, program)
+  array.push(words, scene)
+  array.push(words, shot)
+  array.push(words, string.copy(file))
+  option_of(words, "--quality", or_else(given(d, args, "quality"), "Preview"))
+  option_of(words, "--frame", given(d, args, "frame"))
+  option_of(words, "--size", given(d, args, "size"))
+  if str.eq(str.view(given(d, args, "close")), "yes") { array.push(words, text.copy("--close")) }
+  let note: string = if keep { text.concat("A realistic picture of the shot, saved as ", str.view(file)) } else { text.copy("A realistic picture of the shot.") }
+  drawn(at, words, changes, str.view(file), 1500, str.view(note), keep)
+}
+fn clip(at: ref<work.Place>, d: ref<json.Document>, args: option<u64>) -> Answer effects {alloc, env, fs.meta, process, time} {
+  let scene: string = match work.file_of(at, str.view(given(d, args, "scene"))) { ok(value) => value, err(why) => { return wrong(str.view(why)) }, }
+  let shots: string = given(d, args, "shots")
+  if str.len(str.view(shots)) == 0 or str.starts_with(str.view(shots), "-") { return wrong("shots is the shot's number in the scene, from 1, or several such as 1,3,2") }
+  let file: string = match new_file(at, str.view(given(d, args, "save_as")), ".mp4") { ok(value) => value, err(why) => { return wrong(str.view(why)) }, }
+  let program: string = match work.program(at, "scene3d-shoot") { ok(value) => value, err(why) => { return wrong(str.view(why)) }, }
+  var changes: array<string> = match work.with_card(at) { ok(value) => value, err(why) => { return wrong(str.view(why)) }, }
+  var words: array<string> = array.new()
+  array.push(words, program)
+  array.push(words, scene)
+  array.push(words, shots)
+  array.push(words, string.copy(file))
+  var one: work.Said = match work.run(at, words, changes, 1500) { ok(value) => value, err(why) => { return wrong(str.view(why)) }, }
+  if one.code == 77 { return wrong("this needs a graphics card, and none was found") }
+  if one.code != 0 { return wrong(str.view(struct.borrow(one, field=words))) }
+  said(str.view(text.concat("The guide clip is there: ", str.view(file))))
+}
+fn open(at: ref<work.Place>, scene_name: str) -> Answer effects {alloc, fs.meta, fs.write, process} {
+  let scene: string = match work.file_of(at, scene_name) { ok(value) => value, err(why) => { return wrong(str.view(why)) }, }
+  let program: string = match work.program(at, "scene-director") { ok(value) => value, err(why) => { return wrong(str.view(why)) }, }
+  var words: array<string> = array.new()
+  array.push(words, program)
+  array.push(words, string.copy(scene))
+  array.push(words, text.copy("--follow"))
+  work.forget_wishes(str.view(scene))
+  match proc.spawn_detached(words) {
+    ok(_) => {
+      work.watch(at, str.view(scene))
+      said("Aurora 3D is opening with this scene, which takes some seconds. The window shows every change made here by itself, as long as nothing is unsaved in it; aurora_show directs it.") },
+    err(problem) => wrong(str.view(text.concat("Aurora 3D could not be started: ", str.view(files.error_text(problem))))),
+  }
+}
+// What the open window shall show; it looks for this file beside the scene (editor/live.ai).
+fn show(at: ref<work.Place>, d: ref<json.Document>, args: option<u64>) -> Answer effects {alloc, fs.meta, fs.read, fs.write} {
+  let scene: string = match work.file_of(at, str.view(given(d, args, "scene"))) { ok(value) => value, err(why) => { return wrong(str.view(why)) }, }
+  let view: string = given(d, args, "view")
+  if str.len(str.view(view)) > 0 and not str.eq(str.view(view), "blocks") and not str.eq(str.view(view), "lit") and not str.eq(str.view(view), "realistic") { return wrong("view is blocks, lit or realistic") }
+  at.count = at.count + 1
+  var w: codec.Writer = codec.writer()
+  codec.begin_object(w)
+  codec.field_text(w, "schema", "air.scene3d.live")
+  codec.field_u64(w, "number", at.count)
+  var names: array<string> = ["view", "shot", "camera", "all", "play", "words"]
+  var any: bool = false
+  var i: u64 = 0
+  loop {
+    if i == array.len(names) { break }
+    let name: str = str.view(array.borrow(names, i))
+    let value: string = given(d, args, name)
+    if str.len(str.view(value)) > 0 {
+      any = true
+      codec.field_text(w, name, str.view(value))
+    }
+    i = i + 1
+  }
+  codec.end_object(w)
+  if not any { return wrong("say what the window shall do: view, shot, camera, all, play or words") }
+  let words: string = match codec.finish(w) { ok(value) => value, err(_) => { return wrong("this cannot be written") }, }
+  match work.wish_for(str.view(scene), str.view(words)) {
+    ok(_) => said(if work.is_watched(at, str.view(scene)) { "The window does it." } else { "Written down for the window. It was not opened from here: it follows when it was opened with aurora_open, or when Follow changes from outside is ticked in its File menu." }),
+    err(why) => wrong(str.view(why)),
+  }
+}
+fn back(at: ref<work.Place>, scene_name: str) -> Answer effects {alloc, fs.meta, fs.read, fs.write} {
+  let scene: string = match work.file_of(at, scene_name) { ok(value) => value, err(why) => { return wrong(str.view(why)) }, }
+  match work.back(at, str.view(scene)) {
+    ok(left) => said(str.view(text.concat("The scene is as it was before the last aurora_run that changed it. Further steps back: ", str.view(string.from_int(left))))),
+    err(why) => wrong(str.view(why)),
+  }
+}
+
+// ---------------------------------------------------------------- what there is, for the assistant
+const SCENE: str = "\"scene\":{\"type\":\"string\",\"description\":\"The scene's file in the scenes folder, such as cafe.json\"}"
+fn tool(w: ref<codec.Writer>, name: str, title: str, about: str, properties: str, required: str, reads: bool) -> unit effects {alloc} {
+  codec.begin_object(w)
+  codec.field_text(w, "name", name)
+  codec.field_text(w, "title", title)
+  codec.field_text(w, "description", about)
+  var schema: string = text.copy("{\"type\":\"object\",\"properties\":{")
+  string.append(schema, properties)
+  string.append(schema, "},\"required\":[")
+  string.append(schema, required)
+  string.append(schema, "],\"additionalProperties\":false}")
+  codec.field_json(w, "inputSchema", str.view(schema))
+  codec.key(w, "annotations")
+  codec.begin_object(w)
+  codec.field_bool(w, "readOnlyHint", reads)
+  codec.field_bool(w, "destructiveHint", false)
+  codec.field_bool(w, "openWorldHint", false)
+  codec.end_object(w)
+  codec.end_object(w)
+}
+fn with_scene(more: str) -> string effects {alloc} { text.concat(text.concat(SCENE, ","), more) }
+fn tools() -> result<string, codec.Error> effects {alloc} {
+  var w: codec.Writer = codec.writer()
+  codec.begin_object(w)
+  codec.key(w, "tools")
+  codec.begin_array(w)
+  tool(w, "aurora_help", "Commands of Aurora 3D", "The commands aurora_run takes, with their words. Read it once before the first aurora_run. With a topic, the commands of one area: camera, nature, build, material, sound, sim, effect, text, move, rig, model, paint, compose, match.", "\"topic\":{\"type\":\"string\",\"description\":\"One area; leave it out for the main list\"}", "", true)
+  tool(w, "aurora_scenes", "Scenes in the folder", "The scene files in the scenes folder.", "", "", true)
+  tool(w, "aurora_run", "Build or change a scene", "Runs commands of Aurora 3D one after another and says what each answered. Stops at the first that is refused; the ones before it stay done, and aurora_back takes the whole call back. Every step is a list of words without the program's name, for example [\"new\",\"cafe.json\",\"--place\",\"cafe\",\"--people\",\"yes\"], [\"list\",\"cafe.json\"], [\"sit\",\"cafe.json\",\"Ben\",\"Chair\",\"--start\",\"1\"], [\"check\",\"cafe.json\"]. Files are named relative to the scenes folder. After changes look at the scene with aurora_look, and run check.", "\"steps\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":200,\"items\":{\"type\":\"array\",\"minItems\":1,\"items\":{\"type\":\"string\"}},\"description\":\"The commands in order, each a list of words\"},\"pause\":{\"type\":\"number\",\"minimum\":0,\"maximum\":5,\"description\":\"Seconds between the steps, for somebody who watches in the window. Without it 0.7 for a scene that was opened with aurora_open, else none\"}", "\"steps\"", false)
+  tool(w, "aurora_look", "See the shots", "A picture of the scene's shots as block figures: a row for each shot, its moments from left to right. Quick, needs no graphics card. Use it after every change that matters.", str.view(with_scene("\"shots\":{\"type\":\"string\",\"description\":\"Names of shots with commas; all of them without it\"},\"count\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":12,\"description\":\"Moments of each shot, 3 without it\"},\"pixels\":{\"type\":\"integer\",\"minimum\":60,\"maximum\":720,\"description\":\"Height of each picture, 240 without it\"}")), "\"scene\"", true)
+  tool(w, "aurora_map", "See the floor from above", "The floor from above with a grid of metres, to find out where things stand and where there is room.", str.view(with_scene("\"room\":{\"type\":\"string\",\"description\":\"Only this room\"},\"time\":{\"type\":\"number\",\"description\":\"At this second\"},\"below\":{\"type\":\"number\",\"description\":\"Only what is lower than so many metres\"},\"pixels\":{\"type\":\"integer\",\"minimum\":200,\"maximum\":1600,\"description\":\"Size of the picture, 800 without it\"}")), "\"scene\"", true)
+  tool(w, "aurora_picture", "Realistic picture of a shot", "A realistic picture of one frame of a shot, with materials and light. Needs the graphics card and takes from some seconds to some minutes. Preview is enough to judge; Good and Final are for keeping.", str.view(with_scene("\"shot\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"The shot's number in the scene, from 1\"},\"frame\":{\"type\":\"integer\",\"minimum\":1},\"quality\":{\"type\":\"string\",\"enum\":[\"Preview\",\"Good\",\"Final\"]},\"size\":{\"type\":\"string\",\"description\":\"Width and height, such as 1280x720\"},\"close\":{\"type\":\"boolean\",\"description\":\"People with pores and creases, for faces that fill the picture\"},\"save_as\":{\"type\":\"string\",\"description\":\"Keep it under this new name in the scenes folder, ending in .png\"}")), "\"scene\",\"shot\"", false)
+  tool(w, "aurora_clip", "Guide clip of a shot", "Films a shot as a clip of block figures, the guide for a video model. Needs the graphics card.", str.view(with_scene("\"shots\":{\"type\":\"string\",\"description\":\"The shot's number, from 1, or several cut together, such as 1,3,2\"},\"save_as\":{\"type\":\"string\",\"description\":\"A new name in the scenes folder, ending in .mp4\"}")), "\"scene\",\"shots\",\"save_as\"", false)
+  tool(w, "aurora_back", "Take back", "Puts a scene back to how it was before the last aurora_run that changed it. Can be used again for the one before, up to 50 times.", SCENE, "\"scene\"", false)
+  tool(w, "aurora_open", "Open in the window", "Opens the scene in Aurora 3D's own window for the person to see and work on. Only when they ask for it. The window follows: it shows what aurora_run changes, step by step.", SCENE, "\"scene\"", false)
+  tool(w, "aurora_show", "Direct the open window", "Tells the window opened with aurora_open what to show: the look, a shot, the view through its camera, everything from outside, playing. For a live making: aurora_run new with a small beginning, aurora_open, then aurora_run in steps, then aurora_show with shot, camera and play.", str.view(with_scene("\"view\":{\"type\":\"string\",\"enum\":[\"blocks\",\"lit\",\"realistic\"]},\"shot\":{\"type\":\"string\",\"description\":\"The name of a shot\"},\"camera\":{\"type\":\"boolean\",\"description\":\"Through the shot's camera, or back to the free view\"},\"all\":{\"type\":\"boolean\",\"description\":\"Turn to the whole scene\"},\"play\":{\"type\":\"boolean\",\"description\":\"Play the shot from its beginning, or stop\"},\"words\":{\"type\":\"string\",\"description\":\"A line for the bottom of the window\"}")), "\"scene\"", false)
+  codec.end_array(w)
+  codec.end_object(w)
+  codec.finish(w)
+}
+const ABOUT: str = "Aurora 3D builds scenes of rooms, houses, streets, nature, vehicles and people, moves and films them, and makes guide clips and prompts for video models. Start: aurora_help once, then aurora_run with new and a place, or with build, then aurora_look. Places are x,y,z in metres with Y up, times in seconds. Use the names that list shows. Work in small calls, look after each, and mend what check says. Ask the person before aurora_open or long realistic pictures. When somebody wants to watch or record the making, begin small, open the window early, and add things one by one instead of a whole ready place."
+fn greeting(offered: str) -> result<string, codec.Error> effects {alloc} {
+  var w: codec.Writer = codec.writer()
+  codec.begin_object(w)
+  let known: bool = str.eq(offered, "2024-11-05") or str.eq(offered, "2025-03-26") or str.eq(offered, "2025-06-18")
+  if known { codec.field_text(w, "protocolVersion", offered) } else { codec.field_text(w, "protocolVersion", "2025-06-18") }
+  codec.field_json(w, "capabilities", "{\"tools\":{}}")
+  codec.field_json(w, "serverInfo", "{\"name\":\"aurora-3d\",\"title\":\"Aurora 3D\",\"version\":\"1.0.0\"}")
+  codec.field_text(w, "instructions", ABOUT)
+  codec.end_object(w)
+  codec.finish(w)
+}
+fn called(at: ref<work.Place>, id: str, d: ref<json.Document>) -> unit effects {alloc, env, fs.meta, fs.read, fs.write, io.write, process, time} {
+  let params: option<u64> = json.get(d, 0, "params")
+  let name: string = given(d, params, "name")
+  let args: option<u64> = match params { some(object) => json.get(d, object, "arguments"), none => option.none(), }
+  let n: str = str.view(name)
+  var out: Answer = wrong("")
+  if str.eq(n, "aurora_help") { out = help(at, str.view(given(d, args, "topic"))) }
+  else if str.eq(n, "aurora_scenes") { out = scenes_in(at) }
+  else if str.eq(n, "aurora_run") { out = steps(at, d, args) }
+  else if str.eq(n, "aurora_look") { out = look(at, d, args, false) }
+  else if str.eq(n, "aurora_map") { out = look(at, d, args, true) }
+  else if str.eq(n, "aurora_picture") { out = picture(at, d, args) }
+  else if str.eq(n, "aurora_clip") { out = clip(at, d, args) }
+  else if str.eq(n, "aurora_back") { out = back(at, str.view(given(d, args, "scene"))) }
+  else if str.eq(n, "aurora_show") { out = show(at, d, args) }
+  else if str.eq(n, "aurora_open") { out = open(at, str.view(given(d, args, "scene"))) }
+  else {
+    fail(id, 0 - 32602, str.view(text.concat("there is no such tool: ", n)))
+    return ()
+  }
+  answer(id, out)
+}
+fn handle(at: ref<work.Place>, line: str) -> unit effects {alloc, env, fs.meta, fs.read, fs.write, io.write, process, time} {
+  if str.len(str.view(text.trim(line))) == 0 { return () }
+  var d: json.Document = match json.parse(line) { ok(value) => value, err(_) => {
+      fail("null", 0 - 32700, "this is not JSON")
+      return () }, }
+  let method: string = given(d, option.some(0), "method")
+  // Without an id it is a notice, and a notice is never answered.
+  let at_id: u64 = match json.get(d, 0, "id") { some(value) => value, none => { return () }, }
+  let id: string = match json.raw(d, at_id) { some(words) => words, none => { return () }, }
+  let m: str = str.view(method)
+  if str.eq(m, "initialize") {
+    match greeting(str.view(given(d, json.get(d, 0, "params"), "protocolVersion"))) {
+      ok(value) => { respond(str.view(id), str.view(value)) }, err(_) => { fail(str.view(id), 0 - 32603, "no greeting") }, }
+  } else if str.eq(m, "ping") { respond(str.view(id), "{}") }
+  else if str.eq(m, "tools/list") {
+    match tools() { ok(value) => { respond(str.view(id), str.view(value)) }, err(_) => { fail(str.view(id), 0 - 32603, "no list of tools") }, }
+  } else if str.eq(m, "tools/call") { called(at, str.view(id), d) }
+  else { fail(str.view(id), 0 - 32601, str.view(text.concat("unknown method: ", m))) }
+}
+fn usual_folder() -> string effects {alloc, env} {
+  match env.get("AURORA_FOLDER") { some(value) => { if str.len(value) > 0 { return text.replace(value, "\\", "/") } }, none => {}, }
+  match env.get(if str.eq(system.platform(), "windows") { "USERPROFILE" } else { "HOME" }) {
+    some(value) => path.join(text.replace(value, "\\", "/"), "Documents/Aurora 3D"), none => string.new(), }
+}
+fn complain(words: str) -> i32 effects {io.write} {
+  io.ewrite("aurora-mcp: ")
+  io.ewrite(words)
+  io.ewrite("\n")
+  2
+}
+pub fn main(args: view<str>) -> i32 effects {alloc, env, fs.meta, fs.read, fs.write, io.write, process, time} {
+  let me: string = match system.executable_path() { ok(value) => text.replace(value, "\\", "/"), err(_) => { return complain("cannot find out where it is") }, }
+  var folder: string = usual_folder()
+  var programs: string = path.dirname(str.view(me))
+  var also: array<string> = array.new()
+  var i: u64 = 1
+  loop {
+    if i >= view.len(args) { break }
+    let word: str = view.get(args, i)
+    if i + 1 >= view.len(args) { return complain("use: aurora-mcp [--folder DIR] [--also DIR]... [--programs DIR]") }
+    let value: string = path.normalize(view.get(args, i + 1))
+    if not path.is_absolute(str.view(value)) { return complain(str.view(text.concat("a folder is given with its whole place: ", str.view(value)))) }
+    if str.eq(word, "--folder") { folder = value }
+    else if str.eq(word, "--also") { array.push(also, value) }
+    else if str.eq(word, "--programs") { programs = value }
+    else { return complain(str.view(text.concat("unknown: ", word))) }
+    i = i + 2
+  }
+  if str.len(str.view(folder)) == 0 { return complain("no scenes folder; give one with --folder") }
+  match files.mkdirs(str.view(folder)) { ok(_) => {}, err(problem) => {
+      return complain(str.view(text.concat("the scenes folder cannot be made: ", str.view(files.error_text(problem))))) }, }
+  var at: work.Place = work.Place {folder: path.normalize(str.view(folder)), also: also, programs: programs, watched: array.new(), windows: str.eq(system.platform(), "windows"), count: 0}
+  var lines: proc.LineReader = proc.line_reader(LONGEST_LINE)
+  loop {
+    match proc.read_stdin_line(lines, proc.forever()) {
+      ok(got) => match got { some(line) => { handle(at, str.view(line)) }, none => { break }, },
+      err(problem) => { if problem.code != 10 { return complain(str.view(text.concat("reading stopped: ", str.view(files.error_text(problem))))) } },
+    }
+  }
+  0
+}

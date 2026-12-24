@@ -1,0 +1,1297 @@
+// Joining and taking away: merge vertices, bridge, fill, dissolve, delete, split off, turn faces over, mirror.
+// On a refusal the body stays as it was.
+module toolkit.scene3d.model.join
+import "../space.ai" as space
+import "body.ai" as body
+import "choose.ai" as choose
+import "cut.ai" as cut
+import "near.ai" as near
+import "show.ai" as show
+import std.float as fl
+
+fn whole_or(b: ref<body.Body>, before: body.Body own, outcome: result<unit, string> own) -> result<unit, string> effects {alloc} {
+  match outcome {
+    ok(_) => result.ok(()),
+    err(words) => {
+      let _ = ref.swap(b, before)
+      result.err(words) },
+  }
+}
+
+// ---------------------------------------------------------------- merging vertices
+// to: for every vertex the one it becomes. Sides whose ends become one go; a face that comes by one vertex twice falls into two
+// there; faces of fewer than three corners go, and so do two faces on the same corners that look opposite ways. A closed body
+// stays closed.
+pub fn collapse(b: ref<body.Body>, to: ref<array<u32>>) -> unit effects {alloc} {
+  let faces: u64 = body.face_count(b)
+  var hints: array<body.Hint> = body.no_hints()
+  var i: u64 = 0
+  loop {
+    if i == body.edge_count(b) { break }
+    let e: body.Edge = array.get(b.edges, i)
+    let p: u32 = array.get(to, body.wide(e.a))
+    let q: u32 = array.get(to, body.wide(e.b))
+    if (p != e.a or q != e.b) and p != q {
+      array.push(hints, body.Hint {a: p, b: q, marks: e.marks & ~body.WIRE, crease: e.crease})
+    }
+    i += 1
+  }
+  var place: array<u32> = array.repeat(body.NONE, body.vert_count(b))
+  var r: body.Ring = body.ring()
+  i = 0
+  loop {
+    if i == faces { break }
+    let face: body.Face = array.get(b.faces, i)
+    var moved: bool = false
+    var j: u64 = body.wide(face.first)
+    let stop: u64 = j + body.wide(face.count)
+    loop {
+      if j == stop { break }
+      let v: u64 = body.vert_of(b, j)
+      if body.at32(to, v) != v { moved = true }
+      j += 1
+    }
+    if moved {
+      body.clear(r)
+      j = body.wide(face.first)
+      loop {
+        if j == stop { break }
+        body.put_like(r, b, body.at32(to, body.vert_of(b, j)), j)
+        j += 1
+      }
+      add_simple(b, r, face, place)
+      body.kill_face(b, i)
+    }
+    i += 1
+  }
+  let _ = cancel_pairs(b)
+  // Wires between merged vertices.
+  i = 0
+  var wires: array<body.Hint> = array.new()
+  loop {
+    if i == body.edge_count(b) { break }
+    let e: ref<body.Edge> = array.borrow(b.edges, i)
+    if e.marks & body.WIRE != 0 {
+      let p: u32 = array.get(to, body.wide(e.a))
+      let q: u32 = array.get(to, body.wide(e.b))
+      if p != e.a or q != e.b {
+        e.marks &= ~body.WIRE
+        if p != q { array.push(wires, body.Hint {a: p, b: q, marks: 0, crease: 0.0}) }
+      }
+    }
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == body.vert_count(b) { break }
+    if body.at32(to, i) != i {
+      let v: ref<body.Vertex> = array.borrow(b.verts, i)
+      v.marks = 0
+    }
+    i += 1
+  }
+  add_wires(b, wires)
+  body.knit(b, hints)
+}
+// Wires for the pairs given that have no edge yet.
+fn add_wires(b: ref<body.Body>, pairs: ref<array<body.Hint>>) -> unit effects {alloc} {
+  if array.len(pairs) == 0 { return () }
+  var held: body.Pairs = body.pairs(body.edge_count(b))
+  var i: u64 = 0
+  loop {
+    if i == body.edge_count(b) { break }
+    let e: body.Edge = array.get(b.edges, i)
+    body.put_key(held, body.key_of(body.wide(e.a), body.wide(e.b)), i)
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == array.len(pairs) { break }
+    let p: body.Hint = array.get(pairs, i)
+    let key: u64 = body.key_of(body.wide(p.a), body.wide(p.b))
+    match body.find_key(held, key) {
+      some(slot) => {
+        let e: ref<body.Edge> = array.borrow(b.edges, slot)
+        e.marks |= body.WIRE },
+      none => { body.put_key(held, key, body.add_wire(b, body.wide(p.a), body.wide(p.b))) },
+    }
+    i += 1
+  }
+}
+// Add a ring as faces that come by every vertex once. place: NONE for every vertex, and so again afterwards.
+fn add_simple(b: ref<body.Body>, r: ref<body.Ring>, face: body.Face, place: ref<array<u32>>) -> unit effects {alloc} {
+  var held: body.Ring = body.ring()
+  var part: body.Ring = body.ring()
+  var id: u32 = face.id
+  var i: u64 = 0
+  loop {
+    if i == array.len(r.v) { break }
+    let v: u64 = body.at32(r.v, i)
+    let before: u32 = array.get(place, v)
+    if (before != body.NONE) {
+      // What lies between is a ring of its own.
+      let start: u64 = body.wide(before)
+      let n: u64 = array.len(held.v)
+      if n - start >= 3 {
+        body.clear(part)
+        var j: u64 = start
+        loop {
+          if j == n { break }
+          body.put(part, body.at32(held.v, j), array.get(held.uvs, j), array.get(held.inks, j))
+          j += 1
+        }
+        let _ = body.add_face(b, part, id, face.marks)
+        id = 0
+      }
+      var j: u64 = start + 1
+      loop {
+        if j >= n { break }
+        array.set(place, body.at32(held.v, j), body.NONE)
+        j += 1
+      }
+      body.shorten(struct.borrow(held, field=v), start + 1)
+      body.shorten(struct.borrow(held, field=uvs), start + 1)
+      body.shorten(struct.borrow(held, field=inks), start + 1)
+      // The way goes on from the later visit.
+      array.set(held.uvs, start, array.get(r.uvs, i))
+      array.set(held.inks, start, array.get(r.inks, i))
+    } else {
+      array.set(place, v, body.slim(array.len(held.v)))
+      body.put(held, v, array.get(r.uvs, i), array.get(r.inks, i))
+    }
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == array.len(held.v) { break }
+    array.set(place, body.at32(held.v, i), body.NONE)
+    i += 1
+  }
+  if array.len(held.v) >= 3 { let _ = body.add_face(b, held, id, face.marks) }
+}
+fn lowest(b: ref<body.Body>, f: u64) -> u64 effects {} {
+  var best: u64 = body.first(b, f)
+  var i: u64 = best
+  let stop: u64 = best + body.sides(b, f)
+  loop {
+    if i == stop { break }
+    if body.vert_of(b, i) < body.vert_of(b, best) { best = i }
+    i += 1
+  }
+  best
+}
+// 1 when both faces go round the same vertices the same way, 2 the other way, 0 when they are different faces.
+fn compare(b: ref<body.Body>, f: u64, g: u64) -> u64 effects {} {
+  let n: u64 = body.sides(b, f)
+  if n != body.sides(b, g) { return 0 }
+  let ff: body.Face = array.get(b.faces, f)
+  let gf: body.Face = array.get(b.faces, g)
+  var i: u64 = lowest(b, f)
+  var j: u64 = lowest(b, g)
+  var k: u64 = j
+  var same: bool = true
+  var turned: bool = true
+  var step: u64 = 0
+  loop {
+    if step == n { break }
+    if body.vert_of(b, i) != body.vert_of(b, j) { same = false }
+    if body.vert_of(b, i) != body.vert_of(b, k) { turned = false }
+    i = body.after(ff, i)
+    j = body.after(gf, j)
+    k = body.before(gf, k)
+    step += 1
+  }
+  if same { 1 } else if turned { 2 } else { 0 }
+}
+// The same as a step of its own.
+pub fn drop_pairs(b: ref<body.Body>) -> unit effects {alloc} {
+  let before: u64 = body.face_count(b)
+  if cancel_pairs(b) > 0 and before > 0 {
+    var hints: array<body.Hint> = body.no_hints()
+    body.knit(b, hints)
+  }
+}
+// Two faces on the same vertices that look opposite ways enclose nothing: both go. Returns how many pairs.
+fn cancel_pairs(b: ref<body.Body>) -> u64 effects {alloc} {
+  var pairs: u64 = 0
+  var heads: body.Pairs = body.pairs(body.face_count(b))
+  var next: array<u32> = array.repeat(body.NONE, body.face_count(b))
+  var i: u64 = 0
+  loop {
+    if i == body.face_count(b) { break }
+    if not body.dead(b, i) {
+      // The same for every order of the same vertices.
+      var key: u64 = 0
+      var j: u64 = body.first(b, i)
+      let stop: u64 = j + body.sides(b, i)
+      loop {
+        if j == stop { break }
+        key = add.wrap(key, body.spread(body.vert_of(b, j) + 1))
+        j += 1
+      }
+      key = key >> 1
+      var done: bool = false
+      match body.find_key(heads, key) {
+        some(head) => {
+          var k: u64 = head
+          loop {
+            if not body.dead(b, k) {
+              if compare(b, i, k) == 2 {
+                body.kill_face(b, i)
+                body.kill_face(b, k)
+                pairs += 1
+                done = true
+              }
+            }
+            if done or (array.get(next, k) == body.NONE) { break }
+            k = body.at32(next, k)
+          }
+          array.set(next, i, body.slim(head)) },
+        none => {},
+      }
+      if not done { body.put_key(heads, key, i) }
+    }
+    i += 1
+  }
+  pairs
+}
+// Vertices closer than `distance` become one, in the place of the one with the lowest slot: the chosen ones, or all when nothing
+// is chosen. Returns how many went.
+pub fn merge(b: ref<body.Body>, distance: f64) -> result<u64, string> effects {alloc} {
+  if not (distance >= 0.0) or not fl.is_finite(distance) { return result.err("the distance is 0 metres or more") }
+  var on: array<bool> = choose.touched_verts(b)
+  var any: bool = false
+  var i: u64 = 0
+  loop {
+    if i == array.len(on) { break }
+    if array.get(on, i) { any = true }
+    i += 1
+  }
+  if not any { on = choose.all(b, choose.VERTS) }
+  var to: array<u32> = near.together(struct.borrow(b, field=at), on, distance)
+  let before: u64 = body.vert_count(b)
+  var gone: u64 = 0
+  i = 0
+  loop {
+    if i == before { break }
+    if body.at32(to, i) != i { gone += 1 }
+    i += 1
+  }
+  if gone > 0 { collapse(b, to) }
+  result.ok(gone)
+}
+// All touched vertices become one, at `at` or in their middle.
+pub fn merge_to(b: ref<body.Body>, at: option<space.Vec>) -> result<unit, string> effects {alloc} {
+  let middle: space.Vec = match choose.middle(b) { some(value) => value, none => { return result.err("nothing is chosen") }, }
+  let place: space.Vec = match at { some(value) => value, none => middle, }
+  if not space.finite(place) { return result.err("the place must be finite numbers") }
+  var on: array<bool> = choose.touched_verts(b)
+  var to: array<u32> = array.new()
+  var first: u32 = body.NONE
+  var i: u64 = 0
+  loop {
+    if i == array.len(on) { break }
+    if array.get(on, i) and (first == body.NONE) { first = body.slim(i) }
+    array.push(to, if array.get(on, i) { first } else { body.slim(i) })
+    i += 1
+  }
+  array.set(b.at, body.wide(first), place)
+  collapse(b, to)
+  result.ok(())
+}
+
+// ---------------------------------------------------------------- deleting
+pub const WITH_ALL: u64 = 0
+pub const ONLY_FACES: u64 = 1
+// Take the chosen elements of a kind away with everything that needs them. ONLY_FACES leaves the edges of the faces as wires.
+pub fn delete(b: ref<body.Body>, kind: u64, how: u64) -> result<unit, string> effects {alloc} {
+  if choose.count(b, kind) == 0 { return result.err("nothing of that kind is chosen") }
+  var gone: array<bool> = choose.chosen(b, kind)
+  var i: u64 = 0
+  loop {
+    if i == body.face_count(b) { break }
+    var hit: bool = kind == choose.FACES and array.get(gone, i)
+    var j: u64 = body.first(b, i)
+    let stop: u64 = j + body.sides(b, i)
+    loop {
+      if j == stop or (kind == choose.FACES) { break }
+      if array.get(gone, if (kind == choose.VERTS) { body.vert_of(b, j) } else { body.edge_of(b, j) }) { hit = true }
+      j += 1
+    }
+    if hit {
+      if how == ONLY_FACES and (kind == choose.FACES) {
+        j = body.first(b, i)
+        loop {
+          if j == stop { break }
+          let e: ref<body.Edge> = array.borrow(b.edges, body.edge_of(b, j))
+          e.marks |= body.WIRE
+          j += 1
+        }
+      }
+      body.kill_face(b, i)
+    }
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == body.edge_count(b) or (kind == choose.FACES) { break }
+    let e: ref<body.Edge> = array.borrow(b.edges, i)
+    let hit: bool = if (kind == choose.EDGES) { array.get(gone, i) } else { array.get(gone, body.wide(e.a)) or array.get(gone, body.wide(e.b)) }
+    if hit { e.marks &= ~body.WIRE }
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == body.vert_count(b) or (kind != choose.VERTS) { break }
+    if array.get(gone, i) {
+      let v: ref<body.Vertex> = array.borrow(b.verts, i)
+      v.marks &= ~body.WIRE
+    }
+    i += 1
+  }
+  var hints: array<body.Hint> = body.no_hints()
+  body.knit(b, hints)
+  result.ok(())
+}
+
+// ---------------------------------------------------------------- dissolving
+// Take edges out and let the faces on their two sides become one. With the chosen kind FACES: all edges between chosen faces; VERTS: all
+// edges at the chosen vertices, and vertices in the middle of an edge.
+pub fn dissolve(b: ref<body.Body>, kind: u64) -> result<unit, string> effects {alloc} {
+  if choose.count(b, kind) == 0 { return result.err("nothing of that kind is chosen") }
+  var l: body.Links = body.links(b)
+  let edges: u64 = body.edge_count(b)
+  var out: array<bool> = array.repeat(false, edges)
+  var i: u64 = 0
+  loop {
+    if i == edges { break }
+    let e: body.Edge = array.get(b.edges, i)
+    let two: bool = body.uses(l, i) == 2
+    if two {
+      let f: u64 = body.face_at(l, body.use_at(l, i, 0))
+      let g: u64 = body.face_at(l, body.use_at(l, i, 1))
+      let wanted: bool = if (kind == choose.EDGES) { body.edge_chosen(b, i) } else if (kind == choose.FACES) { body.face_chosen(b, f) and body.face_chosen(b, g) }
+        else { body.vert_chosen(b, body.wide(e.a)) or body.vert_chosen(b, body.wide(e.b)) }
+      if wanted and f != g {
+        if body.vert_of(b, body.use_at(l, i, 0)) == body.vert_of(b, body.use_at(l, i, 1)) { return result.err("two faces at an edge look opposite ways; repair the normals first") }
+        array.set(out, i, true)
+      }
+    }
+    i += 1
+  }
+  // Vertices that may go when only two edges are left there.
+  var loose: array<bool> = array.repeat(false, body.vert_count(b))
+  i = 0
+  loop {
+    if i == edges { break }
+    if array.get(out, i) {
+      array.set(loose, body.wide(array.get(b.edges, i).a), true)
+      array.set(loose, body.wide(array.get(b.edges, i).b), true)
+    }
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == body.vert_count(b) or (kind != choose.VERTS) { break }
+    if body.vert_chosen(b, i) { array.set(loose, i, true) }
+    i += 1
+  }
+  melt(b, l, out, loose)
+}
+// Join faces across the edges in `out`, then take vertices in `loose` with two edges left out of the outlines.
+fn melt(b: ref<body.Body>, l: ref<body.Links>, out: ref<array<bool>>, loose: ref<array<bool>>) -> result<unit, string> effects {alloc} {
+  let faces: u64 = body.face_count(b)
+  var up: array<u32> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == faces { break }
+    array.push(up, body.slim(i))
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == body.edge_count(b) { break }
+    if array.get(out, i) { choose.unite(up, body.face_at(l, body.use_at(l, i, 0)), body.face_at(l, body.use_at(l, i, 1))) }
+    i += 1
+  }
+  // How many edges stay at each vertex.
+  i = 0
+  loop {
+    if i == body.vert_count(b) { break }
+    var stay: u64 = 0
+    var j: u64 = 0
+    loop {
+      if j == body.edges_at(l, i) { break }
+      if not array.get(out, body.edge_at(l, i, j)) { stay += 1 }
+      j += 1
+    }
+    if stay != 2 { array.set(loose, i, false) }
+    i += 1
+  }
+  // The rim corners of each group of faces.
+  var rim: array<u32> = array.repeat(0, faces)
+  i = 0
+  loop {
+    if i == body.corner_count(b) { break }
+    if not array.get(out, body.edge_of(b, i)) {
+      let top: u64 = choose.top(up, body.face_at(l, i))
+      array.set(rim, top, array.get(rim, top) + 1)
+    }
+    i += 1
+  }
+  // Work out all new outlines before anything changes.
+  var rings: array<body.Ring> = array.new()
+  var of_face: array<u32> = array.new()
+  var done: array<bool> = array.repeat(false, faces)
+  i = 0
+  loop {
+    if i == body.corner_count(b) { break }
+    let f: u64 = body.face_at(l, i)
+    let top: u64 = choose.top(up, f)
+    var touched: bool = false
+    if not array.get(done, top) and not array.get(out, body.edge_of(b, i)) {
+      array.set(done, top, true)
+      var r: body.Ring = body.ring()
+      var c: u64 = i
+      var steps: u32 = 0
+      loop {
+        steps += 1
+        if array.get(loose, body.vert_of(b, c)) { touched = true } else { body.put_like(r, b, body.vert_of(b, c), c) }
+        c = body.after(array.get(b.faces, body.face_at(l, c)), c)
+        loop {
+          if not array.get(out, body.edge_of(b, c)) { break }
+          touched = true
+          let e: u64 = body.edge_of(b, c)
+          let over: u64 = if body.use_at(l, e, 0) == c { body.use_at(l, e, 1) } else { body.use_at(l, e, 0) }
+          c = body.after(array.get(b.faces, body.face_at(l, over)), over)
+        }
+        if c == i { break }
+      }
+      if touched {
+        if steps != array.get(rim, top) { return result.err("that would leave a face with a hole in it") }
+        drop_spurs(r)
+        if repeats(b, r) { return result.err("that would leave a face that touches itself") }
+        array.push(rings, r)
+        array.push(of_face, body.slim(top))
+      }
+    }
+    i += 1
+  }
+  if array.len(rings) == 0 { return result.err("there is nothing here that can be dissolved") }
+  var gone: array<bool> = array.repeat(false, faces)
+  i = 0
+  loop {
+    if i == array.len(rings) { break }
+    let top: u64 = body.at32(of_face, i)
+    array.set(gone, top, true)
+    let face: body.Face = array.get(b.faces, top)
+    let _ = body.add_face(b, array.borrow(rings, i), face.id, face.marks)
+    i += 1
+  }
+  // Two edges that become one keep what both had in common.
+  var hints: array<body.Hint> = body.no_hints()
+  i = 0
+  loop {
+    if i == body.vert_count(b) { break }
+    if array.get(loose, i) {
+      var first: u32 = body.NONE
+      var j: u64 = 0
+      loop {
+        if j == body.edges_at(l, i) { break }
+        let e: u64 = body.edge_at(l, i, j)
+        if not array.get(out, e) {
+          if (first == body.NONE) { first = body.slim(e) } else {
+            let p: body.Edge = array.get(b.edges, body.wide(first))
+            let q: body.Edge = array.get(b.edges, e)
+            array.push(hints, body.hint(body.other_end(p, i), body.other_end(q, i), p.marks & q.marks & body.SHARP, if p.crease < q.crease { p.crease } else { q.crease }))
+          }
+        }
+        j += 1
+      }
+    }
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == faces { break }
+    if array.get(gone, choose.top(up, i)) { body.kill_face(b, i) }
+    i += 1
+  }
+  body.knit(b, hints)
+  result.ok(())
+}
+// An edge that sticks into a face, run along there and back, is no part of its outline.
+fn drop_spurs(r: ref<body.Ring>) -> unit effects {} {
+  var again: bool = true
+  loop {
+    if not again { break }
+    again = false
+    var i: u64 = 0
+    loop {
+      let n: u64 = array.len(r.v)
+      if i >= n or n < 3 { break }
+      let next: u64 = (i + 2) % n
+      if array.get(r.v, i) == array.get(r.v, next) {
+        // i, i+1, i+2 is there and back: i+1 and one of the two ends go.
+        take_out(r, (i + 1) % n)
+        take_out(r, if (i + 1) % n < i { i - 1 } else { i })
+        again = true
+        break
+      }
+      i += 1
+    }
+  }
+}
+fn take_out(r: ref<body.Ring>, at: u64) -> unit effects {} {
+  var i: u64 = at
+  loop {
+    if i + 1 >= array.len(r.v) { break }
+    array.swap(r.v, i, i + 1)
+    array.swap(r.uvs, i, i + 1)
+    array.swap(r.inks, i, i + 1)
+    i += 1
+  }
+  let _ = array.pop(r.v)
+  let _ = array.pop(r.uvs)
+  let _ = array.pop(r.inks)
+}
+fn repeats(b: ref<body.Body>, r: ref<body.Ring>) -> bool effects {alloc} {
+  if array.len(r.v) < 3 { return true }
+  var held: body.Pairs = body.pairs(array.len(r.v))
+  var i: u64 = 0
+  loop {
+    if i == array.len(r.v) { break }
+    if option.is_some(body.find_key(held, body.at32(r.v, i))) { return true }
+    body.put_key(held, body.at32(r.v, i), i)
+    i += 1
+  }
+  false
+}
+
+// ---------------------------------------------------------------- filling and bridging
+type Loops = struct { lists: array<array<u32>>, closed: array<bool> }
+// The chosen edges as rows of vertices: closed rings and open chains. Each goes the way new faces on it must run: against the face
+// that is there. Refused where three chosen edges meet.
+fn rows(b: ref<body.Body>, l: ref<body.Links>, on: ref<array<bool>>) -> result<Loops, string> effects {alloc} {
+  var out: Loops = Loops {lists: array.new(), closed: array.new()}
+  var many: array<u32> = array.repeat(0, body.vert_count(b))
+  var i: u64 = 0
+  loop {
+    if i == body.edge_count(b) { break }
+    if array.get(on, i) {
+      let e: body.Edge = array.get(b.edges, i)
+      array.set(many, body.wide(e.a), array.get(many, body.wide(e.a)) + 1)
+      array.set(many, body.wide(e.b), array.get(many, body.wide(e.b)) + 1)
+    }
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == array.len(many) { break }
+    if array.get(many, i) > 2 { return result.err("three chosen edges meet at a vertex; choose plain rings or chains") }
+    i += 1
+  }
+  var used: array<bool> = array.repeat(false, body.edge_count(b))
+  // Chains first, from an end; then what is left are rings.
+  var pass: u64 = 0
+  loop {
+    if pass == 2 { break }
+    i = 0
+    loop {
+      if i == body.edge_count(b) { break }
+      let e: body.Edge = array.get(b.edges, i)
+      let end: bool = array.get(many, body.wide(e.a)) == 1 or array.get(many, body.wide(e.b)) == 1
+      if array.get(on, i) and not array.get(used, i) and (end or pass == 1) {
+        var row: array<u32> = array.new()
+        var v: u64 = body.wide(if pass == 0 and array.get(many, body.wide(e.a)) != 1 { e.b } else { e.a })
+        let start: u64 = v
+        var at: u64 = i
+        var forward: i64 = 0
+        loop {
+          array.push(row, body.slim(v))
+          array.set(used, at, true)
+          // Which way does the face here run along this edge?
+          if body.uses(l, at) == 1 { forward += if body.vert_of(b, body.use_at(l, at, 0)) == v { 1 } else { -1 } }
+          v = body.other_end(array.get(b.edges, at), v)
+          var next: u32 = body.NONE
+          var j: u64 = 0
+          loop {
+            if j == body.edges_at(l, v) { break }
+            let d: u64 = body.edge_at(l, v, j)
+            if array.get(on, d) and not array.get(used, d) { next = body.slim(d) }
+            j += 1
+          }
+          if (next == body.NONE) { break }
+          at = body.wide(next)
+        }
+        let round: bool = v == start
+        if not round { array.push(row, body.slim(v)) }
+        if forward > 0 { flip_row(row) }
+        array.push(out.lists, row)
+        array.push(out.closed, round)
+      }
+      i += 1
+    }
+    pass += 1
+  }
+  result.ok(out)
+}
+fn flip_row(row: ref<array<u32>>) -> unit effects {} {
+  var i: u64 = 0
+  let n: u64 = array.len(row)
+  loop {
+    if i * 2 + 1 >= n { break }
+    array.swap(row, i, n - 1 - i)
+    i += 1
+  }
+}
+// A face on every ring of chosen edges. Rings that lie in one plane, one in the other, become one face with holes cut into pieces.
+pub fn fill(b: ref<body.Body>) -> result<unit, string> effects {alloc} {
+  var l: body.Links = body.links(b)
+  if choose.count(b, choose.EDGES) == 0 and choose.count(b, choose.VERTS) >= 3 { return face_of_verts(b) }
+  var on: array<bool> = choose.touched_edges(b)
+  var i: u64 = 0
+  var any: bool = false
+  loop {
+    if i == array.len(on) { break }
+    if array.get(on, i) {
+      any = true
+      if body.uses(l, i) > 1 { return result.err("a chosen edge has faces on both sides already") }
+    }
+    i += 1
+  }
+  if not any { return result.err("no edge is chosen") }
+  var found: Loops = try rows(b, l, on)
+  i = 0
+  loop {
+    if i == array.len(found.closed) { break }
+    if not array.get(found.closed, i) or array.len(array.borrow(found.lists, i)) < 3 { return result.err("the chosen edges do not close to a ring") }
+    i += 1
+  }
+  if array.len(found.closed) > 1 and in_one_plane(b, found) {
+    let normal: space.Vec = widest_normal(b, found)
+    var before: body.Body = body.copy(b)
+    return whole_or(b, before, cut.close_flat(b, l, on, normal))
+  }
+  body.choose_nothing(b)
+  i = 0
+  loop {
+    if i == array.len(found.closed) { break }
+    add_row(b, array.borrow(found.lists, i))
+    i += 1
+  }
+  var hints: array<body.Hint> = body.no_hints()
+  body.knit(b, hints)
+  result.ok(())
+}
+fn add_row(b: ref<body.Body>, row: ref<array<u32>>) -> unit effects {alloc} {
+  var r: body.Ring = body.ring()
+  var i: u64 = 0
+  loop {
+    if i == array.len(row) { break }
+    body.put_bare(r, body.at32(row, i))
+    i += 1
+  }
+  let _ = body.add_face(b, r, 0, body.CHOSEN)
+}
+fn row_normal(b: ref<body.Body>, row: ref<array<u32>>) -> space.Vec effects {} {
+  let base: space.Vec = body.where(b, body.at32(row, 0))
+  var sum: space.Vec = space.zero()
+  var i: u64 = 2
+  loop {
+    if i >= array.len(row) { break }
+    sum = space.plus(sum, space.cross(space.minus(body.where(b, body.at32(row, i - 1)), base), space.minus(body.where(b, body.at32(row, i)), base)))
+    i += 1
+  }
+  sum
+}
+fn widest_normal(b: ref<body.Body>, found: ref<Loops>) -> space.Vec effects {} {
+  var best: space.Vec = space.zero()
+  var i: u64 = 0
+  loop {
+    if i == array.len(found.lists) { break }
+    let n: space.Vec = row_normal(b, array.borrow(found.lists, i))
+    if space.length(n) > space.length(best) { best = n }
+    i += 1
+  }
+  best
+}
+fn in_one_plane(b: ref<body.Body>, found: ref<Loops>) -> bool effects {} {
+  let normal: space.Vec = body.direction(widest_normal(b, found), space.zero())
+  if space.length(normal) == 0.0 { return false }
+  let base: space.Vec = body.where(b, body.at32(array.borrow(found.lists, 0), 0))
+  var size: f64 = 0.0
+  var off: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == array.len(found.lists) { break }
+    let row: ref<array<u32>> = array.borrow(found.lists, i)
+    var j: u64 = 0
+    loop {
+      if j == array.len(row) { break }
+      let d: space.Vec = space.minus(body.where(b, body.at32(row, j)), base)
+      size = body.greater(size, space.length(d))
+      off = body.greater(off, fl.abs(space.dot(d, normal)))
+      j += 1
+    }
+    i += 1
+  }
+  off <= size * 0.000001
+}
+// The chosen vertices as one face, in order round their middle.
+fn face_of_verts(b: ref<body.Body>) -> result<unit, string> effects {alloc} {
+  var slots: array<u32> = array.new()
+  var points: array<space.Vec> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == body.vert_count(b) { break }
+    if body.vert_chosen(b, i) {
+      array.push(slots, body.slim(i))
+      array.push(points, body.where(b, i))
+    }
+    i += 1
+  }
+  let n: u64 = array.len(slots)
+  if n > 1000 { return result.err("at most 1000 vertices become one face") }
+  var middle: space.Vec = space.zero()
+  i = 0
+  loop {
+    if i == n { break }
+    middle = space.plus(middle, space.times(array.get(points, i), 1.0 / body.count_f(n)))
+    i += 1
+  }
+  // The widest triangle with the middle gives the plane.
+  let first: space.Vec = space.minus(array.get(points, 0), middle)
+  var normal: space.Vec = space.zero()
+  i = 1
+  loop {
+    if i == n { break }
+    let c: space.Vec = space.cross(first, space.minus(array.get(points, i), middle))
+    if space.length(c) > space.length(normal) { normal = c }
+    i += 1
+  }
+  if space.length(normal) == 0.0 { return result.err("the chosen vertices lie on one line") }
+  normal = body.direction(normal, space.zero())
+  let u: space.Vec = body.direction(first, space.vec(1.0, 0.0, 0.0))
+  let v: space.Vec = space.cross(normal, u)
+  i = 1
+  loop {
+    if i == n { break }
+    var j: u64 = i
+    loop {
+      if j == 0 { break }
+      let p: space.Vec = space.minus(array.get(points, j - 1), middle)
+      let q: space.Vec = space.minus(array.get(points, j), middle)
+      if fl.atan2(space.dot(p, v), space.dot(p, u)) <= fl.atan2(space.dot(q, v), space.dot(q, u)) { break }
+      array.swap(points, j - 1, j)
+      array.swap(slots, j - 1, j)
+      j -= 1
+    }
+    i += 1
+  }
+  // Agree with a face that is there.
+  var l: body.Links = body.links(b)
+  var forward: i64 = 0
+  i = 0
+  loop {
+    if i == n { break }
+    match body.edge_between(b, l, body.at32(slots, i), body.at32(slots, (i + 1) % n)) {
+      some(e) => {
+        if body.uses(l, e) == 1 { forward += if body.vert_of(b, body.use_at(l, e, 0)) == body.at32(slots, i) { 1 } else { -1 } } },
+      none => {},
+    }
+    i += 1
+  }
+  if forward > 0 { flip_row(slots) }
+  body.choose_nothing(b)
+  add_row(b, slots)
+  var hints: array<body.Hint> = body.no_hints()
+  body.knit(b, hints)
+  result.ok(())
+}
+// A face on every hole of at most `most` sides (0: any). Returns how many holes there were.
+pub fn fill_holes(b: ref<body.Body>, most: u64) -> u64 effects {alloc} {
+  var l: body.Links = body.links(b)
+  var edges: array<bool> = choose.borders(b)
+  var lists: array<u32> = array.new()
+  cut.open_loops(b, l, edges, lists)
+  body.choose_nothing(b)
+  var r: body.Ring = body.ring()
+  var many: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i == array.len(lists) { break }
+    let count: u64 = body.at32(lists, i)
+    if count >= 3 and (most == 0 or count <= most) {
+      body.clear(r)
+      var j: u64 = 1
+      loop {
+        if j > count { break }
+        body.put_bare(r, body.at32(lists, i + j))
+        j += 1
+      }
+      let _ = body.add_face(b, r, 0, body.CHOSEN)
+      many += 1
+    }
+    i += count + 1
+  }
+  var hints: array<body.Hint> = body.no_hints()
+  body.knit(b, hints)
+  many
+}
+// Faces between two rings or two chains of chosen edges. With faces chosen instead, those go and their outlines are bridged: a
+// tunnel through a body, or a neck between two.
+pub fn bridge(b: ref<body.Body>, steps: u64) -> result<unit, string> effects {alloc} {
+  if steps == 0 or steps > 1000 { return result.err("a bridge has from 1 to 1000 rows of faces") }
+  var before: body.Body = body.copy(b)
+  whole_or(b, before, bridge_in(b, steps))
+}
+fn bridge_in(b: ref<body.Body>, steps: u64) -> result<unit, string> effects {alloc} {
+  if choose.count(b, choose.EDGES) == 0 and choose.count(b, choose.FACES) > 0 {
+    var rim: array<bool> = choose.outline(b)
+    var i: u64 = 0
+    loop {
+      if i == array.len(rim) { break }
+      body.choose_edge(b, i, array.get(rim, i))
+      i += 1
+    }
+    let _ = try delete(b, choose.FACES, WITH_ALL)
+  }
+  var l: body.Links = body.links(b)
+  var on: array<bool> = choose.chosen(b, choose.EDGES)
+  var i: u64 = 0
+  loop {
+    if i == array.len(on) { break }
+    if array.get(on, i) and body.uses(l, i) > 1 { return result.err("a chosen edge has faces on both sides already") }
+    i += 1
+  }
+  var found: Loops = try rows(b, l, on)
+  if array.len(found.lists) != 2 { return result.err("a bridge needs exactly two separate rings or chains of edges") }
+  if array.get(found.closed, 0) != array.get(found.closed, 1) { return result.err("a bridge joins two rings or two chains, not one of each") }
+  let round: bool = array.get(found.closed, 0)
+  var a: array<u32> = array.copy(array.view(array.borrow(found.lists, 0)))
+  var c: array<u32> = array.copy(array.view(array.borrow(found.lists, 1)))
+  let n: u64 = array.len(a)
+  let m: u64 = array.len(c)
+  // New faces run a0 a1 c1 c0: along a as it is, and along c the other way round. rows() gave both the way faces must run on them.
+  let bare: bool = body.uses(l, first_edge(b, l, a)) == 0
+  let bare_c: bool = body.uses(l, first_edge(b, l, c)) == 0
+  flip_row(c)
+  if bare or bare_c {
+    // Wires say nothing about which way: take the way that does not twist.
+    var other: array<u32> = array.copy(array.view(c))
+    flip_row(other)
+    if fit_of(b, a, other, round).far < fit_of(b, a, c, round).far { if bare_c { c = other } else { flip_row(a) } }
+  }
+  let best: Fit = fit_of(b, a, c, round)
+  let sides_a: u64 = if round { n } else { n - 1 }
+  let sides_c: u64 = if round { m } else { m - 1 }
+  body.choose_nothing(b)
+  // Pairs of places along both, from one to the next: both go on together where they can, else the one that is behind.
+  var ia: array<u32> = array.new()
+  var ic: array<u32> = array.new()
+  var p: u64 = 0
+  var q: u64 = 0
+  loop {
+    array.push(ia, array.get(a, p % n))
+    array.push(ic, array.get(c, (q + best.shift) % m))
+    if p == sides_a and q == sides_c { break }
+    // Compare (p + 1) / sides_a with (q + 1) / sides_c.
+    let x: u64 = (p * 2 + 1) * sides_c
+    let y: u64 = (q * 2 + 1) * sides_a
+    if q == sides_c or (p < sides_a and x + sides_a <= y) { p += 1 } else if p == sides_a or (y + sides_c <= x) { q += 1 } else {
+      p += 1
+      q += 1
+    }
+  }
+  // Rows between, straight from pair to pair.
+  let pairs: u64 = array.len(ia)
+  var grid: array<u32> = array.new()
+  i = 0
+  loop {
+    if i == pairs { break }
+    var k: u64 = 0
+    loop {
+      if k > steps { break }
+      if k == 0 { array.push(grid, array.get(ia, i)) } else if k == steps { array.push(grid, array.get(ic, i)) }
+      else if round and i + 1 == pairs { array.push(grid, array.get(grid, k)) } else {
+        array.push(grid, body.slim(body.add_vert(b, space.between(body.where(b, body.at32(ia, i)), body.where(b, body.at32(ic, i)), body.count_f(k) / body.count_f(steps)))))
+      }
+      k += 1
+    }
+    i += 1
+  }
+  var r: body.Ring = body.ring()
+  let row: u64 = steps + 1
+  i = 0
+  loop {
+    if i + 1 >= pairs { break }
+    var k: u64 = 0
+    loop {
+      if k == steps { break }
+      body.clear(r)
+      let v0: u64 = body.at32(grid, i * row + k)
+      let v1: u64 = body.at32(grid, (i + 1) * row + k)
+      let v2: u64 = body.at32(grid, (i + 1) * row + k + 1)
+      let v3: u64 = body.at32(grid, i * row + k + 1)
+      body.put_bare(r, v0)
+      if v1 != v0 { body.put_bare(r, v1) }
+      body.put_bare(r, v2)
+      if v3 != v2 { body.put_bare(r, v3) }
+      let _ = body.add_face(b, r, 0, body.CHOSEN)
+      k += 1
+    }
+    i += 1
+  }
+  var hints: array<body.Hint> = body.no_hints()
+  body.knit(b, hints)
+  match body.problem(b) { ok(_) => result.ok(()), err(_) => result.err("the two rows are too close to each other to be bridged"), }
+}
+fn first_edge(b: ref<body.Body>, l: ref<body.Links>, row: ref<array<u32>>) -> u64 effects {} {
+  match body.edge_between(b, l, body.at32(row, 0), body.at32(row, 1)) { some(e) => e, none => 0, }
+}
+type Fit = struct { shift: u64, far: f64 }
+// Where to begin on the second ring so that partners are as near as can be.
+fn fit_of(b: ref<body.Body>, a: ref<array<u32>>, c: ref<array<u32>>, round: bool) -> Fit effects {} {
+  let n: u64 = array.len(a)
+  let m: u64 = array.len(c)
+  var best: Fit = Fit {shift: 0, far: 1.0e300}
+  // At most a hundred partners are looked at for each beginning.
+  let stride: u64 = n / 100 + 1
+  var shift: u64 = 0
+  loop {
+    if shift == m or (shift > 0 and not round) { break }
+    var sum: f64 = 0.0
+    var i: u64 = 0
+    loop {
+      if i >= n { break }
+      let j: u64 = if round { i * m / n } else if n > 1 { i * (m - 1) / (n - 1) } else { 0 }
+      let d: f64 = space.distance(body.where(b, body.at32(a, i)), body.where(b, body.at32(c, (j + shift) % m)))
+      sum += d * d
+      i += stride
+    }
+    if sum < best.far { best = Fit {shift: shift, far: sum} }
+    shift += 1
+  }
+  best
+}
+
+// ---------------------------------------------------------------- splitting off and copying
+// The chosen faces let go of the others: vertices they share are doubled.
+pub fn split(b: ref<body.Body>) -> result<unit, string> effects {alloc} {
+  if choose.count(b, choose.FACES) == 0 { return result.err("no face is chosen") }
+  let verts: u64 = body.vert_count(b)
+  var other: array<bool> = array.repeat(false, verts)
+  let faces: u64 = body.face_count(b)
+  var i: u64 = 0
+  loop {
+    if i == body.edge_count(b) { break }
+    let e: body.Edge = array.get(b.edges, i)
+    if e.marks & body.WIRE != 0 {
+      array.set(other, body.wide(e.a), true)
+      array.set(other, body.wide(e.b), true)
+    }
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == faces { break }
+    var j: u64 = body.first(b, i)
+    let stop: u64 = j + body.sides(b, i)
+    loop {
+      if j == stop or body.face_chosen(b, i) { break }
+      array.set(other, body.vert_of(b, j), true)
+      j += 1
+    }
+    i += 1
+  }
+  copy_chosen(b, other, space.zero(), false, 0)
+  result.ok(())
+}
+// The chosen faces once more, `by` away; the copies are chosen instead.
+pub fn duplicate(b: ref<body.Body>, by: space.Vec) -> result<unit, string> effects {alloc} {
+  if choose.count(b, choose.FACES) == 0 { return result.err("no face is chosen") }
+  if not space.finite(by) { return result.err("the way to move the copy must be finite numbers") }
+  var every: array<bool> = array.repeat(true, body.vert_count(b))
+  copy_chosen(b, every, by, true, 0)
+  result.ok(())
+}
+// New vertices where `twice` says so, chosen faces on them. keep: the old faces stay as well, no longer chosen.
+fn copy_chosen(b: ref<body.Body>, twice: ref<array<bool>>, by: space.Vec, keep: bool, marks: u32) -> unit effects {alloc} {
+  let faces: u64 = body.face_count(b)
+  var to: array<u32> = array.repeat(body.NONE, body.vert_count(b))
+  var hints: array<body.Hint> = body.no_hints()
+  var r: body.Ring = body.ring()
+  var i: u64 = 0
+  loop {
+    if i == faces { break }
+    let face: body.Face = array.get(b.faces, i)
+    if face.marks & body.CHOSEN != 0 {
+      body.clear(r)
+      var j: u64 = body.wide(face.first)
+      let stop: u64 = j + body.wide(face.count)
+      loop {
+        if j == stop { break }
+        let v: u64 = body.vert_of(b, j)
+        if (array.get(to, v) == body.NONE) { array.set(to, v, body.slim(if array.get(twice, v) { body.add_vert(b, space.plus(body.where(b, v), by)) } else { v })) }
+        body.put_like(r, b, body.at32(to, v), j)
+        j += 1
+      }
+      let _ = body.add_face(b, r, if keep { 0 } else { face.id }, face.marks | marks)
+      if keep { body.choose_face(b, i, false) } else { body.kill_face(b, i) }
+    }
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == body.edge_count(b) { break }
+    let e: body.Edge = array.get(b.edges, i)
+    let p: u32 = array.get(to, body.wide(e.a))
+    let q: u32 = array.get(to, body.wide(e.b))
+    if p != body.NONE and q != body.NONE and (e.marks & body.SHARP != 0 or e.crease > 0.0) { array.push(hints, body.Hint {a: p, b: q, marks: e.marks & body.SHARP, crease: e.crease}) }
+    i += 1
+  }
+  body.knit(b, hints)
+}
+// The chosen faces as a body of their own, taken out of this one.
+pub fn take(b: ref<body.Body>) -> result<body.Body, string> effects {alloc} {
+  if choose.count(b, choose.FACES) == 0 { return result.err("no face is chosen") }
+  var out: body.Body = body.copy(b)
+  choose.invert(out, choose.FACES)
+  if choose.count(out, choose.FACES) > 0 { let _ = try delete(out, choose.FACES, WITH_ALL) }
+  drop_wires(out)
+  try delete(b, choose.FACES, WITH_ALL)
+  body.choose_nothing(out)
+  result.ok(out)
+}
+pub fn drop_wires(b: ref<body.Body>) -> unit effects {alloc} {
+  var i: u64 = 0
+  loop {
+    if i == body.edge_count(b) { break }
+    let e: ref<body.Edge> = array.borrow(b.edges, i)
+    e.marks &= ~body.WIRE
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == body.vert_count(b) { break }
+    let v: ref<body.Vertex> = array.borrow(b.verts, i)
+    v.marks &= ~body.WIRE
+    i += 1
+  }
+  var hints: array<body.Hint> = body.no_hints()
+  body.knit(b, hints)
+}
+// Every chosen face (all when none is chosen) in triangles.
+pub fn triangulate(b: ref<body.Body>) -> unit effects {alloc} {
+  let some_chosen: bool = choose.count(b, choose.FACES) > 0
+  let faces: u64 = body.face_count(b)
+  var c: show.Cutter = show.cutter()
+  var r: body.Ring = body.ring()
+  var i: u64 = 0
+  loop {
+    if i == faces { break }
+    let face: body.Face = array.get(b.faces, i)
+    if face.count > 3 and (not some_chosen or face.marks & body.CHOSEN != 0) {
+      show.cut(b, i, c)
+      var j: u64 = 0
+      loop {
+        if j == array.len(c.out) { break }
+        body.clear(r)
+        var k: u64 = 0
+        loop {
+          if k == 3 { break }
+          let at: u64 = body.wide(face.first) + body.at32(c.out, j + k)
+          body.put_like(r, b, body.vert_of(b, at), at)
+          k += 1
+        }
+        let _ = body.add_face(b, r, if j == 0 { face.id } else { 0 }, face.marks)
+        j += 3
+      }
+      body.kill_face(b, i)
+    }
+    i += 1
+  }
+  var hints: array<body.Hint> = body.no_hints()
+  body.knit(b, hints)
+}
+
+// ---------------------------------------------------------------- which way faces look
+// Turn the chosen faces over, or all when none is chosen.
+pub fn flip(b: ref<body.Body>) -> unit effects {} {
+  let some_chosen: bool = choose.count(b, choose.FACES) > 0
+  var i: u64 = 0
+  loop {
+    if i == body.face_count(b) { break }
+    if not some_chosen or body.face_chosen(b, i) { body.flip_face(b, i) }
+    i += 1
+  }
+}
+// Make neighbours agree on what is outside, and every connected piece look outward: by its volume when it is closed, else away from
+// its middle. Returns how many faces were turned over.
+pub fn repair(b: ref<body.Body>) -> u64 effects {alloc} {
+  var l: body.Links = body.links(b)
+  let faces: u64 = body.face_count(b)
+  var seen: array<bool> = array.repeat(false, faces)
+  var over: array<bool> = array.repeat(false, faces)
+  var turned: u64 = 0
+  var start: u64 = 0
+  loop {
+    if start == faces { break }
+    if not array.get(seen, start) {
+      var piece: array<u32> = array.new()
+      array.push(piece, body.slim(start))
+      array.set(seen, start, true)
+      var open: bool = false
+      var at: u64 = 0
+      loop {
+        if at == array.len(piece) { break }
+        let f: u64 = body.at32(piece, at)
+        at += 1
+        var j: u64 = body.first(b, f)
+        let stop: u64 = j + body.sides(b, f)
+        loop {
+          if j == stop { break }
+          let e: u64 = body.edge_of(b, j)
+          if body.uses(l, e) == 2 {
+            let c: u64 = if body.use_at(l, e, 0) == j { body.use_at(l, e, 1) } else { body.use_at(l, e, 0) }
+            let g: u64 = body.face_at(l, c)
+            if not array.get(seen, g) {
+              array.set(seen, g, true)
+              // Running along the edge the same way means looking opposite ways.
+              let clash: bool = body.vert_of(b, c) == body.vert_of(b, j)
+              array.set(over, g, array.get(over, f) != clash)
+              array.push(piece, body.slim(g))
+            }
+          } else { open = true }
+          j += 1
+        }
+      }
+      var middle: space.Vec = space.zero()
+      at = 0
+      loop {
+        if at == array.len(piece) { break }
+        middle = space.plus(middle, space.times(body.face_middle(b, body.at32(piece, at)), 1.0 / body.count_f(array.len(piece))))
+        at += 1
+      }
+      var sum: f64 = 0.0
+      at = 0
+      loop {
+        if at == array.len(piece) { break }
+        let f: u64 = body.at32(piece, at)
+        let one: f64 = if open { space.dot(space.minus(body.face_middle(b, f), middle), body.face_area(b, f)) } else { body.face_volume(b, f, middle) }
+        sum += if array.get(over, f) { -one } else { one }
+        at += 1
+      }
+      at = 0
+      loop {
+        if at == array.len(piece) { break }
+        let f: u64 = body.at32(piece, at)
+        if array.get(over, f) != (sum < 0.0) {
+          body.flip_face(b, f)
+          turned += 1
+        }
+        at += 1
+      }
+    }
+    start += 1
+  }
+  turned
+}
+
+// ---------------------------------------------------------------- mirror
+// The chosen faces (all when none is chosen) once more on the other side of a plane square to an axis (0 x, 1 y, 2 z) at `at`. weld:
+// vertices nearer to the plane than `near_by` are put on it and shared, and faces that lie in it, which would end up inside,
+// go: two halves become one body.
+pub fn mirror(b: ref<body.Body>, axis: u64, at: f64, weld: bool, near_by: f64) -> result<unit, string> effects {alloc} {
+  if axis > 2 { return result.err("the axis is x, y or z") }
+  if not fl.is_finite(at) or (fl.abs(at) > body.FARTHEST) { return result.err("the mirror stands at a finite number") }
+  if not (near_by >= 0.0) { return result.err("the welding distance is 0 or more") }
+  let some_chosen: bool = choose.count(b, choose.FACES) > 0
+  let verts: u64 = body.vert_count(b)
+  let faces: u64 = body.face_count(b)
+  let edges: u64 = body.edge_count(b)
+  var to: array<u32> = array.repeat(body.NONE, verts)
+  var on_it: array<bool> = array.repeat(false, verts)
+  var i: u64 = 0
+  loop {
+    if i == verts { break }
+    let p: space.Vec = body.where(b, i)
+    if weld and fl.abs(body.axis_of(p, axis) - at) <= near_by {
+      array.set(on_it, i, true)
+      array.set(to, i, body.slim(i))
+      array.set(b.at, i, with_axis(p, axis, at))
+    }
+    i += 1
+  }
+  var hints: array<body.Hint> = body.no_hints()
+  var r: body.Ring = body.ring()
+  i = 0
+  loop {
+    if i == faces { break }
+    let face: body.Face = array.get(b.faces, i)
+    if not some_chosen or face.marks & body.CHOSEN != 0 {
+      var flat: bool = true
+      body.clear(r)
+      var j: u64 = body.wide(face.first)
+      let stop: u64 = j + body.wide(face.count)
+      loop {
+        if j == stop { break }
+        if not array.get(on_it, body.vert_of(b, j)) { flat = false }
+        j += 1
+      }
+      if flat { body.kill_face(b, i) } else {
+        j = body.wide(face.first)
+        loop {
+          if j == stop { break }
+          let v: u64 = body.vert_of(b, j)
+          if (array.get(to, v) == body.NONE) {
+            let p: space.Vec = body.where(b, v)
+            array.set(to, v, body.slim(body.add_vert(b, with_axis(p, axis, 2.0 * at - body.axis_of(p, axis)))))
+            array.push(on_it, false)
+          }
+          body.put_like(r, b, body.at32(to, v), j)
+          j += 1
+        }
+        body.reverse(r)
+        let _ = body.add_face(b, r, 0, face.marks)
+      }
+    }
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == edges { break }
+    let e: body.Edge = array.get(b.edges, i)
+    let p: u32 = array.get(to, body.wide(e.a))
+    let q: u32 = array.get(to, body.wide(e.b))
+    if p != body.NONE and q != body.NONE and (e.marks & ~body.WIRE != 0 or e.crease > 0.0) { array.push(hints, body.Hint {a: p, b: q, marks: e.marks & ~body.WIRE, crease: e.crease}) }
+    i += 1
+  }
+  body.knit(b, hints)
+  result.ok(())
+}
+fn with_axis(p: space.Vec, axis: u64, value: f64) -> space.Vec effects {} {
+  if axis == 0 { space.vec(value, p.y, p.z) } else if axis == 1 { space.vec(p.x, value, p.z) } else { space.vec(p.x, p.y, value) }
+}
+// Make one side the mirror image of the other: what is beyond the plane goes, and the side that stays (positive: where the axis
+// grows) is mirrored onto it.
+pub fn symmetrise(b: ref<body.Body>, axis: u64, at: f64, positive: bool) -> result<unit, string> effects {alloc} {
+  if axis > 2 { return result.err("the axis is x, y or z") }
+  if not fl.is_finite(at) { return result.err("the mirror stands at a finite number") }
+  var before: body.Body = body.copy(b)
+  let s: body.State = body.state(b)
+  body.choose_nothing(b)
+  let place: space.Vec = with_axis(space.zero(), axis, at)
+  let way: space.Vec = with_axis(space.zero(), axis, if positive { 1.0 } else { -1.0 })
+  match cut.plane(b, place, way, cut.FRONT, false) { ok(_) => {}, err(words) => {
+    let _ = ref.swap(b, before)
+    return result.err(words) }, }
+  if body.face_count(b) == 0 {
+    let _ = ref.swap(b, before)
+    return result.err("there is nothing on that side to mirror")
+  }
+  body.choose_nothing(b)
+  let near_by: f64 = space.length(space.minus(s.high, s.low)) * 1.0e-9
+  whole_or(b, before, mirror(b, axis, at, true, near_by))
+}

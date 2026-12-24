@@ -1,0 +1,473 @@
+// Files made by toolkit.scene3d.clip, checked by decoding them. Argument: an existing empty folder; the
+// clips stay there for inspection. Or: one FILE.mp4 WIDTH HEIGHT FRAMES, to see what a full disk or a locked
+// folder gives. Needs a GPU, FFmpeg and FFprobe (AIR_FFMPEG / AIR_FFPROBE or PATH).
+// Exit 0: all passed. 1: a check failed. 77: no GPU.
+module toolkit.scene3d.tests.clip_test
+import std.files as files
+import std.gpu as agpu
+import std.image as image
+import std.media.ffmpeg as ffmpeg
+import std.path as path
+import std.process as proc
+import "../frame.ai" as frame
+import "../render.ai" as render
+import "../clip.ai" as clip
+import "shapes.ai" as shapes
+
+type Tally = struct { passed: u64, failed: u64 }
+
+fn check(t: ref<Tally>, good: bool, name: str) -> unit effects {alloc, io.write} {
+  if good { struct.set(t, t.passed + 1, field=passed) } else { struct.set(t, t.failed + 1, field=failed) }
+  io.write(if good { "ok   " } else { "FAIL " })
+  io.write(name)
+  io.write("\n")
+}
+
+// stop: cancel before this frame. broken: frame_at fails at this frame.
+type Shot = struct { frames: u64, stop: u64, broken: u64 }
+
+fn frame_at(shot: ref<Shot>, i: u64) -> result<frame.Frame, string> effects {alloc} {
+  if i == shot.broken { return result.err(string.copy("the scene could not make this frame")) }
+  var meshes: array<frame.Mesh> = []
+  array.push(meshes, shapes.box())
+  array.push(meshes, shapes.floor_mesh(20.0, -30.0, 30.0, 1.0, 0.0, 1.0, 0.0))
+  let turn: f64 = cast.float(i)
+  var things: array<frame.Instance> = []
+  array.push(things, shapes.thing(1, shapes.identity(), 120, 110, 100, 1, true))
+  array.push(things, shapes.thing(0, shapes.placed(1.0, 1.0, 1.0, turn * 0.05, 0.0, 0.5, 0.0), 30, 90, 220, 2, false))
+  var camera: frame.Camera = shapes.straight(0.1, 100.0)
+  camera.view = shapes.look_at(0.0, 1.0, 5.0, 0.0, 0.5, 0.0)
+  result.ok(shapes.picture(meshes, things, camera))
+}
+
+fn keep_going(shot: ref<Shot>, done: u64) -> bool effects {alloc, fs.meta, fs.read, io.write, sync, thread, time} { done != shot.stop }
+
+// "codec,width,height,rate,frames decoded" as FFprobe counts them by decoding the whole file.
+fn probed(name: str) -> string effects {alloc, env, fs.meta, io.write, process, time} {
+  var argv: array<string> = [ffmpeg.ffprobe_program(), "-v", "error", "-count_frames", "-select_streams", "v:0", "-show_entries",
+    "stream=codec_name,width,height,r_frame_rate,nb_read_frames", "-of", "csv=p=0", string.copy(name)]
+  let answer: string = match proc.output(argv, 4096, 60000) { ok(done) => string.copy(str.view(done.stdout)), err(_) => { return string.copy("no ffprobe") } }
+  let line: str = str.view(answer)
+  var end: u64 = str.len(line)
+  loop {
+    if end == 0 { break }
+    if str.slice(line, end - 1, end) != "\n" and str.slice(line, end - 1, end) != "\r" { break }
+    end = end - 1
+  }
+  string.copy(str.slice(line, 0, end))
+}
+
+fn entries(folder: str) -> u64 effects {alloc, fs.meta} {
+  match files.list_dir(folder) { ok(names) => array.len(names), err(_) => 9999 }
+}
+
+fn shoot(context: ref<GpuContext>, r: ref<render.Renderer>, name: str, wanted: clip.Settings, stop: u64, broken: u64)
+    -> string effects {alloc, env, fs.meta, fs.read, fs.write, gpu, io.write, process, sync, thread, time} {
+  var shot: Shot = Shot { frames: wanted.frames, stop: stop, broken: broken }
+  match clip.export_mp4(context, r, name, wanted, shot, frame_at, keep_going) {
+    ok(_) => string.copy("ok"), err(problem) => clip.message(problem),
+  }
+}
+
+fn made(t: ref<Tally>, context: ref<GpuContext>, r: ref<render.Renderer>, folder: str, name: str, wanted: clip.Settings, expected: str)
+    -> unit effects {alloc, env, fs.meta, fs.read, fs.write, gpu, io.write, process, sync, thread, time} {
+  let file: string = path.join(folder, name)
+  let before: u64 = entries(folder)
+  let start: u64 = time.monotonic_ns()
+  let said: string = shoot(context, r, file, wanted, 999999, 999999)
+  let ms: u64 = (time.monotonic_ns() - start) / 1000000
+  if str.view(said) != "ok" {
+    io.write(str.view(said))
+    io.write("\n")
+  }
+  let got: string = probed(file)
+  io.write("     ")
+  io.write(str.view(got))
+  io.write("  in ")
+  io.write(str.view(string.from_int(ms)))
+  io.write(" ms\n")
+  check(t, str.view(got) == expected and entries(folder) == before + 1, name)
+}
+
+fn probed_colour(name: str) -> string effects {alloc, env, fs.meta, io.write, process, time} {
+  var argv: array<string> = [ffmpeg.ffprobe_program(), "-v", "error", "-select_streams", "v:0", "-show_entries",
+    "stream=color_range,color_space,color_transfer,color_primaries", "-of", "csv=p=0", string.copy(name)]
+  match proc.output(argv, 4096, 60000) { ok(done) => string.copy(str.view(done.stdout)), err(_) => string.copy("no ffprobe") }
+}
+
+// 8 x 4 unlit panels that fill the picture, each its own colour.
+fn chart(width: u32, height: u32) -> frame.Frame effects {alloc} {
+  let wide: u64 = cast.wrap(width)
+  let high: u64 = cast.wrap(height)
+  let aspect: f64 = cast.float(wide) / cast.float(high)
+  var meshes: array<frame.Mesh> = []
+  array.push(meshes, shapes.panel(0.0, 0.0, 1.0, 1.0))
+  var things: array<frame.Instance> = []
+  // Black, white, greys, full and half primaries and mixtures, skin and wood tones.
+  let tones: array<u32> = [0, 16777215, 8421504, 4210752, 12632256, 16711680, 65280, 255, 16776960, 65535, 16711935, 8388608, 32768, 128, 8421376,
+    32896, 8388736, 15178370, 13010528, 7882787, 2644700, 15126558, 1973790, 15790320, 9849600, 3368652, 13382451, 3394662, 6697881, 16750848, 52377, 10066431]
+  var i: u64 = 0
+  loop {
+    if i >= 32 { break }
+    let x: f64 = cast.float(i % 8)
+    let y: f64 = cast.float(i / 8)
+    let tone: u32 = array.get(tones, i)
+    // At 2 m the view is 2 x 2 x aspect metres.
+    array.push(things, shapes.thing(0, shapes.placed(cast.float(aspect * 0.25), 0.5, 1.0, 0.0, cast.float((x * 0.25 - 1.0) * aspect), cast.float(0.5 - y * 0.5), -2.0),
+      cast.wrap(tone >> 16), cast.wrap((tone >> 8) & 255), cast.wrap(tone & 255), cast.wrap(i + 1), false))
+    i = i + 1
+  }
+  shapes.picture(meshes, things, shapes.straight(0.1, 100.0))
+}
+
+fn chart_at(shot: ref<Shot>, i: u64) -> result<frame.Frame, string> effects {alloc} {
+  result.ok(chart(cast.wrap(shot.frames >> 32), cast.wrap(shot.frames & 4294967295)))
+}
+
+fn level(data: view<byte>, at: u64) -> u64 effects {} {
+  let v: u8 = cast.bits(view.get(data, at))
+  cast.wrap(v)
+}
+
+// Exports the chart, decodes a frame, and compares the middle of every field with the picture as drawn.
+// `plain`: decoded as programs usually do it, with FFmpeg's default fast conversion; else with its exact one.
+fn colours_kept(context: ref<GpuContext>, r: ref<render.Renderer>, folder: str, width: u32, height: u32, plain: bool) -> u64
+    effects {alloc, env, fs.meta, fs.read, fs.write, gpu, io.write, process, sync, thread, time} {
+  let name: string = path.join(folder, "chart.mp4")
+  let raw: string = path.join(folder, "chart.rgb")
+  let wide: u64 = cast.wrap(width)
+  let high: u64 = cast.wrap(height)
+  var shot: Shot = Shot { frames: (wide << 32) | high, stop: 999, broken: 999 }
+  var worst: u64 = 0
+  match clip.export_mp4(context, r, name, clip.settings(width, height, 24, 6), shot, chart_at, keep_going) {
+    ok(_) => {},
+    err(problem) => {
+      io.write(str.view(clip.message(problem)))
+      io.write("\n")
+      return 999
+    },
+  }
+  if str.view(probed_colour(name)) != "tv,bt709,iec61966-2-1,bt709\n" and str.view(probed_colour(name)) != "tv,bt709,iec61966-2-1,bt709\r\n" {
+    io.write(str.view(probed_colour(name)))
+    worst = 998
+  }
+  var argv: array<string> = [ffmpeg.ffmpeg_program(), "-v", "error", "-y", "-i", string.copy(name), "-frames:v", "1"]
+  if not plain {
+    array.push(argv, string.copy("-vf"))
+    array.push(argv, string.copy("scale=flags=bicubic+accurate_rnd+full_chroma_int"))
+  }
+  var rest: array<string> = ["-f", "rawvideo", "-pix_fmt", "rgb24", string.copy(raw)]
+  var k: u64 = 0
+  loop {
+    if k >= array.len(rest) { break }
+    array.push(argv, string.copy(str.view(array.borrow(rest, k))))
+    k = k + 1
+  }
+  match proc.output(argv, 4096, 60000) { ok(_) => {}, err(_) => { return 997 } }
+  let decoded: bytes = match files.read_bytes(raw) { ok(b) => b, err(_) => { return 996 } }
+  let got: view<byte> = bytes.view(decoded)
+  let drawn: array<byte> = match render.surface(context, r) { ok(s) => array.copy(array.view(s.pixels)), err(_) => { return 995 } }
+  let want: view<byte> = array.view(drawn)
+  if view.len(got) != wide * high * 3 { return 994 }
+  k = 0
+  loop {
+    if k >= 32 { break }
+    let x: u64 = (2 * (k % 8) + 1) * wide / 16
+    let y: u64 = (2 * (k / 8) + 1) * high / 8
+    var c: u64 = 0
+    loop {
+      if c >= 3 { break }
+      let a: u64 = level(got, (y * wide + x) * 3 + c)
+      let b: u64 = level(want, (y * wide + x) * 4 + c)
+      let gap: u64 = if a > b { a - b } else { b - a }
+      if gap > worst { worst = gap }
+      c = c + 1
+    }
+    k = k + 1
+  }
+  let _n = files.remove(name)
+  let _r = files.remove(raw)
+  worst
+}
+
+fn told(outcome: result<unit, clip.Problem> own) -> string effects {alloc} {
+  match outcome { ok(_) => string.copy("ok"), err(problem) => clip.message(problem) }
+}
+
+fn starts(text: str, with: str) -> bool effects {} { str.len(text) >= str.len(with) and str.slice(text, 0, str.len(with)) == with }
+
+fn say(text: str) -> unit effects {io.write} {
+  io.write("     ")
+  io.write(text)
+  io.write("\n")
+}
+
+// Every way out of an export, and nothing left behind by any.
+fn ways_out(t: ref<Tally>, context: ref<GpuContext>, r: ref<render.Renderer>, folder: str) -> unit
+    effects {alloc, env, fs.meta, fs.read, fs.write, gpu, io.write, process, sync, thread, time} {
+  let name: string = path.join(folder, "out.mp4")
+  let before: u64 = entries(folder)
+  var wrong: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i > 8 { break }
+    if str.view(shoot(context, r, name, clip.settings(144, 256, 24, 8), i, 999)) != "The render was cancelled." { wrong = wrong + 1 }
+    if entries(folder) != before { wrong = wrong + 1 }
+    if i < 8 {
+      if str.view(shoot(context, r, name, clip.settings(144, 256, 24, 8), 999, i)) != "the scene could not make this frame" { wrong = wrong + 1 }
+      if entries(folder) != before { wrong = wrong + 1 }
+    }
+    i = i + 1
+  }
+  check(t, wrong == 0, "a cancel or a scene error at every frame of a clip leaves nothing")
+
+  var shot: Shot = Shot { frames: 3, stop: 999, broken: 999 }
+  match clip.begin(context, name, clip.settings(64, 64, 24, 3)) {
+    ok(c) => clip.abandon(c), err(_) => { wrong = wrong + 1 },
+  }
+  check(t, wrong == 0 and entries(folder) == before, "a clip given up before its first frame leaves nothing")
+  match clip.begin(context, name, clip.settings(64, 64, 24, 3)) {
+    ok(c) => check(t, str.view(told(clip.finish(c))) == "The video does not have all its frames yet" and entries(folder) == before, "a clip finished too early is refused and leaves nothing"),
+    err(_) => check(t, false, "begin"),
+  }
+  match clip.begin(context, name, clip.settings(64, 64, 24, 1)) {
+    ok(open) => {
+      var c: clip.Clip = open
+      match frame_at(shot, 0) {
+        ok(picture) => {
+          let first: string = told(clip.add_frame(context, r, c, picture))
+          let second: string = told(clip.add_frame(context, r, c, picture))
+          check(t, str.view(first) == "ok" and str.view(second) == "The video already has all its frames", "one frame too many is refused")
+        },
+        err(_) => {},
+      }
+      check(t, str.view(told(clip.finish(c))) == "ok" and entries(folder) == before + 1, "and the clip still finishes")
+      let _r = files.remove(name)
+    },
+    err(_) => check(t, false, "begin"),
+  }
+  // A picture the renderer refuses, in the middle of a clip.
+  match clip.begin(context, name, clip.settings(64, 64, 24, 2)) {
+    ok(open) => {
+      var c: clip.Clip = open
+      match frame_at(shot, 0) {
+        ok(made) => {
+          var picture: frame.Frame = made
+          picture.camera.near = 0.0
+          let said: string = told(clip.add_frame(context, r, c, picture))
+          say(str.view(said))
+          check(t, starts(str.view(said), "3D frame: the camera"), "a refused picture says why")
+        },
+        err(_) => {},
+      }
+      clip.abandon(c)
+      check(t, entries(folder) == before, "and leaves nothing")
+    },
+    err(_) => check(t, false, "begin"),
+  }
+  // The encoder dies in the middle, as when somebody ends the process.
+  match clip.begin(context, name, clip.settings(864, 480, 24, 500)) {
+    ok(open) => {
+      var c: clip.Clip = open
+      var said: string = string.copy("ok")
+      i = 0
+      loop {
+        if i >= 500 { break }
+        if i == 5 { match struct.borrow(c, field=writer) { some(w) => { let _ = proc.terminate(struct.borrow(w, field=child), 0) }, none => {} } }
+        match frame_at(shot, i) { ok(picture) => { said = told(clip.add_frame(context, r, c, picture)) }, err(_) => {} }
+        if str.view(said) != "ok" { break }
+        i = i + 1
+      }
+      say(str.view(said))
+      check(t, starts(str.view(said), "Cannot write the video"), "an encoder that dies is reported at once")
+      clip.abandon(c)
+      check(t, entries(folder) == before, "and leaves nothing")
+    },
+    err(_) => check(t, false, "begin"),
+  }
+  let nowhere: string = path.join(path.join(folder, "not here"), "out.mp4")
+  let lost: string = shoot(context, r, nowhere, clip.settings(64, 64, 24, 2), 999, 999)
+  say(str.view(lost))
+  check(t, starts(str.view(lost), "Cannot write in the output folder"), "a folder that does not exist")
+}
+
+fn parsed(text: str) -> u64 effects {} {
+  let b: view<byte> = str.bytes(text)
+  var n: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i >= view.len(b) { break }
+    let d: u8 = cast.bits(view.get(b, i))
+    if d < 48 or d > 57 { return 0 }
+    let digit: u64 = cast.wrap(d - 48)
+    n = n * 10 + digit
+    i = i + 1
+  }
+  n
+}
+
+fn allocated(context: ref<GpuContext>) -> u64 effects {alloc, gpu} { agpu.properties(context).allocated_bytes }
+
+pub fn main(args: view<str>) -> i32 effects {alloc, env, fs.meta, fs.read, fs.write, gpu, io.write, process, sync, thread, time} {
+  if view.len(args) < 2 {
+    io.write("clip_test FOLDER\n")
+    return 2
+  }
+  let folder: str = view.get(args, 1)
+  var context: GpuContext = match render.open_gpu() {
+    ok(value) => value,
+    err(problem) => {
+      io.write(str.view(problem))
+      io.write("\n")
+      return 77
+    },
+  }
+  var r: render.Renderer = match render.open(context) {
+    ok(v) => v,
+    err(problem) => {
+      io.write(str.view(problem))
+      return 1
+    },
+  }
+  var t: Tally = Tally { passed: 0, failed: 0 }
+  if folder == "one" and view.len(args) >= 6 {
+    say(str.view(shoot(context, r, view.get(args, 2), clip.settings(cast.wrap(parsed(view.get(args, 3))), cast.wrap(parsed(view.get(args, 4))), 24,
+      parsed(view.get(args, 5))), 999999, 999999)))
+    return 0
+  }
+  check(t, entries(folder) == 0, "the folder starts empty")
+
+  // Cancel, a failing scene, and nothing left behind.
+  let never: string = path.join(folder, "never.mp4")
+  check(t, str.view(shoot(context, r, never, clip.settings(144, 256, 24, 120), 10, 999999)) == "The render was cancelled.", "a cancel is reported")
+  check(t, entries(folder) == 0, "and leaves no file")
+  check(t, str.view(shoot(context, r, never, clip.settings(144, 256, 24, 12), 12, 999999)) == "The render was cancelled.", "also after the last frame")
+  check(t, str.view(shoot(context, r, never, clip.settings(144, 256, 24, 120), 999999, 7)) == "the scene could not make this frame", "a scene error is passed on")
+  check(t, entries(folder) == 0, "still no file")
+  check(t, str.view(shoot(context, r, never, clip.settings(145, 256, 24, 5), 999999, 999999)) == "H.264 video needs an even width and height", "an odd width is refused")
+
+  made(t, context, r, folder, "portrait-120.mp4", clip.settings(144, 256, 24, 120), "h264,144,256,24/1,120")
+  made(t, context, r, folder, "portrait-124.mp4", clip.settings(144, 256, 24, 124), "h264,144,256,24/1,124")
+  made(t, context, r, folder, "wide-48.mp4", clip.settings(864, 480, 24, 48), "h264,864,480,24/1,48")
+  made(t, context, r, folder, "one.mp4", clip.settings(864, 480, 24, 1), "h264,864,480,24/1,1")
+  var ntsc: clip.Settings = clip.settings(64, 64, 24000, 30)
+  ntsc.fps_den = 1001
+  made(t, context, r, folder, "ntsc.mp4", ntsc, "h264,64,64,24000/1001,30")
+
+  made(t, context, r, folder, "small.mp4", clip.settings(16, 16, 1, 2), "h264,16,16,1/1,2")
+  made(t, context, r, folder, "fast.mp4", clip.settings(320, 180, 240, 60), "h264,320,180,240/1,60")
+  var film: clip.Settings = clip.settings(64, 64, 23976, 25)
+  film.fps_den = 1000
+  made(t, context, r, folder, "film.mp4", film, "h264,64,64,2997/125,25")
+  made(t, context, r, folder, "large.mp4", clip.settings(3840, 2160, 60, 4), "h264,3840,2160,60/1,4")
+  made(t, context, r, folder, "long.mp4", clip.settings(64, 36, 30, 3000), "h264,64,36,30/1,3000")
+  made(t, context, r, folder, "Szene 1 é 場面 100%d & 'x'.mp4", clip.settings(64, 64, 24, 3), "h264,64,64,24/1,3")
+
+  let widths: array<u32> = [144, 864, 1280, 1920]
+  let heights: array<u32> = [256, 480, 720, 1080]
+  var s: u64 = 0
+  loop {
+    if s >= 4 { break }
+    let w: u64 = cast.wrap(array.get(widths, s))
+    let h: u64 = cast.wrap(array.get(heights, s))
+    let exact: u64 = colours_kept(context, r, folder, array.get(widths, s), array.get(heights, s), false)
+    let usual: u64 = colours_kept(context, r, folder, array.get(widths, s), array.get(heights, s), true)
+    io.write("     ")
+    io.write(str.view(string.from_int(w)))
+    io.write("x")
+    io.write(str.view(string.from_int(h)))
+    io.write(": largest difference of 255, decoded exactly ")
+    io.write(str.view(string.from_int(exact)))
+    io.write(", decoded the usual way ")
+    io.write(str.view(string.from_int(usual)))
+    io.write("\n")
+    check(t, exact <= 3 and usual <= 5, "32 colours are tagged and come back as drawn")
+    s = s + 1
+  }
+  ways_out(t, context, r, folder)
+
+  // An existing file is never replaced: refused at the start, and kept when it appears during the render.
+  let mine: string = path.join(folder, "mine.mp4")
+  let _w = files.write_text(mine, "mine")
+  let count: u64 = entries(folder)
+  check(t, str.view(shoot(context, r, mine, clip.settings(64, 64, 24, 3), 999999, 999999)) == "A file with that name already exists; it was left as it is.", "an existing file is refused")
+  let late: string = path.join(folder, "late.mp4")
+  var shot: Shot = Shot { frames: 3, stop: 9, broken: 9 }
+  match clip.begin(context, late, clip.settings(64, 64, 24, 3)) {
+    err(_) => check(t, false, "begin"),
+    ok(open) => {
+      var c: clip.Clip = open
+      var i: u64 = 0
+      loop {
+        if i >= 3 { break }
+        match frame_at(shot, i) {
+          ok(picture) => { check(t, result.is_ok(clip.add_frame(context, r, c, picture)), "a frame added by the caller's own loop") },
+          err(_) => check(t, false, "frame"),
+        }
+        i = i + 1
+      }
+      let _l = files.write_text(late, "late")
+      match clip.finish(c) {
+        err(Exists) => check(t, true, "a file that appeared meanwhile is reported"),
+        ok(_) => check(t, false, "a file that appeared meanwhile is reported"),
+        err(_) => check(t, false, "a file that appeared meanwhile is reported"),
+      }
+    },
+  }
+  let kept: string = match files.read_text(late) { ok(s) => s, err(_) => string.new() }
+  let kept_mine: string = match files.read_text(mine) { ok(s) => s, err(_) => string.new() }
+  check(t, str.view(kept) == "late" and str.view(kept_mine) == "mine" and entries(folder) == count + 1, "and both files are as they were, with nothing beside them")
+
+  // A still is the renderer's own bytes.
+  let png: string = path.join(folder, "still.png")
+  match frame_at(shot, 5) {
+    ok(picture) => {
+      check(t, result.is_ok(clip.export_png(context, r, png, picture, 864, 480, 3)), "a still is written")
+      let same: bool = match render.surface(context, r) {
+        ok(drawn) => match files.read_bytes(png) {
+          ok(data) => match image.decode_png(bytes.view(data)) {
+            ok(back) => {
+              var equal: bool = back.width == 864 and back.height == 480 and array.len(back.pixels) == array.len(drawn.pixels)
+              var i: u64 = 0
+              loop {
+                if not equal or i >= array.len(back.pixels) { break }
+                equal = array.get(back.pixels, i) == array.get(drawn.pixels, i)
+                i = i + 1
+              }
+              equal
+            },
+            err(_) => false,
+          },
+          err(_) => false,
+        },
+        err(_) => false,
+      }
+      check(t, same, "and decodes to the pixels that were drawn")
+      match clip.export_png(context, r, png, picture, 64, 64, 1) { err(Exists) => check(t, true, "a still is never replaced"), ok(_) => check(t, false, "a still is never replaced"), err(_) => check(t, false, "a still is never replaced") }
+    },
+    err(_) => check(t, false, "frame"),
+  }
+
+  // Ten more clips hold no more GPU memory than one.
+  let warm: string = path.join(folder, "warm.mp4")
+  let _a: string = shoot(context, r, warm, clip.settings(144, 256, 24, 4), 999999, 999999)
+  let held: u64 = allocated(context)
+  var i: u64 = 0
+  loop {
+    if i >= 10 { break }
+    let _r = files.remove(warm)
+    let _b: string = shoot(context, r, warm, clip.settings(144, 256, 24, 4), if i % 2 == 0 { 2 } else { 999999 }, 999999)
+    i = i + 1
+  }
+  check(t, allocated(context) == held, "finished and cancelled clips give their GPU memory back")
+  let _x = files.remove(warm)
+  let _y = files.remove(mine)
+  let _z = files.remove(late)
+
+  match render.close(r) { ok(_) => {}, err(_) => { check(t, false, "closing") } }
+  io.write(str.view(string.from_int(t.passed)))
+  io.write(" passed, ")
+  io.write(str.view(string.from_int(t.failed)))
+  io.write(" failed\n")
+  if t.failed == 0 { 0 } else { 1 }
+}

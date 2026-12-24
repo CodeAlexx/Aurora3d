@@ -1,0 +1,764 @@
+// Surfaces that bend with a skeleton. The numbers are laid out and meant as in a glTF file (gltf/model.ai, Part and
+// Skin): `holds` joints and weights a vertex, the weights adding up to 1; a joint is a place in the surface's own list
+// `bones`, and `inverse` takes a vertex from the surface, as it was modelled, into that bone's own space.
+//
+// Two ways to bend, and anything between. Linear (volume 0) mixes where each bone would take a vertex: the glTF way,
+// quick, thin at sharp bends. Volume 1 mixes the bones' movements as screws, by unit dual quaternions (Kavan, Collins,
+// Zara and O'Sullivan 2007), so an elbow keeps its thickness and a twisted wrist does not collapse; it swells a little
+// on the outside of a bend.
+module toolkit.scene3d.rig.skin
+import "../space.ai" as space
+import "../frame.ai" as frame
+import "skeleton.ai" as skeleton
+import "pose.ai" as pose
+import std.float as fl
+
+// How far each vertex and normal goes when the target's share is 1. normals may be empty: they are left as they are.
+pub type Target = struct { name: string, positions: array<f32>, normals: array<f32> }
+// What `unfold` needs to know of a surface that does not change with the pose, worked out the first time it is asked for. loose: the first
+// corners of the triangles that can fold at all; the others hang on one bone alone and keep their shape. starts, around: the triangles
+// around each vertex, those of vertex v from starts[v] up to starts[v + 1]. for_corners, for_points: what it was made for.
+pub type Soft = struct { loose: array<u32>, starts: array<u32>, around: array<u32>, for_corners: u64, for_points: u64 }
+fn no_soft() -> Soft effects {alloc} { Soft {loose: array.new(), starts: array.new(), around: array.new(), for_corners: 0, for_points: 0} }
+// bones: ids of bones, not slots. shares: how much of each target there is when nothing animates it. Colour as in frame.ai.
+pub type Surface = struct { id: u64, name: string, positions: array<f32>, normals: array<f32>, indices: array<u32>,
+  joints: array<u32>, weights: array<f32>, holds: u64, bones: array<u64>, inverse: array<space.Place>,
+  targets: array<Target>, shares: array<f64>, r: u8, g: u8, b: u8, soft: Soft }
+pub type Shape = struct { positions: array<f32>, normals: array<f32> }
+pub fn shape_copy(s: ref<Shape>) -> Shape effects {alloc} { Shape {positions: array.copy(array.view(struct.borrow(s, field=positions))), normals: array.copy(array.view(struct.borrow(s, field=normals)))} }
+
+pub fn surface(name: str) -> Surface effects {alloc} {
+  Surface {id: 0, name: string.copy(name), positions: array.new(), normals: array.new(), indices: array.new(), joints: array.new(), weights: array.new(),
+    holds: 0, bones: array.new(), inverse: array.new(), targets: array.new(), shares: array.new(), r: 170, g: 170, b: 170, soft: no_soft()}
+}
+pub fn vertices(s: ref<Surface>) -> u64 effects {} { array.len(struct.borrow(s, field=positions)) / 3 }
+pub fn triangles(s: ref<Surface>) -> u64 effects {} { array.len(struct.borrow(s, field=indices)) / 3 }
+pub fn copy_target(t: ref<Target>) -> Target effects {alloc} {
+  Target {name: string.copy(str.view(struct.borrow(t, field=name))), positions: array.copy(array.view(struct.borrow(t, field=positions))), normals: array.copy(array.view(struct.borrow(t, field=normals)))}
+}
+pub fn copy(s: ref<Surface>) -> Surface effects {alloc} {
+  var targets: array<Target> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(s, field=targets)) { break }
+    array.push(targets, copy_target(array.borrow(struct.borrow(s, field=targets), i)))
+    i = i + 1
+  }
+  Surface {id: s.id, name: string.copy(str.view(struct.borrow(s, field=name))), positions: array.copy(array.view(struct.borrow(s, field=positions))),
+    normals: array.copy(array.view(struct.borrow(s, field=normals))), indices: array.copy(array.view(struct.borrow(s, field=indices))),
+    joints: array.copy(array.view(struct.borrow(s, field=joints))), weights: array.copy(array.view(struct.borrow(s, field=weights))), holds: s.holds,
+    bones: array.copy(array.view(struct.borrow(s, field=bones))), inverse: array.copy(array.view(struct.borrow(s, field=inverse))),
+    targets: targets, shares: array.copy(array.view(struct.borrow(s, field=shares))), r: s.r, g: s.g, b: s.b, soft: no_soft()}
+}
+pub fn point_at(values: ref<array<f32>>, i: u64) -> space.Vec effects {} {
+  let x: f64 = cast.float(array.get(values, i * 3))
+  let y: f64 = cast.float(array.get(values, i * 3 + 1))
+  let z: f64 = cast.float(array.get(values, i * 3 + 2))
+  space.vec(x, y, z)
+}
+pub fn push(out: ref<array<f32>>, v: space.Vec) -> unit effects {alloc} {
+  array.push(out, cast.float(v.x))
+  array.push(out, cast.float(v.y))
+  array.push(out, cast.float(v.z))
+  ()
+}
+pub fn all_finite(values: ref<array<f32>>) -> bool effects {} {
+  let size: u64 = array.len(values)
+  var i: u64 = 0
+  loop {
+    if i == size { return true }
+    if not fl.is_finite(array.get(values, i)) { return false }
+    i = i + 1
+  }
+  true
+}
+// What is wrong with a surface; empty when nothing is. After this every index may be used without asking.
+pub fn problem(s: ref<Surface>, bones: ref<skeleton.Skeleton>) -> str effects {} {
+  let count: u64 = vertices(s)
+  if array.len(struct.borrow(s, field=positions)) != count * 3 or array.len(struct.borrow(s, field=normals)) != count * 3 { return "needs 3 numbers a vertex, for positions and for normals" }
+  if count > 10000000 or triangles(s) > 10000000 { return "has more than ten million vertices or triangles" }
+  if not all_finite(struct.borrow(s, field=positions)) or not all_finite(struct.borrow(s, field=normals)) { return "has a place that is not a number" }
+  let indices: ref<array<u32>> = struct.borrow(s, field=indices)
+  let corners: u64 = array.len(indices)
+  if corners % 3 != 0 { return "needs 3 indices a triangle" }
+  var i: u64 = 0
+  loop {
+    if i == corners { break }
+    let v: u64 = cast.wrap(array.get(indices, i))
+    if v >= count { return "has a triangle on a vertex that does not exist" }
+    i = i + 1
+  }
+  let size: u64 = count * s.holds
+  if s.holds > 64 { return "holds a vertex by more than 64 bones" }
+  let listed: u64 = array.len(struct.borrow(s, field=bones))
+  if array.len(struct.borrow(s, field=joints)) != size or array.len(struct.borrow(s, field=weights)) != size { return "needs a joint and a weight for every hold of every vertex" }
+  if array.len(struct.borrow(s, field=inverse)) != listed { return "needs one bind place for each of its bones" }
+  if s.holds > 0 and listed == 0 { return "is held by bones and names none" }
+  i = 0
+  loop {
+    if i == listed { break }
+    if not option.is_some(skeleton.slot_of(bones, array.get(struct.borrow(s, field=bones), i))) { return "is held by a bone that does not exist" }
+    let m: space.Place = array.get(struct.borrow(s, field=inverse), i)
+    if not space.finite(m.x) or not space.finite(m.y) or not space.finite(m.z) or not space.finite(m.at) { return "has a bind place that is not a number" }
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == size { break }
+    let j: u64 = cast.wrap(array.get(struct.borrow(s, field=joints), i))
+    if j >= listed { return "is held by a joint that is not in its list" }
+    let w: f32 = array.get(struct.borrow(s, field=weights), i)
+    if not (w >= 0.0 and w <= 1.0001) { return "has a weight outside 0 to 1" }
+    i = i + 1
+  }
+  let shapes: u64 = array.len(struct.borrow(s, field=targets))
+  if array.len(struct.borrow(s, field=shares)) != shapes { return "needs one share for each of its targets" }
+  i = 0
+  loop {
+    if i == shapes { break }
+    let t: ref<Target> = array.borrow(struct.borrow(s, field=targets), i)
+    let normals: u64 = array.len(struct.borrow(t, field=normals))
+    if array.len(struct.borrow(t, field=positions)) != count * 3 or (normals != 0 and normals != count * 3) { return "has a target of another size than itself" }
+    if not all_finite(struct.borrow(t, field=positions)) or not all_finite(struct.borrow(t, field=normals)) { return "has a target with a place that is not a number" }
+    if not fl.is_finite(array.get(struct.borrow(s, field=shares), i)) { return "has a target share that is not a number" }
+    i = i + 1
+  }
+  ""
+}
+// Say that a surface was modelled around the skeleton as it rests: fills in `inverse` for all its bones.
+pub fn bind(s: ref<Surface>, bones: ref<skeleton.Skeleton>) -> bool effects {alloc} {
+  var resting: array<space.Place> = skeleton.rest_places(bones)
+  var made: array<space.Place> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(s, field=bones)) { break }
+    match skeleton.slot_of(bones, array.get(struct.borrow(s, field=bones), i)) {
+      some(slot) => match space.inverse(array.get(resting, slot)) { some(m) => { array.push(made, m) }, none => { return false }, },
+      none => { return false },
+    }
+    i = i + 1
+  }
+  let _ = struct.replace(s, made, field=inverse)
+  true
+}
+
+// ---------------------------------------------------------------- how the bones hold it now
+// Where each bone in a surface's list takes a vertex, the bone's own stretch included.
+pub fn grips(s: ref<Surface>, bones: ref<skeleton.Skeleton>, p: ref<pose.Pose>, places: ref<array<space.Place>>) -> array<space.Place> effects {alloc} {
+  var out: array<space.Place> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(s, field=bones)) { break }
+    let slot: u64 = option.unwrap(skeleton.slot_of(bones, array.get(struct.borrow(s, field=bones), i)))
+    var here: space.Place = array.get(places, slot)
+    let by: f64 = pose.stretch_of(p, slot)
+    if by != 1.0 {
+      let way: space.Vec = skeleton.way(array.borrow(struct.borrow(bones, field=bones), slot))
+      here = space.inside(here, space.Place {x: pull(way, by, space.vec(1.0, 0.0, 0.0)), y: pull(way, by, space.vec(0.0, 1.0, 0.0)), z: pull(way, by, space.vec(0.0, 0.0, 1.0)), at: space.zero()})
+    }
+    array.push(out, space.inside(here, array.get(struct.borrow(s, field=inverse), i)))
+    i = i + 1
+  }
+  out
+}
+fn pull(way: space.Vec, by: f64, v: space.Vec) -> space.Vec effects {} { space.plus(v, space.times(way, space.dot(v, way) * (by - 1.0))) }
+
+// A grip as a scale (and shear) first and then a screw: a rotation q and the dual part d that also carries the move.
+type Screw = struct { q: space.Quat, d: space.Quat, x: space.Vec, y: space.Vec, z: space.Vec, plain: bool }
+// The rotation nearest to a placement, by averaging with the inverse of its transpose until nothing changes (Higham 1986).
+pub fn nearest_turn(m: space.Place) -> space.Quat effects {} {
+  var a: space.Place = m
+  if space.dot(m.x, space.cross(m.y, m.z)) < 0.0 { a = space.Place {x: space.times(m.x, -1.0), y: space.times(m.y, -1.0), z: space.times(m.z, -1.0), at: m.at} }
+  var i: u64 = 0
+  loop {
+    if i == 60 { break }
+    let nx: space.Vec = space.cross(a.y, a.z)
+    let ny: space.Vec = space.cross(a.z, a.x)
+    let nz: space.Vec = space.cross(a.x, a.y)
+    let size: f64 = space.dot(a.x, nx)
+    if not (fl.abs(size) > 1.0e-30) { return space.still() }
+    let k: f64 = 0.5 / size
+    let b: space.Place = space.Place {x: space.plus(space.times(a.x, 0.5), space.times(nx, k)), y: space.plus(space.times(a.y, 0.5), space.times(ny, k)),
+      z: space.plus(space.times(a.z, 0.5), space.times(nz, k)), at: a.at}
+    let change: f64 = space.distance(a.x, b.x) + space.distance(a.y, b.y) + space.distance(a.z, b.z)
+    a = b
+    if change < 1.0e-14 { break }
+    i = i + 1
+  }
+  space.rotation(a)
+}
+fn screw_of(m: space.Place) -> Screw effects {} {
+  let q: space.Quat = nearest_turn(m)
+  let undo: space.Quat = space.back(q)
+  let x: space.Vec = space.turned(undo, m.x)
+  let y: space.Vec = space.turned(undo, m.y)
+  let z: space.Vec = space.turned(undo, m.z)
+  let off: f64 = space.distance(x, space.vec(1.0, 0.0, 0.0)) + space.distance(y, space.vec(0.0, 1.0, 0.0)) + space.distance(z, space.vec(0.0, 0.0, 1.0))
+  let d: space.Quat = space.then_by(space.quat(m.at.x * 0.5, m.at.y * 0.5, m.at.z * 0.5, 0.0), q)
+  Screw {q: q, d: d, x: x, y: y, z: z, plain: off < 1.0e-9}
+}
+fn more(sum: space.Vec, v: space.Vec, w: f64) -> space.Vec effects {} { space.vec(sum.x + v.x * w, sum.y + v.y * w, sum.z + v.z * w) }
+fn more4(sum: space.Quat, v: space.Quat, w: f64) -> space.Quat effects {} { space.quat(sum.x + v.x * w, sum.y + v.y * w, sum.z + v.z * w, sum.w + v.w * w) }
+// Length 1 whatever the length was, or zero when there is no direction.
+pub fn direction(v: space.Vec) -> space.Vec effects {} {
+  let size: f64 = space.length(v)
+  if size > 1.0e-150 and size < 1.0e150 { return space.times(v, 1.0 / size) }
+  let most: f64 = fl.abs(v.x) + fl.abs(v.y) + fl.abs(v.z)
+  if not (most > 0.0) or not fl.is_finite(most) { return space.zero() }
+  let small: space.Vec = space.vec(v.x / most, v.y / most, v.z / most)
+  space.times(small, 1.0 / space.length(small))
+}
+// How a normal goes through the axes x, y, z of a placement: by its cofactors, so that a squeezed ball stays shaded like
+// one, and turned round when the placement mirrors.
+fn normal_through(x: space.Vec, y: space.Vec, z: space.Vec, up: space.Vec) -> space.Vec effects {} {
+  let nx: space.Vec = space.cross(y, z)
+  let turned: space.Vec = more(more(space.times(nx, up.x), space.cross(z, x), up.y), space.cross(x, y), up.z)
+  if space.dot(x, nx) < 0.0 { space.times(turned, -1.0) } else { turned }
+}
+
+// What a normal is turned by, for a whole placement at once: normal_through says why.
+type Cofactors = struct { x: space.Vec, y: space.Vec, z: space.Vec, mirrors: bool }
+fn cofactors(m: space.Place) -> Cofactors effects {} {
+  let nx: space.Vec = space.cross(m.y, m.z)
+  Cofactors {x: nx, y: space.cross(m.z, m.x), z: space.cross(m.x, m.y), mirrors: space.dot(m.x, nx) < 0.0}
+}
+// A surface changed by its targets and carried by its bones. `shares` empty: the surface's own. A grips list that is
+// empty leaves it where it was modelled. Normals come out with length 1; one of zero stays zero.
+pub fn bent(s: ref<Surface>, shares: ref<array<f64>>, grips: ref<array<space.Place>>, volume: f64) -> Shape effects {alloc} {
+  part_bent(s, shares, grips, volume, 0, vertices(s))
+}
+pub fn part_bent(s: ref<Surface>, shares: ref<array<f64>>, grips: ref<array<space.Place>>, volume: f64, first: u64, end: u64) -> Shape effects {alloc} {
+  var out: Shape = Shape {positions: array.new(), normals: array.new()}
+  array.reserve(struct.borrow(out, field=positions), (end - first) * 3)
+  array.reserve(struct.borrow(out, field=normals), (end - first) * 3)
+  let holds: u64 = if array.len(grips) == 0 { 0 } else { s.holds }
+  let targets: ref<array<Target>> = struct.borrow(s, field=targets)
+  // The targets that do something.
+  var live: array<u64> = array.new()
+  var amounts: array<f64> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(targets) { break }
+    let amount: f64 = if i < array.len(shares) { array.get(shares, i) } else { array.get(struct.borrow(s, field=shares), i) }
+    if amount != 0.0 {
+      array.push(live, i)
+      array.push(amounts, amount)
+    }
+    i = i + 1
+  }
+  var screws: array<Screw> = array.new()
+  var straight: bool = true
+  if volume > 0.0 and holds > 0 {
+    i = 0
+    loop {
+      if i == array.len(grips) { break }
+      let made: Screw = screw_of(array.get(grips, i))
+      if not made.plain { straight = false }
+      array.push(screws, made)
+      i = i + 1
+    }
+  }
+  var turns: array<Cofactors> = array.new()
+  i = 0
+  loop {
+    if i == array.len(grips) { break }
+    array.push(turns, cofactors(array.get(grips, i)))
+    i = i + 1
+  }
+  let positions: ref<array<f32>> = struct.borrow(s, field=positions)
+  let normals: ref<array<f32>> = struct.borrow(s, field=normals)
+  let joints: ref<array<u32>> = struct.borrow(s, field=joints)
+  let weights: ref<array<f32>> = struct.borrow(s, field=weights)
+  let made_positions: ref<array<f32>> = struct.borrow(out, field=positions)
+  let made_normals: ref<array<f32>> = struct.borrow(out, field=normals)
+  i = first
+  loop {
+    if i == end { break }
+    var at: space.Vec = point_at(positions, i)
+    var up: space.Vec = point_at(normals, i)
+    var t: u64 = 0
+    loop {
+      if t == array.len(live) { break }
+      let target: ref<Target> = array.borrow(targets, array.get(live, t))
+      at = more(at, point_at(struct.borrow(target, field=positions), i), array.get(amounts, t))
+      if array.len(struct.borrow(target, field=normals)) > 0 { up = more(up, point_at(struct.borrow(target, field=normals), i), array.get(amounts, t)) }
+      t = t + 1
+    }
+    // Held by one bone alone, as a head and its hair are: it simply goes along.
+    if holds > 0 and array.get(weights, i * holds) >= 0.99999 {
+      let bone: u64 = cast.wrap(array.get(joints, i * holds))
+      let g: ref<space.Place> = array.borrow(grips, bone)
+      at = more(more(space.times(g.x, at.x), g.y, at.y), g.z, at.z)
+      at = space.plus(at, g.at)
+      let t: ref<Cofactors> = array.borrow(turns, bone)
+      up = more(more(space.times(t.x, up.x), t.y, up.y), t.z, up.z)
+      if t.mirrors { up = space.times(up, -1.0) }
+    } else if holds > 0 {
+      let start: u64 = i * holds
+      var line_at: space.Vec = at
+      var line_up: space.Vec = up
+      if volume < 1.0 {
+        var x: space.Vec = space.zero()
+        var y: space.Vec = space.zero()
+        var z: space.Vec = space.zero()
+        var o: space.Vec = space.zero()
+        var j: u64 = 0
+        loop {
+          if j == holds { break }
+          let w: f64 = cast.float(array.get(weights, start + j))
+          if w != 0.0 {
+            let g: ref<space.Place> = array.borrow(grips, cast.wrap(array.get(joints, start + j)))
+            x = more(x, g.x, w)
+            y = more(y, g.y, w)
+            z = more(z, g.z, w)
+            o = more(o, g.at, w)
+          }
+          j = j + 1
+        }
+        line_at = more(more(more(o, x, at.x), y, at.y), z, at.z)
+        line_up = direction(normal_through(x, y, z, up))
+      }
+      if volume > 0.0 {
+        // All rotations are taken on the same side as the one that holds the vertex most.
+        var most: f64 = -1.0
+        var lead: space.Quat = space.still()
+        var j: u64 = 0
+        loop {
+          if j == holds { break }
+          let w: f64 = cast.float(array.get(weights, start + j))
+          if w > most {
+            most = w
+            lead = array.borrow(screws, cast.wrap(array.get(joints, start + j))).q
+          }
+          j = j + 1
+        }
+        var q: space.Quat = space.quat(0.0, 0.0, 0.0, 0.0)
+        var d: space.Quat = space.quat(0.0, 0.0, 0.0, 0.0)
+        var x: space.Vec = space.zero()
+        var y: space.Vec = space.zero()
+        var z: space.Vec = space.zero()
+        j = 0
+        loop {
+          if j == holds { break }
+          let w: f64 = cast.float(array.get(weights, start + j))
+          if w != 0.0 {
+            let g: ref<Screw> = array.borrow(screws, cast.wrap(array.get(joints, start + j)))
+            let side: f64 = if g.q.x * lead.x + g.q.y * lead.y + g.q.z * lead.z + g.q.w * lead.w < 0.0 { -w } else { w }
+            q = more4(q, g.q, side)
+            d = more4(d, g.d, side)
+            if not straight {
+              x = more(x, g.x, w)
+              y = more(y, g.y, w)
+              z = more(z, g.z, w)
+            }
+          }
+          j = j + 1
+        }
+        let size: f64 = space.quat_length(q)
+        let k: f64 = if size > 1.0e-12 { 1.0 / size } else { 0.0 }
+        q = if k == 0.0 { lead } else { space.quat(q.x * k, q.y * k, q.z * k, q.w * k) }
+        d = space.quat(d.x * k, d.y * k, d.z * k, d.w * k)
+        // The move a screw makes: twice the vector part of d times q back.
+        let real: space.Vec = space.vec(q.x, q.y, q.z)
+        let dual: space.Vec = space.vec(d.x, d.y, d.z)
+        let shift: space.Vec = space.times(space.minus(space.minus(space.times(dual, q.w), space.times(real, d.w)), space.cross(dual, real)), 2.0)
+        var from: space.Vec = at
+        var facing: space.Vec = up
+        if not straight {
+          from = more(more(space.times(x, at.x), y, at.y), z, at.z)
+          facing = normal_through(x, y, z, up)
+        }
+        let round_at: space.Vec = space.plus(space.turned(q, from), shift)
+        let round_up: space.Vec = space.turned(q, facing)
+        if volume >= 1.0 {
+          line_at = round_at
+          line_up = round_up
+        } else {
+          line_at = space.between(line_at, round_at, volume)
+          line_up = space.between(line_up, direction(round_up), volume)
+        }
+      }
+      at = line_at
+      up = line_up
+    }
+    push(made_positions, at)
+    push(made_normals, direction(up))
+    i = i + 1
+  }
+  out
+}
+// A bent surface as the renderer wants it. key 0: let the renderer compare the numbers itself.
+pub fn mesh(s: ref<Surface>, shape: Shape own, key: u64, version: u64) -> frame.Mesh effects {alloc} {
+  var held: Shape = shape
+  frame.named(frame.mesh(struct.replace(held, array.new(), field=positions), struct.replace(held, array.new(), field=normals), array.copy(array.view(struct.borrow(s, field=indices)))), key, version)
+}
+// Where a bend presses a surface into a fold, some triangles come out turned over. Their corners get the
+// normals of the triangles around them as they lie now, and where that is not enough they are drawn to the middle of their
+// neighbours, a few times; everything else stays as it is. The answer is how many triangles are still turned over.
+pub fn unfold(s: ref<Surface>, shape: ref<Shape>, rounds: u64) -> u64 effects {alloc} {
+  if is_ready(s) { return unfold_with(struct.borrow(s, field=indices), struct.borrow(s, field=soft), shape, rounds) }
+  // Somebody who is still being made has lent his points to the shape: then every triangle is looked at.
+  if array.len(struct.borrow(s, field=positions)) != array.len(struct.borrow(shape, field=positions)) { return unfold_all(struct.borrow(s, field=indices), shape, rounds) }
+  var soft: Soft = soft_of(s)
+  unfold_with(struct.borrow(s, field=indices), soft, shape, rounds)
+}
+// Work out once what `unfold` needs; without it that is done anew every time. Afterwards the surface must not be changed.
+pub fn prepare(s: ref<Surface>) -> unit effects {alloc} {
+  if not is_ready(s) { let _ = struct.replace(s, soft_of(s), field=soft) }
+  ()
+}
+fn is_ready(s: ref<Surface>) -> bool effects {} {
+  let soft: ref<Soft> = struct.borrow(s, field=soft)
+  soft.for_corners == array.len(struct.borrow(s, field=indices)) and soft.for_points == array.len(struct.borrow(s, field=positions)) / 3
+}
+fn unfold_with(indices: ref<array<u32>>, soft: ref<Soft>, shape: ref<Shape>, rounds: u64) -> u64 effects {alloc} {
+  let loose: ref<array<u32>> = struct.borrow(soft, field=loose)
+  var bad: array<u64> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(loose) { break }
+    let first: u64 = cast.wrap(array.get(loose, i))
+    if turned_over(indices, first, shape) { array.push(bad, first) }
+    i = i + 1
+  }
+  if array.len(bad) == 0 or rounds == 0 { return array.len(bad) }
+  var marks: array<u64> = zeros(array.len(struct.borrow(shape, field=positions)) / 3)
+  var list: array<u64> = marked(indices, bad, marks)
+  // One ring more, so that the change has room, and then every triangle that touches one of those.
+  let some: u64 = array.len(list)
+  i = 0
+  loop {
+    if i == some { break }
+    let v: u64 = array.get(list, i)
+    var k: u64 = cast.wrap(array.get(struct.borrow(soft, field=starts), v))
+    let end: u64 = cast.wrap(array.get(struct.borrow(soft, field=starts), v + 1))
+    loop {
+      if k == end { break }
+      let first: u64 = cast.wrap(array.get(struct.borrow(soft, field=around), k))
+      mark(marks, list, cast.wrap(array.get(indices, first)))
+      mark(marks, list, cast.wrap(array.get(indices, first + 1)))
+      mark(marks, list, cast.wrap(array.get(indices, first + 2)))
+      k = k + 1
+    }
+    i = i + 1
+  }
+  var near: array<u64> = array.new()
+  i = 0
+  loop {
+    if i == array.len(list) { break }
+    let v: u64 = array.get(list, i)
+    var k: u64 = cast.wrap(array.get(struct.borrow(soft, field=starts), v))
+    let end: u64 = cast.wrap(array.get(struct.borrow(soft, field=starts), v + 1))
+    loop {
+      if k == end { break }
+      let first: u64 = cast.wrap(array.get(struct.borrow(soft, field=around), k))
+      // A triangle is found from each of its marked corners; the one that was marked first brings it in.
+      if brings(marks, indices, first, v) { array.push(near, first) }
+      k = k + 1
+    }
+    i = i + 1
+  }
+  // In the order of the surface, so that the sums are taken in the same order whichever way they were found.
+  sort_up(near)
+  smooth_out(indices, shape, rounds, marks, list, near, array.len(bad))
+}
+fn brings(marks: ref<array<u64>>, indices: ref<array<u32>>, first: u64, v: u64) -> bool effects {} {
+  let mine: u64 = array.get(marks, v)
+  var k: u64 = 0
+  loop {
+    if k == 3 { break }
+    let other: u64 = array.get(marks, cast.wrap(array.get(indices, first + k)))
+    if other > 0 and other < mine { return false }
+    k = k + 1
+  }
+  true
+}
+fn sort_up(list: ref<array<u64>>) -> unit effects {} {
+  // Heap sort: no more room, and no bad cases.
+  let count: u64 = array.len(list)
+  var start: u64 = count / 2
+  loop {
+    if start == 0 { break }
+    start = start - 1
+    sink(list, start, count)
+  }
+  var end: u64 = count
+  loop {
+    if end < 2 { break }
+    end = end - 1
+    array.swap(list, 0, end)
+    sink(list, 0, end)
+  }
+  ()
+}
+fn sink(list: ref<array<u64>>, from_here: u64, end: u64) -> unit effects {} {
+  var at: u64 = from_here
+  loop {
+    var child: u64 = at * 2 + 1
+    if child >= end { break }
+    if child + 1 < end { if array.get(list, child + 1) > array.get(list, child) { child = child + 1 } }
+    if array.get(list, child) <= array.get(list, at) { break }
+    array.swap(list, at, child)
+    at = child
+  }
+  ()
+}
+// The corners of these triangles, each once; marks: its number in the list, from 1 on.
+fn marked(indices: ref<array<u32>>, bad: ref<array<u64>>, marks: ref<array<u64>>) -> array<u64> effects {alloc} {
+  var list: array<u64> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(bad) { break }
+    let first: u64 = array.get(bad, i)
+    mark(marks, list, cast.wrap(array.get(indices, first)))
+    mark(marks, list, cast.wrap(array.get(indices, first + 1)))
+    mark(marks, list, cast.wrap(array.get(indices, first + 2)))
+    i = i + 1
+  }
+  list
+}
+// Whether a triangle keeps its shape in every pose: its corners hang on one and the same bone alone, nothing in the face moves them, and it is
+// clearly the right way round, so that neither rounding nor a bone that is pulled long can turn it over.
+fn keeps_shape(s: ref<Surface>, still: ref<array<bool>>, first: u64) -> bool effects {} {
+  let holds: u64 = s.holds
+  // Without bones, or while a surface is still being made, nothing is certain.
+  let points: u64 = array.len(still)
+  if holds == 0 or array.len(struct.borrow(s, field=joints)) != points * holds or array.len(struct.borrow(s, field=weights)) != points * holds or array.len(struct.borrow(s, field=normals)) != points * 3 { return false }
+  let indices: ref<array<u32>> = struct.borrow(s, field=indices)
+  let a: u64 = cast.wrap(array.get(indices, first))
+  let bone: u32 = array.get(struct.borrow(s, field=joints), a * holds)
+  var k: u64 = 0
+  var up: space.Vec = space.zero()
+  loop {
+    if k == 3 { break }
+    let v: u64 = cast.wrap(array.get(indices, first + k))
+    if not array.get(still, v) or array.get(struct.borrow(s, field=weights), v * holds) < 0.99999 or array.get(struct.borrow(s, field=joints), v * holds) != bone { return false }
+    up = space.plus(up, point_at(struct.borrow(s, field=normals), v))
+    k = k + 1
+  }
+  let flat: space.Vec = flat_of(indices, first, struct.borrow(s, field=positions))
+  space.dot(flat, up) > 0.3 * space.length(flat) * space.length(up)
+}
+fn soft_of(s: ref<Surface>) -> Soft effects {alloc} {
+  let points: u64 = array.len(struct.borrow(s, field=positions)) / 3
+  let indices: ref<array<u32>> = struct.borrow(s, field=indices)
+  let corners: u64 = array.len(indices)
+  var still: array<bool> = array.repeat(true, points)
+  var t: u64 = 0
+  loop {
+    if t == array.len(struct.borrow(s, field=targets)) { break }
+    let target: ref<Target> = array.borrow(struct.borrow(s, field=targets), t)
+    let moves: ref<array<f32>> = struct.borrow(target, field=positions)
+    let turns: ref<array<f32>> = struct.borrow(target, field=normals)
+    var i: u64 = 0
+    loop {
+      if i == points * 3 { break }
+      if i < array.len(moves) { if array.get(moves, i) != 0.0 { array.set(still, i / 3, false) } }
+      if i < array.len(turns) { if array.get(turns, i) != 0.0 { array.set(still, i / 3, false) } }
+      i = i + 1
+    }
+    t = t + 1
+  }
+  var out: Soft = Soft {loose: array.new(), starts: array.repeat(0, points + 1), around: array.repeat(0, corners), for_corners: corners, for_points: points}
+  var i: u64 = 0
+  loop {
+    if i == corners { break }
+    if i % 3 == 0 { if not keeps_shape(s, still, i) { array.push(struct.borrow(out, field=loose), cast.wrap(i)) } }
+    let v: u64 = cast.wrap(array.get(indices, i))
+    let so_far: u32 = array.get(struct.borrow(out, field=starts), v + 1)
+    array.set(struct.borrow(out, field=starts), v + 1, so_far + 1)
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == points { break }
+    let sum: u32 = array.get(struct.borrow(out, field=starts), i) + array.get(struct.borrow(out, field=starts), i + 1)
+    array.set(struct.borrow(out, field=starts), i + 1, sum)
+    i = i + 1
+  }
+  var next: array<u32> = array.copy(array.view(struct.borrow(out, field=starts)))
+  i = 0
+  loop {
+    if i == corners { break }
+    let v: u64 = cast.wrap(array.get(indices, i))
+    let at: u32 = array.get(next, v)
+    array.set(struct.borrow(out, field=around), cast.wrap(at), cast.wrap(i - i % 3))
+    array.set(next, v, at + 1)
+    i = i + 1
+  }
+  out
+}
+pub fn unfold_all(indices: ref<array<u32>>, shape: ref<Shape>, rounds: u64) -> u64 effects {alloc} {
+  let corners: u64 = array.len(indices)
+  var marks: array<u64> = array.new()
+  var bad: array<u64> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == corners { break }
+    if turned_over(indices, i, shape) { array.push(bad, i) }
+    i = i + 3
+  }
+  if array.len(bad) == 0 or rounds == 0 { return array.len(bad) }
+  // number + 1 of a vertex in the list of those that may move.
+  marks = zeros(array.len(struct.borrow(shape, field=positions)) / 3)
+  var list: array<u64> = array.new()
+  i = 0
+  loop {
+    if i == array.len(bad) { break }
+    let first: u64 = array.get(bad, i)
+    mark(marks, list, cast.wrap(array.get(indices, first)))
+    mark(marks, list, cast.wrap(array.get(indices, first + 1)))
+    mark(marks, list, cast.wrap(array.get(indices, first + 2)))
+    i = i + 1
+  }
+  // One ring more, so that the change has room.
+  let some: u64 = array.len(list)
+  var near: array<u64> = array.new()
+  i = 0
+  loop {
+    if i == corners { break }
+    let a: u64 = cast.wrap(array.get(indices, i))
+    let b: u64 = cast.wrap(array.get(indices, i + 1))
+    let c: u64 = cast.wrap(array.get(indices, i + 2))
+    let hit: bool = is_early(marks, a, some) or is_early(marks, b, some) or is_early(marks, c, some)
+    if hit {
+      mark(marks, list, a)
+      mark(marks, list, b)
+      mark(marks, list, c)
+    }
+    i = i + 3
+  }
+  i = 0
+  loop {
+    if i == corners { break }
+    let a: u64 = cast.wrap(array.get(indices, i))
+    let b: u64 = cast.wrap(array.get(indices, i + 1))
+    let c: u64 = cast.wrap(array.get(indices, i + 2))
+    if array.get(marks, a) > 0 or array.get(marks, b) > 0 or array.get(marks, c) > 0 { array.push(near, i) }
+    i = i + 3
+  }
+  smooth_out(indices, shape, rounds, marks, list, near, array.len(bad))
+}
+// marks and list: the vertices that may move; near: the triangles they are in, in the order of the surface; found: how many had turned over.
+fn smooth_out(indices: ref<array<u32>>, shape: ref<Shape>, rounds: u64, marks: ref<array<u64>>, list: ref<array<u64>>, near: ref<array<u64>>, found: u64) -> u64 effects {alloc} {
+  var i: u64 = 0
+  var left: u64 = found
+  var round: u64 = 0
+  // Moving can also make it worse: the best that was seen is what stays.
+  var best: u64 = 18446744073709551615
+  var kept: Shape = Shape {positions: array.new(), normals: array.new()}
+  loop {
+    var sums: array<space.Vec> = array.new()
+    var ups: array<space.Vec> = array.new()
+    var counts: array<f64> = array.new()
+    loop {
+      if array.len(sums) == array.len(list) { break }
+      array.push(sums, space.zero())
+      array.push(ups, space.zero())
+      array.push(counts, 0.0)
+    }
+    i = 0
+    loop {
+      if i == array.len(near) { break }
+      let first: u64 = array.get(near, i)
+      let flat: space.Vec = flat_of(indices, first, struct.borrow(shape, field=positions))
+      var k: u64 = 0
+      loop {
+        if k == 3 { break }
+        let v: u64 = cast.wrap(array.get(indices, first + k))
+        let at: u64 = array.get(marks, v)
+        if at > 0 {
+          let p: u64 = cast.wrap(array.get(indices, first + (k + 1) % 3))
+          let q: u64 = cast.wrap(array.get(indices, first + (k + 2) % 3))
+          let both: space.Vec = space.plus(point_at(struct.borrow(shape, field=positions), p), point_at(struct.borrow(shape, field=positions), q))
+          array.set(sums, at - 1, space.plus(array.get(sums, at - 1), both))
+          array.set(ups, at - 1, space.plus(array.get(ups, at - 1), flat))
+          array.set(counts, at - 1, array.get(counts, at - 1) + 2.0)
+        }
+        k = k + 1
+      }
+      i = i + 1
+    }
+    i = 0
+    loop {
+      if i == array.len(list) { break }
+      let v: u64 = array.get(list, i)
+      let up: space.Vec = space.unit_or(array.get(ups, i), point_at(struct.borrow(shape, field=normals), v))
+      put_at(struct.borrow(shape, field=normals), v, up)
+      i = i + 1
+    }
+    left = 0
+    i = 0
+    loop {
+      if i == array.len(near) { break }
+      if turned_over(indices, array.get(near, i), shape) { left = left + 1 }
+      i = i + 1
+    }
+    if left < best {
+      best = left
+      kept = Shape {positions: array.new(), normals: array.new()}
+      i = 0
+      loop {
+        if i == array.len(list) { break }
+        push(struct.borrow(kept, field=positions), point_at(struct.borrow(shape, field=positions), array.get(list, i)))
+        push(struct.borrow(kept, field=normals), point_at(struct.borrow(shape, field=normals), array.get(list, i)))
+        i = i + 1
+      }
+    }
+    if left == 0 or round == rounds { break }
+    i = 0
+    loop {
+      if i == array.len(list) { break }
+      let v: u64 = array.get(list, i)
+      let middle: space.Vec = space.times(array.get(sums, i), 1.0 / array.get(counts, i))
+      let to: space.Vec = space.between(point_at(struct.borrow(shape, field=positions), v), middle, 0.5)
+      put_at(struct.borrow(shape, field=positions), v, to)
+      i = i + 1
+    }
+    round = round + 1
+  }
+  i = 0
+  loop {
+    if i == array.len(list) { break }
+    put_at(struct.borrow(shape, field=positions), array.get(list, i), point_at(struct.borrow(kept, field=positions), i))
+    put_at(struct.borrow(shape, field=normals), array.get(list, i), point_at(struct.borrow(kept, field=normals), i))
+    i = i + 1
+  }
+  best
+}
+fn flat_of(indices: ref<array<u32>>, first: u64, positions: ref<array<f32>>) -> space.Vec effects {} {
+  let p: space.Vec = point_at(positions, cast.wrap(array.get(indices, first)))
+  space.cross(space.minus(point_at(positions, cast.wrap(array.get(indices, first + 1))), p), space.minus(point_at(positions, cast.wrap(array.get(indices, first + 2))), p))
+}
+fn turned_over(indices: ref<array<u32>>, first: u64, shape: ref<Shape>) -> bool effects {} {
+  let a: u64 = cast.wrap(array.get(indices, first))
+  let b: u64 = cast.wrap(array.get(indices, first + 1))
+  let c: u64 = cast.wrap(array.get(indices, first + 2))
+  let p: space.Vec = point_at(struct.borrow(shape, field=positions), a)
+  let flat: space.Vec = space.cross(space.minus(point_at(struct.borrow(shape, field=positions), b), p), space.minus(point_at(struct.borrow(shape, field=positions), c), p))
+  let round: space.Vec = space.plus(space.plus(point_at(struct.borrow(shape, field=normals), a), point_at(struct.borrow(shape, field=normals), b)), point_at(struct.borrow(shape, field=normals), c))
+  space.dot(flat, round) < 0.0
+}
+fn is_early(marks: ref<array<u64>>, v: u64, some: u64) -> bool effects {} {
+  let at: u64 = array.get(marks, v)
+  at > 0 and at <= some
+}
+fn mark(marks: ref<array<u64>>, list: ref<array<u64>>, v: u64) -> unit effects {alloc} {
+  if array.get(marks, v) > 0 { return () }
+  array.push(list, v)
+  array.set(marks, v, array.len(list))
+}
+pub fn put_at(values: ref<array<f32>>, i: u64, v: space.Vec) -> unit effects {} {
+  array.set(values, i * 3, cast.float(v.x))
+  array.set(values, i * 3 + 1, cast.float(v.y))
+  array.set(values, i * 3 + 2, cast.float(v.z))
+}
+fn zeros(count: u64) -> array<u64> effects {alloc} {
+  var out: array<u64> = array.new()
+  array.reserve(out, count)
+  loop {
+    if array.len(out) == count { return out }
+    array.push(out, 0)
+  }
+  out
+}

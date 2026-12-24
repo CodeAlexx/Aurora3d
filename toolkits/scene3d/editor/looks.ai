@@ -1,0 +1,710 @@
+// What a scene looks like when it is rendered realistically: materials, lights, sky and camera, kept in the
+// scene's own notes, so that saving, undo, copying and deleting need nothing new:
+//
+//   on the scene (0)     "studio.look"      the materials, sky, sun, camera and finish of studio/look.ai, as JSON
+//   on a thing or person "studio.material"  a material's name; on a group or room it holds for everything inside
+//                        "studio.shape"     plain, mug or tumbler       "studio.window"  yes: an opening to the sky
+//                        "studio.pattern"   "x y z": from where repeated patterns are counted (look.Use, pattern_from); of this thing alone
+//                        "studio.light"     a group with this is a light; it shines along its own downward direction
+//
+// `resolve` makes the renderer's look of all this for one moment. A property's name says where it lives:
+// look.material, look.m.roughness (of the material of a thing), look.l.lumens (of a light), look.sky.haze (id 0).
+module toolkit.scene3d.editor.looks
+import "../motion.ai" as motion
+import "../scene.ai" as scene
+import "../space.ai" as space
+import "../studio/look.ai" as look
+import "sums.ai" as sums
+import std.codec as codec
+import std.float as fl
+import std.text as text
+
+pub const LOOK: str = "studio.look"
+pub const MATERIAL: str = "studio.material"
+pub const SHAPE: str = "studio.shape"
+pub const WINDOW: str = "studio.window"
+pub const LIGHT: str = "studio.light"
+pub const PATTERN: str = "studio.pattern"
+
+// kind: point, spot or area. Lumens; warmth in kelvin, 0 takes the colour. width: how large the bulb or the flat
+// light is, height only for area. angle and edge of a spot in degrees.
+pub type Light = struct { kind: string, lumens: f64 = 800.0, warmth: f64 = 2900.0, colour: string = "#ffffff", width: f64 = 0.06,
+  height: f64 = 1.0, angle: f64 = 50.0, edge: f64 = 10.0 } derive codec(strict)
+
+fn bad(expected: str, actual: str) -> codec.Error effects {alloc} { codec.error(codec.Code.Invalid, "", expected, actual) }
+fn same(a: ref<string>, b: str) -> bool effects {} { str.eq(str.view(a), b) }
+fn dup(a: ref<string>) -> string effects {alloc} { string.copy(str.view(a)) }
+
+// ---------------------------------------------------------------- reading and keeping
+pub fn of_scene(world: ref<scene.Scene>) -> result<look.Look, codec.Error> effects {alloc} {
+  let words: string = scene.note(world, 0, LOOK)
+  if str.len(words) == 0 { return result.ok(look.plain()) }
+  look.read(words)
+}
+// Keep a changed look; one that makes no sense is refused and nothing changes.
+pub fn keep(world: ref<scene.Scene>, changed: ref<look.Look>) -> result<unit, codec.Error> effects {alloc} {
+  try look.problem(changed)
+  let words: string = try look.Look_encode(changed)
+  scene.set_note(world, 0, LOOK, words)
+}
+pub fn is_light(world: ref<scene.Scene>, id: u64) -> bool effects {alloc} { id != 0 and str.len(scene.note(world, id, LIGHT)) > 0 }
+pub fn light_of(world: ref<scene.Scene>, id: u64) -> result<Light, codec.Error> effects {alloc} { Light_decode(scene.note(world, id, LIGHT)) }
+pub fn usual_light(kind: str) -> Light effects {alloc} {
+  var one: Light = Light {kind: string.copy(kind)}
+  if str.eq(kind, "area") {
+    one.lumens = 3000.0
+    one.warmth = 4000.0
+    one.width = 1.0
+  }
+  if str.eq(kind, "spot") { one.lumens = 1500.0 }
+  one
+}
+pub fn keep_light(world: ref<scene.Scene>, id: u64, one: ref<Light>) -> result<unit, codec.Error> effects {alloc} {
+  if not same(struct.borrow(one, field=kind), "point") and not same(struct.borrow(one, field=kind), "spot") and not same(struct.borrow(one, field=kind), "area") {
+    return result.err(bad("point, spot or area", str.view(struct.borrow(one, field=kind)))) }
+  if not option.is_some(look.tone(struct.borrow(one, field=colour))) { return result.err(bad("a colour such as #ffd0a0", str.view(struct.borrow(one, field=colour)))) }
+  try within(one.lumens, 0.0, 1.0e9)
+  try within(one.warmth, 0.0, 25000.0)
+  try within(one.width, if same(struct.borrow(one, field=kind), "area") { 0.0001 } else { 0.0 }, 100.0)
+  try within(one.height, 0.0001, 100.0)
+  try within(one.angle, 1.0, 179.0)
+  try within(one.edge, 0.1, 90.0)
+  let words: string = try Light_encode(one)
+  scene.set_note(world, id, LIGHT, words)
+}
+fn within(value: f64, low: f64, high: f64) -> result<unit, codec.Error> effects {alloc} {
+  if value >= low and value <= high { return result.ok(()) }
+  var words: string = string.copy("a number from ")
+  string.append(words, plain_number(low))
+  string.append(words, " to ")
+  string.append(words, plain_number(high))
+  result.err(bad(words, plain_number(value)))
+}
+
+// ---------------------------------------------------------------- materials
+pub fn material_slot(list: ref<array<look.Material>>, name: str) -> option<u64> effects {} {
+  var i: u64 = 0
+  var found: option<u64> = option.none()
+  loop {
+    if i == array.len(list) { break }
+    if same(struct.borrow(array.borrow(list, i), field=name), name) { found = option.some(i) }
+    i = i + 1
+  }
+  found
+}
+// The material a thing has, its own or that of what it belongs to; empty when nobody said.
+pub fn material_of(world: ref<scene.Scene>, id: u64) -> string effects {alloc} { inherited(world, id, MATERIAL) }
+fn inherited(world: ref<scene.Scene>, id: u64, note: str) -> string effects {alloc} {
+  var at: u64 = id
+  var deep: u64 = 0
+  var found: string = string.new()
+  loop {
+    if at == 0 or (deep > scene.DEEPEST) { break }
+    let words: string = scene.note(world, at, note)
+    if str.len(words) > 0 {
+      found = words
+      break
+    }
+    at = match scene.slot_of(world, scene.OBJECTS, at) { some(slot) => struct.get(array.borrow(struct.borrow(world, field=objects), slot), field=parent), none => 0, }
+    deep = deep + 1
+  }
+  found
+}
+fn exists(world: ref<scene.Scene>, name: str) -> result<bool, codec.Error> effects {alloc} {
+  var mine: look.Look = try of_scene(world)
+  var built_in: array<look.Material> = look.library()
+  result.ok(option.is_some(material_slot(struct.borrow(mine, field=materials), name)) or option.is_some(material_slot(built_in, name)))
+}
+fn free_name(mine: ref<look.Look>, wish: str) -> string effects {alloc} {
+  var built_in: array<look.Material> = look.library()
+  var number: u64 = 1
+  var name: string = string.copy(wish)
+  loop {
+    if not option.is_some(material_slot(struct.borrow(mine, field=materials), name)) and not option.is_some(material_slot(built_in, name)) { break }
+    number = number + 1
+    name = text.concat(text.concat(wish, " "), string.from_int(number))
+  }
+  name
+}
+fn thing_name(world: ref<scene.Scene>, id: u64) -> string effects {alloc} {
+  match scene.find(world, id) { some(found) => scene.name_at(world, found.list, found.slot), none => string.copy("New"), }
+}
+// How many things name this material.
+pub fn users(world: ref<scene.Scene>, name: str) -> u64 effects {} {
+  var many: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(world, field=notes)) { break }
+    let one: ref<scene.Note> = array.borrow(struct.borrow(world, field=notes), i)
+    if same(struct.borrow(one, field=name), MATERIAL) and same(struct.borrow(one, field=text), name) { many = many + 1 }
+    i = i + 1
+  }
+  many
+}
+// Is the material one of this scene, rather than a ready one?
+pub fn is_own(world: ref<scene.Scene>, name: str) -> bool effects {alloc} {
+  match of_scene(world) {
+    ok(value) => {
+      var mine: look.Look = value
+      option.is_some(material_slot(struct.borrow(mine, field=materials), name)) },
+    err(_) => false, }
+}
+// A material of its own for one thing, that begins as what it has now.
+pub fn make_own(world: ref<scene.Scene>, id: u64) -> result<string, codec.Error> effects {alloc} {
+  var mine: look.Look = try of_scene(world)
+  let now: string = material_of(world, id)
+  let base: string = if str.len(now) == 0 { string.copy("matte") } else { now }
+  let name: string = free_name(mine, text.concat(thing_name(world, id), " material"))
+  array.push(struct.borrow(mine, field=materials), look.Material {name: string.copy(name), base: base})
+  try scene.set_note(world, id, MATERIAL, name)
+  try keep(world, mine)
+  result.ok(name)
+}
+// Another name for a material, everywhere it is used.
+pub fn rename_material(world: ref<scene.Scene>, old: str, fresh: str) -> result<unit, codec.Error> effects {alloc} {
+  let name: string = text.trim(fresh)
+  if str.len(name) == 0 { return result.err(bad("a name", "nothing")) }
+  if str.eq(old, name) { return result.ok(()) }
+  if try exists(world, name) { return result.err(bad("a name no other material has", name)) }
+  var mine: look.Look = try of_scene(world)
+  let slot: u64 = match material_slot(struct.borrow(mine, field=materials), old) { some(value) => value, none => { return result.err(bad("a material of this scene (a ready one keeps its name)", old)) }, }
+  let _ = ref.swap(struct.borrow(array.borrow(struct.borrow(mine, field=materials), slot), field=name), string.copy(name))
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(mine, field=materials)) { break }
+    let one: ref<look.Material> = array.borrow(struct.borrow(mine, field=materials), i)
+    if same(struct.borrow(one, field=base), old) { let _ = ref.swap(struct.borrow(one, field=base), string.copy(name)) }
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(world, field=notes)) { break }
+    let one: ref<scene.Note> = array.borrow(struct.borrow(world, field=notes), i)
+    if same(struct.borrow(one, field=name), MATERIAL) and same(struct.borrow(one, field=text), old) { let _ = ref.swap(struct.borrow(one, field=text), string.copy(name)) }
+    i = i + 1
+  }
+  keep(world, mine)
+}
+
+// ---------------------------------------------------------------- one value of a material
+fn number_of(m: ref<look.Material>, field: str) -> option<f64> effects {} {
+  if str.eq(field, "roughness") { return option.some(m.roughness) }
+  if str.eq(field, "metal") { return option.some(m.metal) }
+  if str.eq(field, "glass") { return option.some(m.glass) }
+  if str.eq(field, "index") { return option.some(m.index) }
+  if str.eq(field, "tint_depth") { return option.some(m.tint_depth) }
+  if str.eq(field, "coat") { return option.some(m.coat) }
+  if str.eq(field, "coat_roughness") { return option.some(m.coat_roughness) }
+  if str.eq(field, "coat_index") { return option.some(m.coat_index) }
+  if str.eq(field, "glow") { return option.some(m.glow) }
+  if str.eq(field, "glow_warmth") { return option.some(m.glow_warmth) }
+  if str.eq(field, "stretch") { return option.some(m.stretch) }
+  if str.eq(field, "size") { return option.some(m.size) }
+  if str.eq(field, "amount") { return option.some(m.amount) }
+  if str.eq(field, "bump") { return option.some(m.bump) }
+  if str.eq(field, "picture_size") { return option.some(m.picture_size) }
+  if str.eq(field, "sheen_roughness") { return option.some(m.sheen_roughness) }
+  if str.eq(field, "sheen") { return option.some(m.sheen) }
+  if str.eq(field, "skin_depth") { return option.some(m.skin_depth) }
+  if str.eq(field, "skin") { return option.some(m.skin) }
+  option.none()
+}
+fn put_number(m: ref<look.Material>, field: str, value: f64) -> unit effects {} {
+  if str.eq(field, "roughness") { m.roughness = value }
+  if str.eq(field, "metal") { m.metal = value }
+  if str.eq(field, "glass") { m.glass = value }
+  if str.eq(field, "index") { m.index = value }
+  if str.eq(field, "tint_depth") { m.tint_depth = value }
+  if str.eq(field, "coat") { m.coat = value }
+  if str.eq(field, "coat_roughness") { m.coat_roughness = value }
+  if str.eq(field, "coat_index") { m.coat_index = value }
+  if str.eq(field, "glow") { m.glow = value }
+  if str.eq(field, "glow_warmth") { m.glow_warmth = value }
+  if str.eq(field, "stretch") { m.stretch = value }
+  if str.eq(field, "size") { m.size = value }
+  if str.eq(field, "amount") { m.amount = value }
+  if str.eq(field, "bump") { m.bump = value }
+  if str.eq(field, "picture_size") { m.picture_size = value }
+  if str.eq(field, "sheen_roughness") { m.sheen_roughness = value }
+  if str.eq(field, "sheen") { m.sheen = value }
+  if str.eq(field, "skin_depth") { m.skin_depth = value }
+  if str.eq(field, "skin") { m.skin = value }
+}
+fn words_of(m: ref<look.Material>, field: str) -> option<string> effects {alloc} {
+  if str.eq(field, "colour") { return option.some(dup(struct.borrow(m, field=colour))) }
+  if str.eq(field, "thin") { return option.some(dup(struct.borrow(m, field=thin))) }
+  if str.eq(field, "shines_through") { return option.some(dup(struct.borrow(m, field=shines_through))) }
+  if str.eq(field, "tint") { return option.some(dup(struct.borrow(m, field=tint))) }
+  if str.eq(field, "glow_colour") { return option.some(dup(struct.borrow(m, field=glow_colour))) }
+  if str.eq(field, "pattern") { return option.some(dup(struct.borrow(m, field=pattern))) }
+  if str.eq(field, "second") { return option.some(dup(struct.borrow(m, field=second))) }
+  if str.eq(field, "grain") { return option.some(dup(struct.borrow(m, field=grain))) }
+  if str.eq(field, "picture") { return option.some(dup(struct.borrow(m, field=picture))) }
+  if str.eq(field, "roughness_picture") { return option.some(dup(struct.borrow(m, field=roughness_picture))) }
+  if str.eq(field, "bump_picture") { return option.some(dup(struct.borrow(m, field=bump_picture))) }
+  if str.eq(field, "sheen_colour") { return option.some(dup(struct.borrow(m, field=sheen_colour))) }
+  if str.eq(field, "skin_colour") { return option.some(dup(struct.borrow(m, field=skin_colour))) }
+  option.none()
+}
+fn put_words(m: ref<look.Material>, field: str, value: str) -> unit effects {alloc} {
+  if str.eq(field, "colour") { m.colour = string.copy(value) }
+  if str.eq(field, "thin") { m.thin = string.copy(value) }
+  if str.eq(field, "shines_through") { m.shines_through = string.copy(value) }
+  if str.eq(field, "tint") { m.tint = string.copy(value) }
+  if str.eq(field, "glow_colour") { m.glow_colour = string.copy(value) }
+  if str.eq(field, "pattern") { m.pattern = string.copy(value) }
+  if str.eq(field, "second") { m.second = string.copy(value) }
+  if str.eq(field, "grain") { m.grain = string.copy(value) }
+  if str.eq(field, "picture") { m.picture = string.copy(value) }
+  if str.eq(field, "roughness_picture") { m.roughness_picture = string.copy(value) }
+  if str.eq(field, "bump_picture") { m.bump_picture = string.copy(value) }
+  if str.eq(field, "sheen_colour") { m.sheen_colour = string.copy(value) }
+  if str.eq(field, "skin_colour") { m.skin_colour = string.copy(value) }
+}
+// A value as text, from the material or the first of its bases that says it.
+pub fn material_value(mine: ref<look.Look>, name: str, field: str) -> result<string, codec.Error> effects {alloc} {
+  var built_in: array<look.Material> = look.library()
+  material_value_with(built_in, mine, name, field)
+}
+// The same with look.library() already made, which is most of the work: for many values at once.
+pub fn material_value_with(built_in: ref<array<look.Material>>, mine: ref<look.Look>, name: str, field: str) -> result<string, codec.Error> effects {alloc} {
+  var at: string = string.copy(name)
+  var ours: bool = true
+  var steps: u64 = 0
+  loop {
+    if steps > 20 { break }
+    steps = steps + 1
+    let here: option<u64> = if ours { material_slot(struct.borrow(mine, field=materials), at) } else { option.none() }
+    var next: string = string.new()
+    match here {
+      some(i) => {
+        let one: ref<look.Material> = array.borrow(struct.borrow(mine, field=materials), i)
+        match said(one, field) { some(value) => { return result.ok(value) }, none => {}, }
+        next = dup(struct.borrow(one, field=base))
+        // A scene may change a ready material under its own name.
+        if str.eq(next, at) { ours = false } },
+      none => {
+        ours = false
+        match material_slot(built_in, at) {
+          some(i) => {
+            match said(array.borrow(built_in, i), field) { some(value) => { return result.ok(value) }, none => {}, }
+            if str.eq(at, "matte") { break }
+            next = dup(struct.borrow(array.borrow(built_in, i), field=base)) },
+          none => { return result.err(bad("a material", str.view(at))) },
+        } },
+    }
+    at = if str.len(next) == 0 { string.copy("matte") } else { next }
+  }
+  // Nobody says it: a picture that is not there.
+  result.ok(string.new())
+}
+fn said(m: ref<look.Material>, field: str) -> option<string> effects {alloc} {
+  match number_of(m, field) { some(value) => { return if value >= 0.0 { option.some(plain_number(value)) } else { option.none() } }, none => {}, }
+  match words_of(m, field) {
+    some(value) => {
+      let silent: bool = if str.eq(field, "colour") { str.eq(value, "-") } else { str.len(value) == 0 }
+      if silent { return option.none() }
+      option.some(value) },
+    none => option.none(),
+  }
+}
+// Up to six decimals, without the zeros at the end: patterns are tenths of millimetres.
+pub fn plain_number(value: f64) -> string effects {alloc} {
+  if not fl.is_finite(value) { return string.copy("0") }
+  let away: f64 = fl.abs(value)
+  if away > 1.0e12 { return string.from_float(value) }
+  let parts: u64 = cast.sat(fl.round(away * 1000000.0))
+  var out: string = string.copy(if value < 0.0 and parts > 0 { "-" } else { "" })
+  string.append(out, string.from_int(parts / 1000000))
+  var rest: u64 = parts % 1000000
+  if rest == 0 { return out }
+  var wide: u64 = 6
+  loop {
+    if rest % 10 != 0 { break }
+    rest = rest / 10
+    wide = wide - 1
+  }
+  string.append(out, ".")
+  string.append(out, text.pad_decimal(rest, wide))
+  out
+}
+fn number_in(words: str) -> result<f64, codec.Error> effects {alloc} {
+  match sums.value(words) { some(value) => if fl.is_finite(value) { result.ok(value) } else { result.err(bad("a number", words)) }, none => result.err(bad("a number", words)), }
+}
+fn colour_in(words: str, may_be_empty: bool) -> result<string, codec.Error> effects {alloc} {
+  let clean: string = text.lower_ascii(text.trim(words))
+  if str.len(clean) == 0 and may_be_empty { return result.ok(clean) }
+  let full: string = if str.starts_with(clean, "#") { clean } else { text.concat("#", clean) }
+  if not option.is_some(look.tone(full)) { return result.err(bad("a colour such as #c08040", words)) }
+  result.ok(full)
+}
+fn yes_in(words: str) -> result<string, codec.Error> effects {alloc} {
+  if str.eq(words, "yes") or str.eq(words, "no") { return result.ok(string.copy(words)) }
+  result.err(bad("yes or no", words))
+}
+fn is_colour(field: str) -> bool effects {} { str.eq(field, "colour") or str.eq(field, "tint") or str.eq(field, "glow_colour") or str.eq(field, "second") or str.eq(field, "skin_colour") or str.eq(field, "sheen_colour") }
+
+// Change one value of the material a thing has. A ready material stays as it is: the thing gets one of its own.
+pub fn set_material_value(world: ref<scene.Scene>, id: u64, field: str, words: str) -> result<unit, codec.Error> effects {alloc} {
+  let now: string = material_of(world, id)
+  let name: string = if str.len(now) > 0 and is_own(world, now) { now } else { try make_own(world, id) }
+  var mine: look.Look = try of_scene(world)
+  let slot: u64 = match material_slot(struct.borrow(mine, field=materials), name) { some(value) => value, none => { return result.err(bad("a material", name)) }, }
+  let one: ref<look.Material> = array.borrow(struct.borrow(mine, field=materials), slot)
+  if option.is_some(number_of(one, field)) {
+    let value: f64 = try number_in(words)
+    if value < 0.0 { return result.err(bad("a number from 0", words)) }
+    put_number(one, field, value)
+  } else if is_colour(field) { put_words(one, field, try colour_in(words, str.eq(field, "colour"))) }
+  else if str.eq(field, "thin") or str.eq(field, "shines_through") { put_words(one, field, try yes_in(words)) }
+  else if option.is_some(words_of(one, field)) { put_words(one, field, text.trim(words)) }
+  else { return result.err(bad("a value of a material", field)) }
+  keep(world, mine)
+}
+
+// ---------------------------------------------------------------- everything by name
+fn after(name: str, start: str) -> option<string> effects {alloc} {
+  if str.starts_with(name, start) { option.some(string.copy(str.slice(name, str.len(start), str.len(name)))) } else { option.none() }
+}
+pub fn is_look(name: str) -> bool effects {} { str.starts_with(name, "look.") }
+pub fn read(world: ref<scene.Scene>, id: u64, name: str) -> result<string, codec.Error> effects {alloc} {
+  if str.eq(name, "look.material") { return result.ok(scene.note(world, id, MATERIAL)) }
+  if str.eq(name, "look.shape") { return result.ok(scene.note(world, id, SHAPE)) }
+  if str.eq(name, "look.window") { return result.ok(string.copy(if str.eq(scene.note(world, id, WINDOW), "yes") { "yes" } else { "no" })) }
+  if str.eq(name, "look.name") { return result.ok(material_of(world, id)) }
+  match after(name, "look.l.") {
+    some(field) => {
+      var one: Light = try light_of(world, id)
+      return light_value(one, field) },
+    none => {}, }
+  var k: Known = Known {mine: try of_scene(world), ready: look.library()}
+  from_look(k, world, id, name)
+}
+// The look of a scene and the ready materials, read once for many values: reading them again for each took most of the time.
+pub type Known = struct { mine: look.Look, ready: array<look.Material> }
+pub fn known(world: ref<scene.Scene>) -> option<Known> effects {alloc} {
+  match of_scene(world) { ok(value) => option.some(Known {mine: value, ready: look.library()}), err(_) => option.none(), }
+}
+// The same answers as `read`.
+pub fn read_with(k: ref<option<Known>>, world: ref<scene.Scene>, id: u64, name: str) -> result<string, codec.Error> effects {alloc} {
+  if str.starts_with(name, "look.l.") or str.eq(name, "look.material") or str.eq(name, "look.shape") or str.eq(name, "look.window") or str.eq(name, "look.name") { return read(world, id, name) }
+  match k { some(have) => from_look(have, world, id, name), none => read(world, id, name), }
+}
+fn from_look(k: ref<Known>, world: ref<scene.Scene>, id: u64, name: str) -> result<string, codec.Error> effects {alloc} {
+  let mine: ref<look.Look> = struct.borrow(k, field=mine)
+  match after(name, "look.m.") {
+    some(field) => {
+      let has: string = material_of(world, id)
+      let of: string = if str.len(has) == 0 { string.copy("matte") } else { has }
+      return material_value_with(struct.borrow(k, field=ready), struct.borrow(k, field=mine), of, field) },
+    none => {}, }
+  scene_value(mine, name)
+}
+fn light_value(one: ref<Light>, field: str) -> result<string, codec.Error> effects {alloc} {
+  if str.eq(field, "kind") { return result.ok(dup(struct.borrow(one, field=kind))) }
+  if str.eq(field, "colour") { return result.ok(dup(struct.borrow(one, field=colour))) }
+  if str.eq(field, "lumens") { return result.ok(plain_number(one.lumens)) }
+  if str.eq(field, "warmth") { return result.ok(plain_number(one.warmth)) }
+  if str.eq(field, "width") { return result.ok(plain_number(one.width)) }
+  if str.eq(field, "height") { return result.ok(plain_number(one.height)) }
+  if str.eq(field, "angle") { return result.ok(plain_number(one.angle)) }
+  if str.eq(field, "edge") { return result.ok(plain_number(one.edge)) }
+  result.err(bad("a value of a light", field))
+}
+fn yes_no(value: bool) -> string effects {alloc} { string.copy(if value { "yes" } else { "no" }) }
+fn scene_value(mine: ref<look.Look>, name: str) -> result<string, codec.Error> effects {alloc} {
+  let sky: ref<look.Sky> = struct.borrow(mine, field=sky)
+  let sun: ref<look.Sun> = struct.borrow(mine, field=sun)
+  let camera: ref<look.Camera> = struct.borrow(mine, field=camera)
+  let finish: ref<look.Finish> = struct.borrow(mine, field=finish)
+  if str.eq(name, "look.sky.kind") { return result.ok(dup(struct.borrow(sky, field=kind))) }
+  if str.eq(name, "look.sky.brightness") { return result.ok(plain_number(sky.brightness)) }
+  if str.eq(name, "look.sky.colour") { return result.ok(dup(struct.borrow(sky, field=colour))) }
+  if str.eq(name, "look.sky.picture") { return result.ok(dup(struct.borrow(sky, field=picture))) }
+  if str.eq(name, "look.sky.turn") { return result.ok(plain_number(sky.turn)) }
+  if str.eq(name, "look.sky.haze") { return result.ok(plain_number(sky.haze)) }
+  if str.eq(name, "look.sky.ground") { return result.ok(dup(struct.borrow(sky, field=ground))) }
+  if str.eq(name, "look.sun.strength") { return result.ok(plain_number(sun.strength)) }
+  if str.eq(name, "look.sun.from_scene") { return result.ok(yes_no(sun.from_scene)) }
+  if str.eq(name, "look.sun.height") { return result.ok(plain_number(sun.height)) }
+  if str.eq(name, "look.sun.heading") { return result.ok(plain_number(sun.heading)) }
+  if str.eq(name, "look.sun.width") { return result.ok(plain_number(sun.width)) }
+  if str.eq(name, "look.camera.f_stop") { return result.ok(plain_number(camera.f_stop)) }
+  if str.eq(name, "look.camera.focus") { return result.ok(plain_number(camera.focus)) }
+  if str.eq(name, "look.camera.shutter") { return result.ok(plain_number(camera.shutter)) }
+  if str.eq(name, "look.camera.exposure") { return result.ok(dup(struct.borrow(camera, field=exposure))) }
+  if str.eq(name, "look.camera.bias") { return result.ok(plain_number(camera.bias)) }
+  if str.eq(name, "look.finish.transform") { return result.ok(dup(struct.borrow(finish, field=transform))) }
+  if str.eq(name, "look.finish.contrast") { return result.ok(plain_number(finish.contrast)) }
+  if str.eq(name, "look.finish.smooth_shapes") { return result.ok(yes_no(finish.smooth_shapes)) }
+  if str.eq(name, "look.finish.edge") { return result.ok(plain_number(finish.edge)) }
+  result.err(bad("a value of the look", name))
+}
+pub fn write(world: ref<scene.Scene>, id: u64, name: str, words: str) -> result<unit, codec.Error> effects {alloc} {
+  if str.eq(name, "look.material") {
+    if str.len(words) > 0 and not try exists(world, words) { return result.err(bad("a material of the list", words)) }
+    return scene.set_note(world, id, MATERIAL, words)
+  }
+  if str.eq(name, "look.shape") {
+    if str.len(words) > 0 and not str.eq(words, "plain") and not str.eq(words, "mug") and not str.eq(words, "tumbler") and not str.eq(words, "eased") and not str.eq(words, "soft") { return result.err(bad("plain, mug or tumbler", words)) }
+    return scene.set_note(world, id, SHAPE, words)
+  }
+  if str.eq(name, "look.window") {
+    let answer: string = try yes_in(words)
+    return scene.set_note(world, id, WINDOW, if str.eq(answer, "yes") { "yes" } else { "" })
+  }
+  if str.eq(name, "look.name") {
+    let now: string = material_of(world, id)
+    if str.len(now) == 0 or not is_own(world, now) {
+      let made: string = try make_own(world, id)
+      return rename_material(world, made, words)
+    }
+    return rename_material(world, now, words)
+  }
+  match after(name, "look.l.") { some(field) => { return set_light_value(world, id, field, words) }, none => {}, }
+  match after(name, "look.m.") { some(field) => { return set_material_value(world, id, field, words) }, none => {}, }
+  var mine: look.Look = try of_scene(world)
+  try set_scene_value(mine, name, words)
+  keep(world, mine)
+}
+fn set_light_value(world: ref<scene.Scene>, id: u64, field: str, words: str) -> result<unit, codec.Error> effects {alloc} {
+  var one: Light = try light_of(world, id)
+  if str.eq(field, "kind") {
+    // Another kind keeps its brightness and colour, and gets a size that suits it.
+    let usual: Light = usual_light(words)
+    one.width = usual.width
+    one.kind = string.copy(words)
+  } else if str.eq(field, "colour") {
+    // A colour is only seen when the warmth does not decide it.
+    one.colour = try colour_in(words, false)
+    one.warmth = 0.0
+  } else {
+    let value: f64 = try number_in(words)
+    if str.eq(field, "lumens") { one.lumens = value }
+    else if str.eq(field, "warmth") { one.warmth = value }
+    else if str.eq(field, "width") { one.width = value }
+    else if str.eq(field, "height") { one.height = value }
+    else if str.eq(field, "angle") { one.angle = value }
+    else if str.eq(field, "edge") { one.edge = value }
+    else { return result.err(bad("a value of a light", field)) }
+  }
+  keep_light(world, id, one)
+}
+fn set_scene_value(mine: ref<look.Look>, name: str, words: str) -> result<unit, codec.Error> effects {alloc} {
+  let sky: ref<look.Sky> = struct.borrow(mine, field=sky)
+  let sun: ref<look.Sun> = struct.borrow(mine, field=sun)
+  let camera: ref<look.Camera> = struct.borrow(mine, field=camera)
+  let finish: ref<look.Finish> = struct.borrow(mine, field=finish)
+  if str.eq(name, "look.sky.kind") { sky.kind = string.copy(words) }
+  else if str.eq(name, "look.sky.brightness") { sky.brightness = try number_in(words) }
+  else if str.eq(name, "look.sky.colour") { sky.colour = try colour_in(words, false) }
+  else if str.eq(name, "look.sky.picture") {
+    sky.picture = text.trim(words)
+    // Giving a picture means wanting to see it.
+    if str.len(text.trim(words)) > 0 { sky.kind = string.copy("picture") }
+  }
+  else if str.eq(name, "look.sky.turn") { sky.turn = try number_in(words) }
+  else if str.eq(name, "look.sky.haze") { sky.haze = try number_in(words) }
+  else if str.eq(name, "look.sky.ground") { sky.ground = try colour_in(words, false) }
+  else if str.eq(name, "look.sun.strength") { sun.strength = try number_in(words) }
+  else if str.eq(name, "look.sun.from_scene") {
+    let answer: string = try yes_in(words)
+    sun.from_scene = str.eq(answer, "yes")
+  }
+  else if str.eq(name, "look.sun.height") {
+    sun.height = try number_in(words)
+    sun.from_scene = false
+  }
+  else if str.eq(name, "look.sun.heading") {
+    sun.heading = try number_in(words)
+    sun.from_scene = false
+  }
+  else if str.eq(name, "look.sun.width") { sun.width = try number_in(words) }
+  else if str.eq(name, "look.camera.f_stop") { camera.f_stop = try number_in(words) }
+  else if str.eq(name, "look.camera.focus") { camera.focus = try number_in(words) }
+  else if str.eq(name, "look.camera.shutter") { camera.shutter = try number_in(words) }
+  else if str.eq(name, "look.camera.exposure") {
+    let clean: string = text.lower_ascii(text.trim(words))
+    camera.exposure = if str.len(clean) == 0 or str.eq(clean, "auto") { string.copy("auto") } else { plain_number(try number_in(clean)) }
+  }
+  else if str.eq(name, "look.camera.bias") { camera.bias = try number_in(words) }
+  else if str.eq(name, "look.finish.transform") { finish.transform = string.copy(words) }
+  else if str.eq(name, "look.finish.contrast") { finish.contrast = try number_in(words) }
+  else if str.eq(name, "look.finish.smooth_shapes") {
+    let answer: string = try yes_in(words)
+    finish.smooth_shapes = str.eq(answer, "yes")
+  }
+  else if str.eq(name, "look.finish.edge") { finish.edge = try number_in(words) }
+  else { return result.err(bad("a value of the look", name)) }
+  result.ok(())
+}
+
+// ---------------------------------------------------------------- for the renderer
+pub type Ready = struct { look: look.Look, windows: array<u64> }
+// Everything as the renderer takes it, at one moment of the scene. shot: what is left out of it gives no light.
+// Where the notes of a look are, by the id they belong to: 0 for none, else one more than their place in the list. A town has thousands of
+// things and thousands of notes; to look through all notes for each thing takes a second and more.
+type Where = struct { material: array<u64>, shape: array<u64>, window: array<u64>, light: array<u64>, pattern: array<u64> }
+fn places_of(world: ref<scene.Scene>) -> Where effects {alloc} {
+  let many: u64 = world.next_id
+  var out: Where = Where {material: array.repeat(0, many), shape: array.repeat(0, many), window: array.repeat(0, many), light: array.repeat(0, many), pattern: array.repeat(0, many)}
+  var i: u64 = array.len(struct.borrow(world, field=notes))
+  // From the last to the first, so that the first of two counts, as everywhere.
+  loop {
+    if i == 0 { return out }
+    let one: ref<scene.Note> = array.borrow(struct.borrow(world, field=notes), i - 1)
+    let id: u64 = one.owner
+    if id < many and str.starts_with(str.view(struct.borrow(one, field=name)), "studio.") {
+      let name: str = str.view(struct.borrow(one, field=name))
+      if str.eq(name, MATERIAL) { array.set(struct.borrow(out, field=material), id, i) }
+      if str.eq(name, SHAPE) { array.set(struct.borrow(out, field=shape), id, i) }
+      if str.eq(name, WINDOW) { array.set(struct.borrow(out, field=window), id, i) }
+      if str.eq(name, LIGHT) { array.set(struct.borrow(out, field=light), id, i) }
+      if str.eq(name, PATTERN) { array.set(struct.borrow(out, field=pattern), id, i) }
+    }
+    i = i - 1
+  }
+  out
+}
+fn words_at(world: ref<scene.Scene>, list: ref<array<u64>>, id: u64) -> string effects {alloc} {
+  let at: u64 = if id < array.len(list) { array.get(list, id) } else { 0 }
+  if at == 0 { string.new() } else { string.copy(str.view(struct.borrow(array.borrow(struct.borrow(world, field=notes), at - 1), field=text))) }
+}
+// As `inherited`.
+fn from_above(world: ref<scene.Scene>, list: ref<array<u64>>, id: u64) -> string effects {alloc} {
+  var at: u64 = id
+  var deep: u64 = 0
+  loop {
+    if at == 0 or (deep > scene.DEEPEST) { return string.new() }
+    let words: string = words_at(world, list, at)
+    if str.len(words) > 0 { return words }
+    at = match scene.slot_of(world, scene.OBJECTS, at) { some(slot) => struct.get(array.borrow(struct.borrow(world, field=objects), slot), field=parent), none => 0, }
+    deep = deep + 1
+  }
+  string.new()
+}
+// The lamps that furnishing puts into rooms: off by day, on from sunset to sunrise. The note LAMPS on the scene says otherwise: "on" or
+// "off". Only materials of these names; a light or a glowing material somebody made himself is his own.
+pub const LAMPS: str = "studio.lamps"
+pub const BULB: str = "house bulb"
+pub const SHADE: str = "house shade"
+pub fn lamps_on(world: ref<scene.Scene>, mine: ref<look.Look>, shot: option<u64>) -> bool effects {alloc} {
+  let said: string = scene.note(world, 0, LAMPS)
+  if str.eq(said, "on") { return true }
+  if str.eq(said, "off") { return false }
+  // The hour in words, of the shot or of the scene; the sky writes it as well (nature/set.ai).
+  var hour: string = match shot { some(slot) => scene.note(world, scene.id_at(world, scene.SHOTS, slot), "time of day"), none => string.new(), }
+  if str.len(hour) == 0 { hour = scene.note(world, 0, "time of day") }
+  if str.len(hour) > 0 {
+    let words: string = text.lower_ascii(str.view(hour))
+    var dark: array<string> = text.split("night|dusk|dawn|evening|sunset|sunrise|twilight|dark", "|")
+    var i: u64 = 0
+    loop {
+      if i == array.len(dark) { return false }
+      if text.contains(str.view(words), str.view(array.borrow(dark, i))) { return true }
+      i = i + 1
+    }
+  }
+  // Nobody said: by the sky of the look.
+  mine.sky.brightness < 0.1 or (mine.sky.brightness < 0.4 and mine.sun.strength < 0.1) or (not mine.sun.from_scene and mine.sun.height < 2.0)
+}
+pub fn by_the_hour(world: ref<scene.Scene>, mine: ref<look.Look>, shot: option<u64>) -> unit effects {alloc} {
+  if lamps_on(world, mine, shot) { return () }
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(mine, field=materials)) { return () }
+    let one: ref<look.Material> = array.borrow(struct.borrow(mine, field=materials), i)
+    if str.starts_with(str.view(struct.borrow(one, field=name)), BULB) or str.starts_with(str.view(struct.borrow(one, field=name)), SHADE) { one.glow = 0.0 }
+    i = i + 1
+  }
+}
+pub fn resolve(world: ref<scene.Scene>, time: f64, shot: option<u64>) -> result<Ready, codec.Error> effects {alloc} {
+  var mine: look.Look = try of_scene(world)
+  // Names belong to look files beside a scene; here only ids count.
+  let _ = struct.replace(mine, array.new(), field=objects)
+  let _ = struct.replace(mine, array.new(), field=windows)
+  by_the_hour(world, mine, shot)
+  var there: Where = places_of(world)
+  var windows: array<u64> = array.new()
+  var slot: u64 = 0
+  loop {
+    if slot == scene.count(world, scene.OBJECTS) { break }
+    let id: u64 = scene.id_at(world, scene.OBJECTS, slot)
+    wear(world, there, id, mine)
+    if str.eq(from_above(world, struct.borrow(there, field=window), id), "yes") { array.push(windows, id) }
+    let words: string = words_at(world, struct.borrow(there, field=light), id)
+    if str.len(words) > 0 and scene.shows_object(world, shot, slot) {
+      var one: Light = try Light_decode(words)
+      shine(mine, one, motion.object_place(world, slot, time))
+    }
+    slot = slot + 1
+  }
+  slot = 0
+  loop {
+    if slot == scene.count(world, scene.ACTORS) { break }
+    wear(world, there, scene.id_at(world, scene.ACTORS, slot), mine)
+    slot = slot + 1
+  }
+  result.ok(Ready {look: mine, windows: windows})
+}
+/// Does the scene itself say what things are made of or how it is lit? Then the programs without a window use that, when there is no look file.
+pub fn has_look(world: ref<scene.Scene>) -> bool effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(world, field=notes)) { return false }
+    let name: str = str.view(struct.borrow(array.borrow(struct.borrow(world, field=notes), i), field=name))
+    if str.eq(name, LOOK) or str.eq(name, MATERIAL) or str.eq(name, SHAPE) or str.eq(name, WINDOW) or str.eq(name, LIGHT) { return true }
+    i = i + 1
+  }
+  false
+}
+fn wear(world: ref<scene.Scene>, there: ref<Where>, id: u64, mine: ref<look.Look>) -> unit effects {alloc} {
+  let material: string = from_above(world, struct.borrow(there, field=material), id)
+  let shape: string = from_above(world, struct.borrow(there, field=shape), id)
+  if str.len(material) == 0 and str.len(shape) == 0 { return }
+  let named: string = if str.len(material) == 0 { string.copy("matte") } else { material }
+  array.push(struct.borrow(mine, field=objects), look.Use {id: id, material: named, shape: shape, pattern_from: words_at(world, struct.borrow(there, field=pattern), id)})
+}
+fn shine(mine: ref<look.Look>, one: ref<Light>, place: space.Place) -> unit effects {alloc} {
+  let aim: space.Vec = space.unit_or(space.times(place.y, -1.0), space.vec(0.0, -1.0, 0.0))
+  if same(struct.borrow(one, field=kind), "area") {
+    array.push(struct.borrow(mine, field=panels), look.Panel {x: place.at.x, y: place.at.y, z: place.at.z, aim_x: aim.x, aim_y: aim.y, aim_z: aim.z,
+      width: one.width, height: one.height, lumens: one.lumens, warmth: one.warmth, colour: dup(struct.borrow(one, field=colour))})
+    return
+  }
+  let cone: f64 = if same(struct.borrow(one, field=kind), "spot") { one.angle } else { 0.0 }
+  array.push(struct.borrow(mine, field=lamps), look.Lamp {x: place.at.x, y: place.at.y, z: place.at.z, lumens: one.lumens, warmth: one.warmth,
+    colour: dup(struct.borrow(one, field=colour)), width: one.width, aim_x: aim.x, aim_y: aim.y, aim_z: aim.z, angle: cone, edge: one.edge})
+}
+
+// The notes of a thing and of what is inside it go along when it is copied.
+pub fn copy_notes(world: ref<scene.Scene>, from_id: u64, to_id: u64) -> result<unit, codec.Error> effects {alloc} {
+  var names: array<string> = [string.copy(MATERIAL), string.copy(SHAPE), string.copy(WINDOW), string.copy(LIGHT), string.copy(PATTERN)]
+  var i: u64 = 0
+  loop {
+    if i == array.len(names) { break }
+    let words: string = scene.note(world, from_id, array.borrow(names, i))
+    if str.len(words) > 0 { let _ = try scene.set_note(world, to_id, array.borrow(names, i), words) }
+    i = i + 1
+  }
+  // A copy lists its parts in the order of the original.
+  let old: array<u64> = children(world, from_id)
+  let fresh: array<u64> = children(world, to_id)
+  i = 0
+  loop {
+    if i == array.len(old) or i == array.len(fresh) { break }
+    try copy_notes(world, array.get(old, i), array.get(fresh, i))
+    i = i + 1
+  }
+  result.ok(())
+}
+fn children(world: ref<scene.Scene>, id: u64) -> array<u64> effects {alloc} {
+  var out: array<u64> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == scene.count(world, scene.OBJECTS) { break }
+    if struct.get(array.borrow(struct.borrow(world, field=objects), i), field=parent) == id { array.push(out, scene.id_at(world, scene.OBJECTS, i)) }
+    i = i + 1
+  }
+  out
+}

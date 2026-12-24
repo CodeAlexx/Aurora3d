@@ -1,0 +1,735 @@
+// Which bones hold which vertices, and tools to improve it.
+//
+// `automatic` follows Dionne and de Lasa, "Geodesic Voxel Binding for Production Character Meshes" (2013): the
+// character is filled with cubes, and a vertex is held by the bones that are near it on a way that stays inside the
+// body. So a hand beside a hip is not held by the hip, and holes, overlaps and loose pieces do no harm. Limits: parts
+// that touch, or are nearer to each other than a cube, are one for it; a finer grid tells them apart later.
+module toolkit.scene3d.rig.weigh
+import "../space.ai" as space
+import "skeleton.ai" as skeleton
+import "skin.ai" as skin
+import "mesh.ai" as mesh
+import "grid.ai" as grid
+import std.float as fl
+
+// fine: cubes along the character's longest side. fall: how fast a bone lets go with distance; higher is firmer.
+// holds: bones a vertex. smooth: rounds of evening out over the surface afterwards.
+pub type Settings = struct { fine: u64, fall: f64, holds: u64, smooth: u64 }
+pub fn usual() -> Settings effects {} { Settings {fine: 128, fall: 4.0, holds: 4, smooth: 3} }
+
+// ---------------------------------------------------------------- one vertex's weights
+// Amounts by joint number while they are being added up.
+type Sum = struct { amount: array<f64>, touched: array<u64> }
+fn sum(size: u64) -> Sum effects {alloc} { Sum {amount: array.repeat(0.0, size), touched: array.new()} }
+fn put_in(s: ref<Sum>, joint: u64, w: f64) -> unit effects {alloc} {
+  if w == 0.0 { return () }
+  let before: f64 = array.get(struct.borrow(s, field=amount), joint)
+  if before == 0.0 { array.push(struct.borrow(s, field=touched), joint) }
+  array.set(struct.borrow(s, field=amount), joint, before + w)
+}
+fn add_vertex(s: ref<Sum>, of: ref<skin.Surface>, v: u64, share: f64) -> unit effects {alloc} {
+  let holds: u64 = of.holds
+  var i: u64 = 0
+  loop {
+    if i == holds { break }
+    let w: f64 = cast.float(array.get(struct.borrow(of, field=weights), v * holds + i))
+    if w > 0.0 { put_in(s, cast.wrap(array.get(struct.borrow(of, field=joints), v * holds + i)), w * share) }
+    i = i + 1
+  }
+  ()
+}
+// Write the largest amounts to a vertex, adding up to 1, largest first; nothing is written when there are none. Those
+// under `smallest` of the whole are left out. Empties the sum.
+fn settle(s: ref<Sum>, to: ref<skin.Surface>, v: u64, smallest: f64) -> bool effects {alloc} {
+  let holds: u64 = to.holds
+  var picked: u64 = 0
+  var total: f64 = 0.0
+  var all: f64 = 0.0
+  let touched: u64 = array.len(struct.borrow(s, field=touched))
+  var i: u64 = 0
+  loop {
+    if i == touched { break }
+    all = all + array.get(struct.borrow(s, field=amount), array.get(struct.borrow(s, field=touched), i))
+    i = i + 1
+  }
+  loop {
+    if picked == holds { break }
+    var best: f64 = 0.0
+    var which: u64 = 0
+    i = 0
+    loop {
+      if i == touched { break }
+      let j: u64 = array.get(struct.borrow(s, field=touched), i)
+      let w: f64 = array.get(struct.borrow(s, field=amount), j)
+      if w > best or (w == best and w > 0.0 and j < which) {
+        best = w
+        which = j
+      }
+      i = i + 1
+    }
+    if best <= 0.0 or (picked > 0 and best < smallest * all) { break }
+    total = total + best
+    let place: u64 = v * holds + picked
+    array.set(struct.borrow(to, field=joints), place, cast.wrap(which))
+    // Shares of the whole first, so that very large or small amounts survive as f32.
+    array.set(struct.borrow(to, field=weights), place, cast.float(best / all))
+    array.set(struct.borrow(s, field=amount), which, 0.0)
+    picked = picked + 1
+  }
+  i = 0
+  loop {
+    if i == holds or picked == 0 { break }
+    let place: u64 = v * holds + i
+    if i < picked {
+      let w: f64 = cast.float(array.get(struct.borrow(to, field=weights), place))
+      array.set(struct.borrow(to, field=weights), place, cast.float(w * all / total))
+    } else {
+      array.set(struct.borrow(to, field=joints), place, 0)
+      array.set(struct.borrow(to, field=weights), place, 0.0)
+    }
+    i = i + 1
+  }
+  loop { match array.pop(struct.borrow(s, field=touched)) { some(j) => { array.set(struct.borrow(s, field=amount), j, 0.0) }, none => { break }, } }
+  picked > 0
+}
+// Room for `holds` bones a vertex; what is there stays, the smallest go when there are too many.
+pub fn limit(s: ref<skin.Surface>, holds: u64, smallest: f64) -> unit effects {alloc} {
+  if holds == 0 { return () }
+  var old: skin.Surface = skin.surface("")
+  old.holds = s.holds
+  old.joints = struct.replace(s, array.repeat(0, skin.vertices(s) * holds), field=joints)
+  old.weights = struct.replace(s, array.repeat(0.0, skin.vertices(s) * holds), field=weights)
+  s.holds = holds
+  var work: Sum = sum(array.len(struct.borrow(s, field=bones)))
+  var v: u64 = 0
+  loop {
+    if v == skin.vertices(s) { break }
+    add_vertex(work, old, v, 1.0)
+    let _ = settle(work, s, v, smallest)
+    v = v + 1
+  }
+  ()
+}
+// Let weak holds go without an edge: every weight loses `floor` times its vertex's largest one.
+pub fn fade_weak(s: ref<skin.Surface>, floor: f64) -> unit effects {} {
+  let holds: u64 = s.holds
+  let count: u64 = skin.vertices(s)
+  let weights: ref<array<f32>> = struct.borrow(s, field=weights)
+  var v: u64 = 0
+  loop {
+    if v == count { break }
+    var most: f64 = 0.0
+    var i: u64 = 0
+    loop {
+      if i == holds { break }
+      let w: f64 = cast.float(array.get(weights, v * holds + i))
+      if w > most { most = w }
+      i = i + 1
+    }
+    var sum: f64 = 0.0
+    i = 0
+    loop {
+      if i == holds { break }
+      let w: f64 = cast.float(array.get(weights, v * holds + i))
+      sum = sum + (if w > floor * most { w - floor * most } else { 0.0 })
+      i = i + 1
+    }
+    i = 0
+    loop {
+      if i == holds or not (sum > 0.0) { break }
+      let w: f64 = cast.float(array.get(weights, v * holds + i))
+      array.set(weights, v * holds + i, cast.float(if w > floor * most { (w - floor * most) / sum } else { 0.0 }))
+      i = i + 1
+    }
+    v = v + 1
+  }
+  ()
+}
+// Weights add up to 1 again; a vertex nobody holds goes to the first bone.
+pub fn normalise(s: ref<skin.Surface>) -> unit effects {alloc} {
+  if array.len(struct.borrow(s, field=bones)) == 0 { return () }
+  var work: Sum = sum(array.len(struct.borrow(s, field=bones)))
+  var v: u64 = 0
+  loop {
+    if v == skin.vertices(s) or s.holds == 0 { break }
+    add_vertex(work, s, v, 1.0)
+    if not settle(work, s, v, 0.0) {
+      put_in(work, 0, 1.0)
+      let _ = settle(work, s, v, 0.0)
+    }
+    v = v + 1
+  }
+  ()
+}
+// The number of a bone in a surface's list, taken up when it is not there yet. none: no such bone.
+pub fn joint_for(s: ref<skin.Surface>, bones: ref<skeleton.Skeleton>, id: u64) -> option<u64> effects {alloc} {
+  let list: ref<array<u64>> = struct.borrow(s, field=bones)
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { break }
+    if array.get(list, i) == id { return option.some(i) }
+    i = i + 1
+  }
+  let slot: u64 = match skeleton.slot_of(bones, id) { some(value) => value, none => { return option.none() }, }
+  var resting: array<space.Place> = skeleton.rest_places(bones)
+  let undo: space.Place = match space.inverse(array.get(resting, slot)) { some(m) => m, none => { return option.none() }, }
+  array.push(list, id)
+  array.push(struct.borrow(s, field=inverse), undo)
+  option.some(i)
+}
+// How much one bone holds a vertex.
+pub fn weight_of(s: ref<skin.Surface>, v: u64, joint: u64) -> f64 effects {} {
+  var out: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == s.holds { break }
+    let j: u64 = cast.wrap(array.get(struct.borrow(s, field=joints), v * s.holds + i))
+    if j == joint {
+      let w: f64 = cast.float(array.get(struct.borrow(s, field=weights), v * s.holds + i))
+      out = out + w
+    }
+    i = i + 1
+  }
+  out
+}
+
+// ---------------------------------------------------------------- automatic
+// Weights for surfaces that together are one character, modelled around the skeleton at rest. wanted: slots of the
+// bones that may hold something; empty for all that have a length. What the surfaces had before is replaced. The
+// answer is how many vertices no way through the body reached; the bone nearest in a straight line holds those.
+pub fn automatic(surfaces: ref<array<skin.Surface>>, bones: ref<skeleton.Skeleton>, wanted: ref<array<u64>>, how: Settings) -> result<u64, string> effects {alloc} {
+  try possible(surfaces, bones, wanted, how)
+  let held: array<skin.Surface> = ref.swap(surfaces, array.new())
+  var w: Weighing = begin(held, bones, wanted, how)
+  loop { if go_on(w, bones) { break } }
+  let made: array<skin.Surface> = struct.replace(w, array.new(), field=surfaces)
+  let _ = ref.swap(surfaces, made)
+  if w.flat { return result.err(string.copy("A bone is squeezed flat, so nothing can be bound to it.")) }
+  result.ok(w.lost)
+}
+// The same a little at a time, so that a window can go on meanwhile: possible, begin, go_on until it says it is done.
+// Then the surfaces and `lost` are as `automatic` would have made them.
+pub type Weighing = struct { surfaces: array<skin.Surface>, slots: array<u64>, how: Settings, cubes: option<grid.Grid>, resting: array<space.Place>,
+  stage: u64, bone: u64, surface: u64, round: u64, lost: u64, flat: bool }
+fn chosen(bones: ref<skeleton.Skeleton>, wanted: ref<array<u64>>) -> array<u64> effects {alloc} {
+  var slots: array<u64> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == skeleton.count(bones) { return slots }
+    let long: bool = skeleton.length(array.borrow(struct.borrow(bones, field=bones), i)) > 1.0e-9
+    if (if array.len(wanted) == 0 { long } else { is_in(wanted, i) }) { array.push(slots, i) }
+    i = i + 1
+  }
+  slots
+}
+fn reach_of(surfaces: ref<array<skin.Surface>>) -> mesh.Box effects {} {
+  var box: mesh.Box = mesh.nothing()
+  var i: u64 = 0
+  loop {
+    if i == array.len(surfaces) { return box }
+    box = mesh.reach(struct.borrow(array.borrow(surfaces, i), field=positions), box)
+    i = i + 1
+  }
+  box
+}
+pub fn possible(surfaces: ref<array<skin.Surface>>, bones: ref<skeleton.Skeleton>, wanted: ref<array<u64>>, how: Settings) -> result<unit, string> effects {alloc} {
+  var slots: array<u64> = chosen(bones, wanted)
+  if array.len(slots) == 0 { return result.err(string.copy("There is no bone with a length to hold the surface.")) }
+  if how.holds == 0 or how.holds > 16 or how.smooth > 1000 or not (how.fall >= 0.5 and how.fall <= 16.0) { return result.err(string.copy("A vertex is held by 1 to 16 bones, and they let go with a power of 0.5 to 16.")) }
+  var i: u64 = 0
+  loop {
+    if i == array.len(surfaces) { break }
+    if not skin.all_finite(struct.borrow(array.borrow(surfaces, i), field=positions)) { return result.err(string.copy("The surface has a place that is not a number.")) }
+    i = i + 1
+  }
+  if not grid.fits(reach_of(surfaces), how.fine) { return result.err(string.copy("The surface has no size, or the grid would be too large (4 to 1024 cubes along it, 64 million in all).")) }
+  result.ok(())
+}
+pub fn begin(surfaces: array<skin.Surface> own, bones: ref<skeleton.Skeleton>, wanted: ref<array<u64>>, how: Settings) -> Weighing effects {alloc} {
+  var held: array<skin.Surface> = surfaces
+  let box: mesh.Box = reach_of(held)
+  Weighing {surfaces: held, slots: chosen(bones, wanted), how: how, cubes: grid.create(box, how.fine), resting: skeleton.rest_places(bones),
+    stage: 0, bone: 0, surface: 0, round: 0, lost: 0, flat: false}
+}
+// One piece of the work; the largest pieces take some milliseconds. true: done.
+pub fn go_on(w: ref<Weighing>, bones: ref<skeleton.Skeleton>) -> bool effects {alloc} {
+  let taken: option<grid.Grid> = struct.replace(w, option.none(), field=cubes)
+  match taken {
+    none => true,
+    some(found) => {
+      var cubes: grid.Grid = found
+      let done: bool = one_step(w, cubes, bones)
+      let _ = struct.replace(w, option.some(cubes), field=cubes)
+      done },
+  }
+}
+fn one_step(w: ref<Weighing>, cubes: ref<grid.Grid>, bones: ref<skeleton.Skeleton>) -> bool effects {alloc} {
+  let many: u64 = array.len(struct.borrow(w, field=surfaces))
+  if w.stage == 0 {
+    // Cut every surface into the grid, and give it room for the best few holds.
+    if w.surface < many {
+      let kept: u64 = if w.how.holds > 8 { w.how.holds } else { 8 }
+      let s: ref<skin.Surface> = array.borrow(struct.borrow(w, field=surfaces), w.surface)
+      grid.cut(cubes, struct.borrow(s, field=positions), struct.borrow(s, field=indices))
+      s.holds = kept
+      s.joints = array.repeat(0, skin.vertices(s) * kept)
+      s.weights = array.repeat(0.0, skin.vertices(s) * kept)
+      let _ = struct.replace(s, array.new(), field=bones)
+      var b: u64 = 0
+      loop {
+        if b == array.len(struct.borrow(w, field=slots)) { break }
+        array.push(struct.borrow(s, field=bones), array.borrow(struct.borrow(bones, field=bones), array.get(struct.borrow(w, field=slots), b)).id)
+        b = b + 1
+      }
+      if not skin.bind(s, bones) {
+        w.flat = true
+        return true
+      }
+      w.surface = w.surface + 1
+      return false
+    }
+    let _ = grid.fill(cubes)
+    w.stage = 1
+    return false
+  }
+  if w.stage == 1 {
+    if w.bone == array.len(struct.borrow(w, field=slots)) {
+      w.stage = 2
+      w.surface = 0
+      return false
+    }
+    hold_by(w, cubes, bones, w.bone)
+    w.bone = w.bone + 1
+    return false
+  }
+  if w.surface == many { return true }
+  let s: ref<skin.Surface> = array.borrow(struct.borrow(w, field=surfaces), w.surface)
+  if w.round == 0 { w.lost = w.lost + settle_all(s, bones, struct.borrow(w, field=slots), struct.borrow(w, field=resting)) }
+  else if w.round <= w.how.smooth { smooth(s, 1, 0.5) }
+  else {
+    fade_weak(s, 0.07)
+    limit(s, w.how.holds, 0.0)
+    w.surface = w.surface + 1
+    w.round = 0
+    return false
+  }
+  w.round = w.round + 1
+  false
+}
+// What one bone holds of every surface, by the ways from it.
+fn hold_by(w: ref<Weighing>, cubes: ref<grid.Grid>, bones: ref<skeleton.Skeleton>, b: u64) -> unit effects {alloc} {
+  let slot: u64 = array.get(struct.borrow(w, field=slots), b)
+  let resting: ref<array<space.Place>> = struct.borrow(w, field=resting)
+  let here: space.Place = array.get(resting, slot)
+  let end: space.Vec = space.point(here, array.borrow(struct.borrow(bones, field=bones), slot).tail)
+  var seeds: array<u64> = grid.along(cubes, here.at, end)
+  // A bone goes to all its joints, not only to its tail: hips reach out to both thighs.
+  var i: u64 = slot + 1
+  loop {
+    if i == skeleton.count(bones) { break }
+    if array.borrow(struct.borrow(bones, field=bones), i).parent == slot and space.distance(array.get(resting, i).at, end) > cubes.step {
+      var more: array<u64> = grid.along(cubes, here.at, array.get(resting, i).at)
+      loop { match array.pop(more) { some(cube) => { array.push(seeds, cube) }, none => { break }, } }
+    }
+    i = i + 1
+  }
+  var far: array<u32> = grid.ways(cubes, seeds)
+  let fall: f64 = w.how.fall
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(w, field=surfaces)) { break }
+    let s: ref<skin.Surface> = array.borrow(struct.borrow(w, field=surfaces), i)
+    let count: u64 = skin.vertices(s)
+    var v: u64 = 0
+    loop {
+      if v == count { break }
+      let d: f64 = way_to(cubes, far, skin.point_at(struct.borrow(s, field=positions), v))
+      if d >= 0.0 {
+        // Half a cube is as near as it gets.
+        let nearest: f64 = if d < 0.5 { 0.5 } else { d }
+        insert(s, v, b, fl.pow(1.0 / nearest, fall))
+      }
+      v = v + 1
+    }
+    i = i + 1
+  }
+  ()
+}
+// Amounts become shares; whom nothing reached goes to the bone nearest in a straight line. How many those were.
+fn settle_all(s: ref<skin.Surface>, bones: ref<skeleton.Skeleton>, slots: ref<array<u64>>, resting: ref<array<space.Place>>) -> u64 effects {alloc} {
+  var lost: u64 = 0
+  var work: Sum = sum(array.len(slots))
+  var v: u64 = 0
+  loop {
+    if v == skin.vertices(s) { return lost }
+    add_vertex(work, s, v, 1.0)
+    if not settle(work, s, v, 0.0) {
+      lost = lost + 1
+      let p: space.Vec = skin.point_at(struct.borrow(s, field=positions), v)
+      var best: f64 = 1.0e300
+      var which: u64 = 0
+      var b: u64 = 0
+      loop {
+        if b == array.len(slots) { break }
+        let here: space.Place = array.get(resting, array.get(slots, b))
+        let away: f64 = grid.from_line(p, here.at, space.point(here, array.borrow(struct.borrow(bones, field=bones), array.get(slots, b)).tail))
+        if away < best {
+          best = away
+          which = b
+        }
+        b = b + 1
+      }
+      put_in(work, which, 1.0)
+      let _ = settle(work, s, v, 0.0)
+    }
+    v = v + 1
+  }
+  lost
+}
+fn is_in(list: ref<array<u64>>, value: u64) -> bool effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { return false }
+    if array.get(list, i) == value { return true }
+    i = i + 1
+  }
+  false
+}
+// A way's length in cubes at any point: mixed from the eight cubes around it that were reached; -1 when none was.
+fn way_to(g: ref<grid.Grid>, far: ref<array<u32>>, p: space.Vec) -> f64 effects {} {
+  let x: f64 = (p.x - g.low.x) / g.step - 0.5
+  let y: f64 = (p.y - g.low.y) / g.step - 0.5
+  let z: f64 = (p.z - g.low.z) / g.step - 0.5
+  let x0: u64 = cast.sat(fl.floor(x))
+  let y0: u64 = cast.sat(fl.floor(y))
+  let z0: u64 = cast.sat(fl.floor(z))
+  let fx: f64 = x - fl.floor(x)
+  let fy: f64 = y - fl.floor(y)
+  let fz: f64 = z - fl.floor(z)
+  var total: f64 = 0.0
+  var sums: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == 8 { break }
+    let dx: u64 = i & 1
+    let dy: u64 = (i >> 1) & 1
+    let dz: u64 = i >> 2
+    let w: f64 = (if dx == 1 { fx } else { 1.0 - fx }) * (if dy == 1 { fy } else { 1.0 - fy }) * (if dz == 1 { fz } else { 1.0 - fz }) + 1.0e-9
+    let cx: u64 = x0 + dx
+    let cy: u64 = y0 + dy
+    let cz: u64 = z0 + dz
+    if cx < g.nx and cy < g.ny and cz < g.nz {
+      let d: u32 = array.get(far, grid.index(g, cx, cy, cz))
+      if (d != grid.UNREACHED) {
+        let long: f64 = cast.float(d)
+        total = total + w
+        sums = sums + w * long * 0.1
+      }
+    }
+    i = i + 1
+  }
+  if total > 0.0 { sums / total } else { -1.0 }
+}
+// Keep a weight among a vertex's best, largest first.
+fn insert(s: ref<skin.Surface>, v: u64, joint: u64, w: f64) -> unit effects {} {
+  let holds: u64 = s.holds
+  let weights: ref<array<f32>> = struct.borrow(s, field=weights)
+  let joints: ref<array<u32>> = struct.borrow(s, field=joints)
+  let value: f32 = cast.float(w)
+  if not (value > array.get(weights, v * holds + holds - 1)) { return () }
+  var i: u64 = v * holds + holds - 1
+  loop {
+    if i == v * holds { break }
+    if array.get(weights, i - 1) >= value { break }
+    array.set(weights, i, array.get(weights, i - 1))
+    array.set(joints, i, array.get(joints, i - 1))
+    i = i - 1
+  }
+  array.set(weights, i, value)
+  array.set(joints, i, cast.wrap(joint))
+}
+
+// ---------------------------------------------------------------- tools
+// Even weights out with the neighbours' over the surface: `amount` of the way to their mean, `rounds` times. Vertices
+// at one place stay equal.
+pub fn smooth(s: ref<skin.Surface>, rounds: u64, amount: f64) -> unit effects {alloc} {
+  var all: array<f64> = array.new()
+  smooth_some(s, rounds, amount, all)
+}
+// share: how much of it each vertex gets; empty for all of it.
+fn smooth_some(s: ref<skin.Surface>, rounds: u64, amount: f64, share: ref<array<f64>>) -> unit effects {alloc} {
+  if s.holds == 0 { return () }
+  var near: mesh.Around = mesh.around(struct.borrow(s, field=positions), struct.borrow(s, field=indices))
+  var work: Sum = sum(array.len(struct.borrow(s, field=bones)))
+  let count: u64 = skin.vertices(s)
+  var round: u64 = 0
+  loop {
+    if round == rounds { break }
+    // A copy of the weights alone to read from.
+    var old: skin.Surface = skin.surface("")
+    old.holds = s.holds
+    old.joints = array.copy(array.view(struct.borrow(s, field=joints)))
+    old.weights = array.copy(array.view(struct.borrow(s, field=weights)))
+    var v: u64 = 0
+    loop {
+      if v == count { break }
+      let home: u64 = cast.wrap(array.get(struct.borrow(near, field=first), v))
+      let part: f64 = if array.len(share) == 0 { amount } else { amount * array.get(share, v) }
+      let from: u64 = array.get(struct.borrow(near, field=start), home)
+      let end: u64 = array.get(struct.borrow(near, field=start), home + 1)
+      if end > from and part > 0.0 {
+        add_vertex(work, old, home, 1.0 - part)
+        let many: f64 = cast.float(end - from)
+        var i: u64 = from
+        loop {
+          if i == end { break }
+          add_vertex(work, old, cast.wrap(array.get(struct.borrow(near, field=list), i)), part / many)
+          i = i + 1
+        }
+        let _ = settle(work, s, v, 0.0)
+      }
+      v = v + 1
+    }
+    round = round + 1
+  }
+  ()
+}
+// Take the weights of the nearest place on another surface, bones by id. `to` keeps its number of holds, or gets
+// from's when it has none.
+pub fn transfer(from: ref<skin.Surface>, to: ref<skin.Surface>) -> bool effects {alloc} {
+  if from.holds == 0 or skin.triangles(from) == 0 { return false }
+  let holds: u64 = if to.holds == 0 { from.holds } else { to.holds }
+  to.bones = array.copy(array.view(struct.borrow(from, field=bones)))
+  to.inverse = array.copy(array.view(struct.borrow(from, field=inverse)))
+  to.holds = holds
+  to.joints = array.repeat(0, skin.vertices(to) * holds)
+  to.weights = array.repeat(0.0, skin.vertices(to) * holds)
+  var work: Sum = sum(array.len(struct.borrow(from, field=bones)))
+  var f: mesh.Finder = mesh.finder(struct.borrow(from, field=positions), struct.borrow(from, field=indices))
+  var v: u64 = 0
+  loop {
+    if v == skin.vertices(to) { break }
+    match mesh.nearest(f, struct.borrow(from, field=positions), struct.borrow(from, field=indices), skin.point_at(struct.borrow(to, field=positions), v)) {
+      some(hit) => {
+        add_at(work, from, hit)
+        let _ = settle(work, to, v, 0.0) },
+      none => {},
+    }
+    v = v + 1
+  }
+  true
+}
+fn add_at(work: ref<Sum>, from: ref<skin.Surface>, hit: mesh.Nearest) -> unit effects {alloc} {
+  add_vertex(work, from, mesh.corner(struct.borrow(from, field=indices), hit.triangle * 3), hit.a)
+  add_vertex(work, from, mesh.corner(struct.borrow(from, field=indices), hit.triangle * 3 + 1), hit.b)
+  add_vertex(work, from, mesh.corner(struct.borrow(from, field=indices), hit.triangle * 3 + 2), hit.c)
+}
+// Give what bone `id` holds of the trunk to bone `to`. from, along: where the limb begins and its way. A place that lies
+// `near` further in than the limb's middle keeps all, one that lies `far` in keeps nothing; above `start`, measured down
+// along the limb, nothing changes. Left is +X.
+pub fn let_go(s: ref<skin.Surface>, bones: ref<skeleton.Skeleton>, id: u64, to: u64, from: space.Vec, along: space.Vec, near: f64, far: f64, start: f64) -> unit effects {alloc} {
+  if s.holds == 0 or not (far > near) { return () }
+  let mine: u64 = match joint_for(s, bones, id) { some(value) => value, none => { return () }, }
+  let other: u64 = match joint_for(s, bones, to) { some(value) => value, none => { return () }, }
+  let side: f64 = if from.x < 0.0 { 1.0 } else { -1.0 }
+  let inward: space.Vec = space.unit_or(space.minus(space.vec(side, 0.0, 0.0), space.times(along, along.x * side)), space.vec(side, 0.0, 0.0))
+  var work: Sum = sum(array.len(struct.borrow(s, field=bones)))
+  var v: u64 = 0
+  loop {
+    if v == skin.vertices(s) { break }
+    let held: f64 = weight_of(s, v, mine)
+    if held > 0.0 {
+      let way: space.Vec = space.minus(skin.point_at(struct.borrow(s, field=positions), v), from)
+      let down: f64 = space.dot(way, along)
+      // Close under the armpit the two share; further down, where they have parted, they do not.
+      let end: f64 = space.mix(far, near + 0.25 * (far - near), space.smooth((down - near) / (2.0 * near)))
+      let lost: f64 = held * space.smooth((space.dot(way, inward) - near) / (end - near)) * space.smooth((down - start) / near)
+      if lost > 0.0 {
+        add_vertex(work, s, v, 1.0)
+        put_in(work, mine, -lost)
+        put_in(work, other, lost)
+        let _ = settle(work, s, v, 0.0)
+      }
+    }
+    v = v + 1
+  }
+  ()
+}
+// Take over a hand's own weights, found by weighing it alone and finely (`from`, a left hand), where `to` is that hand or its mirror
+// image: from `start` metres beyond the wrist on, wholly after `over` metres more. hand: where the left wrist is.
+pub fn lend(from: ref<skin.Surface>, to: ref<skin.Surface>, bones: ref<skeleton.Skeleton>, hand: space.Place, start: f64, over: f64) -> unit effects {alloc} {
+  if from.holds == 0 or to.holds == 0 or skin.triangles(from) == 0 { return () }
+  var pairs: array<u64> = skeleton.twins(bones)
+  // The numbers of the hand's bones in the other list, on both sides.
+  var left: array<u64> = array.new()
+  var right: array<u64> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(from, field=bones)) { break }
+    let id: u64 = array.get(struct.borrow(from, field=bones), i)
+    let slot: u64 = option.unwrap(skeleton.slot_of(bones, id))
+    let other: u64 = array.borrow(struct.borrow(bones, field=bones), array.get(pairs, slot)).id
+    array.push(left, option.unwrap(joint_for(to, bones, id)))
+    array.push(right, option.unwrap(joint_for(to, bones, other)))
+    i = i + 1
+  }
+  var f: mesh.Finder = mesh.finder(struct.borrow(from, field=positions), struct.borrow(from, field=indices))
+  var work: Sum = sum(array.len(struct.borrow(to, field=bones)))
+  var lent: Sum = sum(array.len(struct.borrow(from, field=bones)))
+  let reach: f64 = start + over
+  var v: u64 = 0
+  loop {
+    if v == skin.vertices(to) { break }
+    let p: space.Vec = skin.point_at(struct.borrow(to, field=positions), v)
+    let mirrored: bool = p.x < 0.0
+    let here: space.Vec = if mirrored { space.vec(-p.x, p.y, p.z) } else { p }
+    let part: f64 = space.smooth((-space.dot(space.minus(here, hand.at), hand.y) - start) / over)
+    if part > 0.0 and space.distance(here, hand.at) < reach * 6.5 {
+      match mesh.nearest(f, struct.borrow(from, field=positions), struct.borrow(from, field=indices), here) {
+        some(hit) => { if hit.far < reach * 0.25 {
+          add_vertex(work, to, v, 1.0 - part)
+          add_at(lent, from, hit)
+          loop {
+            let j: u64 = match array.pop(struct.borrow(lent, field=touched)) { some(value) => value, none => { break }, }
+            put_in(work, if mirrored { array.get(right, j) } else { array.get(left, j) }, array.get(struct.borrow(lent, field=amount), j) * part)
+            array.set(struct.borrow(lent, field=amount), j, 0.0)
+          }
+          let _ = settle(work, to, v, 0.0)
+        } },
+        none => {},
+      }
+    }
+    v = v + 1
+  }
+  ()
+}
+// Make one side hold like the other: every vertex on the side that is written takes the weights of the place opposite,
+// with left and right bones exchanged. Vertices in the middle get both halves. from_left: +X is the good side.
+pub fn mirror(s: ref<skin.Surface>, bones: ref<skeleton.Skeleton>, from_left: bool) -> bool effects {alloc} {
+  if s.holds == 0 or skin.triangles(s) == 0 { return false }
+  var pairs: array<u64> = skeleton.twins(bones)
+  // Joint numbers and their opposites.
+  var over: array<u64> = array.new()
+  let listed: u64 = array.len(struct.borrow(s, field=bones))
+  var i: u64 = 0
+  loop {
+    if i == listed { break }
+    let slot: u64 = match skeleton.slot_of(bones, array.get(struct.borrow(s, field=bones), i)) { some(value) => value, none => { return false }, }
+    let id: u64 = array.borrow(struct.borrow(bones, field=bones), array.get(pairs, slot)).id
+    match joint_for(s, bones, id) { some(j) => { array.push(over, j) }, none => { return false }, }
+    i = i + 1
+  }
+  var held: skin.Surface = skin.copy(s)
+  var f: mesh.Finder = mesh.finder(struct.borrow(held, field=positions), struct.borrow(held, field=indices))
+  var work: Sum = sum(array.len(struct.borrow(s, field=bones)))
+  var across: Sum = sum(array.len(struct.borrow(s, field=bones)))
+  var v: u64 = 0
+  loop {
+    if v == skin.vertices(s) { break }
+    let p: space.Vec = skin.point_at(struct.borrow(s, field=positions), v)
+    let side: f64 = if from_left { p.x } else { -p.x }
+    let middle: bool = fl.abs(p.x) < 1.0e-5
+    if side < 0.0 or middle {
+      match mesh.nearest(f, struct.borrow(held, field=positions), struct.borrow(held, field=indices), space.vec(-p.x, p.y, p.z)) {
+        some(hit) => {
+          add_at(across, held, hit)
+          loop {
+            let j: u64 = match array.pop(struct.borrow(across, field=touched)) { some(value) => value, none => { break }, }
+            if j < listed { put_in(work, array.get(over, j), array.get(struct.borrow(across, field=amount), j)) }
+            array.set(struct.borrow(across, field=amount), j, 0.0)
+          }
+          if middle { add_vertex(work, held, v, 1.0) }
+          let _ = settle(work, s, v, 0.0) },
+        none => {},
+      }
+    }
+    v = v + 1
+  }
+  true
+}
+
+// ---------------------------------------------------------------- painting
+pub const ADD: u64 = 0
+pub const TAKE: u64 = 1
+pub const SET: u64 = 2
+pub const SMOOTH: u64 = 3
+// One dab or stroke of the brush on the surface as it was modelled: along the points, radius in metres, strength 0 to
+// 1, full in the middle and nothing at the rim. The other bones share what is left as they did before; bones in
+// `locked` (joint numbers) keep what they have.
+pub type Stroke = struct { joint: u64, mode: u64, points: array<space.Vec>, radius: f64, strength: f64, locked: array<u64> }
+// The answer is how many vertices were under the brush.
+pub fn paint(s: ref<skin.Surface>, stroke: ref<Stroke>) -> u64 effects {alloc} {
+  let listed: u64 = array.len(struct.borrow(s, field=bones))
+  if stroke.joint >= listed or s.holds == 0 or not (stroke.radius > 0.0) or not (stroke.strength > 0.0 and stroke.strength <= 1.0) { return 0 }
+  let points: ref<array<space.Vec>> = struct.borrow(stroke, field=points)
+  var shares: array<f64> = array.new()
+  var under: u64 = 0
+  var v: u64 = 0
+  loop {
+    if v == skin.vertices(s) { break }
+    let p: space.Vec = skin.point_at(struct.borrow(s, field=positions), v)
+    var far: f64 = 1.0e300
+    var i: u64 = 0
+    loop {
+      if i == array.len(points) { break }
+      let a: space.Vec = array.get(points, i)
+      let b: space.Vec = if i + 1 < array.len(points) { array.get(points, i + 1) } else { a }
+      let d: f64 = grid.from_line(p, a, b)
+      if d < far { far = d }
+      i = i + 1
+    }
+    let part: f64 = stroke.strength * space.smooth(1.0 - far / stroke.radius)
+    array.push(shares, part)
+    if part > 0.0 { under = under + 1 }
+    v = v + 1
+  }
+  if stroke.mode == 3 {
+    smooth_some(s, 1, 1.0, shares)
+    return under
+  }
+  var held: array<bool> = array.repeat(false, listed)
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(stroke, field=locked)) { break }
+    let j: u64 = array.get(struct.borrow(stroke, field=locked), i)
+    if j < listed { array.set(held, j, true) }
+    i = i + 1
+  }
+  if array.get(held, stroke.joint) { return 0 }
+  var work: Sum = sum(listed)
+  v = 0
+  loop {
+    if v == skin.vertices(s) { break }
+    let part: f64 = array.get(shares, v)
+    if part > 0.0 {
+      let now: f64 = weight_of(s, v, stroke.joint)
+      let wish: f64 = if stroke.mode == 0 { now + part } else if stroke.mode == 1 { now - part } else { now + (1.0 - now) * part }
+      // What others hold: locked ones keep theirs, the rest share what remains.
+      var fast: f64 = 0.0
+      var free: f64 = 0.0
+      let holds: u64 = s.holds
+      i = 0
+      loop {
+        if i == holds { break }
+        let j: u64 = cast.wrap(array.get(struct.borrow(s, field=joints), v * holds + i))
+        let w: f64 = cast.float(array.get(struct.borrow(s, field=weights), v * holds + i))
+        if j != stroke.joint { if array.get(held, j) { fast = fast + w } else { free = free + w } }
+        i = i + 1
+      }
+      // Without anybody else to take it, the bone keeps what it has.
+      let want: f64 = if free > 0.0 { space.clamp(wish, 0.0, 1.0 - fast) } else { 1.0 - fast }
+      i = 0
+      loop {
+        if i == holds { break }
+        let j: u64 = cast.wrap(array.get(struct.borrow(s, field=joints), v * holds + i))
+        let w: f64 = cast.float(array.get(struct.borrow(s, field=weights), v * holds + i))
+        if j != stroke.joint { put_in(work, j, if array.get(held, j) { w } else { w * (1.0 - fast - want) / free }) }
+        i = i + 1
+      }
+      put_in(work, stroke.joint, want)
+      let _ = settle(work, s, v, 0.0)
+    }
+    v = v + 1
+  }
+  under
+}

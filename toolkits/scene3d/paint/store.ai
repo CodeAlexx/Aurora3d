@@ -1,0 +1,544 @@
+// Paintings on disk, beside the scene in the folder scene3d-paint, and which object of a scene has which.
+//
+//     NAME.painting     the layers in words, the unwrapping, and the names of the files below
+//     NAME.tiles        the texels of one channel of one layer
+//     NAME.picture      a PNG or JPEG file a layer or brush uses, as it came
+//     NAME.shape        the body it was painted on (a body file of model/store.ai), to carry the paint over when the body has other faces
+//
+// NAME is the first half of the SHA-256 of what is in the file (of a painting and of tiles, before packing), so nothing is ever changed:
+// an edit writes a new painting and the few files that differ, and copies of a scene share the rest. Every file is checked whole
+// before anyone gets it, and a damaged one is told by its name.
+//
+// An object names its painting in the note "painting" of the scene. So undo, copying and older programs work with no change to
+// the scene file; to move a scene, move its folder, or call `carry`. `tidied` finds what no scene names any more.
+module toolkit.scene3d.paint.store
+import "../model/body.ai" as body
+import "../model/store.ai" as files_of
+import "../scene.ai" as scene
+import "easel.ai" as easel
+import "layers.ai" as layers
+import "picture.ai" as picture
+import "sheet.ai" as sheet
+import "surface.ai" as surface
+import "unwrap.ai" as unwrap
+import std.codec as codec
+import std.files as files
+import std.float as fl
+import std.gzip as gzip
+import std.path as path
+import std.text as text
+
+pub const FOLDER: str = "scene3d-paint"
+pub const NOTE: str = "painting"
+pub const VERSION: u32 = 1
+const MOST_BYTES: u64 = 2000000000
+const HEAD: u64 = 52
+
+// ---------------------------------------------------------------- names and places
+pub fn folder_of(scene_file: str) -> string effects {alloc} { path.join(path.dirname(text.replace(scene_file, "\\", "/")), FOLDER) }
+pub fn file_of(scene_file: str, name: str, kind: str) -> string effects {alloc} { path.join(folder_of(scene_file), text.concat(name, kind)) }
+fn there(file: str) -> bool effects {fs.meta} { match files.is_file(file) { ok(yes) => yes, err(_) => false, } }
+// The painting itself; all its other files were written before it.
+pub fn is_there(scene_file: str, name: str) -> bool effects {alloc, fs.meta} { is_name(name) and there(file_of(scene_file, name, ".painting")) }
+pub fn of_object(world: ref<scene.Scene>, id: u64) -> string effects {alloc} { scene.note(world, id, NOTE) }
+fn is_name(word: str) -> bool effects {} {
+  if str.len(word) != 32 { return false }
+  var i: u64 = 0
+  loop {
+    if i == 32 { return true }
+    let c: u8 = cast.bits(view.get(str.bytes(word), i))
+    if not ((c >= 48 and c <= 57) or (c >= 97 and c <= 102)) { return false }
+    i += 1
+  }
+  true
+}
+
+// ---------------------------------------------------------------- one file
+fn put32(out: ref<array<byte>>, v: u32) -> unit effects {alloc} {
+  var shift: u32 = 0
+  loop {
+    if shift == 32 { break }
+    let one: u8 = cast.wrap(v >> shift)
+    array.push(out, cast.bits(one))
+    shift += 8
+  }
+}
+// "AIRPAINT", kind and version, the length before packing, its hash, then the packed bytes.
+fn sealed(kind: u32, inside: view<byte>, name: ref<string>) -> result<bytes, string> effects {alloc} {
+  let digest: bytes = hash.sha256(inside)
+  let _ = ref.swap(name, bytes.hex(view.slice(bytes.view(digest), 0, 16)))
+  var head: array<byte> = array.new()
+  let long: u64 = view.len(inside)
+  put32(head, 0x50524941)
+  put32(head, 0x544E4941)
+  put32(head, kind)
+  put32(head, VERSION)
+  put32(head, cast.wrap(long & 4294967295))
+  var out: bytes = bytes.copy(array.view(head))
+  bytes.append(out, bytes.view(digest))
+  let packed: bytes = match gzip.deflate_all(gzip.Framing.Raw, 4, inside) { ok(value) => value, err(why) => { return result.err(gzip.message(why)) }, }
+  bytes.append(out, bytes.view(packed))
+  result.ok(out)
+}
+fn opened(kind: u32, data: view<byte>, name: str) -> result<bytes, string> effects {alloc} {
+  if view.len(data) < HEAD { return result.err("is cut short") }
+  if view.read_u32_le(data, 0) != 0x50524941 or view.read_u32_le(data, 4) != 0x544E4941 { return result.err("is not a file of a painting") }
+  if view.read_u32_le(data, 8) != kind { return result.err("is a painting's file of another kind") }
+  if view.read_u32_le(data, 12) > VERSION { return result.err("was written by a newer version") }
+  if view.read_u32_le(data, 12) == 0 { return result.err("says no version") }
+  let long: u64 = cast.wrap(view.read_u32_le(data, 16))
+  if long > MOST_BYTES { return result.err("is too large") }
+  let inside: bytes = match gzip.inflate_all(gzip.Framing.Raw, view.slice(data, HEAD, view.len(data)), long + 1) { ok(value) => value, err(_) => { return result.err("is damaged") }, }
+  if view.len(bytes.view(inside)) != long { return result.err("is damaged") }
+  let digest: bytes = hash.sha256(bytes.view(inside))
+  var i: u64 = 0
+  loop {
+    if i == 32 { break }
+    if view.get(bytes.view(digest), i) != view.get(data, 20 + i) { return result.err("is damaged") }
+    i += 1
+  }
+  if not str.eq(str.view(bytes.hex(view.slice(bytes.view(digest), 0, 16))), name) { return result.err("holds something else than its name says") }
+  result.ok(inside)
+}
+fn keep(scene_file: str, name: str, kind: str, data: view<byte>) -> result<unit, string> effects {alloc, fs.meta, fs.read, fs.write} {
+  let to_file: string = file_of(scene_file, name, kind)
+  if there(to_file) { return result.ok(()) }
+  match files.mkdirs(folder_of(scene_file)) { ok(_) => {}, err(why) => { return result.err(text.concat("the folder for paintings cannot be made: ", files.error_text(why))) }, }
+  files_of.save_as(to_file, data)
+}
+fn read_file(scene_file: str, name: str, kind: str) -> result<bytes, string> effects {alloc, fs.read} {
+  let from_file: string = file_of(scene_file, name, kind)
+  match files.read_limited(from_file, MOST_BYTES) {
+    ok(data) => result.ok(data),
+    err(why) => match why {
+      Io(cause) => result.err(text.concat("cannot read ", text.concat(from_file, text.concat(": ", files.error_text(cause))))),
+      TooLarge => result.err(text.concat("too large: ", from_file)),
+    },
+  }
+}
+fn about(scene_file: str, name: str, kind: str, words: string own) -> string effects {alloc} { text.concat(file_of(scene_file, name, kind), text.concat(" ", words)) }
+
+// ---------------------------------------------------------------- tiles
+const PAINTING: u32 = 1
+const TILES: u32 = 2
+// Which tiles there are, then for each byte of a texel that byte of all of them: opacities repeat, so they pack to little.
+fn tiles_in(s: ref<sheet.Sheet>) -> array<byte> effects {alloc} {
+  var list: array<u32> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == sheet.tiles(s) { break }
+    if sheet.has(s, i) {
+      let data: array<u32> = sheet.copy_tile(s, i)
+      if not sheet.all_0(data) { array.push(list, body.slim(i)) }
+    }
+    i += 1
+  }
+  var out: array<byte> = array.new()
+  if array.len(list) == 0 { return out }
+  array.reserve(out, 8 + array.len(list) * (4 + sheet.TEXELS * 4))
+  put32(out, body.slim(s.across))
+  put32(out, body.slim(array.len(list)))
+  i = 0
+  loop {
+    if i == array.len(list) { break }
+    put32(out, array.get(list, i))
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == array.len(list) { break }
+    let tile: u64 = body.at32(list, i)
+    var shift: u32 = 32
+    loop {
+      if shift == 0 { break }
+      shift -= 8
+      var last: u8 = 0
+      var j: u64 = 0
+      loop {
+        if (j == sheet.TEXELS) { break }
+        let v: u8 = cast.wrap(sheet.get(s, tile, j) >> shift)
+        array.push(out, cast.bits(sub.wrap(v, last)))
+        last = v
+        j += 1
+      }
+    }
+    i += 1
+  }
+  out
+}
+fn tiles_out(data: view<byte>, size: u64) -> result<sheet.Sheet, string> effects {alloc} {
+  var s: sheet.Sheet = sheet.empty(size)
+  if view.len(data) < 8 { return result.err("is cut short") }
+  let across: u64 = cast.wrap(view.read_u32_le(data, 0))
+  let count: u64 = cast.wrap(view.read_u32_le(data, 4))
+  if across != s.across { return result.err("is for a picture of another size") }
+  if count > across * across or view.len(data) != 8 + count * (4 + sheet.TEXELS * 4) { return result.err("does not make sense") }
+  var i: u64 = 0
+  var before: u64 = 0
+  loop {
+    if i == count { break }
+    let tile: u64 = cast.wrap(view.read_u32_le(data, 8 + i * 4))
+    if tile >= across * across or (i > 0 and tile <= before) { return result.err("does not make sense") }
+    before = tile
+    var texels: array<u32> = array.repeat(0, sheet.TEXELS)
+    var at: u64 = 8 + count * 4 + i * sheet.TEXELS * 4
+    var shift: u32 = 32
+    loop {
+      if shift == 0 { break }
+      shift -= 8
+      var last: u8 = 0
+      var j: u64 = 0
+      loop {
+        if (j == sheet.TEXELS) { break }
+        let v: u8 = cast.bits(view.get(data, at))
+        last = add.wrap(last, v)
+        let wide: u32 = cast.wrap(last)
+        array.set(texels, j, array.get(texels, j) | (wide << shift))
+        at += 1
+        j += 1
+      }
+    }
+    sheet.put_tile(s, tile, texels)
+    i += 1
+  }
+  result.ok(s)
+}
+
+// ---------------------------------------------------------------- a painting
+// texels: for each layer in the order of the document the names of its channels' files and of its mask's, "" where nothing is painted.
+type Texels = struct { layer: u64, a: string, b: string, c: string, d: string, e: string, mask: string } derive codec(strict)
+type Name = struct { name: string } derive codec(strict)
+type Seam = struct { edge: u64 } derive codec(strict)
+type Page = struct { doc: string, shape: string, body: string, charts: u64, corners: u64, seams: array<Seam>, texels: array<Texels>, pictures: array<Name> } derive codec(strict)
+fn sheet_name(t: ref<Texels>, c: u64) -> string effects {alloc} {
+  if c == 0 { string.copy(t.a) } else if c == 1 { string.copy(t.b) } else if c == 2 { string.copy(t.c) } else if c == 3 { string.copy(t.d) } else if c == 4 { string.copy(t.e) } else { string.copy(t.mask) }
+}
+// Write one sheet of a layer when it is not there yet; its name, "" when nothing is painted on it. A program that saves while somebody works
+// calls this for one sheet after another beforehand (`unsaved`), so that `save` has little left to do.
+pub fn save_sheet(e: ref<easel.Easel>, scene_file: str, layer: u64, c: u64) -> result<string, string> effects {alloc, fs.meta, fs.read, fs.write} {
+  let turn: u64 = easel.sheet_of(e, layer, c).turn
+  var i: u64 = 0
+  loop {
+    if i == array.len(e.names) { break }
+    let one: ref<easel.Stored> = array.borrow(e.names, i)
+    if one.layer == layer and one.sheet == c {
+      if one.turn == turn and (str.len(one.name) == 0 or there(file_of(scene_file, one.name, ".tiles"))) { return result.ok(string.copy(one.name)) }
+      break
+    }
+    i += 1
+  }
+  let inside: array<byte> = tiles_in(easel.sheet_of(e, layer, c))
+  var name: string = string.new()
+  if array.len(inside) > 0 {
+    let data: bytes = try sealed(TILES, array.view(inside), name)
+    let _ = try keep(scene_file, name, ".tiles", bytes.view(data))
+  }
+  let made: easel.Stored = easel.Stored {layer: layer, sheet: c, turn: turn, name: string.copy(name)}
+  if i == array.len(e.names) { array.push(e.names, made) } else { let _ = ref.swap(array.borrow(e.names, i), made) }
+  result.ok(name)
+}
+// The next sheet that `save` would have to pack: its layer and channel, none when there is none.
+pub fn unsaved(e: ref<easel.Easel>, scene_file: str) -> option<easel.Stored> effects {alloc, fs.meta} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(e.doc.layers) { return option.none() }
+    let id: u64 = easel.layer_at(e, i).id
+    var c: u64 = 0
+    loop {
+      if (c > layers.CHANNELS) { break }
+      let turn: u64 = easel.sheet_of(e, id, c).turn
+      var known: bool = turn == 0
+      var k: u64 = 0
+      loop {
+        if known or k == array.len(e.names) { break }
+        let one: ref<easel.Stored> = array.borrow(e.names, k)
+        known = one.layer == id and one.sheet == c and one.turn == turn and (str.len(one.name) == 0 or there(file_of(scene_file, one.name, ".tiles")))
+        k += 1
+      }
+      if not known { return option.some(easel.Stored {layer: id, sheet: c, turn: turn, name: string.new()}) }
+      c += 1
+    }
+    i += 1
+  }
+  option.none()
+}
+// Write what is new of a painting; its name comes back. The words come first, then the places on the picture, 8 bytes a corner.
+pub fn save(e: ref<easel.Easel>, scene_file: str) -> result<string, string> effects {alloc, fs.meta, fs.read, fs.write} {
+  try layers.problem(struct.borrow(e, field=doc))
+  // What was written before and has not changed is not packed again.
+  if str.len(e.shape_name) == 0 or not there(file_of(scene_file, e.shape_name, ".shape")) {
+    let shape: files_of.Packed = try files_of.pack(struct.borrow(e, field=shape))
+    try keep(scene_file, shape.name, ".shape", bytes.view(shape.data))
+    e.shape_name = string.copy(shape.name)
+  }
+  var p: Page = Page {doc: try layers.written(struct.borrow(e, field=doc)), shape: string.copy(e.map.shape), body: string.copy(e.shape_name), charts: e.map.charts, corners: array.len(e.map.uvs), seams: array.new(), texels: array.new(), pictures: array.new()}
+  var i: u64 = 0
+  loop {
+    if i == array.len(e.map.seams) { break }
+    array.push(p.seams, Seam {edge: body.wide(array.get(e.map.seams, i))})
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == array.len(e.doc.layers) { break }
+    let id: u64 = easel.layer_at(e, i).id
+    var names: array<string> = array.new()
+    var c: u64 = 0
+    loop {
+      if (c > layers.CHANNELS) { break }
+      array.push(names, try save_sheet(e, scene_file, id, c))
+      c += 1
+    }
+    array.push(p.texels, Texels {layer: id, a: string.copy(array.borrow(names, 0)), b: string.copy(array.borrow(names, 1)), c: string.copy(array.borrow(names, 2)), d: string.copy(array.borrow(names, 3)),
+      e: string.copy(array.borrow(names, 4)), mask: string.copy(array.borrow(names, 5))})
+    let used: string = string.copy(easel.layer_at(e, i).picture)
+    if str.len(used) > 0 {
+      match picture.slot_of(struct.borrow(e, field=pictures), used) {
+        some(slot) => {
+          let _ = try keep(scene_file, used, ".picture", bytes.view(struct.borrow(array.borrow(struct.borrow(struct.borrow(e, field=pictures), field=held), slot), field=data)))
+          array.push(p.pictures, Name {name: string.copy(used)}) },
+        none => { return result.err("a picture of the painting is not held") },
+      }
+    }
+    i += 1
+  }
+  let words: string = match Page_encode(p) { ok(value) => value, err(why) => { return result.err(codec.describe(why)) }, }
+  var inside: array<byte> = array.new()
+  put32(inside, cast.wrap(str.len(words)))
+  let raw: view<byte> = str.bytes(words)
+  i = 0
+  loop {
+    if i == view.len(raw) { break }
+    array.push(inside, view.get(raw, i))
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == array.len(e.map.uvs) { break }
+    let uv: body.Uv = array.get(e.map.uvs, i)
+    put32(inside, cast.bits(uv.u))
+    put32(inside, cast.bits(uv.v))
+    i += 1
+  }
+  var name: string = string.new()
+  let data: bytes = try sealed(PAINTING, array.view(inside), name)
+  try keep(scene_file, name, ".painting", bytes.view(data))
+  result.ok(name)
+}
+type Opened = struct { page: Page, uvs: array<body.Uv> }
+fn page_of(scene_file: str, name: str) -> result<Opened, string> effects {alloc, fs.read} {
+  if not is_name(name) { return result.err("this is not the name of a painting") }
+  let data: bytes = try read_file(scene_file, name, ".painting")
+  let inside: bytes = match opened(PAINTING, bytes.view(data), name) { ok(value) => value, err(words) => { return result.err(about(scene_file, name, ".painting", words)) }, }
+  let v: view<byte> = bytes.view(inside)
+  if view.len(v) < 4 { return result.err(about(scene_file, name, ".painting", "does not make sense")) }
+  let long: u64 = cast.wrap(view.read_u32_le(v, 0))
+  if long > view.len(v) - 4 { return result.err(about(scene_file, name, ".painting", "does not make sense")) }
+  let words: str = match str.from_bytes(view.slice(v, 4, 4 + long)) { some(value) => value, none => { return result.err(about(scene_file, name, ".painting", "does not make sense")) }, }
+  let page: Page = match Page_decode(words) { ok(value) => value, err(why) => { return result.err(about(scene_file, name, ".painting", codec.describe(why))) }, }
+  var o: Opened = Opened {page: page, uvs: array.new()}
+  if o.page.corners > body.MOST_CORNERS or view.len(v) != 4 + long + o.page.corners * 8 { return result.err(about(scene_file, name, ".painting", "does not make sense")) }
+  var i: u64 = 0
+  loop {
+    if i == o.page.corners { break }
+    let a: f32 = cast.bits(view.read_u32_le(v, 4 + long + i * 8))
+    let b: f32 = cast.bits(view.read_u32_le(v, 8 + long + i * 8))
+    if not (a >= 0.0 and a <= 1.0 and b >= 0.0 and b <= 1.0) { return result.err(about(scene_file, name, ".painting", "has places off the picture")) }
+    array.push(o.uvs, body.Uv {u: a, v: b})
+    i += 1
+  }
+  result.ok(o)
+}
+// Which files a painting uses, itself among them, as NAME.KIND.
+fn parts(scene_file: str, name: str) -> result<array<string>, string> effects {alloc, fs.read} {
+  var o: Opened = try page_of(scene_file, name)
+  var list: array<string> = [text.concat(name, ".painting"), text.concat(o.page.body, ".shape")]
+  var i: u64 = 0
+  loop {
+    if i == array.len(o.page.texels) { break }
+    var c: u64 = 0
+    loop {
+      if c == 6 { break }
+      let one: string = sheet_name(array.borrow(o.page.texels, i), c)
+      if str.len(one) > 0 { array.push(list, text.concat(one, ".tiles")) }
+      c += 1
+    }
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == array.len(o.page.pictures) { break }
+    array.push(list, text.concat(array.borrow(o.page.pictures, i).name, ".picture"))
+    i += 1
+  }
+  result.ok(list)
+}
+// The unwrapping of a painting alone, for drawing: `places` below.
+pub fn load_map(scene_file: str, name: str) -> result<unwrap.Unwrap, string> effects {alloc, fs.read} {
+  var o: Opened = try page_of(scene_file, name)
+  var seams: array<u32> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(o.page.seams) { break }
+    array.push(seams, body.slim(array.borrow(o.page.seams, i).edge & 4294967295))
+    i += 1
+  }
+  result.ok(unwrap.Unwrap {uvs: struct.replace(o, array.new(), field=uvs), seams: seams, shape: string.copy(o.page.shape), charts: o.page.charts})
+}
+// The body a painting was made on.
+pub fn load_shape(scene_file: str, name: str) -> result<body.Body, string> effects {alloc, fs.read} {
+  var o: Opened = try page_of(scene_file, name)
+  if not is_name(o.page.body) { return result.err(about(scene_file, name, ".painting", "names a file that is none")) }
+  let data: bytes = try read_file(scene_file, o.page.body, ".shape")
+  match files_of.unpack(bytes.view(data), o.page.body) { ok(b) => result.ok(b), err(words) => result.err(about(scene_file, o.page.body, ".shape", words)), }
+}
+// A painting for the body as it is now. When its faces are not the ones the painting was made for, that is said: open it for the body it was
+// painted on (`load_shape`) and `easel.refit` it to the new one.
+pub fn load(scene_file: str, name: str, b: ref<body.Body>, object_ink: u32) -> result<easel.Easel, string> effects {alloc, fs.read} {
+  var e: easel.Easel = try load_first(scene_file, name, b, object_ink)
+  let _ = try load_more(e, scene_file, name, 0, 1000000000)
+  result.ok(e)
+}
+// The same in parts, for a program with a window: first everything but the paint, then its sheets with `load_more`.
+pub fn load_first(scene_file: str, name: str, b: ref<body.Body>, object_ink: u32) -> result<easel.Easel, string> effects {alloc, fs.read} {
+  var o: Opened = try page_of(scene_file, name)
+  let d: layers.Doc = match layers.read(o.page.doc) { ok(value) => value, err(words) => { return result.err(about(scene_file, name, ".painting", words)) }, }
+  if not str.eq(str.view(unwrap.shape_of(b)), str.view(o.page.shape)) { return result.err("the faces of the body are not the ones it was painted on") }
+  let map: unwrap.Unwrap = try load_map(scene_file, name)
+  var stock: array<layers.Pixels> = array.new()
+  var rack: picture.Rack = picture.rack()
+  let size: u64 = d.size
+  var i: u64 = 0
+  loop {
+    if i == array.len(o.page.texels) { break }
+    array.push(stock, layers.pixels(array.borrow(o.page.texels, i).layer, size))
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == array.len(o.page.pictures) { break }
+    let one: string = string.copy(array.borrow(o.page.pictures, i).name)
+    if not is_name(one) { return result.err(about(scene_file, name, ".painting", "names a file that is none")) }
+    let data: bytes = try read_file(scene_file, one, ".picture")
+    if not str.eq(str.view(picture.name_of(bytes.view(data))), str.view(one)) { return result.err(about(scene_file, one, ".picture", "is damaged")) }
+    match picture.put(rack, bytes.view(data)) { ok(_) => {}, err(words) => { return result.err(about(scene_file, one, ".picture", words)) }, }
+    i += 1
+  }
+  easel.open(b, map, d, stock, rack, object_ink)
+}
+// From sheet `from` on (six for each layer) at most `most` that hold paint. next: where to go on; all: how many there are; next == all when done.
+pub type Part = struct { next: u64, all: u64 }
+pub fn load_more(e: ref<easel.Easel>, scene_file: str, name: str, from: u64, most: u64) -> result<Part, string> effects {alloc, fs.read} {
+  var o: Opened = try page_of(scene_file, name)
+  let all: u64 = array.len(o.page.texels) * 6
+  let size: u64 = e.doc.size
+  var at: u64 = from
+  var many: u64 = 0
+  loop {
+    if at >= all or many == most { break }
+    let t: ref<Texels> = array.borrow(struct.borrow(struct.borrow(o, field=page), field=texels), at / 6)
+    let c: u64 = at % 6
+    let layer: u64 = t.layer
+    at += 1
+    let one: string = sheet_name(t, c)
+    if str.len(one) == 0 { continue }
+    many += 1
+    if not is_name(one) { return result.err(about(scene_file, name, ".painting", "names a file that is none")) }
+    let data: bytes = try read_file(scene_file, one, ".tiles")
+    let inside: bytes = match opened(TILES, bytes.view(data), one) { ok(value) => value, err(words) => { return result.err(about(scene_file, one, ".tiles", words)) }, }
+    match tiles_out(bytes.view(inside), size) {
+      ok(s) => {
+        let turn: u64 = s.turn
+        let _ = ref.swap(easel.sheet_of(e, layer, c), s)
+        // It is on disk as it is now.
+        array.push(e.names, easel.Stored {layer: layer, sheet: c, turn: turn, name: one}) },
+      err(words) => { return result.err(about(scene_file, one, ".tiles", words)) },
+    }
+  }
+  result.ok(Part {next: at, all: all})
+}
+
+// ---------------------------------------------------------------- with a scene
+pub fn give(world: ref<scene.Scene>, id: u64, name: str) -> result<unit, string> effects {alloc} {
+  match scene.set_note(world, id, NOTE, name) { ok(_) => result.ok(()), err(why) => result.err(codec.describe(why)), }
+}
+// One painting with all its files, from beside one scene's file to beside another's.
+pub fn copy_one(from_scene: str, name: str, to_scene: str) -> result<unit, string> effects {alloc, fs.meta, fs.read, fs.write} {
+  // A painting is written last of its files, so one that is there is whole.
+  if is_there(to_scene, name) { return result.ok(()) }
+  var list: array<string> = try parts(from_scene, name)
+  var k: u64 = array.len(list)
+  loop {
+    if k == 0 { break }
+    k -= 1
+    if there(file_of(to_scene, str.view(array.borrow(list, k)), "")) { continue }
+    let data: bytes = try read_file(from_scene, str.view(array.borrow(list, k)), "")
+    let _ = try keep(to_scene, str.view(array.borrow(list, k)), "", bytes.view(data))
+  }
+  result.ok(())
+}
+// Every painting a scene names, with all its files, from beside one file to beside another.
+pub fn carry(world: ref<scene.Scene>, from_scene: str, to_scene: str) -> result<unit, string> effects {alloc, fs.meta, fs.read, fs.write} {
+  if str.eq(str.view(folder_of(from_scene)), str.view(folder_of(to_scene))) { return result.ok(()) }
+  var i: u64 = 0
+  loop {
+    if i == array.len(world.notes) { break }
+    let name: string = if str.eq(str.view(struct.borrow(array.borrow(world.notes, i), field=name)), NOTE) { string.copy(str.view(struct.borrow(array.borrow(world.notes, i), field=text))) } else { string.new() }
+    // A painting is written last of its files, so one that is there is whole.
+    if str.len(name) > 0 and not there(file_of(to_scene, name, ".painting")) {
+      let _ = try copy_one(from_scene, name, to_scene)
+    }
+    i += 1
+  }
+  result.ok(())
+}
+// The names of all paintings in the folder beside a scene.
+pub fn all_paintings(scene_file: str) -> result<array<string>, string> effects {alloc, fs.meta} {
+  var out: array<string> = array.new()
+  let folder: string = folder_of(scene_file)
+  match files.exists(folder) { ok(yes) => { if not yes { return result.ok(out) } }, err(why) => { return result.err(files.error_text(why)) }, }
+  var entries: array<string> = match files.list_dir(folder) { ok(found) => found, err(why) => { return result.err(files.error_text(why)) }, }
+  var i: u64 = 0
+  loop {
+    if i == array.len(entries) { break }
+    let file: str = str.view(array.borrow(entries, i))
+    if str.len(file) == 41 { if is_name(str.slice(file, 0, 32)) and str.eq(str.slice(file, 32, 41), ".painting") { array.push(out, string.copy(str.slice(file, 0, 32))) } }
+    i += 1
+  }
+  result.ok(out)
+}
+// The files in the folder that no painting named in `used` needs, as NAME.KIND. Only files of ours are looked at; young ones, written since
+// `before` (nanoseconds), stay.
+pub fn unused(scene_file: str, used: ref<array<string>>, before: i64) -> result<array<string>, string> effects {alloc, fs.meta, fs.read} {
+  var needed: array<string> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(used) { break }
+    var list: array<string> = try parts(scene_file, array.borrow(used, i))
+    loop { match array.pop(list) { some(one) => { array.push(needed, one) }, none => { break }, } }
+    i += 1
+  }
+  var gone: array<string> = array.new()
+  let folder: string = folder_of(scene_file)
+  match files.exists(folder) { ok(yes) => { if not yes { return result.ok(gone) } }, err(why) => { return result.err(files.error_text(why)) }, }
+  var entries: array<string> = match files.list_dir(folder) { ok(found) => found, err(why) => { return result.err(files.error_text(why)) }, }
+  i = 0
+  loop {
+    if i == array.len(entries) { break }
+    let file: str = str.view(array.borrow(entries, i))
+    i += 1
+    if str.len(file) < 33 { continue }
+    let kind: str = str.slice(file, 32, str.len(file))
+    if not is_name(str.slice(file, 0, 32)) or not (str.eq(kind, ".painting") or str.eq(kind, ".tiles") or str.eq(kind, ".picture") or str.eq(kind, ".shape")) { continue }
+    var found: bool = false
+    var k: u64 = 0
+    loop {
+      if k == array.len(needed) or found { break }
+      if str.eq(str.view(array.borrow(needed, k)), file) { found = true }
+      k += 1
+    }
+    if found { continue }
+    match files.symlink_metadata(path.join(folder, file)) { ok(info) => { if info.is_file and not info.is_symlink and info.mtime_ns < before { array.push(gone, string.copy(file)) } }, err(why) => { return result.err(files.error_text(why)) }, }
+  }
+  result.ok(gone)
+}

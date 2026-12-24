@@ -1,0 +1,1382 @@
+// A floor plan: storeys, rooms, doors, windows, stairs, a roof. It is what a person writes or a program makes; walls are never
+// said, they stand wherever two rooms, or a room and the open air, meet. As text it looks like this:
+//
+//     plan Beach house
+//     storey 2.6
+//     room living living 0,0 5.2x4.2 "Living room"
+//     room kitchen kitchen 5.2,0 3x4.2
+//     room hall hall 0,4.2 8.2x1.5
+//     front hall south at 1
+//     door hall living at 2
+//     open living kitchen
+//     window living north wide 2
+//     roof gable pitch 40
+//
+// `cellar 2.3` is a storey below the ground, `cellar` lines before the first `storey` or after them; its rooms follow it.
+// x goes to the east (right), z to the south (down on a map, toward the front), in metres. Rooms are measured from the middle of
+// one inner wall to the middle of the next; an outer wall starts where an inner one would and is thicker outward. So every room is
+// clear by its size less one inner wall (0.12 m) each way. In here, and in the JSON form, lengths are whole millimetres.
+module toolkit.scene3d.buildings.plan
+import "area.ai" as area
+import "bent.ai" as bent
+import "reshape.ai" as reshape
+import "fit_plan.ai" as fit_plan
+import "cellar.ai" as cellar
+import "lifts.ai" as lifts
+import "spiral.ai" as spiral
+import std.codec as codec
+import std.float as fl
+import std.text as text
+
+pub const SCHEMA: str = "air.scene3d.plan"
+pub const AUTO: i64 = -1
+pub const MOST_ROOMS: u64 = 400
+pub const MOST_STOREYS: u64 = 40
+pub const MOST_OPENINGS: u64 = 2000
+const FARTHEST: i64 = 500000
+
+// The records themselves stand in area.ai, beside the rectangles they hold.
+pub type Storey = area.Storey
+pub type Room = area.Room
+pub type Opening = area.Opening
+pub type Stairs = area.Stairs
+pub type Screen = area.Screen
+pub type Thick = area.Thick
+pub type Slant = area.Slant
+pub type Roof = area.Roof
+pub type Dormer = area.Dormer
+pub type Lift = area.Lift
+pub type Plan = area.Plan
+
+pub fn create(name: str) -> Plan effects {alloc} {
+  area.Plan {schema: string.copy(SCHEMA), name: string.copy(name), outer: 300, inner: 120, slab: 300, storeys: array.new(), rooms: array.new(), openings: array.new(), stairs: array.new(),
+    screens: array.new(), slants: array.new(), outlines: array.new(), fittings: array.new(), thick: array.new(), roof: area.Roof {kind: string.copy("flat"), pitch: 35, over: 400, along: string.new()}, facade: string.new(), sign: string.new(), dormers: array.new(), lifts: array.new()}
+}
+pub fn two(a: str, b: str) -> string effects {alloc} { text.concat(a, b) }
+pub fn three(a: str, b: str, c: str) -> string effects {alloc} { text.concat(text.concat(a, b), c) }
+pub fn four(a: str, b: str, c: str, d: str) -> string effects {alloc} { text.concat(three(a, b, c), d) }
+
+// ---------------------------------------------------------------- what rooms are for
+pub fn uses() -> str effects {} { "living|kitchen|dining|bedroom|kids|study|bathroom|wc|hall|corridor|landing|storage|laundry|garage|balcony|terrace|shop|cafe|office|meeting|room" }
+pub fn one_of(word: str, list: str) -> bool effects {alloc} { str.len(word) > 0 and text.contains(three("|", list, "|"), three("|", word, "|")) }
+pub fn is_use(word: str) -> bool effects {alloc} { one_of(word, uses()) }
+// Floors in the open air: no walls of their own, a railing where they end.
+pub fn is_open_air(use: str) -> bool effects {} { str.eq(use, "balcony") or str.eq(use, "terrace") }
+pub fn is_way(use: str) -> bool effects {} { str.eq(use, "hall") or str.eq(use, "corridor") or str.eq(use, "landing") }
+pub fn title_of(use: str) -> str effects {} {
+  if str.eq(use, "living") { return "Living room" }
+  if str.eq(use, "kids") { return "Children's room" }
+  if str.eq(use, "wc") { return "Toilet" }
+  if str.eq(use, "dining") { return "Dining room" }
+  if str.eq(use, "meeting") { return "Meeting room" }
+  if str.eq(use, "storage") { return "Store" }
+  ""
+}
+pub fn kinds() -> str effects {} { "front|door|glass|gate|window|shopfront|open" }
+pub fn is_door(kind: str) -> bool effects {} { str.eq(kind, "front") or str.eq(kind, "door") or str.eq(kind, "glass") or str.eq(kind, "gate") }
+pub fn is_glazed(kind: str) -> bool effects {} { str.eq(kind, "window") or str.eq(kind, "shopfront") or str.eq(kind, "glass") }
+pub fn is_way_through(kind: str) -> bool effects {} { is_door(kind) or str.eq(kind, "open") }
+pub fn room_slot(p: ref<Plan>, key: str) -> option<u64> effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(p.rooms) { return option.none() }
+    if str.eq(str.view(struct.borrow(array.borrow(p.rooms, i), field=key)), key) { return option.some(i) }
+    i += 1
+  }
+  option.none()
+}
+fn storey_of(p: ref<Plan>, key: str) -> u64 effects {} { match room_slot(p, key) { some(i) => array.borrow(p.rooms, i).storey, none => 0, } }
+pub fn same(a: str, b: str) -> bool effects {} { str.eq(a, b) }
+
+// An opening of a kind with its usual size for a room of that use; every number may be changed.
+pub fn opening(kind: str, a: str, b: str, side: str, use: str) -> Opening effects {alloc} {
+  var o: Opening = area.Opening {key: string.new(), kind: string.copy(kind), a: string.copy(a), b: string.copy(b), side: string.copy(side), at: AUTO, wide: 900, high: 2100, sill: 0, into: string.new(), hinge: string.copy("low")}
+  if str.eq(kind, "front") { o.wide = 1000 }
+  if str.eq(kind, "glass") {
+    o.wide = 1600
+    o.high = 2200
+  }
+  if str.eq(kind, "gate") {
+    o.wide = 2500
+    o.high = 2200
+  }
+  if str.eq(kind, "open") { o.wide = 0 }
+  if str.eq(kind, "window") {
+    let wet: bool = str.eq(use, "wc") or str.eq(use, "bathroom")
+    o.wide = if wet { 600 } else { 1400 }
+    o.sill = if wet { 1400 } else if str.eq(use, "kitchen") { 1100 } else { 900 }
+    o.high = 2200 - o.sill
+  }
+  if str.eq(kind, "shopfront") {
+    o.wide = 3000
+    o.sill = 400
+    o.high = 2200
+  }
+  o
+}
+pub fn use_in(p: ref<Plan>, key: str) -> string effects {alloc} { match room_slot(p, key) { some(i) => string.copy(str.view(struct.borrow(array.borrow(p.rooms, i), field=use))), none => string.new(), } }
+// The next free key of an opening between two rooms: "door:hall|living", then "door:hall|living:2".
+pub fn free_key(p: ref<Plan>, o: ref<Opening>) -> string effects {alloc} {
+  let to: string = if str.len(o.b) > 0 { string.copy(str.view(o.b)) } else { string.copy(str.view(o.side)) }
+  let first: string = text.concat(three(o.kind, ":", o.a), two("|", to))
+  var n: u64 = 1
+  loop {
+    var key: string = string.copy(str.view(first))
+    if n > 1 {
+      string.append(key, ":")
+      string.append(key, string.from_int(n))
+    }
+    var taken: bool = false
+    var i: u64 = 0
+    loop {
+      if i == array.len(p.openings) { break }
+      if same(struct.borrow(array.borrow(p.openings, i), field=key), key) { taken = true }
+      i += 1
+    }
+    if not taken { return key }
+    n += 1
+  }
+  string.new()
+}
+pub fn add_opening(p: ref<Plan>, made: Opening own) -> unit effects {alloc} {
+  var o: Opening = made
+  if str.len(o.key) == 0 {
+    let key: string = free_key(p, o)
+    o.key = key
+  }
+  if str.len(o.into) == 0 and is_door(o.kind) {
+    let into: string = string.copy(str.view(o.a))
+    o.into = into
+  }
+  array.push(p.openings, o)
+}
+// Between two rooms, or with b empty to the open air on `side`, with the usual size.
+pub fn usual(p: ref<Plan>, kind: str, a: str, b: str, side: str) -> Opening effects {alloc} {
+  var o: Opening = opening(kind, a, b, side, use_in(p, a))
+  let s: u64 = storey_of(p, a)
+  if s < p.below and same(kind, "window") { cellar.window(o, array.borrow(p.storeys, s).high) }
+  o
+}
+pub fn add_room(p: ref<Plan>, key: str, name: str, use: str, storey: u64, r: area.Rect) -> unit effects {alloc} {
+  let title: str = title_of(use)
+  let shown: string = if str.len(name) > 0 { string.copy(name) } else if str.len(title) > 0 { string.copy(title) } else { two(text.upper_ascii(str.slice(use, 0, 1)), str.slice(use, 1, str.len(use))) }
+  array.push(p.rooms, area.Room {key: string.copy(key), name: shown, use: string.copy(use), storey: storey, rects: [r]})
+}
+
+// ---------------------------------------------------------------- lengths as words
+// Metres to whole millimetres; none for what is no number or absurd.
+pub fn mm(words: str) -> option<i64> effects {alloc} {
+  match text.parse_f64(words) {
+    some(v) => { if fl.is_finite(v) and fl.abs(v) <= 100000.0 { option.some(cast.sat(fl.round(v * 1000.0))) } else { option.none() } },
+    none => option.none(),
+  }
+}
+pub fn metres(v: i64) -> f64 effects {} {
+  let x: f64 = cast.float(v)
+  x / 1000.0
+}
+pub fn said(v: i64) -> string effects {alloc} { area.said(v) }
+
+// ---------------------------------------------------------------- reading
+fn words_of(line: str) -> result<array<string>, string> effects {alloc} {
+  var out: array<string> = array.new()
+  var at: u64 = 0
+  let size: u64 = str.len(line)
+  loop {
+    if at >= size { break }
+    let c: u8 = cast.bits(view.get(str.bytes(line), at))
+    if c == 32 or c == 9 or c == 13 {
+      at += 1
+      continue
+    }
+    if c == 35 { break }
+    var end: u64 = at
+    if c == 34 {
+      end = at + 1
+      loop {
+        if end >= size { return result.err("a name in quotes that does not end") }
+        let d: u8 = cast.bits(view.get(str.bytes(line), end))
+        if d == 34 { break }
+        end += 1
+      }
+      // The mark in front tells a name from a word.
+      array.push(out, two("\"", str.slice(line, at + 1, end)))
+      at = end + 1
+      continue
+    }
+    loop {
+      if end >= size { break }
+      let d: u8 = cast.bits(view.get(str.bytes(line), end))
+      if d == 32 or d == 9 or d == 13 or d == 34 { break }
+      end += 1
+    }
+    array.push(out, string.copy(str.slice(line, at, end)))
+    at = end
+  }
+  result.ok(out)
+}
+type Words = struct { list: array<string>, at: u64 }
+fn more(w: ref<Words>) -> bool effects {} { w.at < array.len(w.list) }
+fn next(w: ref<Words>, what: str) -> result<string, string> effects {alloc} {
+  if not more(w) { return result.err(two("the line ends where it should say ", what)) }
+  let out: string = string.copy(str.view(array.borrow(w.list, w.at)))
+  w.at += 1
+  result.ok(out)
+}
+fn next_mm(w: ref<Words>, what: str) -> result<i64, string> effects {alloc} {
+  let word: string = try next(w, what)
+  match mm(word) { some(v) => result.ok(v), none => result.err(four(what, " is a number of metres, not \"", word, "\"")), }
+}
+fn is_name(word: str) -> bool effects {} { str.starts_with(word, "\"") }
+fn bare(word: str) -> string effects {alloc} { if is_name(word) { string.copy(str.slice(word, 1, str.len(word))) } else { string.copy(word) } }
+fn pair(word: str, mark: str, what: str) -> result<area.Rect, string> effects {alloc} {
+  var parts: array<string> = text.split(word, mark)
+  if array.len(parts) == 2 {
+    match mm(str.view(array.borrow(parts, 0))) { some(a) => { match mm(str.view(array.borrow(parts, 1))) { some(b) => { return result.ok(area.rect(a, b, 0, 0)) }, none => {}, } }, none => {}, }
+  }
+  result.err(four(what, ", not \"", word, "\""))
+}
+fn rect_in(w: ref<Words>) -> result<area.Rect, string> effects {alloc} {
+  let at: area.Rect = try pair(try next(w, "where it is, as X,Z"), ",", "where something is is written X,Z")
+  let size: area.Rect = try pair(try next(w, "how large it is, as WxD"), "x", "a size is written WIDTHxDEPTH, such as 4x3.5")
+  result.ok(area.rect(at.x0, at.z0, at.x0 + size.x0, at.z0 + size.z0))
+}
+pub fn sides() -> str effects {} { "north|east|south|west" }
+pub fn is_side(word: str) -> bool effects {alloc} { one_of(word, sides()) }
+// How a wall of a room is named in a plan with rooms drawn by their corners: north-east and the like, or wall3, the one from corner 3 on.
+pub fn is_wall(p: ref<Plan>, room: str, word: str) -> bool effects {alloc} {
+  if not bent.is_free(p) { return false }
+  if one_of(word, corners()) { return true }
+  if not str.starts_with(word, "wall") { return false }
+  let n: u64 = match text.parse_u64(str.slice(word, 4, str.len(word))) { some(v) => v, none => 0, }
+  match bent.outline_of(p, room) { some(at) => n > 0 and n <= array.len(struct.borrow(array.borrow(p.outlines, at), field=corners)), none => false, }
+}
+fn opening_in(p: ref<Plan>, kind: str, w: ref<Words>) -> result<unit, string> effects {alloc} {
+  let a: string = try next(w, "a room")
+  if not option.is_some(room_slot(p, a)) { return result.err(three("there is no room \"", a, "\" above this line")) }
+  var b: string = string.new()
+  var side: string = string.new()
+  if more(w) {
+    let word: string = string.copy(str.view(array.borrow(w.list, w.at)))
+    if is_side(word) or is_wall(p, a, word) { side = string.copy(str.view(word)) } else if option.is_some(room_slot(p, word)) { b = string.copy(str.view(word)) } else { return result.err(three("after the room comes another room or north, east, south, west, not \"", word, "\"")) }
+    w.at += 1
+  }
+  if str.len(b) == 0 and str.len(side) == 0 { return result.err("say which side of the room, or which other room") }
+  var o: Opening = usual(p, kind, a, b, side)
+  loop {
+    if not more(w) { break }
+    let word: string = try next(w, "")
+    if str.eq(word, "at") { o.at = try next_mm(w, "at") }
+    else if str.eq(word, "wide") { o.wide = try next_mm(w, "wide") }
+    else if str.eq(word, "high") { o.high = try next_mm(w, "high") }
+    else if str.eq(word, "sill") { o.sill = try next_mm(w, "sill") }
+    else if str.eq(word, "into") { o.into = try next(w, "the room it opens into") }
+    else if str.eq(word, "hinge") { o.hinge = try next(w, "low or high") }
+    else if str.eq(word, "on") { o.side = try next(w, "a side") }
+    else if str.eq(word, "key") { o.key = try next(w, "a key") }
+    else { return result.err(three("at, wide, high, sill, into, hinge, on or key can come here, not \"", word, "\"")) }
+  }
+  add_opening(p, o)
+  result.ok(())
+}
+fn rename(p: ref<Plan>, slot: u64, name: string own) -> unit effects {alloc} {
+  let r: ref<Room> = array.borrow(p.rooms, slot)
+  r.name = name
+}
+fn put_on(p: ref<Plan>, slot: u64, storey: u64) -> unit effects {} {
+  let r: ref<Room> = array.borrow(p.rooms, slot)
+  r.storey = storey
+}
+fn room_in(p: ref<Plan>, w: ref<Words>) -> result<unit, string> effects {alloc} {
+  if array.len(p.storeys) == 0 { array.push(p.storeys, area.Storey {high: 2600, name: string.new()}) }
+  let key: string = try next(w, "a short word for the room")
+  if option.is_some(room_slot(p, key)) { return result.err(three("there is a room \"", key, "\" already")) }
+  let use: string = try next(w, "what the room is for")
+  if not is_use(use) { return result.err(four("what a room is for is one of ", uses(), ", not ", use)) }
+  let drawn: bool = more(w) and one_of(str.view(array.borrow(w.list, if more(w) { w.at } else { 0 })), "corners|circle|sides")
+  add_room(p, key, "", use, array.len(p.storeys) - 1, if drawn { area.rect(0, 0, 1, 1) } else { try rect_in(w) })
+  let slot: u64 = array.len(p.rooms) - 1
+  if drawn { let _ = try corners_in(p, key, w) }
+  loop {
+    if not more(w) { return result.ok(()) }
+    let word: string = try next(w, "")
+    if str.eq(word, "+") {
+      let r: area.Rect = try rect_in(w)
+      array.push(array.borrow(p.rooms, slot).rects, r)
+    } else if is_name(word) { rename(p, slot, bare(word)) }
+    else if str.eq(word, "storey") {
+      let n: string = try next(w, "which storey, from 0")
+      match cellar.storey_of(p, n) { some(i) => { put_on(p, slot, i) }, none => { return result.err(three("a storey is a number from 0 (the ground), or -1 for a cellar there is, not \"", n, "\"")) }, }
+    } else { return result.err(three("after a room comes + X,Z WxD for another part of it, storey N, or its name in quotes, not \"", word, "\"")) }
+  }
+  result.ok(())
+}
+// A room by its corners, or as a circle or an even shape with so many sides round a middle.
+fn corners_in(p: ref<Plan>, room: str, w: ref<Words>) -> result<unit, string> effects {alloc} {
+  let how: string = try next(w, "")
+  var list: array<area.Corner> = array.new()
+  if not same(how, "corners") {
+    var sides: u64 = 0
+    if same(how, "sides") {
+      let word: string = try next(w, "how many sides")
+      sides = match text.parse_u64(word) { some(v) => v, none => 0, }
+      if sides < 3 or sides > 100 { return result.err(three("a room has 3 to 100 equal sides, not \"", word, "\"")) }
+    }
+    let at: area.Rect = try pair(try next(w, "where its middle is, as X,Z"), ",", "where something is is written X,Z")
+    let radius: i64 = try next_mm(w, "its radius")
+    if radius < 400 or radius > FARTHEST { return result.err("a radius is 0.4 to 500 metres") }
+    list = reshape.regular(at.x0, at.z0, radius, sides)
+  } else {
+    loop {
+      if not more(w) { break }
+      let word: string = string.copy(str.view(array.borrow(w.list, w.at)))
+      if not text.contains(word, ",") or is_name(word) { break }
+      let at: area.Rect = try pair(try next(w, ""), ",", "a corner is written X,Z")
+      var one: area.Corner = area.Corner {x: at.x0, z: at.z0, round: 0, far: false}
+      if follows(w, "round") {
+        one.round = try next_mm(w, "the radius of a round wall")
+        one.far = follows(w, "far")
+      }
+      array.push(list, one)
+    }
+  }
+  array.push(p.outlines, area.Outline {room: string.copy(room), corners: list})
+  bent.settle(p)
+  result.ok(())
+}
+// Takes the next word when it is this one.
+fn follows(w: ref<Words>, word: str) -> bool effects {} {
+  if not more(w) { return false }
+  if not same(str.view(array.borrow(w.list, w.at)), word) { return false }
+  w.at += 1
+  true
+}
+fn length_after(w: ref<Words>, word: str, usual: i64) -> result<i64, string> effects {alloc} { if follows(w, word) { next_mm(w, word) } else { result.ok(usual) } }
+// corner, round, bay and tower: they change rooms that are there. The text of a plan has only what comes of it.
+fn reshape_in(p: ref<Plan>, what: str, w: ref<Words>) -> result<unit, string> effects {alloc} {
+  let room: string = try next(w, "the room")
+  if not option.is_some(room_slot(p, room)) { return result.err(three("there is no room \"", room, "\" above this line")) }
+  if same(what, "corner") {
+    let word: string = try next(w, "which corner: its number, north-west and so on, or new")
+    if follows(w, "remove") { return reshape.drop_corner(p, room, word) }
+    if follows(w, "cut") or follows(w, "round") {
+      let round: bool = same(str.view(array.borrow(w.list, w.at - 1)), "round")
+      let much: string = try next(w, "how much of the corner, such as 1.2 or 1.2x0.8")
+      var sizes: array<string> = text.split(much, "x")
+      let a: option<i64> = mm(str.view(array.borrow(sizes, 0)))
+      let b: option<i64> = mm(str.view(array.borrow(sizes, array.len(sizes) - 1)))
+      if array.len(sizes) > (if round { 1 } else { 2 }) or not option.is_some(a) or not option.is_some(b) { return result.err(three("a corner is cut by 1.2 or 1.2x0.8 metres, or rounded with a radius such as 1.5, not \"", much, "\"")) }
+      let wall: u64 = try reshape.cut_corner(p, room, word, option.unwrap(a), option.unwrap(b), round)
+      if follows(w, "window") { light(p, reshape.front(p, room, wall)) }
+      return result.ok(())
+    }
+    let to: area.Rect = try pair(try next(w, "where to, as X,Z, or cut, round or remove"), ",", "a corner is moved to X,Z")
+    if same(word, "new") {
+      let _ = try reshape.add_corner(p, room, to.x0, to.z0)
+      return result.ok(())
+    }
+    return reshape.move_corner(p, room, word, to.x0, to.z0)
+  }
+  if same(what, "tower") {
+    let word: string = try next(w, "which corner, such as north-east")
+    let radius: i64 = try next_mm(w, "the radius of the tower")
+    var sides: u64 = 0
+    if follows(w, "sides") { sides = match text.parse_u64(try next(w, "how many sides")) { some(v) => v, none => 1, } }
+    let key: string = if follows(w, "key") { try next(w, "a key") } else { fresh_key(p, "tower") }
+    if option.is_some(room_slot(p, key)) { return result.err(three("there is a room \"", key, "\" already")) }
+    let open: bool = follows(w, "open")
+    let _ = try add_tower(p, room, word, radius, sides, key, open)
+    return result.ok(())
+  }
+  let side: string = try next(w, "which wall: north, north-east, wall3")
+  if same(what, "round") {
+    let half: bool = not more(w)
+    let radius: i64 = if half { 0 } else { try next_mm(w, "the radius") }
+    return reshape.round_wall(p, room, side, radius, follows(w, "far"), half)
+  }
+  let at: i64 = try length_after(w, "at", AUTO)
+  let wide: i64 = try length_after(w, "wide", 2400)
+  let deep: i64 = try length_after(w, "deep", 800)
+  let round: bool = follows(w, "round")
+  let slant: i64 = try length_after(w, "slant", deep * 3 / 5)
+  let windows: bool = follows(w, "window")
+  let _ = try add_bay(p, room, side, at, wide, deep, slant, round, windows)
+  result.ok(())
+}
+fn fresh_key(p: ref<Plan>, word: str) -> string effects {alloc} {
+  var n: u64 = 1
+  var key: string = string.copy(word)
+  loop {
+    if not option.is_some(room_slot(p, key)) { return key }
+    n += 1
+    key = two(word, string.from_int(n))
+  }
+  key
+}
+pub fn add_bay(p: ref<Plan>, room: str, side: str, at: i64, wide: i64, deep: i64, slant: i64, round: bool, windows: bool) -> result<unit, string> effects {alloc} {
+  let made: reshape.Built = try reshape.bay(p, room, side, at, wide, deep, slant, round)
+  if windows { light(p, made) }
+  result.ok(())
+}
+// open: nothing between the tower and the room it stands at, else a door.
+pub fn add_tower(p: ref<Plan>, room: str, corner: str, radius: i64, sides: u64, key: str, open: bool) -> result<unit, string> effects {alloc} {
+  let title: string = if same(key, "tower") { string.copy("Tower") } else if str.starts_with(key, "tower") { two("Tower ", str.slice(key, 5, str.len(key))) } else { string.new() }
+  add_room(p, key, title, "room", array.borrow(p.rooms, option.unwrap(room_slot(p, room))).storey, area.rect(0, 0, 1, 1))
+  let made: reshape.Built = try reshape.tower(p, room, corner, radius, sides, key)
+  var way: Opening = usual(p, if open { "open" } else { "door" }, room, key, "")
+  if not open and radius < 1300 { way.wide = 700 }
+  add_opening(p, way)
+  light(p, made)
+  result.ok(())
+}
+// Windows in walls that have none: one in a short wall, more in a long one.
+fn light(p: ref<Plan>, made: ref<reshape.Built>) -> unit effects {alloc} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(made.fronts) { return () }
+    let f: reshape.Front = array.get(made.fronts, i)
+    i += 1
+    let side: string = two("wall", string.from_int(f.wall))
+    var taken: bool = false
+    var k: u64 = 0
+    loop {
+      if k == array.len(p.openings) { break }
+      let o: ref<Opening> = array.borrow(p.openings, k)
+      if same(o.a, made.room) and same(o.side, side) { taken = true }
+      k += 1
+    }
+    let many: i64 = if f.long > 2600 { f.long / 1700 } else { 1 }
+    let each: i64 = (f.long / many - 500) / 50 * 50
+    if taken or each < 300 { continue }
+    var n: i64 = 0
+    loop {
+      if n == many { break }
+      var o: Opening = usual(p, "window", made.room, "", side)
+      o.wide = if each > 1000 and many > 1 { 1000 } else if each > 2400 { 2400 } else { each }
+      add_opening(p, o)
+      n += 1
+    }
+  }
+}
+fn stairs_in(p: ref<Plan>, w: ref<Words>) -> result<unit, string> effects {alloc} {
+  let lower: string = try next(w, "the room it starts in")
+  let upper: string = try next(w, "the room it goes to")
+  let kind: string = try next(w, "straight, turn or spiral")
+  let r: area.Rect = try rect_in(w)
+  let word: string = try next(w, "up")
+  let up: string = if str.eq(word, "up") { try next(w, "north, east, south or west") } else { string.copy(str.view(word)) }
+  let key: string = four("stairs:", lower, "|", upper)
+  array.push(p.stairs, area.Stairs {key: key, lower: lower, upper: upper, kind: kind, rect: r, up: up})
+  result.ok(())
+}
+fn screen_in(p: ref<Plan>, w: ref<Words>) -> result<unit, string> effects {alloc} {
+  let from: area.Rect = try pair(try next(w, "X,Z"), ",", "a screen goes from X,Z to X,Z")
+  let to: area.Rect = try pair(try next(w, "X,Z"), ",", "a screen goes from X,Z to X,Z")
+  let last: u64 = if array.len(p.storeys) > 0 { array.len(p.storeys) - 1 } else { 0 }
+  var n: u64 = array.len(p.screens) + 1
+  var key: string = two("screen", string.from_int(n))
+  loop {
+    if not has_screen(p, key) { break }
+    n += 1
+    key = two("screen", string.from_int(n))
+  }
+  var one: Screen = area.Screen {key: key, storey: last, x0: area.low(from.x0, to.x0), z0: area.low(from.z0, to.z0), x1: area.high(from.x0, to.x0), z1: area.high(from.z0, to.z0), thick: 100, high: 0}
+  loop {
+    if not more(w) { break }
+    let word: string = try next(w, "")
+    if str.eq(word, "thick") { one.thick = try next_mm(w, "thick") } else if str.eq(word, "high") { one.high = try next_mm(w, "high") }
+    else if str.eq(word, "key") { one.key = try next(w, "a key") } else { return result.err(three("thick, high or key can come here, not \"", word, "\"")) }
+  }
+  array.push(p.screens, one)
+  result.ok(())
+}
+pub fn corners() -> str effects {} { "north-west|north-east|south-east|south-west" }
+fn slant_in(p: ref<Plan>, w: ref<Words>) -> result<unit, string> effects {alloc} {
+  let room: string = try next(w, "the room")
+  let corner: string = try next(w, "which corner, such as north-west")
+  let size: string = try next(w, "how much of the corner goes, such as 1.2 or 1.2x0.8")
+  var two_sides: array<string> = text.split(size, "x")
+  let a: option<i64> = mm(str.view(array.borrow(two_sides, 0)))
+  let b: option<i64> = mm(str.view(array.borrow(two_sides, array.len(two_sides) - 1)))
+  if array.len(two_sides) > 2 or not option.is_some(a) or not option.is_some(b) { return result.err(three("a slant takes 1.2 or 1.2x0.8 metres of a corner, not \"", size, "\"")) }
+  let key: string = four("slant:", room, ":", corner)
+  var one: Slant = area.Slant {key: key, room: room, corner: corner, a: option.unwrap(a), b: option.unwrap(b), glazed: string.new()}
+  if more(w) { one.glazed = try next(w, "") }
+  // Said again it takes the place of the one there is.
+  var i: u64 = 0
+  loop {
+    if i == array.len(p.slants) { break }
+    if same(struct.borrow(array.borrow(p.slants, i), field=key), one.key) { drop_at(struct.borrow(p, field=slants), i) } else { i += 1 }
+  }
+  array.push(p.slants, one)
+  result.ok(())
+}
+// What it is for is there already: the house, a room, or a window by its key.
+fn fits_somewhere(p: ref<Plan>, of: str) -> bool effects {} { same(of, fit_plan.HOUSE) or option.is_some(room_slot(p, of)) or option.is_some(opening_slot(p, of)) }
+pub fn opening_slot(p: ref<Plan>, key: str) -> option<u64> effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(p.openings) { return option.none() }
+    if same(struct.borrow(array.borrow(p.openings, i), field=key), key) { return option.some(i) }
+    i += 1
+  }
+  option.none()
+}
+fn fitting_in(p: ref<Plan>, w: ref<Words>) -> result<unit, string> effects {alloc} {
+  let one: area.Fitting = try fit_plan.read(w.list)
+  w.at = array.len(w.list)
+  if not fits_somewhere(p, one.of) { return result.err(four(one.kind, " are for the house, a room or a window above this line, not \"", one.of, "\"")) }
+  match opening_slot(p, one.of) { some(i) => { if is_way_through(struct.borrow(array.borrow(p.openings, i), field=kind)) { return result.err(four(one.kind, " belong to a window, and ", one.of, " is a way through")) } }, none => {}, }
+  fit_plan.put(struct.borrow(p, field=fittings), one)
+  result.ok(())
+}
+fn has_screen(p: ref<Plan>, key: str) -> bool effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(p.screens) { return false }
+    if same(struct.borrow(array.borrow(p.screens, i), field=key), key) { return true }
+    i += 1
+  }
+  false
+}
+fn roof_in(p: ref<Plan>, w: ref<Words>) -> result<unit, string> effects {alloc} {
+  p.roof.kind = try next(w, "flat, gable, hip, shed or none")
+  loop {
+    if not more(w) { break }
+    let word: string = try next(w, "")
+    if str.eq(word, "pitch") {
+      let degrees: i64 = try next_mm(w, "pitch")
+      p.roof.pitch = degrees / 1000
+    }
+    else if str.eq(word, "over") { p.roof.over = try next_mm(w, "over") }
+    else if str.eq(word, "along") { p.roof.along = try next(w, "x or z") }
+    else { return result.err(three("pitch, over or along can come here, not \"", word, "\"")) }
+  }
+  result.ok(())
+}
+// The next free key of a dormer on a side: "dormer:south", then "dormer:south:2".
+pub fn dormer_key(p: ref<Plan>, side: str) -> string effects {alloc} {
+  var n: u64 = 1
+  loop {
+    let key: string = if n == 1 { two("dormer:", side) } else { four("dormer:", side, ":", string.from_int(n)) }
+    if not option.is_some(dormer_slot(p, key)) { return key }
+    n += 1
+  }
+  string.new()
+}
+pub fn dormer_slot(p: ref<Plan>, key: str) -> option<u64> effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(p.dormers) { return option.none() }
+    if same(struct.borrow(array.borrow(p.dormers, i), field=key), key) { return option.some(i) }
+    i += 1
+  }
+  option.none()
+}
+pub fn dormer(p: ref<Plan>, side: str) -> Dormer effects {alloc} { area.Dormer {key: dormer_key(p, side), side: string.copy(side), at: AUTO, wide: 1600, high: 1000, back: 400} }
+fn dormer_in(p: ref<Plan>, w: ref<Words>) -> result<unit, string> effects {alloc} {
+  let side: string = try next(w, "where it looks: north, east, south or west")
+  if not is_side(side) { return result.err(three("a dormer looks north, east, south or west, not \"", side, "\"")) }
+  var one: Dormer = dormer(p, side)
+  loop {
+    if not more(w) { break }
+    let word: string = try next(w, "")
+    if str.eq(word, "at") { one.at = try next_mm(w, "at") } else if str.eq(word, "wide") { one.wide = try next_mm(w, "wide") }
+    else if str.eq(word, "high") { one.high = try next_mm(w, "high") } else if str.eq(word, "back") { one.back = try next_mm(w, "back") }
+    else if str.eq(word, "key") { one.key = try next(w, "a key") } else { return result.err(three("at, wide, high, back or key can come here, not \"", word, "\"")) }
+  }
+  // Said again by its key it takes the place of the one there is.
+  match dormer_slot(p, one.key) { some(slot) => { array.set(struct.borrow(p, field=dormers), slot, one) }, none => { array.push(p.dormers, one) }, }
+  result.ok(())
+}
+pub fn lift_slot(p: ref<Plan>, key: str) -> option<u64> effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(p.lifts) { return option.none() }
+    if same(struct.borrow(array.borrow(p.lifts, i), field=key), key) { return option.some(i) }
+    i += 1
+  }
+  option.none()
+}
+pub fn lift_key(p: ref<Plan>, room: str) -> string effects {alloc} {
+  var n: u64 = 1
+  loop {
+    let key: string = if n == 1 { two("lift:", room) } else { four("lift:", room, ":", string.from_int(n)) }
+    if not option.is_some(lift_slot(p, key)) { return key }
+    n += 1
+  }
+  string.new()
+}
+fn lift_in(p: ref<Plan>, w: ref<Words>) -> result<unit, string> effects {alloc} {
+  var rooms: array<string> = array.new()
+  loop {
+    if not more(w) { return result.err("a lift is said as: lift ROOM ROOM X,Z WxD door SIDE, its rooms from the lowest up") }
+    if text.contains(array.borrow(w.list, w.at), ",") { break }
+    let room: string = try next(w, "a room")
+    if not option.is_some(room_slot(p, room)) { return result.err(three("there is no room \"", room, "\" above this line")) }
+    array.push(rooms, room)
+  }
+  if array.len(rooms) == 0 { return result.err("a lift is said as: lift ROOM ROOM X,Z WxD door SIDE, its rooms from the lowest up") }
+  var one: Lift = area.Lift {key: lift_key(p, str.view(array.borrow(rooms, 0))), rooms: rooms, rect: try rect_in(w), door: string.copy("south")}
+  loop {
+    if not more(w) { break }
+    let word: string = try next(w, "")
+    if str.eq(word, "door") { one.door = try next(w, "north, east, south or west") } else if str.eq(word, "key") { one.key = try next(w, "a key") }
+    else { return result.err(three("door or key can come here, not \"", word, "\"")) }
+  }
+  match lift_slot(p, one.key) { some(slot) => { array.set(struct.borrow(p, field=lifts), slot, one) }, none => { array.push(p.lifts, one) }, }
+  result.ok(())
+}
+fn line_in(p: ref<Plan>, line: str) -> result<unit, string> effects {alloc} {
+  var w: Words = Words {list: try words_of(line), at: 0}
+  if not more(w) { return result.ok(()) }
+  let what: string = try next(w, "")
+  if str.eq(what, "plan") {
+    var name: string = string.new()
+    loop {
+      if not more(w) { break }
+      if str.len(name) > 0 { string.append(name, " ") }
+      string.append(name, bare(try next(w, "")))
+    }
+    p.name = name
+    return result.ok(())
+  }
+  if str.eq(what, "outer") { p.outer = try next_mm(w, "outer") }
+  else if str.eq(what, "inner") { p.inner = try next_mm(w, "inner") }
+  else if str.eq(what, "slab") { p.slab = try next_mm(w, "slab") }
+  else if str.eq(what, "storey") {
+    let high: i64 = try next_mm(w, "the height of the storey")
+    let name: string = if more(w) { bare(try next(w, "")) } else { string.new() }
+    array.push(p.storeys, area.Storey {high: high, name: name})
+  }
+  else if str.eq(what, "cellar") {
+    let high: i64 = try next_mm(w, "the height of the cellar")
+    let _ = cellar.dig(p, high, if more(w) { bare(try next(w, "")) } else { string.new() })
+  }
+  else if str.eq(what, "room") { let _ = try room_in(p, w) }
+  else if one_of(what, kinds()) { let _ = try opening_in(p, what, w) }
+  else if str.eq(what, "stairs") { let _ = try stairs_in(p, w) }
+  else if str.eq(what, "screen") { let _ = try screen_in(p, w) }
+  else if str.eq(what, "slant") { let _ = try slant_in(p, w) }
+  else if one_of(what, "corner|round|bay|tower") { let _ = try reshape_in(p, what, w) }
+  else if fit_plan.is_kind(what) { let _ = try fitting_in(p, w) }
+  else if str.eq(what, "thick") {
+    let a: string = try next(w, "a room")
+    let b: string = try next(w, "a room or a side")
+    let much: i64 = try next_mm(w, "how thick")
+    array.push(p.thick, area.Thick {a: a, b: b, thick: much})
+  }
+  else if str.eq(what, "roof") { let _ = try roof_in(p, w) }
+  else if str.eq(what, "lift") { let _ = try lift_in(p, w) }
+  else if str.eq(what, "dormer") { let _ = try dormer_in(p, w) }
+  else if str.eq(what, "facade") { p.facade = bare(try next(w, "a style")) }
+  else if str.eq(what, "sign") { p.sign = bare(try next(w, "the words in quotes")) }
+  else { return result.err(three("a line starts with plan, storey, cellar, room, front, door, glass, gate, window, shopfront, open, stairs, lift, screen, slant, curtains, blinds, radiators, sockets, corner, round, bay, tower, thick, roof, dormer, facade, sign, outer, inner or slab, not \"", what, "\"")) }
+  if more(w) { return result.err(three("\"", bare(try next(w, "")), "\" is one word too many")) }
+  result.ok(())
+}
+fn at_line(i: u64, words: str) -> string effects {alloc} { four("line ", string.from_int(i + 1), ": ", words) }
+// A plan from its text or its JSON, checked. Every mistake is told with its line.
+pub fn read(source: str) -> result<Plan, string> effects {alloc} {
+  if str.len(source) > 4000000 { return result.err("a plan is less than four megabytes of text") }
+  if str.starts_with(text.trim(source), "{") { return read_json(source) }
+  var p: Plan = create("")
+  var down: option<u64> = option.none()
+  var list: array<string> = text.lines(source)
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { break }
+    match below_too(p, str.view(array.borrow(list, i)), down, false) { ok(now) => { down = now }, err(words) => { return result.err(at_line(i, words)) }, }
+    i += 1
+  }
+  try problem(p)
+  result.ok(p)
+}
+// Lines added to a plan, or changes to it, apart by ; or new lines. `remove KEY` takes a room, opening, stair or screen out; `high N H`
+// makes storey N that high; a room or opening said again (an opening by its key) takes the place of the one there is.
+pub fn change(p: ref<Plan>, source: str) -> result<Plan, string> effects {alloc} {
+  var out: Plan = copy(p)
+  var down: option<u64> = option.none()
+  var list: array<string> = text.lines(text.replace(source, ";", "\n"))
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { break }
+    match below_too(out, str.view(array.borrow(list, i)), down, true) { ok(now) => { down = now }, err(words) => { return result.err(at_line(i, words)) }, }
+    i += 1
+  }
+  try problem(out)
+  result.ok(out)
+}
+// A line, and which cellar the rooms and screens behind it belong to: a cellar goes under what is there, so its rooms are not on the last storey.
+fn below_too(p: ref<Plan>, line: str, down: option<u64>, change: bool) -> result<option<u64>, string> effects {alloc} {
+  let cellars: u64 = p.below
+  let storeys: u64 = array.len(p.storeys)
+  let rooms: u64 = array.len(p.rooms)
+  let screens: u64 = array.len(p.screens)
+  let _ = if change { try change_line(p, line) } else { try line_in(p, line) }
+  if p.below > cellars { return result.ok(option.some(if p.below == array.len(p.storeys) { p.below - 1 } else { 0 })) }
+  if array.len(p.storeys) != storeys { return result.ok(option.none()) }
+  match down { some(s) => {
+    if array.len(p.rooms) > rooms and not text.contains(line, " storey ") { put_on(p, rooms, s) }
+    if array.len(p.screens) > screens {
+      let one: ref<Screen> = array.borrow(p.screens, screens)
+      one.storey = s
+    }
+  }, none => {}, }
+  result.ok(down)
+}
+fn change_line(p: ref<Plan>, line: str) -> result<unit, string> effects {alloc} {
+  var w: Words = Words {list: try words_of(line), at: 0}
+  if not more(w) { return result.ok(()) }
+  let what: string = try next(w, "")
+  if str.eq(what, "remove") {
+    if not more(w) { return result.err("say what to remove: the key of a room, opening, stair or screen") }
+    loop {
+      if not more(w) { break }
+      let key: string = try next(w, "")
+      if same(key, "cellar") and not option.is_some(room_slot(p, key)) and p.below > 0 { rooms_out(p, p.below - 1) }
+      else if not take_out(p, key) { return result.err(three("nothing in the plan has the key \"", key, "\"")) }
+    }
+    cellar.fill_in(p)
+    return result.ok(())
+  }
+  if str.eq(what, "high") {
+    let n: string = try next(w, "which storey, from 0")
+    let high: i64 = try next_mm(w, "how high")
+    match cellar.storey_of(p, n) { some(i) => { if i < array.len(p.storeys) {
+      let one: ref<Storey> = array.borrow(p.storeys, i)
+      one.high = high
+      return result.ok(()) } }, none => {}, }
+    return result.err(three("there is no storey ", n, "; the ground is 0, a cellar -1"))
+  }
+  if str.eq(what, "room") and more(w) {
+    let key: string = try next(w, "")
+    match room_slot(p, key) {
+      some(slot) => {
+        // Said again: it stays on its storey, and what it is called stays unless a new name is given.
+        let storey: u64 = array.borrow(p.rooms, slot).storey
+        let name: string = string.copy(str.view(struct.borrow(array.borrow(p.rooms, slot), field=name)))
+        let old: ref<Room> = array.borrow(p.rooms, slot)
+        old.key = two(key, " (old)")
+        drop_outline(p, key)
+        let _ = try line_in(p, line)
+        let last: u64 = array.len(p.rooms) - 1
+        if not text.contains(line, "\"") { rename(p, last, name) }
+        put_on(p, last, storey)
+        array.swap(p.rooms, slot, last)
+        let _ = array.pop(p.rooms)
+        return result.ok(()) },
+      none => {},
+    }
+  }
+  let before: u64 = array.len(p.openings)
+  let _ = try line_in(p, line)
+  // An opening with a key that is there takes its place.
+  if array.len(p.openings) > before {
+    let last: u64 = array.len(p.openings) - 1
+    let key: string = string.copy(str.view(struct.borrow(array.borrow(p.openings, last), field=key)))
+    var i: u64 = 0
+    loop {
+      if i == last { break }
+      if same(struct.borrow(array.borrow(p.openings, i), field=key), key) {
+        array.swap(p.openings, i, last)
+        let _ = array.pop(p.openings)
+        break
+      }
+      i += 1
+    }
+  }
+  result.ok(())
+}
+fn drop_outline(p: ref<Plan>, room: str) -> unit effects {} {
+  match bent.outline_of(p, room) { some(at) => { drop_at(struct.borrow(p, field=outlines), at) }, none => {}, }
+  ()
+}
+// Everything on a storey.
+fn rooms_out(p: ref<Plan>, storey: u64) -> unit effects {alloc} {
+  loop {
+    var key: string = string.new()
+    var i: u64 = 0
+    loop {
+      if i == array.len(p.rooms) { break }
+      if array.borrow(p.rooms, i).storey == storey { key = string.copy(str.view(struct.borrow(array.borrow(p.rooms, i), field=key))) }
+      i += 1
+    }
+    if str.len(key) == 0 { return () }
+    let _ = take_out(p, key)
+  }
+}
+fn drop_at<T>(list: ref<array<T>>, slot: u64) -> unit effects {} {
+  var i: u64 = slot
+  loop {
+    if i + 1 >= array.len(list) { break }
+    array.swap(list, i, i + 1)
+    i += 1
+  }
+  let _ = array.pop(list)
+  ()
+}
+// Takes out what has this key. A room goes with its doors, windows and stairs.
+pub fn take_out(p: ref<Plan>, key: str) -> bool effects {alloc} {
+  var gone: bool = false
+  match room_slot(p, key) { some(slot) => {
+    gone = true
+    drop_outline(p, key)
+    drop_at(struct.borrow(p, field=rooms), slot) }, none => {}, }
+  var i: u64 = 0
+  loop {
+    if i >= array.len(p.openings) { break }
+    let o: ref<Opening> = array.borrow(p.openings, i)
+    if same(o.key, key) or same(o.a, key) or same(o.b, key) {
+      drop_at(struct.borrow(p, field=openings), i)
+      gone = true
+    } else { i += 1 }
+  }
+  i = 0
+  loop {
+    if i >= array.len(p.stairs) { break }
+    let s: ref<Stairs> = array.borrow(p.stairs, i)
+    if same(s.key, key) or same(s.lower, key) or same(s.upper, key) {
+      drop_at(struct.borrow(p, field=stairs), i)
+      gone = true
+    } else { i += 1 }
+  }
+  i = 0
+  loop {
+    if i >= array.len(p.thick) { break }
+    let s: ref<Thick> = array.borrow(p.thick, i)
+    if same(s.a, key) or same(s.b, key) { drop_at(struct.borrow(p, field=thick), i) } else { i += 1 }
+  }
+  i = 0
+  loop {
+    if i >= array.len(p.slants) { break }
+    let s: ref<Slant> = array.borrow(p.slants, i)
+    if same(s.key, key) or same(s.room, key) {
+      drop_at(struct.borrow(p, field=slants), i)
+      gone = true
+    } else { i += 1 }
+  }
+  i = 0
+  loop {
+    if i >= array.len(p.lifts) { break }
+    let l: ref<Lift> = array.borrow(p.lifts, i)
+    var hit: bool = same(l.key, key)
+    var k: u64 = 0
+    loop {
+      if k == array.len(l.rooms) { break }
+      if same(array.borrow(l.rooms, k), key) { hit = true }
+      k += 1
+    }
+    if hit {
+      drop_at(struct.borrow(p, field=lifts), i)
+      gone = true
+    } else { i += 1 }
+  }
+  match dormer_slot(p, key) { some(slot) => {
+    drop_at(struct.borrow(p, field=dormers), slot)
+    gone = true }, none => {}, }
+  i = 0
+  loop {
+    if i >= array.len(p.screens) { break }
+    if same(struct.borrow(array.borrow(p.screens, i), field=key), key) {
+      drop_at(struct.borrow(p, field=screens), i)
+      gone = true
+    } else { i += 1 }
+  }
+  if fit_plan.take_out(struct.borrow(p, field=fittings), key) { gone = true }
+  gone
+}
+pub fn copy(p: ref<Plan>) -> Plan effects {alloc} {
+  match area.Plan_encode(p) { ok(source) => match area.Plan_decode(source) { ok(made) => made, err(_) => { panic "a plan that does not read back" }, }, err(_) => { panic "a plan that cannot be written" }, }
+}
+pub fn write_json(p: ref<Plan>) -> string effects {alloc} {
+  let source: string = match area.Plan_encode(p) { ok(made) => made, err(_) => { return string.new() }, }
+  let plain: string = text.replace(text.replace(text.replace(text.replace(source, "\"fittings\":[],", ""), ",\"below\":0", ""), ",\"dormers\":[]", ""), ",\"lifts\":[]", "")
+  if array.len(p.outlines) > 0 { plain } else { text.replace(plain, "\"outlines\":[],", "") }
+}
+pub fn read_json(source: str) -> result<Plan, string> effects {alloc} {
+  // Plans from before there were slanting walls do not name them.
+  let whole: string = if text.contains(source, "\"slants\"") { string.copy(source) } else { text.replace(source, "\"screens\"", "\"slants\":[],\"screens\"") }
+  let full: string = if text.contains(whole, "\"outlines\"") { whole } else { text.replace(whole, "\"screens\"", "\"outlines\":[],\"screens\"") }
+  // Nor do plans without curtains and radiators, now as before.
+  let all: string = if text.contains(full, "\"fittings\"") { full } else { text.replace(full, "\"screens\"", "\"fittings\":[],\"screens\"") }
+  // Nor do those without dormers or lifts.
+  var told: string = if text.contains(all, "\"dormers\"") { all } else { text.replace(all, "\"sign\":", "\"dormers\":[],\"sign\":") }
+  if not text.contains(told, "\"lifts\"") { told = text.replace(told, "\"sign\":", "\"lifts\":[],\"sign\":") }
+  var held: Plan = match area.Plan_decode(str.view(told)) { ok(made) => made, err(failure) => { return result.err(codec.describe(failure)) }, }
+  if not same(held.schema, SCHEMA) { return result.err(three("the schema is \"", SCHEMA, "\"")) }
+  bent.settle(held)
+  try problem(held)
+  result.ok(held)
+}
+
+// ---------------------------------------------------------------- writing
+fn put(out: ref<string>, words: str) -> unit effects {alloc} { string.append(out, words) }
+fn put_mm(out: ref<string>, name: str, value: i64) -> unit effects {alloc} {
+  put(out, " ")
+  put(out, name)
+  put(out, " ")
+  put(out, said(value))
+}
+fn put_rect(out: ref<string>, r: area.Rect) -> unit effects {alloc} {
+  put(out, " ")
+  put(out, said(r.x0))
+  put(out, ",")
+  put(out, said(r.z0))
+  put(out, " ")
+  put(out, said(area.wide(r)))
+  put(out, "x")
+  put(out, said(area.deep(r)))
+}
+fn quoted(words: str) -> string effects {alloc} { three("\"", text.replace(words, "\"", "'"), "\"") }
+fn put_storey(out: ref<string>, p: ref<Plan>, s: u64) -> unit effects {alloc} {
+  let storey: ref<Storey> = array.borrow(p.storeys, s)
+  put(out, if s < p.below { "cellar " } else { "storey " })
+  put(out, said(storey.high))
+  if str.len(storey.name) > 0 {
+    put(out, " ")
+    put(out, quoted(storey.name))
+  }
+  put(out, "\n")
+  var i: u64 = 0
+  loop {
+    if i == array.len(p.rooms) { break }
+    let r: ref<Room> = array.borrow(p.rooms, i)
+    if r.storey == s {
+      put(out, "room ")
+      put(out, r.key)
+      put(out, " ")
+      put(out, r.use)
+      var k: u64 = 0
+      match bent.outline_of(p, r.key) { some(at) => {
+        put_corners(out, struct.borrow(array.borrow(p.outlines, at), field=corners))
+        k = array.len(r.rects) }, none => {}, }
+      loop {
+        if k == array.len(r.rects) { break }
+        if k > 0 { put(out, " +") }
+        put_rect(out, array.get(r.rects, k))
+        k += 1
+      }
+      put(out, " ")
+      put(out, quoted(r.name))
+      put(out, "\n")
+    }
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == array.len(p.slants) { break }
+    let one: ref<Slant> = array.borrow(p.slants, i)
+    if storey_of(p, one.room) == s {
+      put(out, four("slant ", one.room, " ", one.corner))
+      put(out, two(" ", said(one.a)))
+      if one.b != one.a { put(out, two("x", said(one.b))) }
+      if str.len(one.glazed) > 0 { put(out, two(" ", one.glazed)) }
+      put(out, "\n")
+    }
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == array.len(p.screens) { break }
+    let one: ref<Screen> = array.borrow(p.screens, i)
+    if one.storey == s {
+      put(out, four("screen ", said(one.x0), ",", said(one.z0)))
+      put(out, four(" ", said(one.x1), ",", said(one.z1)))
+      put_mm(out, "thick", one.thick)
+      if one.high > 0 { put_mm(out, "high", one.high) }
+      put(out, " key ")
+      put(out, one.key)
+      put(out, "\n")
+    }
+    i += 1
+  }
+}
+fn put_corners(out: ref<string>, list: ref<array<area.Corner>>) -> unit effects {alloc} {
+  put(out, " corners")
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { return () }
+    let c: area.Corner = array.get(list, i)
+    put(out, four(" ", said(c.x), ",", said(c.z)))
+    if c.round != 0 { put_mm(out, "round", c.round) }
+    if c.far { put(out, " far") }
+    i += 1
+  }
+}
+fn put_opening(out: ref<string>, o: ref<Opening>) -> unit effects {alloc} {
+  put(out, o.kind)
+  put(out, " ")
+  put(out, o.a)
+  put(out, " ")
+  if str.len(o.b) > 0 {
+    put(out, o.b)
+    if str.len(o.side) > 0 {
+      put(out, " on ")
+      put(out, o.side)
+    }
+  } else { put(out, o.side) }
+  if o.at != AUTO { put_mm(out, "at", o.at) }
+  put_mm(out, "wide", o.wide)
+  put_mm(out, "high", o.high)
+  if o.sill != 0 { put_mm(out, "sill", o.sill) }
+  if str.len(o.into) > 0 {
+    put(out, " into ")
+    put(out, o.into)
+  }
+  if not same(o.hinge, "low") {
+    put(out, " hinge ")
+    put(out, o.hinge)
+  }
+  put(out, " key ")
+  put(out, o.key)
+  put(out, "\n")
+}
+pub fn write(p: ref<Plan>) -> string effects {alloc} {
+  var out: string = string.copy("plan ")
+  put(out, quoted(p.name))
+  put(out, "\nouter ")
+  put(out, said(p.outer))
+  put(out, "\ninner ")
+  put(out, said(p.inner))
+  put(out, "\nslab ")
+  put(out, said(p.slab))
+  put(out, "\n")
+  var i: u64 = 0
+  loop {
+    if i == array.len(p.storeys) { break }
+    put_storey(out, p, i)
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == array.len(p.openings) { break }
+    put_opening(out, array.borrow(p.openings, i))
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == array.len(p.stairs) { break }
+    let one: ref<Stairs> = array.borrow(p.stairs, i)
+    put(out, four("stairs ", one.lower, " ", one.upper))
+    put(out, " ")
+    put(out, one.kind)
+    put_rect(out, one.rect)
+    put(out, " up ")
+    put(out, one.up)
+    put(out, "\n")
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == array.len(p.lifts) { break }
+    let one: ref<Lift> = array.borrow(p.lifts, i)
+    put(out, "lift")
+    var k: u64 = 0
+    loop {
+      if k == array.len(one.rooms) { break }
+      put(out, two(" ", str.view(array.borrow(one.rooms, k))))
+      k += 1
+    }
+    put_rect(out, one.rect)
+    put(out, four(" door ", one.door, " key ", two(one.key, "\n")))
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == array.len(p.thick) { break }
+    let one: ref<Thick> = array.borrow(p.thick, i)
+    put(out, four("thick ", one.a, " ", one.b))
+    put(out, " ")
+    put(out, said(one.thick))
+    put(out, "\n")
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == array.len(p.fittings) { break }
+    let one: ref<area.Fitting> = array.borrow(p.fittings, i)
+    // Not of a window that went.
+    if fits_somewhere(p, one.of) {
+      put(out, fit_plan.write(one))
+      put(out, "\n")
+    }
+    i += 1
+  }
+  let roof: ref<Roof> = struct.borrow(p, field=roof)
+  put(out, "roof ")
+  put(out, roof.kind)
+  put(out, " pitch ")
+  put(out, string.from_int(roof.pitch))
+  put_mm(out, "over", roof.over)
+  if str.len(roof.along) > 0 {
+    put(out, " along ")
+    put(out, roof.along)
+  }
+  put(out, "\n")
+  i = 0
+  loop {
+    if i == array.len(p.dormers) { break }
+    let one: ref<Dormer> = array.borrow(p.dormers, i)
+    put(out, two("dormer ", one.side))
+    if (one.at != AUTO) { put_mm(out, "at", one.at) }
+    put_mm(out, "wide", one.wide)
+    put_mm(out, "high", one.high)
+    put_mm(out, "back", one.back)
+    put(out, three(" key ", one.key, "\n"))
+    i += 1
+  }
+  if str.len(p.facade) > 0 {
+    put(out, "facade ")
+    put(out, quoted(p.facade))
+    put(out, "\n")
+  }
+  if str.len(p.sign) > 0 {
+    put(out, "sign ")
+    put(out, quoted(p.sign))
+    put(out, "\n")
+  }
+  out
+}
+
+// ---------------------------------------------------------------- does it make sense
+fn within(v: i64, low: i64, high: i64, what: str) -> result<unit, string> effects {alloc} {
+  if v >= low and v <= high { return result.ok(()) }
+  result.err(four(what, four(" is from ", said(low), " to ", said(high)), " metres, not ", said(v)))
+}
+fn good_key(word: str) -> bool effects {} {
+  if str.len(word) == 0 or str.len(word) > 80 { return false }
+  var i: u64 = 0
+  loop {
+    if i == str.len(word) { return true }
+    let c: u8 = cast.bits(view.get(str.bytes(word), i))
+    if c <= 32 or c == 34 or c == 35 or c == 59 or c == 61 { return false }
+    i += 1
+  }
+  true
+}
+// What is wrong with a plan by itself; whether its doors fit into its walls is asked by walls.make.
+pub fn problem(p: ref<Plan>) -> result<unit, string> effects {alloc} {
+  try within(p.outer, 50, 2000, "the thickness of outer walls")
+  try within(p.inner, 40, 1000, "the thickness of inner walls")
+  try within(p.slab, 150, 2000, "the thickness of floors")
+  if p.inner > p.outer { return result.err("inner walls are not thicker than outer ones") }
+  if array.len(p.storeys) == 0 or array.len(p.storeys) > MOST_STOREYS { return result.err("a plan has 1 to 40 storeys") }
+  if array.len(p.rooms) == 0 { return result.err("the plan has no room") }
+  if array.len(p.rooms) > MOST_ROOMS { return result.err("a plan has at most 400 rooms") }
+  if array.len(p.openings) > MOST_OPENINGS { return result.err("a plan has at most 2000 doors and windows") }
+  if bent.is_free(p) {
+    if array.len(p.slants) > 0 { return result.err("in a plan with rooms drawn by their corners a slanting wall is one more corner: say `corner ROOM north-west cut 1.2` instead of slant") }
+    var n: u64 = 0
+    loop {
+      if n == array.len(p.outlines) { break }
+      try bent.problem(p, n)
+      n += 1
+    }
+  }
+  if array.len(p.slants) > 400 { return result.err("too many slanting walls") }
+  if array.len(p.stairs) > 100 or array.len(p.screens) > 400 or array.len(p.thick) > 400 { return result.err("too many stairs, screens or thick lines") }
+  let under: string = cellar.problem(p)
+  if str.len(under) > 0 { return result.err(under) }
+  var i: u64 = 0
+  loop {
+    if i == array.len(p.storeys) { break }
+    let high: i64 = array.borrow(p.storeys, i).high
+    try within(high, 1800, 20000, "the height of a storey")
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == array.len(p.rooms) { break }
+    try room_problem(p, i)
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == array.len(p.openings) { break }
+    try opening_problem(p, i)
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == array.len(p.stairs) { break }
+    try stairs_problem(p, array.borrow(p.stairs, i))
+    var k: u64 = 0
+    loop {
+      if k == i { break }
+      let a: ref<Stairs> = array.borrow(p.stairs, i)
+      let b: ref<Stairs> = array.borrow(p.stairs, k)
+      if same(a.key, b.key) { return result.err(two("two stairs have the key ", a.key)) }
+      if array.borrow(p.rooms, option.unwrap(room_slot(p, a.lower))).storey == array.borrow(p.rooms, option.unwrap(room_slot(p, b.lower))).storey and area.meets(a.rect, b.rect) { return result.err(three(a.key, " lies on ", b.key)) }
+      k += 1
+    }
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == array.len(p.slants) { break }
+    let one: ref<Slant> = array.borrow(p.slants, i)
+    let at: u64 = match room_slot(p, one.room) { some(v) => v, none => { return result.err(three("a slant is in a room \"", one.room, "\" that is not there")) }, }
+    if is_open_air(struct.borrow(array.borrow(p.rooms, at), field=use)) { return result.err(two("a slanting wall needs a room with walls, not ", one.room)) }
+    if not one_of(one.corner, corners()) { return result.err(three("a corner is north-west, north-east, south-west or south-east, not \"", one.corner, "\"")) }
+    if not same(one.key, four("slant:", one.room, ":", one.corner)) { return result.err("the key of a slant is slant:ROOM:CORNER") }
+    try within(one.a, 200, 30000, "how much a slant takes of a corner")
+    try within(one.b, 200, 30000, "how much a slant takes of a corner")
+    if not (str.len(one.glazed) == 0 or same(one.glazed, "window") or same(one.glazed, "shopfront")) { return result.err(three("in a slanting wall there can be a window or a shopfront, not \"", one.glazed, "\"")) }
+    var k: u64 = 0
+    loop {
+      if k == i { break }
+      if same(struct.borrow(array.borrow(p.slants, k), field=key), one.key) { return result.err(two(one.key, " is there twice")) }
+      k += 1
+    }
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == array.len(p.screens) { break }
+    let one: ref<Screen> = array.borrow(p.screens, i)
+    if not good_key(one.key) { return result.err("a screen's key has no spaces, quotes, ; or =") }
+    if one.storey >= array.len(p.storeys) { return result.err("a screen is on a storey that is not there") }
+    if (one.x0 == one.x1) == (one.z0 == one.z1) or one.x1 < one.x0 or one.z1 < one.z0 { return result.err("a screen runs straight along x or along z") }
+    if one.x0 < -FARTHEST or one.z0 < -FARTHEST or one.x1 > FARTHEST or one.z1 > FARTHEST { return result.err("a screen is more than 500 metres away") }
+    try within(one.thick, 20, 1000, "the thickness of a screen")
+    let high: i64 = array.borrow(p.storeys, one.storey).high
+    try within(one.high, 0, high, "the height of a screen")
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == array.len(p.thick) { break }
+    let one: ref<Thick> = array.borrow(p.thick, i)
+    if not option.is_some(room_slot(p, one.a)) { return result.err(three("there is no room \"", one.a, "\"")) }
+    if not option.is_some(room_slot(p, one.b)) and not is_side(one.b) { return result.err(three("there is no room or side \"", one.b, "\"")) }
+    try within(one.thick, 40, 2000, "the thickness of a wall")
+    i += 1
+  }
+  try fit_plan.problem(p.fittings)
+  let lift: string = lifts.problem(p)
+  if str.len(lift) > 0 { return result.err(lift) }
+  if array.len(p.dormers) > 200 { return result.err("too many dormers") }
+  i = 0
+  loop {
+    if i == array.len(p.dormers) { break }
+    let one: ref<Dormer> = array.borrow(p.dormers, i)
+    if not good_key(one.key) { return result.err("a dormer's key has no spaces, quotes, ; or =") }
+    match dormer_slot(p, one.key) { some(slot) => { if slot != i { return result.err(three("two dormers have the key \"", one.key, "\"")) } }, none => {}, }
+    if not is_side(one.side) { return result.err(two(one.key, " looks north, east, south or west")) }
+    if one.at != AUTO and (one.at < 0 or one.at > 1000000) { return result.err(two(one.key, ": at is metres from the wall's west or north end")) }
+    try within(one.wide, 800, 12000, two(one.key, ": the width"))
+    try within(one.high, 300, 4000, two(one.key, ": the height of the window"))
+    try within(one.back, 0, 10000, two(one.key, ": how far it stands back"))
+    i += 1
+  }
+  let roof: ref<Roof> = struct.borrow(p, field=roof)
+  if not one_of(roof.kind, "flat|gable|hip|shed|none") { return result.err(three("a roof is flat, gable, hip, shed or none, not \"", roof.kind, "\"")) }
+  if roof.pitch < 5 or roof.pitch > 70 { return result.err("the pitch of a roof is from 5 to 70 degrees") }
+  try within(roof.over, 0, 3000, "how far a roof stands over")
+  if str.len(roof.along) > 0 and not one_of(roof.along, "x|z") { return result.err("a roof runs along x or z") }
+  if str.len(p.name) > 200 or str.len(p.sign) > 60 { return result.err("a name has at most 200 letters, a sign at most 60") }
+  result.ok(())
+}
+fn room_problem(p: ref<Plan>, i: u64) -> result<unit, string> effects {alloc} {
+  let r: ref<Room> = array.borrow(p.rooms, i)
+  if not good_key(r.key) or is_side(r.key) { return result.err(three("a room's short word has no spaces, quotes, ; or = and is no side: \"", r.key, "\"")) }
+  if not is_use(r.use) { return result.err(three(r.key, " is for one of ", uses())) }
+  if str.len(r.name) == 0 or str.len(r.name) > 200 { return result.err(two(r.key, " needs a name of 1 to 200 letters")) }
+  if r.storey >= array.len(p.storeys) { return result.err(two(r.key, " is on a storey that is not there")) }
+  if array.len(r.rects) == 0 or array.len(r.rects) > 20 { return result.err(two(r.key, " is made of 1 to 20 rectangles")) }
+  var k: u64 = 0
+  loop {
+    if k == array.len(r.rects) { break }
+    let a: area.Rect = array.get(r.rects, k)
+    if a.x0 < -FARTHEST or a.z0 < -FARTHEST or a.x1 > FARTHEST or a.z1 > FARTHEST { return result.err(two(r.key, " is more than 500 metres away")) }
+    if area.wide(a) < 400 or area.deep(a) < 400 { return result.err(two(r.key, " is less than 0.4 metres wide or deep")) }
+    var m: u64 = 0
+    loop {
+      if m > i { break }
+      let other: ref<Room> = array.borrow(p.rooms, m)
+      if m < i and same(other.key, r.key) { return result.err(three("two rooms are called \"", r.key, "\"")) }
+      var n: u64 = 0
+      loop {
+        if n == array.len(other.rects) or (m == i and n == k) { break }
+        if other.storey == r.storey and not option.is_some(bent.outline_of(p, r.key)) and not option.is_some(bent.outline_of(p, other.key)) and area.meets(a, array.get(other.rects, n)) { return result.err(three(r.key, " lies on ", other.key)) }
+        n += 1
+      }
+      m += 1
+    }
+    k += 1
+  }
+  result.ok(())
+}
+fn opening_problem(p: ref<Plan>, i: u64) -> result<unit, string> effects {alloc} {
+  let o: ref<Opening> = array.borrow(p.openings, i)
+  if not good_key(o.key) { return result.err(three("an opening's key has no spaces, quotes, ; or =: \"", o.key, "\"")) }
+  var k: u64 = 0
+  loop {
+    if k == i { break }
+    if same(struct.borrow(array.borrow(p.openings, k), field=key), o.key) { return result.err(three("two openings have the key \"", o.key, "\"")) }
+    k += 1
+  }
+  if not one_of(o.kind, kinds()) { return result.err(three(o.key, ": the kind is one of ", kinds())) }
+  let a: u64 = match room_slot(p, o.a) { some(v) => v, none => { return result.err(four(o.key, ": there is no room \"", o.a, "\"")) }, }
+  if str.len(o.b) > 0 {
+    match room_slot(p, o.b) {
+      some(b) => { if b == a or array.borrow(p.rooms, a).storey != array.borrow(p.rooms, b).storey { return result.err(two(o.key, ": an opening joins two different rooms of one storey")) } },
+      none => { return result.err(four(o.key, ": there is no room \"", o.b, "\"")) },
+    }
+  } else if not is_side(o.side) and not is_wall(p, o.a, o.side) { return result.err(two(o.key, ": the side is north, east, south or west")) }
+  if str.len(o.side) > 0 and not is_side(o.side) and not is_wall(p, o.a, o.side) { return result.err(two(o.key, ": the side is north, east, south or west")) }
+  if str.len(o.into) > 0 and not same(o.into, o.a) and not same(o.into, o.b) { return result.err(two(o.key, ": a door opens into one of its two rooms")) }
+  if not one_of(o.hinge, "low|high") { return result.err(two(o.key, ": the hinge is low or high")) }
+  if not (same(o.kind, "open") and o.wide == 0) { let _ = try within(o.wide, 300, 60000, two(o.key, ": the width")) }
+  try within(o.high, 200, 20000, two(o.key, ": the height"))
+  try within(o.sill, 0, 10000, two(o.key, ": the sill"))
+  if o.sill != 0 and is_way_through(o.kind) { return result.err(two(o.key, ": a door has no sill")) }
+  if o.at != AUTO and (o.at < 0 or o.at > 1000000) { return result.err(two(o.key, ": at is metres from the wall's west or north end")) }
+  result.ok(())
+}
+fn stairs_problem(p: ref<Plan>, s: ref<Stairs>) -> result<unit, string> effects {alloc} {
+  if not good_key(s.key) { return result.err("a stair's key has no spaces, quotes, ; or =") }
+  let a: u64 = match room_slot(p, s.lower) { some(v) => v, none => { return result.err(three("stairs: there is no room \"", s.lower, "\"")) }, }
+  let b: u64 = match room_slot(p, s.upper) { some(v) => v, none => { return result.err(three("stairs: there is no room \"", s.upper, "\"")) }, }
+  let storey: u64 = array.borrow(p.rooms, a).storey
+  if array.borrow(p.rooms, b).storey != storey + 1 { return result.err("stairs go from a room to one on the next storey up") }
+  if not one_of(s.kind, "straight|turn|spiral") { return result.err("stairs are straight, turn or spiral") }
+  if not is_side(s.up) { return result.err("stairs go up north, east, south or west") }
+  if not stands_in(p, a, s.rect) or not stands_in(p, b, s.rect) { return result.err(two(s.key, " does not lie inside both of its rooms")) }
+  if same(s.kind, "spiral") {
+    let need: i64 = spiral.least(risers(p, storey), array.borrow(p.storeys, storey).high + p.slab) + p.inner
+    if area.wide(s.rect) < need or area.deep(s.rect) < need { return result.err(four(s.key, ": a spiral stair up this storey needs at least ", said(need), " metres each way")) }
+    return result.ok(())
+  }
+  let along: i64 = if same(s.up, "east") or same(s.up, "west") { area.wide(s.rect) } else { area.deep(s.rect) }
+  let across: i64 = if same(s.up, "east") or same(s.up, "west") { area.deep(s.rect) } else { area.wide(s.rect) }
+  let turn: bool = same(s.kind, "turn")
+  if across < (if turn { 1400 } else { 700 }) { return result.err(two(s.key, ": stairs are at least 0.7 metres wide, 1.4 with a turn")) }
+  let need: i64 = stairs_length(p, storey, turn, across, 200)
+  if along < need { return result.err(four(s.key, " is too short: that many steps need at least ", said(need), " metres")) }
+  result.ok(())
+}
+// How long stairs are up a storey with treads this deep; with a turn the landing takes half of the width.
+pub fn stairs_length(p: ref<Plan>, storey: u64, turn: bool, across: i64, tread: i64) -> i64 effects {} {
+  let n: i64 = risers(p, storey)
+  if turn { first_flight(n) * tread + across / 2 } else { (n - 1) * tread }
+}
+// The treads of the first of two flights: the landing is one step, and what is left is as even as it can be.
+pub fn first_flight(steps: i64) -> i64 effects {} { (steps - 1) / 2 }
+fn stands_in(p: ref<Plan>, room: u64, a: area.Rect) -> bool effects {alloc} {
+  if option.is_some(bent.outline_of(p, struct.borrow(array.borrow(p.rooms, room), field=key))) { return bent.holds(p, room, a) }
+  inside(array.borrow(p.rooms, room), a)
+}
+fn inside(r: ref<Room>, a: area.Rect) -> bool effects {alloc} {
+  if not area.is_some(a) { return false }
+  var left: array<area.Rect> = [a]
+  left = area.without_all(left, r.rects)
+  array.len(left) == 0
+}
+// How many steps up a storey: none higher than 18.5 centimetres.
+pub fn risers(p: ref<Plan>, storey: u64) -> i64 effects {} {
+  let high: i64 = array.borrow(p.storeys, storey).high
+  let n: i64 = (high + p.slab + 184) / 185
+  if n < 3 { 3 } else { n }
+}

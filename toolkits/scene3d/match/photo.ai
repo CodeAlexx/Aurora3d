@@ -1,0 +1,726 @@
+// The camera behind one photo. In rooms and streets most straight edges run in three directions that stand square on each
+// other: up, across and into the depth. Edges of one direction meet in one point of the picture (its vanishing point), and
+// where the three points lie gives the lens, the turn of the camera and how much the lens bends lines (Caprile and Torre, 1990;
+// Coughlan and Yuille, 1999). How large everything is cannot be seen in one photo: that takes one known size, or a guess.
+//
+// How it goes: guesses from three random edges at a time, over a range of lenses; the best few are refined by least squares over
+// the lens, the turn, the bend and the camera's height all at once, together with whatever a person has marked. The
+// spread of that fit says how sure each number is, and `words` says it in plain language.
+//
+// The world of the answer: Y up, the floor at 0, the camera at (0, height, 0) looking toward -Z more than toward any other axis.
+module toolkit.scene3d.match.photo
+import "../space.ai" as space
+import "numbers.ai" as numbers
+import "lens.ai" as lens
+import "lines.ai" as lines
+import "picture.ai" as picture
+import std.draw as draw
+import std.float as fl
+import std.math as math
+import std.text as text
+
+// axis: 0 across (X), 1 up (Y), 2 into the depth (Z). Places are in pixels of the photo.
+pub type Rule = struct { axis: u64, a: lens.Spot, b: lens.Spot }
+// A known length. standing: from the foot `a` on the floor to the top `b` straight above it (a door, a person); else between two
+// places on the floor.
+pub type Size = struct { standing: bool, a: lens.Spot, b: lens.Spot, metres: f64 }
+// What a person knows. mm: the lens on a full frame (0: not known), mm_off: how wrong that may be, as a share. height: of the camera
+// above the floor in metres, 0 when not known. bend: the bend of the lens if known. up: which way is up in the picture, as the phone felt it (picture.Said); zero: not known.
+pub type Help = struct { mm: f64 = 0.0, mm_off: f64 = 0.01, height: f64 = 0.0, bend_known: bool = false, bend: f64 = 0.0, seed: u64 = 1,
+  rules: array<Rule>, sizes: array<Size>, up: space.Vec }
+pub fn no_help() -> Help effects {alloc} { Help {rules: array.new(), sizes: array.new(), up: space.zero()} }
+
+// turn takes camera directions to world directions. The numbers ending in _off are one standard deviation: of the lens and the height as
+// a share, of the turns in degrees. across, up, deep: how many edges run each way; agree: the share of all edge length that fits one
+// of them. level: the phone felt which way is up, and the picture says nothing against it. ways[i]: the direction of edge i of `edges` (0, 1, 2, or 3 for none). sized: the height comes from something known.
+pub type Photo = struct { lens: lens.Lens, turn: space.Quat, height: f64, lens_off: f64, tilt_off: f64, roll_off: f64, heading_off: f64,
+  height_off: f64, bend_off: f64, agree: f64, across: u64, up: u64, deep: u64, miss: f64, sized: bool, level: bool, edges: lines.Found, ways: array<u64>, words: array<string> }
+
+pub const USUAL_HEIGHT: f64 = 1.5
+const USUAL_MM: f64 = 28.0
+// One standard deviation of an edge's place, and of a mark set by hand, in pixels of the 1600 pixel picture worked on.
+const EDGE: f64 = 0.4
+const MARK: f64 = 1.5
+pub const WORK_SIDE: u64 = 1600
+
+pub fn camera_place(p: ref<Photo>) -> space.Place effects {} { space.place(p.turn, space.vec(0.0, p.height, 0.0)) }
+// Degrees: how far it looks down (above 0) or up, and how far the picture leans.
+pub fn looks_down(turn: space.Quat) -> f64 effects {} {
+  let way: space.Vec = space.turned(turn, space.vec(0.0, 0.0, -1.0))
+  -space.degrees(fl.asin(space.clamp(way.y, -1.0, 1.0)))
+}
+pub fn leans(turn: space.Quat) -> f64 effects {} {
+  let m: space.Place = space.place(turn, space.zero())
+  space.degrees(fl.atan2(m.x.y, m.y.y))
+}
+pub fn heads(turn: space.Quat) -> f64 effects {} {
+  let way: space.Vec = space.turned(turn, space.vec(0.0, 0.0, -1.0))
+  space.degrees(fl.atan2(-way.x, -way.z))
+}
+
+// ---------------------------------------------------------------- one guess
+// What a guess or a fit knows. log_size: the logarithm of the camera's height.
+type State = struct { lens: lens.Lens, turn: space.Quat, log_size: f64 }
+fn way_of(turn: space.Quat, axis: u64) -> space.Vec effects {} {
+  space.turned(space.back(turn), if axis == 0 { space.vec(1.0, 0.0, 0.0) } else if axis == 1 { space.vec(0.0, 1.0, 0.0) } else { space.vec(0.0, 0.0, 1.0) })
+}
+// The turn whose world axes are these camera-space directions, named so that Y is the most upright and Z the most toward the viewer.
+fn turn_from(one: space.Vec, two: space.Vec, three: space.Vec) -> space.Quat effects {} {
+  var up: space.Vec = one
+  var p: space.Vec = two
+  var q: space.Vec = three
+  if fl.abs(two.y) > fl.abs(up.y) and fl.abs(two.y) >= fl.abs(three.y) {
+    up = two
+    p = one
+  } else { if fl.abs(three.y) > fl.abs(up.y) {
+    up = three
+    q = one
+  } }
+  if up.y < 0.0 { up = space.times(up, -1.0) }
+  var z: space.Vec = if fl.abs(p.z) > fl.abs(q.z) { p } else { q }
+  if z.z < 0.0 { z = space.times(z, -1.0) }
+  // Looking up by more than 24 degrees is looking steeply down as well, only with up and depth changed over; and that is what people do, at a table.
+  if up.z < -0.4 and z.y > 0.35 {
+    let was: space.Vec = up
+    up = z
+    z = space.times(was, -1.0)
+  }
+  let x: space.Vec = space.cross(up, z)
+  // Columns of camera from world; the answer is its inverse.
+  space.back(space.rotation(space.Place {x: x, y: up, z: z, at: space.zero()}))
+}
+type Edge = struct { a: space.Vec, b: space.Vec, mid: space.Vec, half: f64, long: f64 }
+fn edges_seen(found: ref<lines.Found>, l: lens.Lens, most: u64) -> array<Edge> effects {alloc} {
+  var out: array<Edge> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(found.pieces) or i == most { break }
+    let p: lines.Piece = array.get(found.pieces, i)
+    let a: space.Vec = lens.toward(l, p.a)
+    let b: space.Vec = lens.toward(l, p.b)
+    array.push(out, Edge {a: a, b: b, mid: space.times(space.plus(a, b), 0.5), half: 0.5 * p.long, long: p.long})
+    i += 1
+  }
+  out
+}
+// How far, in pixels, the ends of an edge lie from the line through its middle that runs toward d. Large when d is the middle itself.
+fn off_line(e: Edge, d: space.Vec, focal: f64) -> f64 effects {} {
+  let n: space.Vec = space.cross(d, e.mid)
+  let flat: f64 = fl.hypot(n.x, n.y)
+  if flat < 1.0e-6 { return 1.0e6 }
+  // An end on the other side of the vanishing point cannot be.
+  if fl.abs(d.z) > 1.0e-9 {
+    let vx: f64 = -d.x / d.z
+    let vy: f64 = -d.y / d.z
+    if (vx - e.a.x) * (vx - e.b.x) + (vy - e.a.y) * (vy - e.b.y) < 0.0 { return 1.0e6 }
+  }
+  fl.abs(space.dot(n, e.a)) / flat * focal
+}
+fn allowed(e: Edge) -> f64 effects {} { 1.0 + 0.008 * e.half }
+fn misfit(edges: ref<array<Edge>>, focal: f64, x: space.Vec, y: space.Vec, z: space.Vec, most: f64) -> f64 effects {} {
+  var sum: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == array.len(edges) or sum > most { break }
+    let e: Edge = array.get(edges, i)
+    let off: f64 = numbers.least(off_line(e, x, focal), numbers.least(off_line(e, y, focal), off_line(e, z, focal))) / allowed(e)
+    sum = sum + e.long * (if off < 1.0 { off * off } else { 1.0 })
+    i += 1
+  }
+  sum
+}
+fn unlikely(turn: space.Quat, focal: f64, usual: f64, spread: f64) -> f64 effects {} {
+  let f: f64 = fl.log(focal / usual) / spread
+  let lean: f64 = leans(turn) / 12.0
+  // People look down at a table far more often than up at a ceiling; without this a table from above is a ceiling from below.
+  let down: f64 = looks_down(turn)
+  let tilt: f64 = if down >= 0.0 { down / 35.0 } else { down / 19.0 }
+  0.012 * f * f + 0.02 * lean * lean + 0.01 * tilt * tilt
+}
+
+// A turn that is not as the phone felt it. It may still be right: the file may be from another picture.
+fn against(turn: space.Quat, up: space.Vec) -> f64 effects {} {
+  if not felt(up) { return 0.0 }
+  let off: f64 = from_felt(turn, up) / 4.0
+  0.15 * numbers.least(off * off, 1.0)
+}
+
+// ---------------------------------------------------------------- the fit
+type Need = struct { focal: f64, focal_spread: f64, bend_spread: f64, bend: f64, height: f64, count: u64, up: space.Vec }
+// What a phone feels is right to about a degree while a hand holds it.
+const FELT: f64 = 1.0
+fn felt(up: space.Vec) -> bool effects {} { up.x * up.x + up.y * up.y + up.z * up.z > 0.5 }
+// Degrees between the way up of a turn and what was felt.
+fn from_felt(turn: space.Quat, up: space.Vec) -> f64 effects {} { space.degrees(fl.acos(space.clamp(space.dot(way_of(turn, 1), up), -1.0, 1.0))) }
+fn empty_out(a: ref<array<f64>>) -> unit effects {alloc} { loop { match array.pop(a) { some(_) => {}, none => { break }, } } }
+// Every difference between what is seen and what the state says, each divided by how large it may well be.
+fn differences(found: ref<lines.Found>, ways: ref<array<u64>>, trust: ref<array<f64>>, rules: ref<array<Rule>>, sizes: ref<array<Size>>, s: State, need: Need, out: ref<array<f64>>) -> unit effects {alloc} {
+  empty_out(out)
+  let dx: space.Vec = way_of(s.turn, 0)
+  let dy: space.Vec = way_of(s.turn, 1)
+  let dz: space.Vec = way_of(s.turn, 2)
+  let f: f64 = s.lens.focal
+  var i: u64 = 0
+  loop {
+    if i == array.len(found.pieces) { break }
+    let k: u64 = array.get(ways, i)
+    let p: lines.Piece = array.get(found.pieces, i)
+    if k < 3 and p.count > 1 {
+      let d: space.Vec = if k == 0 { dx } else if k == 1 { dy } else { dz }
+      let mid: space.Vec = lens.toward(s.lens, lens.spot(0.5 * (p.a.x + p.b.x), 0.5 * (p.a.y + p.b.y)))
+      let a: space.Vec = space.unit_or(space.cross(d, mid), space.vec(1.0, 0.0, 0.0))
+      let b: space.Vec = space.cross(d, a)
+      var ab: f64 = 0.0
+      var bb: f64 = 0.0
+      var j: u64 = 0
+      loop {
+        if j == p.count { break }
+        let r: space.Vec = lens.toward(s.lens, lens.spot(array.get(found.places, (p.first + j) * 3), array.get(found.places, (p.first + j) * 3 + 1)))
+        ab = ab + space.dot(a, r) * space.dot(b, r)
+        bb = bb + space.dot(b, r) * space.dot(b, r)
+        j += 1
+      }
+      let t: f64 = if bb > 1.0e-18 { -ab / bb } else { 0.0 }
+      let n: space.Vec = space.plus(a, space.times(b, t))
+      // Places along one edge share its faults, so an edge counts as three places however many it has.
+      let k_all: f64 = f / numbers.most(fl.hypot(n.x, n.y), 1.0e-9) / EDGE * fl.sqrt(3.0 / numbers.whole(p.count) * array.get(trust, i))
+      j = 0
+      loop {
+        if j == p.count { break }
+        let r: space.Vec = lens.toward(s.lens, lens.spot(array.get(found.places, (p.first + j) * 3), array.get(found.places, (p.first + j) * 3 + 1)))
+        array.push(out, space.dot(n, r) * k_all)
+        j += 1
+      }
+    }
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == array.len(rules) { break }
+    let rule: Rule = array.get(rules, i)
+    let d: space.Vec = if rule.axis == 0 { dx } else if rule.axis == 1 { dy } else { dz }
+    let a: space.Vec = lens.toward(s.lens, rule.a)
+    let b: space.Vec = lens.toward(s.lens, rule.b)
+    let n: space.Vec = space.cross(d, space.times(space.plus(a, b), 0.5))
+    let flat: f64 = numbers.most(fl.hypot(n.x, n.y), 1.0e-9)
+    array.push(out, space.dot(n, a) / flat * f / MARK * 1.4142)
+    i += 1
+  }
+  let height: f64 = fl.exp(s.log_size)
+  let m: space.Place = space.place(s.turn, space.vec(0.0, height, 0.0))
+  i = 0
+  loop {
+    if i == array.len(sizes) { break }
+    let size: Size = array.get(sizes, i)
+    match floor_at(s.lens, m, size.a, 0.0) {
+      some(foot) => {
+        if size.standing {
+          match lens.seen(s.lens, space.point(space.view_of(m), space.plus(foot, space.vec(0.0, size.metres, 0.0)))) {
+            some(top) => { array.push(out, (top.x - size.b.x) / (MARK * 2.0))
+              array.push(out, (top.y - size.b.y) / MARK) },
+            none => { array.push(out, 300.0)
+              array.push(out, 300.0) },
+          }
+        } else {
+          match floor_at(s.lens, m, size.b, 0.0) {
+            some(other) => { array.push(out, (space.distance(foot, other) / size.metres - 1.0) / fl.hypot(2.0 * MARK / numbers.most(lens.apart(size.a, size.b), 1.0), 0.004)) },
+            none => { array.push(out, 300.0) },
+          }
+        } },
+      none => { array.push(out, 300.0)
+        if size.standing { array.push(out, 300.0) } },
+    }
+    i += 1
+  }
+  array.push(out, fl.log(f / need.focal) / need.focal_spread)
+  array.push(out, (s.lens.bend - need.bend) / need.bend_spread)
+  array.push(out, leans(s.turn) / 25.0)
+  if felt(need.up) {
+    let side: space.Vec = space.unit_or(space.cross(need.up, space.vec(0.0, 0.0, 1.0)), space.vec(1.0, 0.0, 0.0))
+    array.push(out, space.degrees(space.dot(dy, side)) / FELT)
+    array.push(out, space.degrees(space.dot(dy, space.cross(need.up, side))) / FELT)
+  }
+}
+// Where a place in the picture meets the level plane at height `level`; none when it shows something above the horizon.
+pub fn floor_at(l: lens.Lens, m: space.Place, p: lens.Spot, level: f64) -> option<space.Vec> effects {} {
+  let way: space.Vec = space.along(m, lens.toward(l, p))
+  let drop: f64 = m.at.y - level
+  let t: f64 = -drop / way.y
+  if fl.abs(way.y) < 1.0e-9 or not (t > 0.0) or t > 1.0e6 { return option.none() }
+  option.some(space.plus(m.at, space.times(way, t)))
+}
+fn moved(s: State, k: u64, by: f64) -> State effects {} {
+  var l: lens.Lens = s.lens
+  var turn: space.Quat = s.turn
+  var log_size: f64 = s.log_size
+  if k < 3 { turn = space.quat_unit(space.then_by(s.turn, numbers.turn_by(space.vec(if k == 0 { by } else { 0.0 }, if k == 1 { by } else { 0.0 }, if k == 2 { by } else { 0.0 })))) }
+  if k == 3 { l.focal = l.focal * fl.exp(by) }
+  if k == 4 { l.bend = l.bend + by }
+  if k == 5 { log_size = log_size + by }
+  State {lens: l, turn: turn, log_size: log_size}
+}
+fn product(a: ref<array<f64>>, b: ref<array<f64>>) -> f64 effects {} {
+  var sum: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == array.len(a) { break }
+    sum = sum + array.get(a, i) * array.get(b, i)
+    i += 1
+  }
+  sum
+}
+type Fitted = struct { state: State, cost: f64, count: u64, normal: array<f64> }
+// Levenberg and Marquardt with slopes by small differences. unknowns: 5, or 6 with the height.
+fn refine(found: ref<lines.Found>, ways: ref<array<u64>>, trust: ref<array<f64>>, rules: ref<array<Rule>>, sizes: ref<array<Size>>, start: State, need: Need, most_rounds: u64) -> Fitted effects {alloc} {
+  let n: u64 = need.count
+  var rounds: u64 = most_rounds
+  var s: State = start
+  var now: array<f64> = array.new()
+  var a: array<f64> = array.new()
+  var b: array<f64> = array.new()
+  differences(found, ways, trust, rules, sizes, s, need, now)
+  var cost: f64 = product(now, now)
+  var damp: f64 = 0.001
+  var normal: array<f64> = numbers.zeros(n * n)
+  var round: u64 = 0
+  loop {
+    let last: bool = round >= rounds
+    var slopes: array<array<f64>> = array.new()
+    var k: u64 = 0
+    loop {
+      if k == n { break }
+      let h: f64 = 0.00002
+      differences(found, ways, trust, rules, sizes, moved(s, k, h), need, a)
+      differences(found, ways, trust, rules, sizes, moved(s, k, -h), need, b)
+      var column: array<f64> = array.new()
+      var i: u64 = 0
+      loop {
+        if i == array.len(a) { break }
+        array.push(column, (array.get(a, i) - array.get(b, i)) / (2.0 * h))
+        i += 1
+      }
+      array.push(slopes, column)
+      k += 1
+    }
+    var g: array<f64> = numbers.zeros(n)
+    k = 0
+    loop {
+      if k == n { break }
+      array.set(g, k, -product(array.borrow(slopes, k), now))
+      var j: u64 = 0
+      loop {
+        if j > k { break }
+        let sum: f64 = product(array.borrow(slopes, k), array.borrow(slopes, j))
+        array.set(normal, k * n + j, sum)
+        array.set(normal, j * n + k, sum)
+        j += 1
+      }
+      k += 1
+    }
+    if last { break }
+    var better: bool = false
+    var tries: u64 = 0
+    var gain: f64 = 0.0
+    loop {
+      if tries == 8 { break }
+      var m: array<f64> = array.copy(array.view(normal))
+      var x: array<f64> = array.copy(array.view(g))
+      k = 0
+      loop {
+        if k == n { break }
+        array.set(m, k * n + k, array.get(m, k * n + k) * (1.0 + damp) + 1.0e-9)
+        k += 1
+      }
+      if numbers.solve_even(m, x, n) {
+        var next: State = moved(moved(moved(s, 0, array.get(x, 0)), 1, array.get(x, 1)), 2, array.get(x, 2))
+        next = moved(moved(next, 3, space.clamp(array.get(x, 3), -0.4, 0.4)), 4, space.clamp(array.get(x, 4), -0.15, 0.15))
+        if n > 5 { next = moved(next, 5, space.clamp(array.get(x, 5), -1.0, 1.0)) }
+        differences(found, ways, trust, rules, sizes, next, need, a)
+        let there: f64 = product(a, a)
+        if there < cost and next.lens.bend > -0.6 and next.lens.bend < 0.6 {
+          gain = cost - there
+          s = next
+          cost = there
+          let _ = ref.swap(now, array.copy(array.view(a)))
+          damp = numbers.most(damp * 0.2, 1.0e-9)
+          better = true
+          break
+        }
+      }
+      damp = damp * 6.0
+      tries += 1
+    }
+    round += 1
+    if not better or gain < 1.0e-7 * cost { rounds = round }
+  }
+  Fitted {state: s, cost: cost, count: array.len(now), normal: normal}
+}
+
+// Which way each edge runs, and how far it is off. Returns the misfit as in `misfit`, over all edges.
+fn sort_out(found: ref<lines.Found>, s: State, strict: f64, ways: ref<array<u64>>, trust: ref<array<f64>>) -> f64 effects {alloc} {
+  var edges: array<Edge> = edges_seen(found, s.lens, array.len(found.pieces))
+  loop { match array.pop(ways) { some(_) => {}, none => { break }, } }
+  empty_out(trust)
+  var sum: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == array.len(edges) { break }
+    let e: Edge = array.get(edges, i)
+    var best: u64 = 3
+    var least: f64 = strict
+    var second: f64 = 1.0e9
+    var k: u64 = 0
+    loop {
+      if k == 3 { break }
+      let off: f64 = off_line(e, way_of(s.turn, k), s.lens.focal) / allowed(e)
+      if off < least {
+        second = if best < 3 { least } else { 1.0e9 }
+        least = off
+        best = k
+      } else { if off < second { second = off } }
+      k += 1
+    }
+    sum = sum + e.long * (if least < 1.0 { least * least } else { 1.0 })
+    // An edge that fits two directions says nothing about either.
+    if best < 3 and second < strict and second < 2.0 * least + 0.6 { best = 3 }
+    let ratio: f64 = 2.0 * least
+    array.push(ways, best)
+    array.push(trust, 1.0 / (1.0 + ratio * ratio))
+    i += 1
+  }
+  sum
+}
+pub fn digits(v: f64, n: u64) -> string effects {alloc} { math.format_fixed(v, cast.wrap(n)) }
+fn scaled_spot(p: lens.Spot, k: f64) -> lens.Spot effects {} { lens.spot(p.x * k, p.y * k) }
+
+// `source` in full size; places in `help` are its pixels, and so is the lens of the answer. The edges stay in the size worked on
+// (edges.wide x edges.high), which `edge_scale` turns into the photo's.
+pub fn solve(source: ref<draw.Surface>, help: ref<Help>) -> Photo effects {alloc} {
+  solve_lines(edges_in(source), help, cast.float(picture.across(source)), cast.float(picture.down(source)))
+}
+pub fn edges_in(source: ref<draw.Surface>) -> lines.Found effects {alloc} {
+  let size: lens.Spot = picture.size_within(picture.across(source), picture.down(source), WORK_SIDE)
+  let w: u64 = cast.sat(size.x)
+  let h: u64 = cast.sat(size.y)
+  var small: lines.Grey = if w == picture.across(source) { lines.grey(source) } else { lines.grey(picture.sized(source, w, h)) }
+  // What is hardly there in a dark photo is still there.
+  lines.brighten(small)
+  lines.find(small, numbers.most(12.0, 0.02 * fl.hypot(size.x, size.y)), 0.0)
+}
+pub fn edge_scale(p: ref<Photo>) -> f64 effects {} { p.lens.width / cast.float(p.edges.wide) }
+
+// The best turn for one lens, out of random threes of edges.
+type Guess = struct { turn: space.Quat, cost: f64 }
+fn guess(edges: ref<array<Edge>>, l: lens.Lens, usual: f64, total: f64, up: space.Vec, dice: ref<numbers.Dice>) -> Guess effects {alloc} {
+  var top: f64 = 1.0e300
+  var top_turn: space.Quat = space.still()
+  var chosen: array<u64> = array.new()
+  var trial: u64 = 0
+  // With up known one level edge gives all three directions. So a photo with hardly an upright edge is no riddle.
+  if felt(up) {
+    loop {
+      if trial == array.len(edges) or trial == 160 { break }
+      let e: Edge = array.get(edges, trial)
+      trial += 1
+      let one: space.Vec = space.cross(space.unit_or(space.cross(e.a, e.b), space.zero()), up)
+      if space.length(one) < 0.02 { continue }
+      let d1: space.Vec = space.unit_or(one, space.zero())
+      let d2: space.Vec = space.cross(up, d1)
+      let cost: f64 = misfit(edges, l.focal, d1, up, d2, top)
+      if cost < top {
+        // Up is known here, so there is no asking which of the three it is.
+        let z: space.Vec = if fl.abs(d1.z) > fl.abs(d2.z) { d1 } else { d2 }
+        let toward: space.Vec = if z.z < 0.0 { space.times(z, -1.0) } else { z }
+        let turn: space.Quat = space.back(space.rotation(space.Place {x: space.cross(up, toward), y: up, z: toward, at: space.zero()}))
+        let all: f64 = cost + total * unlikely(turn, l.focal, usual, 0.6)
+        if all < top {
+          top = all
+          top_turn = turn
+        }
+      }
+    }
+    trial = 0
+  }
+  loop {
+    if trial == 500 or array.len(edges) < 3 { break }
+    trial += 1
+    // Long edges first: half of the time from the longest forty.
+    numbers.pick(dice, if trial % 2 == 0 and array.len(edges) > 40 { 40 } else { array.len(edges) }, 3, chosen)
+    let e0: Edge = array.get(edges, array.get(chosen, 0))
+    let e1: Edge = array.get(edges, array.get(chosen, 1))
+    let e2: Edge = array.get(edges, array.get(chosen, 2))
+    let one: space.Vec = space.cross(space.unit_or(space.cross(e0.a, e0.b), space.zero()), space.unit_or(space.cross(e1.a, e1.b), space.zero()))
+    if space.length(one) < 0.002 { continue }
+    let d1: space.Vec = space.unit_or(one, space.zero())
+    let two: space.Vec = space.cross(space.unit_or(space.cross(e2.a, e2.b), space.zero()), d1)
+    if space.length(two) < 0.02 { continue }
+    let d2: space.Vec = space.unit_or(two, space.zero())
+    let d3: space.Vec = space.cross(d1, d2)
+    let cost: f64 = misfit(edges, l.focal, d1, d2, d3, top)
+    if cost < top {
+      let turn: space.Quat = turn_from(d1, d2, d3)
+      let all: f64 = cost + total * (unlikely(turn, l.focal, usual, 0.6) + against(turn, up))
+      if all < top {
+        top = all
+        top_turn = turn
+      }
+    }
+  }
+  Guess {turn: top_turn, cost: top}
+}
+// The same from edges that were found already.
+pub fn solve_lines(source: lines.Found own, help: ref<Help>, full_wide: f64, full_high: f64) -> Photo effects {alloc} {
+  var found: lines.Found = source
+  let width: f64 = cast.float(found.wide)
+  let height: f64 = cast.float(found.high)
+  let down: f64 = width / full_wide
+  var rules: array<Rule> = array.new()
+  var sizes: array<Size> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(help.rules) { break }
+    let r: Rule = array.get(help.rules, i)
+    array.push(rules, Rule {axis: r.axis, a: scaled_spot(r.a, down), b: scaled_spot(r.b, down)})
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == array.len(help.sizes) { break }
+    let r: Size = array.get(help.sizes, i)
+    array.push(sizes, Size {standing: r.standing, a: scaled_spot(r.a, down), b: scaled_spot(r.b, down), metres: r.metres})
+    i += 1
+  }
+  let known: bool = help.mm > 0.0
+  let usual: f64 = lens.pixels_of(if known { help.mm } else { USUAL_MM }, width, height)
+  let free: bool = help.height <= 0.0 and array.len(sizes) > 0
+  let need: Need = Need {focal: usual, focal_spread: if known { numbers.most(help.mm_off, 0.0005) } else { 0.45 }, bend: if help.bend_known { help.bend } else { 0.0 },
+    bend_spread: if help.bend_known { 0.001 } else { 0.05 }, height: help.height, count: if free { 6 } else { 5 }, up: help.up}
+  let start_size: f64 = fl.log(if help.height > 0.0 { help.height } else { USUAL_HEIGHT })
+
+  // Guesses. Marked edges take part like found ones, only heavier.
+  var best: array<State> = array.new()
+  var costs: array<f64> = array.new()
+  var dice: numbers.Dice = numbers.dice(help.seed)
+  let lens_steps: u64 = if known { 1 } else { 11 }
+  let bend_steps: u64 = if help.bend_known { 1 } else { 4 }
+  var all_long: f64 = 0.0
+  i = 0
+  loop {
+    if i == array.len(found.pieces) { break }
+    all_long = all_long + array.get(found.pieces, i).long
+    i += 1
+  }
+  var step: u64 = 0
+  loop {
+    if step == lens_steps * bend_steps { break }
+    var l: lens.Lens = lens.straight(width, height, usual)
+    if not known { l.focal = lens.pixels_of(12.0 * fl.exp(0.21 * numbers.whole(step / bend_steps)), width, height) }
+    let b: u64 = step % bend_steps
+    l.bend = if help.bend_known { help.bend } else if b == 0 { 0.0 } else if b == 1 { -0.06 } else if b == 2 { -0.15 } else { 0.06 }
+    step += 1
+    var edges: array<Edge> = edges_seen(found, l, 160)
+    i = 0
+    loop {
+      if i == array.len(rules) { break }
+      let r: Rule = array.get(rules, i)
+      let long: f64 = numbers.most(lens.apart(r.a, r.b), 1.0)
+      let a: space.Vec = lens.toward(l, r.a)
+      let c: space.Vec = lens.toward(l, r.b)
+      array.push(edges, Edge {a: a, b: c, mid: space.times(space.plus(a, c), 0.5), half: 0.5 * long, long: long + 0.1 * all_long})
+      i += 1
+    }
+    let one: Guess = guess(edges, l, usual, all_long * (1.0 + 0.1 * numbers.whole(array.len(rules))), help.up, dice)
+    if one.cost < 1.0e299 {
+      array.push(best, State {lens: l, turn: one.turn, log_size: start_size})
+      array.push(costs, one.cost)
+    }
+  }
+  var ways: array<u64> = array.new()
+  var trust: array<f64> = array.new()
+  var final_state: State = State {lens: lens.Lens {width: width, height: height, focal: usual, mid_x: 0.5 * width, mid_y: 0.5 * height, bend: need.bend}, turn: space.still(), log_size: start_size}
+  var final_cost: f64 = 1.0e300
+  var tries: u64 = 0
+  loop {
+    if tries == 8 or array.len(costs) == 0 { break }
+    tries += 1
+    var low: u64 = 0
+    i = 1
+    loop {
+      if i >= array.len(costs) { break }
+      if array.get(costs, i) < array.get(costs, low) { low = i }
+      i += 1
+    }
+    if array.get(costs, low) >= 1.0e299 { break }
+    var s: State = array.get(best, low)
+    array.set(costs, low, 1.0e300)
+    if free { s.log_size = first_size(s, sizes, start_size) }
+    var round: u64 = 0
+    loop {
+      if round == 5 { break }
+      let _ = sort_out(found, s, if round == 0 { 2.5 } else if round < 3 { 1.6 } else { 1.0 }, ways, trust)
+      s = refine(found, ways, trust, rules, sizes, s, need, 12).state
+      round += 1
+    }
+    let bent: f64 = (s.lens.bend - need.bend) / 0.1
+    let cost: f64 = sort_out(found, s, 1.0, ways, trust) + all_long * (unlikely(s.turn, s.lens.focal, usual, if known { 0.05 } else { 0.6 }) + 0.03 * bent * bent + against(s.turn, help.up))
+    if cost < final_cost {
+      final_cost = cost
+      final_state = s
+    }
+  }
+  if free and array.len(best) == 0 { final_state.log_size = first_size(final_state, sizes, start_size) }
+  let _ = sort_out(found, final_state, 1.0, ways, trust)
+  let fit: Fitted = refine(found, ways, trust, rules, sizes, final_state, need, 20)
+  final_state = fit.state
+  let _ = sort_out(found, final_state, 1.0, ways, trust)
+
+  // How sure. Marks and edges that fit worse than expected make everything less sure in proportion.
+  let extra: f64 = numbers.most(1.0, fl.sqrt(fit.cost / numbers.most(1.0, numbers.whole(fit.count) - numbers.whole(need.count))))
+  var offs: array<f64> = array.repeat(1.0, 6)
+  let n: u64 = need.count
+  var normal: array<f64> = array.copy(array.view(fit.normal))
+  match numbers.undo_even(normal, n) {
+    some(value) => { var spread: array<f64> = value
+      i = 0
+      loop {
+        if i == n { break }
+        array.set(offs, i, extra * fl.sqrt(numbers.most(array.get(spread, i * n + i), 0.0)))
+        i += 1
+      } },
+    none => {},
+  }
+  // Known lengths that ask for different heights of the camera say how far to trust them.
+  var asked: array<f64> = array.new()
+  i = 0
+  loop {
+    if i == array.len(sizes) { break }
+    var one: array<Size> = [array.get(sizes, i)]
+    let h: f64 = first_size(final_state, one, -1.0e9)
+    if h > -1.0e8 { array.push(asked, h) }
+    i += 1
+  }
+  let quarrel: f64 = if array.len(asked) > 1 { 0.5 * (numbers.quantile(asked, 1.0) - numbers.quantile(asked, 0.0)) } else { 0.0 }
+  let size_off: f64 = if free { numbers.most(array.get(offs, 5), quarrel) } else if help.height > 0.0 { 0.0 } else { 0.25 }
+  var out: Photo = Photo {lens: final_state.lens, turn: final_state.turn, height: fl.exp(final_state.log_size), lens_off: array.get(offs, 3), tilt_off: space.degrees(array.get(offs, 0)),
+    heading_off: space.degrees(array.get(offs, 1)), roll_off: space.degrees(array.get(offs, 2)), height_off: size_off,
+    bend_off: array.get(offs, 4), agree: 0.0, across: 0, up: 0, deep: 0, miss: 0.0, sized: free or help.height > 0.0, level: felt(help.up) and from_felt(final_state.turn, help.up) < 3.0, edges: found, ways: ways, words: array.new()}
+  var fitting: f64 = 0.0
+  var misses: f64 = 0.0
+  i = 0
+  loop {
+    if i == array.len(out.ways) { break }
+    let e: lines.Piece = array.get(out.edges.pieces, i)
+    let long: f64 = e.long
+    let k: u64 = array.get(out.ways, i)
+    if k < 3 {
+      fitting = fitting + long
+      let a: space.Vec = lens.toward(out.lens, e.a)
+      let b: space.Vec = lens.toward(out.lens, e.b)
+      let off: f64 = off_line(Edge {a: a, b: b, mid: space.times(space.plus(a, b), 0.5), half: 0.5 * long, long: long}, way_of(out.turn, k), out.lens.focal)
+      misses = misses + long * off * off
+    }
+    if k == 0 { out.across = out.across + 1 }
+    if k == 1 { out.up = out.up + 1 }
+    if k == 2 { out.deep = out.deep + 1 }
+    i += 1
+  }
+  if all_long > 0.0 { out.agree = fitting / all_long }
+  if fitting > 0.0 { out.miss = fl.sqrt(misses / fitting) }
+  out.lens = lens.resized(out.lens, full_wide, full_high)
+  tell(out, help)
+  out
+}
+// The camera's height that a size asks for when everything else is right, as a logarithm.
+fn first_size(s: State, sizes: ref<array<Size>>, otherwise: f64) -> f64 effects {alloc} {
+  let m: space.Place = space.place(s.turn, space.vec(0.0, 1.0, 0.0))
+  var list: array<f64> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(sizes) { break }
+    let size: Size = array.get(sizes, i)
+    match floor_at(s.lens, m, size.a, 0.0) {
+      some(foot) => {
+        if size.standing {
+          // Along the ray through the top, the place nearest to the upright line over the foot.
+          let way: space.Vec = space.along(m, lens.toward(s.lens, size.b))
+          let flat: f64 = way.x * way.x + way.z * way.z
+          let t: f64 = (way.x * foot.x + way.z * foot.z) / numbers.most(flat, 1.0e-12)
+          let high: f64 = 1.0 + t * way.y
+          if t > 0.0 and high > 0.01 { array.push(list, size.metres / high) }
+        } else { match floor_at(s.lens, m, size.b, 0.0) { some(other) => { if space.distance(foot, other) > 1.0e-6 { array.push(list, size.metres / space.distance(foot, other)) } }, none => {}, } }
+      },
+      none => {},
+    }
+    i += 1
+  }
+  if array.len(list) == 0 { return otherwise }
+  fl.log(space.clamp(numbers.median(list), 0.02, 500.0))
+}
+
+// ---------------------------------------------------------------- in words
+// 2 good, 1 fair, 0 a guess.
+pub fn lens_grade(p: ref<Photo>) -> u64 effects {} { if p.lens_off < 0.05 { 2 } else if p.lens_off < 0.15 { 1 } else { 0 } }
+pub fn turn_grade(p: ref<Photo>) -> u64 effects {} {
+  let worst: f64 = numbers.most(p.tilt_off, numbers.most(p.roll_off, p.heading_off))
+  // A direction that one or two edges speak for may be any direction; level needs uprights, and two directions fix the third.
+  let upright: bool = p.up >= 4 or p.level
+  let ways: u64 = (if upright { 1 } else { 0 }) + (if p.across >= 4 { 1 } else { 0 }) + (if p.deep >= 4 { 1 } else { 0 })
+  if ways < 2 { return 0 }
+  if not upright { return if worst < 3.0 and p.agree > 0.25 { 1 } else { 0 } }
+  if worst < 0.7 and p.agree > 0.4 { 2 } else if worst < 3.0 and p.agree > 0.25 { 1 } else { 0 }
+}
+pub fn size_grade(p: ref<Photo>) -> u64 effects {} { if not p.sized { 0 } else if p.height_off < 0.04 { 2 } else if p.height_off < 0.12 { 1 } else { 0 } }
+pub fn grade_word(g: u64) -> str effects {} { if g == 2 { "good" } else if g == 1 { "fair" } else { "a guess" } }
+// Says the numbers again after `lens`, `turn` or `height` were changed.
+pub fn tell(p: ref<Photo>, help: ref<Help>) -> unit effects {alloc} {
+  loop { match array.pop(p.words) { some(_) => {}, none => { break }, } }
+  var line: string = string.copy("lens ")
+  string.append(line, digits(lens.millimetres(p.lens), 1))
+  string.append(line, " mm on a full frame, give or take ")
+  string.append(line, digits(100.0 * p.lens_off, 1))
+  string.append(line, " percent (")
+  string.append(line, grade_word(lens_grade(p)))
+  string.append(line, if help.mm > 0.0 { ", from what was said)" } else { ")" })
+  array.push(p.words, line)
+  let down: f64 = looks_down(p.turn)
+  line = string.copy(if down >= 0.0 { "looks down " } else { "looks up " })
+  string.append(line, digits(fl.abs(down), 2))
+  string.append(line, " and leans ")
+  string.append(line, digits(leans(p.turn), 2))
+  string.append(line, " degrees, give or take ")
+  string.append(line, digits(numbers.most(p.tilt_off, p.roll_off), 2))
+  string.append(line, " (")
+  string.append(line, grade_word(turn_grade(p)))
+  string.append(line, ")")
+  array.push(p.words, line)
+  line = string.copy("camera ")
+  string.append(line, digits(p.height, 2))
+  if p.sized {
+    string.append(line, " m above the floor, give or take ")
+    string.append(line, digits(100.0 * p.height_off, 1))
+    string.append(line, " percent (")
+    string.append(line, grade_word(size_grade(p)))
+    string.append(line, ")")
+  } else { string.append(line, " m above the floor: a guess, for nothing in the photo has a known size yet") }
+  array.push(p.words, line)
+  if fl.abs(p.lens.bend) > 2.0 * p.bend_off and fl.abs(p.lens.bend) > 0.003 {
+    line = string.copy(if p.lens.bend < 0.0 { "the lens bends straight lines outward, " } else { "the lens bends straight lines inward, " })
+    string.append(line, digits(100.0 * fl.abs(p.lens.bend), 1))
+    string.append(line, " percent at the corners")
+    array.push(p.words, line)
+  }
+  line = string.from_int(p.across + p.up + p.deep)
+  string.append(line, " straight edges fit: ")
+  string.append(line, string.from_int(p.up))
+  string.append(line, " upright, ")
+  string.append(line, string.from_int(p.across))
+  string.append(line, " across, ")
+  string.append(line, string.from_int(p.deep))
+  string.append(line, " into the depth; ")
+  string.append(line, digits(100.0 * p.agree, 0))
+  string.append(line, " percent of all edge length")
+  array.push(p.words, line)
+  if lens_grade(p) == 0 { array.push(p.words, string.copy("the photo does not say which lens it was: give --mm, or mark edges into the depth and across with --edge")) }
+  if p.sized and p.height_off > 0.1 and help.height <= 0.0 { array.push(p.words, string.copy("the known lengths do not agree with each other: check their places and metres")) }
+  if turn_grade(p) == 0 { array.push(p.words, string.copy("too few edges agree on what is level: mark some with --edge")) }
+}

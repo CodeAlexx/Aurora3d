@@ -1,0 +1,828 @@
+// Buildings from plans: known measures, tight walls, nothing lying in anything else, ways from the front door to every room, changes that
+// keep ids and furniture, and hundreds of random homes. Judged by the blocks in the scene, not by what the plan code believes.
+//   airc run toolkits/scene3d/buildings/tests/buildings_test.ai --mode release -- SEED HOMES [", more words for every home"]
+module toolkit.scene3d.buildings.buildings_test
+import "../../file.ai" as file
+import "../../library/catalog.ai" as catalog
+import "../../library/use.ai" as use
+import "../../model/bodies.ai" as bodies
+import "../../motion.ai" as motion
+import "../../scene.ai" as scene
+import "../../space.ai" as space
+import "../area.ai" as area
+import "../build.ai" as build
+import "../floor.ai" as floor
+import "../furnish.ai" as furnish
+import "../invent.ai" as invent
+import "../lifts.ai" as lifts
+import "../parts.ai" as parts
+import "../plan.ai" as plan
+import "../walls.ai" as walls
+import std.float as fl
+import std.testing as t
+import std.text as text
+
+pub fn good_plan(s: ref<t.Suite>, words: str) -> plan.Plan effects {alloc} {
+  match plan.read(words) { ok(p) => p, err(why) => {
+    let _ = t.fail(s, "the plan reads", "a plan", why)
+    plan.create("") }, }
+}
+pub type Made = struct { world: scene.Scene, id: u64, lib: bodies.Bodies }
+pub fn built(s: ref<t.Suite>, p: ref<plan.Plan>, form: u64) -> Made effects {alloc} {
+  var out: Made = Made {world: scene.create("test"), id: 0, lib: bodies.empty()}
+  let none: array<byte> = array.new()
+  match build.add(struct.borrow(out, field=world), struct.borrow(out, field=lib), p, "", 0, form, space.zero(), 0.0, 0.0, array.view(none)) { ok(id) => { out.id = id }, err(why) => { let _ = t.fail(s, "the building is made", "ok", why) }, }
+  out
+}
+pub fn furnished(s: ref<t.Suite>, made: ref<Made>, style: str, seed: u64) -> u64 effects {alloc} {
+  var wish: furnish.Wish = furnish.Wish {style: string.copy(style), seed: seed, room: string.new(), again: false}
+  match furnish.apply(struct.borrow(made, field=world), made.id, wish) { ok(n) => n, err(why) => {
+    let _ = t.fail(s, "it is furnished", "ok", why)
+    0 }, }
+}
+
+// ---------------------------------------------------------------- the blocks as boxes in the world
+// The frame of a window's wing is a ring; as a box it stands for its pane as well. thing: the library thing it belongs to, or 0. leaf: part of a door that opens. body: no upright box along the walls, such as a slope or the rail of a spiral stair.
+pub type Solid = struct { low: space.Vec, high: space.Vec, id: u64, thing: u64, leaf: bool, body: bool, slot: u64 }
+fn ends(world: ref<scene.Scene>, slot: u64, tail: str) -> bool effects {alloc} { text.ends_with(scene.name_at(world, scene.OBJECTS, slot), tail) }
+pub fn solids(world: ref<scene.Scene>) -> array<Solid> effects {alloc} {
+  var out: array<Solid> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(world.objects) { return out }
+    let e: ref<scene.Object> = array.borrow(world.objects, i)
+    if scene.is_shape(str.view(struct.borrow(e, field=kind))) {
+      let m: space.Place = motion.object_place(world, i, 0.0)
+      let h: space.Vec = space.times(e.size, 0.5)
+      let far: space.Vec = space.vec(fl.abs(m.x.x) * h.x + fl.abs(m.y.x) * h.y + fl.abs(m.z.x) * h.z, fl.abs(m.x.y) * h.x + fl.abs(m.y.y) * h.y + fl.abs(m.z.y) * h.z, fl.abs(m.x.z) * h.x + fl.abs(m.y.z) * h.y + fl.abs(m.z.z) * h.z)
+      var thing: u64 = 0
+      var leaf: bool = false
+      var at: u64 = e.parent
+      loop {
+        if at == 0 { break }
+        let up: u64 = option.unwrap(scene.slot_of(world, scene.OBJECTS, at))
+        if str.len(str.view(scene.note(world, at, "library"))) > 0 { thing = at }
+        if thing == 0 and (ends(world, up, "-door") or ends(world, up, "-door 2")) { leaf = true }
+        at = array.borrow(world.objects, up).parent
+      }
+      array.push(out, Solid {low: space.minus(m.at, far), high: space.plus(m.at, far), id: e.id, thing: thing, leaf: leaf, body: (scene.is_body(e) and not text.ends_with(str.view(struct.borrow(e, field=name)), "-sash")) or fl.abs(m.y.y) < 0.999 or (thing == 0 and fl.abs(m.x.x) > 0.001 and fl.abs(m.x.x) < 0.999), slot: i})
+    }
+    i += 1
+  }
+  out
+}
+fn lap(a: f64, b: f64, c: f64, d: f64) -> f64 effects {} { floor.low(b, d) - floor.high(a, c) }
+pub fn overlap(a: Solid, b: Solid) -> f64 effects {} { floor.low(lap(a.low.x, a.high.x, b.low.x, b.high.x), floor.low(lap(a.low.y, a.high.y, b.low.y, b.high.y), lap(a.low.z, a.high.z, b.low.z, b.high.z))) }
+fn pair(world: ref<scene.Scene>, a: Solid, b: Solid) -> string effects {alloc} { plan.three(scene.name_at(world, scene.OBJECTS, a.slot), " and ", scene.name_at(world, scene.OBJECTS, b.slot)) }
+fn is_rug(world: ref<scene.Scene>, thing: u64) -> bool effects {alloc} { if thing == 0 { false } else { str.starts_with(str.view(scene.note(world, thing, "library")), "rug|") } }
+fn host(world: ref<scene.Scene>, thing: u64) -> u64 effects {alloc} { match text.parse_u64(str.view(scene.note(world, thing, "with"))) { some(v) => v, none => 0, } }
+// Nothing lies in anything else, by more than a tenth of a millimetre for walls and a millimetre for furniture.
+pub fn no_overlaps(world: ref<scene.Scene>, list: ref<array<Solid>>) -> string effects {alloc} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { return string.new() }
+    let a: Solid = array.get(list, i)
+    var k: u64 = 0
+    loop {
+      if k == i or a.body { break }
+      let b: Solid = array.get(list, k)
+      k += 1
+      // Feet stand on rugs, a centimetre thick.
+      if is_rug(world, a.thing) or is_rug(world, b.thing) { continue }
+      if b.body or (a.thing != 0 and a.thing == b.thing) { continue }
+      let deep: f64 = overlap(a, b)
+      if deep <= (if a.thing != 0 or b.thing != 0 { 0.001 } else { 0.0001 }) { continue }
+      // Bars hold the glass they cross.
+      if deep < 0.061 and a.thing == 0 and b.thing == 0 { if array.borrow(world.objects, a.slot).parent == array.borrow(world.objects, b.slot).parent and str.len(str.view(scene.note(world, array.borrow(world.objects, a.slot).parent, "plan"))) == 0 and (ends(world, a.slot, "-pane") or ends(world, b.slot, "-pane") or ends(world, b.slot, "-leaf") or text.contains(scene.name_at(world, scene.OBJECTS, a.slot), "bar")) { continue } }
+      // A chair goes under its table, and what stands on one thing may touch another that does.
+      if a.thing != 0 and b.thing != 0 { if host(world, a.thing) == b.thing or host(world, b.thing) == a.thing or (host(world, a.thing) != 0 and host(world, a.thing) == host(world, b.thing)) { continue } }
+      return plan.three(pair(world, a, b), " by ", parts.number(deep))
+    }
+    i += 1
+  }
+  string.new()
+}
+
+// ---------------------------------------------------------------- tight
+fn cut(marks: ref<array<f64>>, v: f64) -> unit effects {alloc} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(marks) { break }
+    if fl.abs(array.get(marks, i) - v) < 0.000001 { return () }
+    if array.get(marks, i) > v { break }
+    i += 1
+  }
+  array.push(marks, v)
+  var k: u64 = array.len(marks) - 1
+  loop {
+    if k == i { return () }
+    array.swap(marks, k, k - 1)
+    k -= 1
+  }
+}
+// Air from outside at this height, through every gap however thin: 1 solid, 2 reached. Empty when it gets into no room.
+fn leaks(list: ref<array<Solid>>, y: f64, p: ref<plan.Plan>, shell: ref<walls.Shell>, storey: u64, middle: area.Rect) -> string effects {alloc} {
+  var xs: array<f64> = array.new()
+  var zs: array<f64> = array.new()
+  var here: array<Solid> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { break }
+    let a: Solid = array.get(list, i)
+    i += 1
+    if a.thing != 0 or a.body or a.low.y > y or a.high.y < y { continue }
+    array.push(here, a)
+    cut(xs, a.low.x)
+    cut(xs, a.high.x)
+    cut(zs, a.low.z)
+    cut(zs, a.high.z)
+  }
+  cut(xs, -500.0)
+  cut(xs, 500.0)
+  cut(zs, -500.0)
+  cut(zs, 500.0)
+  let nx: u64 = array.len(xs) - 1
+  let nz: u64 = array.len(zs) - 1
+  let free: u8 = 0
+  var g: floor.Grid = floor.Grid {x: 0.0, z: 0.0, wide: nx, deep: nz, cells: array.repeat(free, nx * nz)}
+  i = 0
+  loop {
+    if i == nx * nz { break }
+    let x: f64 = (array.get(xs, i % nx) + array.get(xs, i % nx + 1)) * 0.5
+    let z: f64 = (array.get(zs, i / nx) + array.get(zs, i / nx + 1)) * 0.5
+    var k: u64 = 0
+    loop {
+      if k == array.len(here) { break }
+      let a: Solid = array.get(here, k)
+      if x > a.low.x and x < a.high.x and z > a.low.z and z < a.high.z {
+        array.set(g.cells, i, 1)
+        break
+      }
+      k += 1
+    }
+    i += 1
+  }
+  floor.flood(g, 0)
+  i = 0
+  loop {
+    if i == array.len(p.rooms) { return string.new() }
+    let r: ref<plan.Room> = array.borrow(p.rooms, i)
+    if r.storey == storey and not plan.is_open_air(r.use) {
+      var clear: array<area.Rect> = walls.clear_floor(p, shell, i)
+      let c: area.Rect = array.get(clear, 0)
+      let x: f64 = plan.metres(c.x0 + 50) - (plan.metres(middle.x0) + plan.metres(middle.x1)) * 0.5
+      let z: f64 = plan.metres(c.z0 + 50) - (plan.metres(middle.z0) + plan.metres(middle.z1)) * 0.5
+      var a: u64 = 0
+      loop {
+        if array.get(xs, a + 1) > x { break }
+        a += 1
+      }
+      var b: u64 = 0
+      loop {
+        if array.get(zs, b + 1) > z { break }
+        b += 1
+      }
+      if array.get(g.cells, b * nx + a) == 2 { return plan.four("air gets into ", r.name, " at the height ", parts.number(y)) }
+    }
+    i += 1
+  }
+  string.new()
+}
+pub fn tight(list: ref<array<Solid>>, p: ref<plan.Plan>, shell: ref<walls.Shell>) -> string effects {alloc} {
+  let b: area.Rect = parts.plan_middle(p, shell)
+  let middle: area.Rect = area.rect((b.x0 + b.x1) / 2, (b.z0 + b.z1) / 2, (b.x0 + b.x1) / 2, (b.z0 + b.z1) / 2)
+  var s: u64 = 0
+  loop {
+    if s == array.len(p.storeys) { break }
+    let base: f64 = plan.metres(array.get(shell.base, s))
+    let high: f64 = plan.metres(array.borrow(p.storeys, s).high)
+    var k: u64 = 0
+    loop {
+      if k == 6 { break }
+      let y: f64 = base + (if k == 0 { 0.01 } else if k == 1 { 0.5 } else if k == 2 { 1.21 } else if k == 3 { 2.05 } else if k == 4 { 2.21 } else { high - 0.01 })
+      let why: string = leaks(list, y, p, shell, s, middle)
+      if str.len(why) > 0 { return why }
+      k += 1
+    }
+    s += 1
+  }
+  covered(list, p, shell, middle)
+}
+// A floor below and a ceiling above every spot of every room, but over and under stairs.
+fn covered(list: ref<array<Solid>>, p: ref<plan.Plan>, shell: ref<walls.Shell>, middle: area.Rect) -> string effects {alloc} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(p.rooms) { return string.new() }
+    let r: ref<plan.Room> = array.borrow(p.rooms, i)
+    var clear: array<area.Rect> = walls.clear_floor(p, shell, i)
+    i += 1
+    let base: f64 = plan.metres(array.get(shell.base, r.storey))
+    let high: f64 = plan.metres(array.borrow(p.storeys, r.storey).high)
+    var down: array<area.Rect> = area.copy(clear)
+    var up: array<area.Rect> = area.copy(clear)
+    var k: u64 = 0
+    loop {
+      if k == array.len(p.stairs) { break }
+      let s: ref<plan.Stairs> = array.borrow(p.stairs, k)
+      if str.eq(s.upper, r.key) { down = area.without(down, parts.stairs_rect(p, shell, s)) }
+      if str.eq(s.lower, r.key) { up = area.without(up, parts.stairs_rect(p, shell, s)) }
+      k += 1
+    }
+    // In a lift's shaft there is a cabin instead.
+    k = 0
+    loop {
+      if k == array.len(p.lifts) { break }
+      let hole: area.Rect = parts.lift_rect(p, shell, array.borrow(p.lifts, k))
+      if lifts.stops_at(p, array.borrow(p.lifts, k), r.storey) {
+        down = area.without(down, hole)
+        if r.storey < lifts.highest(p, array.borrow(p.lifts, k)) { up = area.without(up, hole) }
+      }
+      k += 1
+    }
+    k = 0
+    loop {
+      if k == array.len(list) { break }
+      let a: Solid = array.get(list, k)
+      k += 1
+      if a.thing != 0 or a.body { continue }
+      let foot: area.Rect = area.rect(milli(a.low.x) + middle.x0, milli(a.low.z) + middle.z0, milli(a.high.x) + middle.x0, milli(a.high.z) + middle.z0)
+      if a.low.y < base - 0.05 and a.high.y > base - 0.000001 and a.high.y < base + 0.001 { down = area.without(down, foot) }
+      if a.low.y < base + high + 0.000001 and a.high.y > base + high + 0.05 { up = area.without(up, foot) }
+    }
+    if array.len(down) > 0 { return plan.two(r.name, " has a hole in its floor") }
+    if array.len(up) > 0 and not plan.is_open_air(r.use) { return plan.two(r.name, " has a hole in its ceiling") }
+  }
+  string.new()
+}
+fn milli(v: f64) -> i64 effects {} { cast.sat(fl.round(v * 1000.0)) }
+
+// ---------------------------------------------------------------- ways
+// From the front door to every room, 0.6 metres wide, past the furniture, doors open. Built from the blocks alone.
+pub fn walkable(list: ref<array<Solid>>, p: ref<plan.Plan>, shell: ref<walls.Shell>) -> string effects {alloc} {
+  let b: area.Rect = parts.plan_middle(p, shell)
+  let mx: f64 = (plan.metres(b.x0) + plan.metres(b.x1)) * 0.5
+  let mz: f64 = (plan.metres(b.z0) + plan.metres(b.z1)) * 0.5
+  let door: u64 = match invent.entrance(p) { some(v) => v, none => { return "there is no way in" }, }
+  var reached: array<bool> = array.repeat(false, array.len(p.rooms))
+  // From the ground up, then down into the cellars.
+  var turn: u64 = 0
+  loop {
+    if turn == array.len(p.storeys) { break }
+    let over: u64 = array.len(p.storeys) - p.below
+    let s: u64 = if turn < over { p.below + turn } else { array.len(p.storeys) - 1 - turn }
+    let down: bool = s < p.below
+    let base: f64 = plan.metres(array.get(shell.base, s))
+    var g: floor.Grid = floor.grid(floor.box(plan.metres(area.wide(b)) * -0.5 - 1.5, plan.metres(area.deep(b)) * -0.5 - 1.5, plan.metres(area.wide(b)) * 0.5 + 1.5, plan.metres(area.deep(b)) * 0.5 + 1.5))
+    var i: u64 = 0
+    loop {
+      if i == array.len(list) { break }
+      let a: Solid = array.get(list, i)
+      i += 1
+      if a.leaf or a.low.y > base + 1.9 or a.high.y < base + 0.14 { continue }
+      floor.block(g, floor.box(a.low.x, a.low.z, a.high.x, a.high.z), floor.BODY)
+    }
+    // Holes in the floor are no floor.
+    i = 0
+    loop {
+      if i == array.len(p.stairs) { break }
+      let one: ref<plan.Stairs> = array.borrow(p.stairs, i)
+      let r: area.Rect = parts.stairs_rect(p, shell, one)
+      if array.borrow(p.rooms, option.unwrap(plan.room_slot(p, one.upper))).storey == s { floor.block(g, floor.box(plan.metres(r.x0) - mx, plan.metres(r.z0) - mz, plan.metres(r.x1) - mx, plan.metres(r.z1) - mz), floor.BODY) }
+      i += 1
+    }
+    var from: array<space.Vec> = array.new()
+    if s == p.below {
+      // Before the front door, outside.
+      i = 0
+      loop {
+        if i == array.len(shell.holes) { break }
+        let h: walls.Hole = array.get(shell.holes, i)
+        let w: ref<walls.Wall> = array.borrow(shell.walls, h.wall)
+        if h.opening == door {
+          let along: f64 = (plan.metres(h.from) + plan.metres(h.to)) * 0.5
+          let out: f64 = if walls.indoor(p, w.low) { plan.metres(w.face1) + 0.6 } else { plan.metres(w.face0) - 0.6 }
+          array.push(from, if w.upright { space.vec(out - mx, 0.0, along - mz) } else { space.vec(along - mx, 0.0, out - mz) })
+        }
+        i += 1
+      }
+    }
+    // Up the stairs, or down them, from a room that was reached.
+    i = 0
+    loop {
+      if i == array.len(p.stairs) { break }
+      let one: ref<plan.Stairs> = array.borrow(p.stairs, i)
+      let below: u64 = option.unwrap(plan.room_slot(p, one.lower))
+      let above: u64 = option.unwrap(plan.room_slot(p, one.upper))
+      let up: u64 = if down { below } else { above }
+      if array.borrow(p.rooms, up).storey == s and array.get(reached, if down { above } else { below }) {
+        var place: floor.Room = floor.of(p, shell, up)
+        let m: area.Rect = parts.room_middle(p, shell, up)
+        // The ways of the stairs are the last ones of the room, in their order.
+        var behind: u64 = 1
+        var k: u64 = i + 1
+        loop {
+          if k == array.len(p.stairs) { break }
+          let other: ref<plan.Stairs> = array.borrow(p.stairs, k)
+          if option.unwrap(plan.room_slot(p, other.lower)) == up or option.unwrap(plan.room_slot(p, other.upper)) == up { behind += 1 }
+          k += 1
+        }
+        let way: floor.Way = array.get(place.ways, array.len(place.ways) - behind)
+        array.push(from, space.vec(way.x + (plan.metres(m.x0) + plan.metres(m.x1)) * 0.5 - mx, 0.0, way.z + (plan.metres(m.z0) + plan.metres(m.z1)) * 0.5 - mz))
+      }
+      i += 1
+    }
+    i = 0
+    loop {
+      if i == array.len(from) { break }
+      let v: space.Vec = array.get(from, i)
+      match floor.near(g, v.x, v.z, 0.2) { some(cell) => { floor.flood(g, cell) }, none => { return "somebody who comes in cannot stand there" }, }
+      i += 1
+    }
+    i = 0
+    loop {
+      if i == array.len(p.rooms) { break }
+      let r: ref<plan.Room> = array.borrow(p.rooms, i)
+      if r.storey == s {
+        var clear: array<area.Rect> = walls.clear_floor(p, shell, i)
+        var cell: u64 = 0
+        var there: bool = false
+        loop {
+          if cell == array.len(g.cells) or there { break }
+          if array.get(g.cells, cell) == 2 { there = area.covers(clear, milli(floor.cell_x(g, cell) + mx), milli(floor.cell_z(g, cell) + mz)) }
+          cell += 1
+        }
+        if not there { return plan.two(r.name, " cannot be reached") }
+        array.set(reached, i, true)
+      }
+      i += 1
+    }
+    turn += 1
+  }
+  string.new()
+}
+// All doors open at once: no leaf goes into furniture or a wall.
+pub fn doors_open(made: ref<Made>, p: ref<plan.Plan>) -> string effects {alloc} {
+  var world: scene.Scene = scene.copy(made.world)
+  var i: u64 = 0
+  loop {
+    if i == array.len(p.openings) { break }
+    let o: ref<plan.Opening> = array.borrow(p.openings, i)
+    i += 1
+    if not plan.is_door(o.kind) or str.eq(o.kind, "gate") { continue }
+    let id: u64 = match build.part_id(world, made.id, o.key) { some(v) => v, none => { return plan.two(o.key, " is not there") }, }
+    match use.set_open(world, id, "door", 1.0) { ok(_) => {}, err(_) => { return plan.two(o.key, " does not open") }, }
+    let _ = use.set_open(world, id, "door 2", 1.0)
+  }
+  let list: array<Solid> = solids(world)
+  i = 0
+  loop {
+    if i == array.len(list) { return string.new() }
+    let a: Solid = array.get(list, i)
+    i += 1
+    if not a.leaf { continue }
+    var k: u64 = 0
+    loop {
+      if k == array.len(list) { break }
+      let b: Solid = array.get(list, k)
+      k += 1
+      if b.leaf or b.body or b.low.y > a.high.y - 0.01 or b.high.y < a.low.y + 0.02 { continue }
+      if overlap(a, b) > 0.004 { return plan.two("an open door goes into something: ", pair(world, a, b)) }
+    }
+  }
+  string.new()
+}
+// Nothing taller than the sill right before a window, and every chair looks at its table.
+fn sensible(world: ref<scene.Scene>, building: u64, p: ref<plan.Plan>, list: ref<array<Solid>>) -> string effects {alloc} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(p.openings) { break }
+    let o: ref<plan.Opening> = array.borrow(p.openings, i)
+    i += 1
+    if not (str.eq(o.kind, "window") or str.eq(o.kind, "shopfront")) { continue }
+    let id: u64 = match build.part_id(world, building, o.key) { some(v) => v, none => { return plan.two(o.key, " is not there") }, }
+    var k: u64 = 0
+    loop {
+      if k == array.len(list) { break }
+      let pane: Solid = array.get(list, k)
+      k += 1
+      if array.borrow(world.objects, pane.slot).parent != id { continue }
+      var n: u64 = 0
+      loop {
+        if n == array.len(list) { break }
+        let a: Solid = array.get(list, n)
+        n += 1
+        if a.thing == 0 or a.high.y < pane.low.y + 0.05 or a.low.y > pane.high.y or host(world, a.thing) != 0 { continue }
+        // The wall lies between: a third of a metre more than half its thickness.
+        let near: Solid = Solid {low: space.minus(pane.low, space.vec(0.4, 0.0, 0.4)), high: space.plus(pane.high, space.vec(0.4, 0.0, 0.4)), id: 0, thing: 0, leaf: false, body: false, slot: 0}
+        if overlap(near, a) > 0.401 { return plan.two(scene.name_at(world, scene.OBJECTS, a.slot), plan.two(" stands before ", o.key)) }
+      }
+    }
+  }
+  i = 0
+  loop {
+    if i == array.len(world.objects) { return string.new() }
+    let e: ref<scene.Object> = array.borrow(world.objects, i)
+    i += 1
+    let made: catalog.Made = match catalog.made_from(world, e.id) { some(v) => v, none => { continue }, }
+    if not text.contains(made.item, "chair") and not str.eq(str.view(made.item), "bar-stool") { continue }
+    let table: u64 = host(world, e.id)
+    if table == 0 { continue }
+    let at: space.Vec = array.borrow(world.objects, option.unwrap(scene.slot_of(world, scene.OBJECTS, table))).at
+    let front: space.Vec = space.turned(e.turn, space.vec(0.0, 0.0, 1.0))
+    if space.dot(front, space.flat(space.minus(at, e.at))) <= 0.0 { return plan.two(str.view(struct.borrow(e, field=name)), " looks away from its table") }
+  }
+  string.new()
+}
+pub fn judged(made: ref<Made>, p: ref<plan.Plan>) -> string effects {alloc} {
+  var shell: walls.Shell = match walls.make(p) { ok(v) => v, err(why) => { return why }, }
+  let world: ref<scene.Scene> = struct.borrow(made, field=world)
+  var list: array<Solid> = solids(world)
+  var why: string = no_overlaps(world, list)
+  if str.len(why) > 0 { return why }
+  why = tight(list, p, shell)
+  if str.len(why) > 0 { return why }
+  why = walkable(list, p, shell)
+  if str.len(why) > 0 { return why }
+  why = sensible(world, made.id, p, list)
+  if str.len(why) > 0 { return why }
+  doors_open(made, p)
+}
+
+// ---------------------------------------------------------------- by hand
+const ONE_ROOM: str = """plan One room
+storey 2.5
+room a room 0,0 4.12x3.12
+front a south
+window a north
+"""
+const HOUSE: str = """plan Hill house
+storey 2.6
+room living living 0,0 5.2x7.6
+room kitchen kitchen 5.2,0 4x3.6
+room hall hall 5.2,3.6 4x4
+room wc wc 9.2,3.6 1.4x2
+room store storage 9.2,5.6 1.4x2
+room bath bathroom 9.2,0 1.4x3.6
+storey 2.5
+room bed1 bedroom 0,0 5.2x4.6
+room bed2 kids 0,4.6 5.2x3
+room landing landing 5.2,3.6 4x4
+room bath2 bathroom 5.2,0 4x3.6
+room balcony balcony 0,7.6 5.2x1.4
+front hall south
+door hall living at 1
+door hall wc at 1.45 wide 0.8
+door hall store at 1
+open living kitchen
+door kitchen bath
+window living west wide 2.4
+glass living south
+window living north
+window kitchen north
+window bed1 north
+window bed1 west
+window bed2 west
+glass bed2 balcony at 1.5
+door landing bed1 at 0.5 wide 0.8 into bed1
+door landing bed2 at 0.7
+door landing bath2 at 0.5 wide 0.8 into bath2
+window bath2 north
+window landing east at 3
+stairs hall landing straight 6.2,3.6 3x1 up west
+roof gable pitch 38
+"""
+fn slot_named(s: ref<t.Suite>, world: ref<scene.Scene>, name: str) -> u64 effects {alloc} { match scene.named(world, name) { ok(id) => option.unwrap(scene.slot_of(world, scene.OBJECTS, id)), err(_) => {
+  let _ = t.fail(s, "a part has its name", name, "nothing")
+  0 }, } }
+fn known_measures(s: ref<t.Suite>) -> unit effects {alloc} {
+  var p: plan.Plan = good_plan(s, ONE_ROOM)
+  var made: Made = built(s, p, parts.PLAIN)
+  let w: ref<scene.Scene> = struct.borrow(made, field=world)
+  let room: ref<scene.Object> = array.borrow(w.objects, slot_named(s, w, "Room"))
+  // 4.12 by 3.12 from the middle of a wall to the middle of the next is 4 by 3 clear.
+  let _ = t.near_f64(s, room.size.x, 4.0, 0.0000001, "clear width")
+  let _ = t.near_f64(s, room.size.z, 3.0, 0.0000001, "clear depth")
+  let _ = t.near_f64(s, room.size.y, 2.5, 0.0000001, "clear height")
+  let root: ref<scene.Object> = array.borrow(w.objects, 0)
+  let _ = t.near_f64(s, root.size.x, 4.6, 0.0000001, "outside width: 4 and two walls of 0.3")
+  let _ = t.near_f64(s, root.size.z, 3.6, 0.0000001, "outside depth")
+  // The volume of all walls, by hand: the ring times the storey with its floor, less the door and the window.
+  var sum: f64 = 0.0
+  var list: array<Solid> = solids(w)
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { break }
+    let a: Solid = array.get(list, i)
+    let name: string = scene.name_at(w, scene.OBJECTS, a.slot)
+    if str.starts_with(name, "Wall") { sum += (a.high.x - a.low.x) * (a.high.y - a.low.y) * (a.high.z - a.low.z) }
+    i += 1
+  }
+  let _ = t.near_f64(s, sum, (4.6 * 3.6 - 4.0 * 3.0) * 2.8 - 0.3 * (1.0 * 2.1 + 1.4 * 1.3), 0.0000001, "cubic metres of wall")
+  let _ = t.eq_str(s, judged(made, p), "", "one room")
+}
+// A piece of furniture that is not called what the library calls it, so that a prompt cannot say what it is; things of one kind share
+// their name. Empty when there is none.
+fn unnamed(world: ref<scene.Scene>) -> string effects {alloc} {
+  var items: array<catalog.Item> = catalog.items()
+  var i: u64 = 0
+  loop {
+    if i == array.len(world.objects) { return string.new() }
+    let e: ref<scene.Object> = array.borrow(struct.borrow(world, field=objects), i)
+    i += 1
+    if not furnish.is_ours(world, e.id) { continue }
+    var made_from: array<string> = text.split(str.view(scene.note(world, e.id, "library")), "|")
+    let name: string = string.copy(str.view(array.borrow(made_from, 0)))
+    let found: option<u64> = catalog.find(items, str.view(name))
+    if not option.is_some(found) { return plan.two("not from the library: ", str.view(struct.borrow(e, field=name))) }
+    let item: ref<catalog.Item> = array.borrow(items, option.unwrap(found))
+    if not str.eq(str.view(struct.borrow(e, field=label)), str.view(plan.two("the ", str.view(text.lower_ascii(str.view(struct.borrow(item, field=title))))))) { return plan.four(str.view(struct.borrow(e, field=name)), " is called \"", str.view(struct.borrow(e, field=label)), "\"") }
+    if str.len(str.view(struct.borrow(e, field=about))) == 0 or not str.eq(str.view(struct.borrow(e, field=about)), str.view(struct.borrow(item, field=about))) { return plan.two("without its words: ", str.view(struct.borrow(e, field=name))) }
+  }
+  string.new()
+}
+fn house(s: ref<t.Suite>) -> unit effects {alloc} {
+  var p: plan.Plan = good_plan(s, HOUSE)
+  var form: u64 = 1
+  loop {
+    if form == 3 { break }
+    var made: Made = built(s, p, form)
+    let _ = t.eq_str(s, judged(made, p), "", "the house, empty")
+    let n: u64 = furnished(s, made, "cosy", 3)
+    let _ = t.check(s, n > 40, "it is furnished")
+    let _ = t.eq_str(s, unnamed(struct.borrow(made, field=world)), "", "every piece has its name and words")
+    let _ = t.eq_str(s, judged(made, p), "", "the house, furnished")
+    form += 1
+  }
+  // The stairs end at the floor above, in even steps no higher than 18.5 centimetres.
+  var made: Made = built(s, p, parts.PLAIN)
+  let w: ref<scene.Scene> = struct.borrow(made, field=world)
+  let _ = t.near_f64(s, array.borrow(w.objects, slot_named(s, w, "Stairs-step 15")).size.y, 2.9 * 15.0 / 16.0, 0.000001, "the last step but one")
+}
+pub fn refused(s: ref<t.Suite>, words: str, why: str) -> unit effects {alloc} {
+  match plan.read(words) { ok(p) => {
+    var held: plan.Plan = p
+    match walls.make(held) { ok(_) => { let _ = t.fail(s, "it is refused", why, words) }, err(told) => { let _ = t.contains(s, told, why, "why it does not fit") }, } }, err(told) => { let _ = t.contains(s, told, why, "why it is refused") }, }
+}
+fn wrong_plans(s: ref<t.Suite>) -> unit effects {alloc} {
+  refused(s, "", "1 to 40 storeys")
+  refused(s, "storey 2.6", "no room")
+  refused(s, "room a room 0,0 4x3\nroom b room 3,0 4x3", "b lies on a")
+  refused(s, "room a room 0,0 4x3\nroom a room 4,0 4x3", "line 2: there is a room \"a\" already")
+  refused(s, "room a room 0,0 nanx3", "such as 4x3.5")
+  refused(s, "room a room 0,0 1e99x3", "such as 4x3.5")
+  refused(s, "room a cellar 0,0 4x3", "what a room is for")
+  refused(s, "room a room 0,0 4x3\ndoor a b", "after the room comes another room")
+  refused(s, "room a room 0,0 4x3\nroom b room 5,0 4x3\ndoor a b", "do not touch")
+  refused(s, "room a room 0,0 4x3\nwindow a north wide 5", "does not fit")
+  refused(s, "room a room 0,0 4x3\nwindow a north at 0.5", "does not fit there")
+  refused(s, "room a room 0,0 4x3\nwindow a north at 1.5\ndoor a north at 2", "lie on each other")
+  refused(s, "room a room 0,0 4x3\nwindow a north sill 2", "the ceiling is at 2.6")
+  refused(s, "room a room 0,0 4x3\nstorey 2.6\nroom b room 0,0 4x3\nstairs a b straight 0,0 2x1 up east", "too short")
+  refused(s, "room a room 0,0 4x3 \"A", "does not end")
+  refused(s, "wall a", "a line starts with")
+  refused(s, "{\"schema\": 3}", "schema")
+}
+pub fn sums(world: ref<scene.Scene>) -> string effects {alloc} { match file.encode(world) { ok(words) => words, err(_) => string.new(), } }
+fn changed(s: ref<t.Suite>, made: ref<Made>, p: ref<plan.Plan>, lines: str) -> build.Report effects {alloc} {
+  var next: plan.Plan = match plan.change(p, lines) { ok(v) => v, err(why) => {
+    let _ = t.fail(s, "the plan changes", "ok", why)
+    plan.copy(p) }, }
+  let none: array<byte> = array.new()
+  let form: u64 = build.setting_of(made.world, made.id).form
+  match build.change(struct.borrow(made, field=world), struct.borrow(made, field=lib), made.id, next, form, 0.0, array.view(none)) { ok(r) => r, err(why) => {
+    let _ = t.fail(s, "the building changes", "ok", why)
+    build.Report {made: 0, changed: 0, removed: 0, kept: 0, carried: 0, homeless: 0} }, }
+}
+fn at_of(made: ref<Made>, id: u64) -> space.Vec effects {alloc} { motion.object_place(made.world, option.unwrap(scene.slot_of(made.world, scene.OBJECTS, id)), 0.0).at }
+fn changes(s: ref<t.Suite>) -> unit effects {alloc} {
+  var p: plan.Plan = good_plan(s, HOUSE)
+  var made: Made = built(s, p, parts.PLAIN)
+  let first: string = sums(made.world)
+  // The same plan again changes nothing at all.
+  let same: build.Report = changed(s, made, p, "")
+  let _ = t.check(s, same.made == 0 and same.changed == 0 and same.removed == 0 and same.kept == 0, "the same plan changes nothing")
+  let _ = t.check(s, str.eq(str.view(sums(made.world)), str.view(first)), "not a letter of the file")
+  // Something put into the kitchen, near its east and north walls; somebody in the hall; a window painted by hand.
+  let w: ref<scene.Scene> = struct.borrow(made, field=world)
+  let kitchen: u64 = option.unwrap(build.part_id(w, made.id, "room:kitchen"))
+  var box: scene.Object = scene.object("Crate", "box", space.vec(0.4, 0.4, 0.4), space.vec(1.6, 0.2, -1.4))
+  box.parent = kitchen
+  let crate: u64 = match scene.add_object(w, box) { ok(id) => id, err(_) => 0, }
+  let who: u64 = match scene.add_actor(w, scene.person("Ana", 1.7, space.vec(2.2, 0.0, 2.0), 0.0)) { ok(id) => id, err(_) => 0, }
+  let door: u64 = option.unwrap(build.part_id(w, made.id, "door:hall|living"))
+  let pane: u64 = match scene.named(w, "Window Kitchen-window-pane") { ok(id) => id, err(_) => 0, }
+  let pane_slot: u64 = option.unwrap(scene.slot_of(w, scene.OBJECTS, pane))
+  let e: ref<scene.Object> = array.borrow(struct.borrow(w, field=objects), pane_slot)
+  e.r = 200
+  e.colored = true
+  let crate0: space.Vec = at_of(made, crate)
+  let before: scene.Scene = scene.copy(made.world)
+  var steps: scene.History = scene.history(10)
+  scene.remember(steps, made.world)
+  // The living room grows by a metre to the west, so its west wall moves and nothing else.
+  let wider: build.Report = changed(s, made, p, "room living living -1,0 6.2x7.6; room bed1 bedroom -1,0 6.2x4.6; room bed2 kids -1,4.6 6.2x3; remove glass:bed2|balcony; room balcony balcony -1,7.6 6.2x1.4; glass bed2 balcony at 2.5 key glass:bed2|balcony")
+  let _ = t.check(s, wider.removed == 0 and wider.kept == 1, "walls move, the painted pane stays as it is")
+  let _ = t.near_f64(s, space.distance(at_of(made, crate), crate0), 0.0, 0.000001, "the crate stays where it was in the world")
+  let _ = t.near_f64(s, space.distance(array.borrow(made.world.actors, 0).at, space.vec(2.2, 0.0, 2.0)), 0.0, 0.000001, "and Ana too")
+  let _ = t.check(s, option.unwrap(build.part_id(made.world, made.id, "door:hall|living")) == door, "a door keeps its id")
+  let _ = t.check(s, array.borrow(made.world.objects, option.unwrap(scene.slot_of(made.world, scene.OBJECTS, pane))).r == 200, "a colour given by hand stays")
+  // The kitchen moves its east wall by half a metre: the crate near it goes along, west things would not.
+  let _ = t.check(s, scene.undo(steps, struct.borrow(made, field=world)), "undo")
+  var back: scene.Scene = before
+  back.next_id = made.world.next_id
+  let _ = t.check(s, str.eq(str.view(sums(made.world)), str.view(sums(back))), "undo is exact")
+  let _ = changed(s, made, p, "room kitchen kitchen 5.2,0 4.5x3.6; room bath bathroom 9.7,0 1.4x3.6; room bath2 bathroom 5.2,0 4.5x3.6")
+  let _ = t.near_f64(s, at_of(made, crate).x - crate0.x, 0.5, 0.000001, "the crate goes with the wall it stands at")
+  let _ = who
+  // A room that goes leaves what stood in it.
+  var now: plan.Plan = match build.plan_of(made.world, made.id) { ok(v) => v, err(_) => plan.create(""), }
+  let gone0: space.Vec = at_of(made, crate)
+  let gone: build.Report = changed(s, made, now, "remove kitchen")
+  let _ = t.check(s, gone.homeless == 1 and option.is_some(scene.slot_of(made.world, scene.OBJECTS, crate)), "what stood in a room that goes is still there")
+  let _ = t.near_f64(s, space.distance(at_of(made, crate), gone0), 0.0, 0.000001, "and where it was")
+  // What does not fit is refused and changes nothing.
+  let held: string = sums(made.world)
+  var bad: plan.Plan = match plan.change(p, "window wc east wide 1.9") { ok(v) => v, err(_) => plan.create(""), }
+  let none: array<byte> = array.new()
+  let _ = t.check(s, not result.is_ok(build.change(struct.borrow(made, field=world), struct.borrow(made, field=lib), made.id, bad, 1, 0.0, array.view(none))), "a window wider than its wall is refused")
+  let _ = t.check(s, str.eq(str.view(sums(made.world)), str.view(held)), "and nothing has changed")
+}
+// A copy of a building is a building of its own: changing it leaves the first alone.
+fn copies(s: ref<t.Suite>) -> unit effects {alloc} {
+  var p: plan.Plan = good_plan(s, HOUSE)
+  var made: Made = built(s, p, parts.PLAIN)
+  let first: u64 = option.unwrap(build.part_id(made.world, made.id, "wall:hall|living"))
+  let at: space.Vec = at_of(made, first)
+  let second: u64 = match scene.duplicate(struct.borrow(made, field=world), made.id, space.vec(20.0, 0.0, 0.0)) { ok(v) => v, err(_) => 0, }
+  let one: u64 = made.id
+  made.id = second
+  let r: build.Report = changed(s, made, p, "room living living -1,0 6.2x7.6; room bed1 bedroom -1,0 6.2x4.6; room bed2 kids -1,4.6 6.2x3; remove balcony")
+  let _ = t.check(s, r.changed > 10 and r.kept == 0, "the copy changes")
+  let _ = t.near_f64(s, space.distance(at_of(made, first), at), 0.0, 0.000001, "the first stays")
+  let _ = t.check(s, option.unwrap(build.part_id(made.world, one, "wall:hall|living")) == first and option.unwrap(build.part_id(made.world, second, "wall:hall|living")) != first, "each has its own parts")
+}
+fn there_and_back(s: ref<t.Suite>) -> unit effects {alloc} {
+  var p: plan.Plan = good_plan(s, HOUSE)
+  var a: plan.Plan = match plan.read(plan.write(p)) { ok(v) => v, err(_) => plan.create(""), }
+  let _ = t.eq_str(s, plan.write_json(a), plan.write_json(p), "text and back")
+  var b: plan.Plan = match plan.read(plan.write_json(p)) { ok(v) => v, err(_) => plan.create(""), }
+  let _ = t.eq_str(s, plan.write(b), plan.write(p), "JSON and back")
+  var made: Made = built(s, p, parts.FULL)
+  let _ = furnished(s, made, "modern", 5)
+  let words: string = sums(made.world)
+  var again: scene.Scene = match file.decode(words) { ok(v) => v, err(_) => scene.create(""), }
+  let _ = t.check(s, str.eq(str.view(sums(again)), str.view(words)), "a scene file and back")
+  // After the file, a change still finds everything as it was made.
+  var copy: Made = Made {world: again, id: made.id, lib: bodies.empty()}
+  let r: build.Report = changed(s, copy, p, "")
+  let _ = t.check(s, r.kept == 0 and r.made == 0, "nothing looks changed by hand after a file")
+  // Plain, full and plain again.
+  let none: array<byte> = array.new()
+  let _ = t.check(s, result.is_ok(build.change(struct.borrow(copy, field=world), struct.borrow(copy, field=lib), copy.id, p, parts.PLAIN, 0.0, array.view(none))), "to the plain form")
+  let _ = furnish.reform(struct.borrow(copy, field=world), copy.id, "modern")
+  let _ = t.eq_str(s, judged(copy, p), "", "the plain form of the full one")
+}
+fn words_read(s: ref<t.Suite>) -> unit effects {alloc} {
+  match invent.read("A two-bedroom flat with an open kitchen, windows to the south") { ok(v) => {
+    var w: invent.Wish = v
+    let _ = t.eq_u64(s, w.bedrooms, 2, "bedrooms")
+    let _ = t.check(s, w.open_kitchen and w.sunny and str.eq(str.view(w.sun), "south") and str.eq(str.view(w.kind), "flat"), "a flat, open, to the south")
+    let _ = t.eq_u64(s, array.len(w.unknown), 0, "all words known") }, err(why) => { let _ = t.fail(s, "words", "ok", why) }, }
+  match invent.read("brick house, 4 bedrooms, no balcony, a garage, 140 m2, moat, sign \"ROSE\"") { ok(v) => {
+    var w: invent.Wish = v
+    let _ = t.eq_u64(s, w.bedrooms, 4, "four bedrooms")
+    let _ = t.check(s, not w.balcony and w.garage and w.size == 140.0 and w.storeys == 2 and str.eq(str.view(w.facade), "brick"), "no balcony, a garage, brick")
+    let _ = t.check(s, array.len(w.unknown) == 2 and str.eq(str.view(w.sign), "ROSE"), "moat and sign are not known, ROSE is the sign") }, err(why) => { let _ = t.fail(s, "words", "ok", why) }, }
+}
+// The words of trial i, and the plan they give.
+pub fn sentence(r: ref<t.Rand>) -> string effects {alloc} {
+  let kind: u64 = t.below(r, 8)
+  var out: string = string.new()
+  if kind < 3 { out = plan.two(string.from_int(1 + t.below(r, 4)), "-bedroom flat") }
+  else if kind == 3 { out = "studio" }
+  else if kind < 6 { out = plan.two(string.from_int(1 + t.below(r, 6)), "-bedroom house") }
+  else if kind == 6 { out = plan.three("office for ", string.from_int(4 + t.below(r, 40)), " people") }
+  else { out = if t.next_bool(r) { "shop" } else { "cafe" } }
+  if t.next_bool(r) { string.append(out, ", open kitchen") }
+  if t.below(r, 3) == 0 { string.append(out, ", dining room") }
+  if t.below(r, 4) == 0 { string.append(out, ", study") }
+  if t.below(r, 4) == 0 { string.append(out, ", two bathrooms") }
+  if t.below(r, 4) == 0 { string.append(out, ", balcony") }
+  if kind == 4 and t.next_bool(r) { string.append(out, ", garage") }
+  if t.below(r, 4) == 0 and kind > 3 { string.append(out, if t.next_bool(r) { ", three storeys" } else { ", two storeys" }) }
+  let side: u64 = t.below(r, 4)
+  string.append(out, ", windows to the ")
+  string.append(out, if side == 0 { "south" } else if side == 1 { "east" } else if side == 2 { "north" } else { "west" })
+  if t.below(r, 5) == 0 { string.append(out, " only") }
+  out
+}
+fn homes(s: ref<t.Suite>, seed: u64, many: u64, more: str) -> unit effects {alloc, io.write} {
+  var none_found: u64 = 0
+  var things: u64 = 0
+  var i: u64 = 0
+  var bad: u64 = 0
+  loop {
+    if i == many or bad == 8 { break }
+    var r: t.Rand = t.trial_rand(seed, i)
+    let words: string = plan.two(sentence(r), more)
+    let title: string = plan.four("seed ", string.from_int(seed), plan.three(" trial ", string.from_int(i), ": "), words)
+    i += 1
+    var w: invent.Wish = match invent.read(words) { ok(v) => v, err(why) => {
+      let _ = t.fail(s, title, "words that read", why)
+      continue }, }
+    var p: plan.Plan = match invent.invent(w, seed + i) { ok(v) => v, err(why) => {
+      none_found += 1
+      io.write(plan.four(title, " -> ", why, "\n"))
+      t.note(s, plan.three(title, ": ", why))
+      continue }, }
+    var back: plan.Plan = match plan.read(plan.write(p)) { ok(v) => v, err(why) => {
+      let _ = t.fail(s, title, "a plan that reads back", why)
+      continue }, }
+    if not str.eq(str.view(plan.write_json(back)), str.view(plan.write_json(p))) { let _ = t.fail(s, title, "the same plan after text", "another") }
+    var made: Made = built(s, p, if i % 5 == 0 { parts.FULL } else { parts.PLAIN })
+    things += furnished(s, made, if i % 4 == 0 { "plain" } else if i % 4 == 1 { "cosy" } else if i % 4 == 2 { "modern" } else { "sparse" }, seed * 1000 + i)
+    var why: string = judged(made, p)
+    if str.len(why) == 0 { why = unnamed(struct.borrow(made, field=world)) }
+    if str.len(why) > 0 {
+      bad += 1
+      let _ = t.fail(s, title, "a good home", why)
+      io.write(plan.four(title, " -> ", why, "\n"))
+    }
+  }
+  t.note(s, plan.four(string.from_int(i), " homes, ", string.from_int(things), plan.three(" things, ", string.from_int(none_found), " wishes without a plan")))
+  let _ = t.check(s, none_found * 50 <= many, "a plan for at least 98 of 100 wishes")
+}
+// Lines knocked about: whatever comes, a plan is read or refused, and what is read can be built or is refused.
+fn nonsense(s: ref<t.Suite>, seed: u64, many: u64) -> unit effects {alloc} {
+  var lines: array<string> = text.lines(HOUSE)
+  var read: u64 = 0
+  var stood: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i == many { break }
+    var r: t.Rand = t.trial_rand(seed + 77, i)
+    var words: string = string.new()
+    let hits: u64 = 1 + t.below(r, 3)
+    var hurt: array<u64> = array.new()
+    var k: u64 = 0
+    loop {
+      if k == hits { break }
+      array.push(hurt, t.below(r, array.len(lines)))
+      k += 1
+    }
+    k = 0
+    loop {
+      if k == array.len(lines) { break }
+      var line: string = string.copy(str.view(array.borrow(lines, k)))
+      var n: u64 = 0
+      loop {
+        if n == array.len(hurt) { break }
+        if array.get(hurt, n) == k {
+          let how: u64 = t.below(r, 6)
+          if how == 0 { line = string.new() }
+          else if how == 1 { line = plan.three(line, "\n", str.view(array.borrow(lines, k))) }
+          else if how == 2 { line = text.replace(line, "x", plan.two("x-", string.from_int(t.below(r, 9)))) }
+          else if how == 3 { line = text.replace(line, ".", string.from_int(t.below(r, 99))) }
+          else if how == 4 { line = text.replace(line, " ", if t.next_bool(r) { "  " } else { "" }) }
+          else { line = text.replace(line, "0", string.from_int(t.below(r, 10))) }
+        }
+        n += 1
+      }
+      string.append(words, line)
+      string.append(words, "\n")
+      k += 1
+    }
+    match plan.read(words) { ok(v) => {
+      read += 1
+      var p: plan.Plan = v
+      match walls.make(p) { ok(_) => {
+        var made: Made = built(s, p, parts.PLAIN)
+        var shell: walls.Shell = option.unwrap(kept(walls.make(p)))
+        var list: array<Solid> = solids(made.world)
+        let why: string = no_overlaps(made.world, list)
+        if str.len(why) > 0 { let _ = t.fail(s, plan.two("nonsense ", string.from_int(i)), "nothing in anything", why) }
+        let hole: string = tight(list, p, shell)
+        if str.len(hole) > 0 { let _ = t.fail(s, plan.two("nonsense ", string.from_int(i)), "tight", hole) }
+        stood += 1 }, err(_) => {}, } }, err(_) => {}, }
+    i += 1
+  }
+  t.note(s, plan.four(string.from_int(many), " damaged plans, ", string.from_int(read), plan.three(" read, ", string.from_int(stood), " built")))
+}
+pub fn kept(r: result<walls.Shell, string> own) -> option<walls.Shell> effects {} { match r { ok(v) => option.some(v), err(_) => option.none(), } }
+
+pub fn main(args: view<str>) -> i32 effects {alloc, env, fs.meta, fs.write, io.write, time} {
+  let seed: u64 = if view.len(args) > 1 { match text.parse_u64(view.get(args, 1)) { some(v) => v, none => 7, } } else { 7 }
+  let many: u64 = if view.len(args) > 2 { match text.parse_u64(view.get(args, 2)) { some(v) => v, none => 60, } } else { 60 }
+  let more: string = if view.len(args) > 3 { string.copy(view.get(args, 3)) } else { string.new() }
+  var s: t.Suite = t.suite("scene3d buildings", false)
+  if t.start(s, "known measures") { known_measures(s) }
+  if t.start(s, "a house by hand") { house(s) }
+  if t.start(s, "plans that are refused") { wrong_plans(s) }
+  if t.start(s, "changes") { changes(s) }
+  if t.start(s, "copies") { copies(s) }
+  if t.start(s, "there and back") { there_and_back(s) }
+  if t.start(s, "words") { words_read(s) }
+  if t.start(s, "random homes") { homes(s, seed, many, str.view(more)) }
+  if t.start(s, "damaged plans") { nonsense(s, seed, many) }
+  t.conclude(s, "", 100)
+}

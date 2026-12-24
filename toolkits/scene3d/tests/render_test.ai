@@ -1,0 +1,872 @@
+// The renderer against geometry whose picture can be worked out by hand; no stored images. Every expected
+// value below is computed from the pinhole equations here, not read back from the renderer.
+// Exit 0: all passed. 1: a check failed. 77: no GPU.
+module toolkit.scene3d.tests.render_test
+import std.draw as draw
+import std.gpu as agpu
+import std.math as math
+import "../frame.ai" as frame
+import "blend.ai" as blend
+import "../render.ai" as render
+import "shapes.ai" as shapes
+
+type Tally = struct { passed: u64, failed: u64 }
+
+fn number(value: u64) -> string effects {alloc} { string.from_int(value) }
+
+fn check(t: ref<Tally>, good: bool, name: str) -> unit effects {alloc, io.write} {
+  if good { struct.set(t, t.passed + 1, field=passed) } else { struct.set(t, t.failed + 1, field=failed) }
+  io.write(if good { "ok   " } else { "FAIL " })
+  io.write(name)
+  io.write("\n")
+}
+
+fn zero(t: ref<Tally>, wrong: u64, name: str) -> unit effects {alloc, io.write} {
+  if wrong != 0 {
+    io.write("     mismatches: ")
+    io.write(str.view(number(wrong)))
+    io.write("\n")
+  }
+  check(t, wrong == 0, name)
+}
+
+fn u(value: u32) -> u64 effects {} { cast.wrap(value) }
+fn d(value: f32) -> f64 effects {} { cast.float(value) }
+
+fn draw_it(context: ref<GpuContext>, r: ref<render.Renderer>, p: ref<frame.Frame>, w: u32, h: u32, samples: u32) -> unit
+    effects {alloc, gpu, io.write} {
+  match render.draw(context, r, p, w, h, samples) {
+    ok(_) => {},
+    err(problem) => {
+      io.write(str.view(problem))
+      io.write("\n")
+      panic "a frame that must draw did not"
+    },
+  }
+}
+
+fn ids(context: ref<GpuContext>, r: ref<render.Renderer>) -> array<u32> effects {alloc, gpu} {
+  match render.object_ids(context, r) { ok(v) => v, err(_) => { panic "cannot read ids" } }
+}
+fn far(context: ref<GpuContext>, r: ref<render.Renderer>) -> array<f32> effects {alloc, gpu} {
+  match render.distances(context, r) { ok(v) => v, err(_) => { panic "cannot read distances" } }
+}
+fn colours(context: ref<GpuContext>, r: ref<render.Renderer>) -> array<byte> effects {alloc, gpu} {
+  match render.surface(context, r) { ok(s) => array.copy(array.view(s.pixels)), err(_) => { panic "cannot read colours" } }
+}
+
+fn channel(pixels: ref<array<byte>>, at: u64) -> u64 effects {} {
+  let v: u8 = cast.bits(array.get(pixels, at))
+  cast.wrap(v)
+}
+
+// Pixels whose id is not `id` inside columns [x0, x1) and rows [y0, y1), or not 0 outside.
+fn not_rectangle(v: ref<array<u32>>, w: u64, id: u32, x0: u64, x1: u64, y0: u64, y1: u64) -> u64 effects {} {
+  var wrong: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i >= array.len(v) { break }
+    let x: u64 = i % w
+    let y: u64 = i / w
+    let want: u32 = if x >= x0 and x < x1 and y >= y0 and y < y1 { id } else { 0 }
+    if array.get(v, i) != want { wrong = wrong + 1 }
+    i = i + 1
+  }
+  wrong
+}
+
+fn different_u32(a: ref<array<u32>>, b: ref<array<u32>>) -> u64 effects {} {
+  if array.len(a) != array.len(b) { return 1 }
+  var wrong: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i >= array.len(a) { break }
+    if array.get(a, i) != array.get(b, i) { wrong = wrong + 1 }
+    i = i + 1
+  }
+  wrong
+}
+fn different_f32(a: ref<array<f32>>, b: ref<array<f32>>) -> u64 effects {} {
+  if array.len(a) != array.len(b) { return 1 }
+  var wrong: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i >= array.len(a) { break }
+    let x: u32 = cast.bits(array.get(a, i))
+    let y: u32 = cast.bits(array.get(b, i))
+    if x != y { wrong = wrong + 1 }
+    i = i + 1
+  }
+  wrong
+}
+fn different_bytes(a: ref<array<byte>>, b: ref<array<byte>>) -> u64 effects {} {
+  if array.len(a) != array.len(b) { return 1 }
+  var wrong: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i >= array.len(a) { break }
+    if array.get(a, i) != array.get(b, i) { wrong = wrong + 1 }
+    i = i + 1
+  }
+  wrong
+}
+
+// The byte a linear-light level encodes to.
+fn byte_of(linear: f64) -> u64 effects {} {
+  let v: f64 = if linear <= 0.0031308 { linear * 12.92 } else { 1.055 * math.pow(linear, 1.0 / 2.4) - 0.055 }
+  cast.sat(math.floor(v * 255.0 + 0.5))
+}
+
+fn one(mesh: frame.Mesh own, thing: frame.Instance own, camera: frame.Camera own) -> frame.Frame effects {alloc} {
+  var meshes: array<frame.Mesh> = []
+  array.push(meshes, mesh)
+  var things: array<frame.Instance> = []
+  array.push(things, thing)
+  shapes.picture(meshes, things, camera)
+}
+
+// tan(fov / 2) = 0.5 and 100 rows, so at distance D one metre is 100 / D pixels, about the centre (100, 50).
+fn projection(t: ref<Tally>, context: ref<GpuContext>, r: ref<render.Renderer>) -> unit effects {alloc, gpu, io.write} {
+  // 2 x 0.96 m at 4 m: 50 x 24 pixels, columns 75..124 and rows 38..61.
+  var a: frame.Frame = one(shapes.panel(-1.0, -0.48, 1.0, 0.48),
+    shapes.thing(0, shapes.placed(1.0, 1.0, 1.0, 0.0, 0.0, 0.0, -4.0), 200, 0, 0, 7, false), shapes.straight(0.1, 100.0))
+  draw_it(context, r, a, 200, 100, 1)
+  var got: array<u32> = ids(context, r)
+  zero(t, not_rectangle(got, 200, 7, 75, 125, 38, 62), "a panel lands on the pixels the pinhole equations give")
+  var depth: array<f32> = far(context, r)
+  var wrong: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i >= array.len(depth) { break }
+    let want: f64 = if array.get(got, i) == 7 { 4.0 } else { 0.0 }
+    if math.abs(d(array.get(depth, i)) - want) > 0.000001 { wrong = wrong + 1 }
+    i = i + 1
+  }
+  zero(t, wrong, "its distance reads 4 m, and 0 where nothing is")
+
+  // An eye at (3, 1, 2) looking along +X: right is +Z. The point (7, 2, 3) is 4 m ahead, 1 m right and 1 m up:
+  // pixel position (125, 25). The panel faces -X.
+  var turned: frame.Camera = shapes.straight(0.1, 100.0)
+  turned.view = [0.0, 0.0, 1.0, -2.0, 0.0, 1.0, 0.0, -1.0, -1.0, 0.0, 0.0, 3.0]
+  var b: frame.Frame = one(shapes.panel(-0.08, -0.08, 0.08, 0.08),
+    shapes.thing(0, shapes.placed(1.0, 1.0, 1.0, 0.0 - math.pi() * 0.5, 7.0, 2.0, 3.0), 200, 0, 0, 9, false), turned)
+  draw_it(context, r, b, 200, 100, 1)
+  got = ids(context, r)
+  zero(t, not_rectangle(got, 200, 9, 123, 127, 23, 27), "so does one seen by a moved and turned camera")
+  match render.object_at(context, r, 125, 25) { ok(id) => check(t, id == 9, "picking one pixel gives its object"), err(_) => check(t, false, "picking") }
+
+  // look_at agrees with the matrix written out above.
+  var c: frame.Camera = shapes.straight(0.1, 100.0)
+  c.view = shapes.look_at(3.0, 1.0, 2.0, 9.0, 1.0, 2.0)
+  b.camera = c
+  draw_it(context, r, b, 200, 100, 1)
+  got = ids(context, r)
+  zero(t, not_rectangle(got, 200, 9, 123, 127, 23, 27), "the same through a look-at matrix")
+}
+
+// The floor y = -1 from z = -50 to z = +50 runs under and behind the eye. A pixel row whose centre looks down
+// by Y (view-plane units at distance 1) meets it at distance 1 / Y.
+fn floors(t: ref<Tally>, context: ref<GpuContext>, r: ref<render.Renderer>) -> unit effects {alloc, gpu, io.write} {
+  var level: u64 = 0
+  loop {
+    if level >= 2 { break }
+    // First with the floor 1 m below; then 0.4 m below with the near plane at 1 m, which cuts the picture.
+    let drop: f64 = if level == 0 { 1.0 } else { 0.4 }
+    let near: f64 = if level == 0 { 0.1 } else { 1.0 }
+    var a: frame.Frame = one(shapes.floor_mesh(1000.0, -50.0, 50.0, 1.0, 0.0, 1.0, 0.0),
+      shapes.thing(0, shapes.placed(1.0, 1.0, 1.0, 0.0, 0.0, cast.float(0.0 - drop), 0.0), 90, 90, 90, 3, false),
+      shapes.straight(cast.float(near), 200.0))
+    draw_it(context, r, a, 200, 100, 1)
+    let got: array<u32> = ids(context, r)
+    let depth: array<f32> = far(context, r)
+    var wrong_id: u64 = 0
+    var wrong_depth: u64 = 0
+    var covered: u64 = 0
+    var i: u64 = 0
+    loop {
+      if i >= array.len(got) { break }
+      let line: f64 = cast.float(i / 200)
+      let down: f64 = (line + 0.5 - 50.0) / 100.0
+      let distance: f64 = if down > 0.0 { drop / down } else { 0.0 }
+      let seen: bool = down > 0.0 and distance <= 50.0 and distance >= near
+      if (array.get(got, i) == 3) != seen { wrong_id = wrong_id + 1 }
+      if seen {
+        covered = covered + 1
+        if math.abs(d(array.get(depth, i)) - distance) > distance * 0.00001 { wrong_depth = wrong_depth + 1 }
+      }
+      i = i + 1
+    }
+    check(t, covered > 5000, "the floor test covers thousands of pixels")
+    zero(t, wrong_id, if level == 0 { "a floor passing behind the camera covers exactly its rows, nothing above the horizon" }
+      else { "a floor cut by the near plane stops at the row where it is 1 m away" })
+    zero(t, wrong_depth, "every floor pixel has the distance its ray gives (1e-5)")
+    level = level + 1
+  }
+
+  // Inside a box larger than the near distance: every pixel sees a wall, half of the walls are behind the eye.
+  var inside: frame.Frame = one(shapes.box(), shapes.thing(0, shapes.placed(6.0, 4.0, 10.0, 0.0, 0.5, 0.2, 1.0), 90, 90, 90, 4, true),
+    shapes.straight(0.05, 100.0))
+  draw_it(context, r, inside, 200, 100, 1)
+  zero(t, not_rectangle(ids(context, r), 200, 4, 0, 200, 0, 100), "from inside a room every pixel is wall")
+
+  // Normals turn from +Y at z = -20 to +Z at z = -2; the light is +Y. At a floor point z the weight of the
+  // near normal is (z + 20) / 18, whatever the perspective does to the triangle on screen.
+  var smooth: frame.Frame = one(shapes.floor_mesh(100.0, -20.0, -2.0, 1.0, 0.0, 0.0, 1.0),
+    shapes.thing(0, shapes.placed(1.0, 1.0, 1.0, 0.0, 0.0, -1.0, 0.0), 255, 255, 255, 5, true), shapes.straight(0.1, 100.0))
+  smooth.light = frame.Light { x: 0.0, y: 1.0, z: 0.0, ambient: 0.0 }
+  draw_it(context, r, smooth, 200, 100, 1)
+  var rgba: array<byte> = colours(context, r)
+  let hit: array<u32> = ids(context, r)
+  var wrong: u64 = 0
+  var checked: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i >= array.len(hit) { break }
+    if array.get(hit, i) == 5 {
+      let line: f64 = cast.float(i / 200)
+      let distance: f64 = 100.0 / (line + 0.5 - 50.0)
+      let w: f64 = (20.0 - distance) / 18.0
+      let want: u64 = byte_of((1.0 - w) / math.sqrt((1.0 - w) * (1.0 - w) + w * w))
+      let got: u64 = channel(rgba, i * 4)
+      if got > want + 1 or want > got + 1 { wrong = wrong + 1 }
+      checked = checked + 1
+    }
+    i = i + 1
+  }
+  check(t, checked > 5000, "the shading test covers thousands of pixels")
+  zero(t, wrong, "normals are interpolated with correct perspective (1 step)")
+}
+
+fn two(front_first: bool, slant: bool) -> frame.Frame effects {alloc} {
+  var meshes: array<frame.Mesh> = []
+  array.push(meshes, shapes.panel(-1.0, -0.48, 1.0, 0.48))
+  var things: array<frame.Instance> = []
+  // Front: 50 x 24 pixels at 4 m. Behind: 80 x 38.4 pixels at 5 m (scale 2). Slanted: two panels through each
+  // other, turned 45 degrees either way, so each is in front on one side of the middle column.
+  var a: frame.Instance = shapes.thing(0, shapes.placed(1.0, 1.0, 1.0, 0.0, 0.0, 0.0, -4.0), 200, 0, 0, 1, false)
+  var b: frame.Instance = shapes.thing(0, shapes.placed(2.0, 2.0, 1.0, 0.0, 0.0, 0.0, -5.0), 0, 0, 200, 2, false)
+  if slant {
+    a.model = shapes.placed(1.0, 1.0, 1.0, math.pi() * 0.25, 0.0, 0.0, -4.0)
+    b.model = shapes.placed(1.0, 1.0, 1.0, 0.0 - math.pi() * 0.25, 0.0, 0.0, -4.0)
+  }
+  if front_first {
+    array.push(things, a)
+    array.push(things, b)
+  } else {
+    array.push(things, b)
+    array.push(things, a)
+  }
+  shapes.picture(meshes, things, shapes.straight(0.1, 100.0))
+}
+
+fn occlusion(t: ref<Tally>, context: ref<GpuContext>, r: ref<render.Renderer>) -> unit effects {alloc, gpu, io.write} {
+  var a: frame.Frame = two(true, false)
+  draw_it(context, r, a, 200, 100, 3)
+  let first: array<u32> = ids(context, r)
+  let first_colour: array<byte> = colours(context, r)
+  var wrong: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i >= array.len(first) { break }
+    let x: u64 = i % 200
+    let y: u64 = i / 200
+    // Behind: half width 2 m x 20 px, half height 0.96 m x 20 px = 19.2: centres of rows 31..68.
+    let want: u32 = if x >= 75 and x < 125 and y >= 38 and y < 62 { 1 } else if x >= 60 and x < 140 and y >= 31 and y < 69 { 2 } else { 0 }
+    if array.get(first, i) != want { wrong = wrong + 1 }
+    i = i + 1
+  }
+  zero(t, wrong, "the nearer panel hides the farther one exactly where they overlap")
+  var b: frame.Frame = two(false, false)
+  draw_it(context, r, b, 200, 100, 3)
+  zero(t, different_u32(first, ids(context, r)), "the same ids when the farther one is drawn last")
+  zero(t, different_bytes(first_colour, colours(context, r)), "the same colours too")
+
+  var c: frame.Frame = two(true, true)
+  draw_it(context, r, c, 200, 100, 3)
+  let crossed: array<u32> = ids(context, r)
+  // Panel 1 has yaw +45 degrees, which takes its +X end away from the eye: 1 is nearer left of the middle, 2 right.
+  wrong = 0
+  i = 0
+  loop {
+    if i >= array.len(crossed) { break }
+    let id: u32 = array.get(crossed, i)
+    let x: u64 = i % 200
+    if x < 99 and id == 2 { if x >= 85 { wrong = wrong + 1 } }
+    if x > 100 and id == 1 { if x < 115 { wrong = wrong + 1 } }
+    i = i + 1
+  }
+  zero(t, wrong, "panels that pass through each other swap at the line where they cross")
+  check(t, array.get(crossed, 50 * 200 + 95) == 1 and array.get(crossed, 50 * 200 + 105) == 2, "with the right one in front on each side")
+  var e: frame.Frame = two(false, true)
+  draw_it(context, r, e, 200, 100, 3)
+  zero(t, different_u32(crossed, ids(context, r)), "and in either drawing order")
+}
+
+// A crowded frame: boxes and cylinders of many sizes with large, unusual ids. Every triangle path is used.
+fn crowd(step: u64) -> frame.Frame effects {alloc} {
+  var meshes: array<frame.Mesh> = []
+  array.push(meshes, shapes.box())
+  array.push(meshes, shapes.cylinder(24))
+  array.push(meshes, shapes.floor_mesh(20.0, -30.0, 30.0, 1.0, 0.0, 1.0, 0.0))
+  var things: array<frame.Instance> = []
+  array.push(things, shapes.thing(2, shapes.identity(), 120, 110, 100, 4000000001, true))
+  var i: u64 = 0
+  loop {
+    if i >= 60 { break }
+    let k: f32 = cast.float(i)
+    let column: f32 = cast.float(i % 10)
+    let line: f32 = cast.float(i / 10)
+    let height: f32 = 0.3 + 0.03 * k
+    let red: u8 = cast.wrap(i * 4)
+    let id: u32 = cast.wrap(16777217 + i * 1000003)
+    let phase: f64 = cast.float(step * 7 + i * 31)
+    array.push(things, shapes.thing(cast.wrap(i % 2), shapes.placed(0.5, height, 0.4, phase * 0.03, column - 4.5, height * 0.5, 2.0 - line * 1.7),
+      red, 200, 90, id, true))
+    i = i + 1
+  }
+  var camera: frame.Camera = shapes.straight(0.1, 100.0)
+  let move: f64 = cast.float(step)
+  camera.view = shapes.look_at(3.0 * math.sin(move * 0.05), 1.6, 5.0, 0.0, 0.5, -2.0)
+  var out: frame.Frame = shapes.picture(meshes, things, camera)
+  out.light = frame.Light { x: 0.48, y: 0.8, z: 0.36, ambient: 0.3 }
+  out
+}
+
+fn exactness(t: ref<Tally>, context: ref<GpuContext>, r: ref<render.Renderer>) -> unit effects {alloc, gpu, io.write} {
+  var a: frame.Frame = crowd(3)
+  draw_it(context, r, a, 320, 180, 1)
+  let plain: array<u32> = ids(context, r)
+  let plain_depth: array<f32> = far(context, r)
+  var strange: u64 = 0
+  var kinds: u64 = 0
+  var last: u32 = 0
+  var i: u64 = 0
+  loop {
+    if i >= array.len(plain) { break }
+    let id: u32 = array.get(plain, i)
+    let known: bool = id == 0 or id == 4000000001 or (id >= 16777217 and (id - 16777217) % 1000003 == 0 and (id - 16777217) / 1000003 < 60)
+    if not known { strange = strange + 1 }
+    if id != last { kinds = kinds + 1 }
+    last = id
+    i = i + 1
+  }
+  zero(t, strange, "every id in the picture is one the frame gave, all 32 bits of it")
+  check(t, kinds > 1000, "the crowded frame has many object borders")
+  draw_it(context, r, a, 320, 180, 3)
+  zero(t, different_u32(plain, ids(context, r)), "antialiasing with 3 x 3 points leaves the ids as they were")
+  draw_it(context, r, a, 320, 180, 5)
+  zero(t, different_u32(plain, ids(context, r)), "and with 5 x 5")
+  // The planes are the same numbers scaled, so distances agree to rounding.
+  let fine: array<f32> = far(context, r)
+  var wrong: u64 = 0
+  i = 0
+  loop {
+    if i >= array.len(fine) { break }
+    let x: f64 = d(array.get(plain_depth, i))
+    if math.abs(d(array.get(fine, i)) - x) > x * 0.0001 { wrong = wrong + 1 }
+    i = i + 1
+  }
+  zero(t, wrong, "and the distances (1e-4)")
+
+  var colour: array<byte> = colours(context, r)
+  let depth: array<f32> = far(context, r)
+  let id5: array<u32> = ids(context, r)
+  draw_it(context, r, a, 320, 180, 5)
+  zero(t, different_bytes(colour, colours(context, r)) + different_f32(depth, far(context, r)) + different_u32(id5, ids(context, r)),
+    "the same frame drawn twice is the same bytes")
+  // Whichever kernel draws a triangle, the picture is the same.
+  let usual: u32 = r.small
+  r.small = 0
+  draw_it(context, r, a, 320, 180, 5)
+  let all_tiles: u64 = r.stats.queued
+  zero(t, different_bytes(colour, colours(context, r)) + different_f32(depth, far(context, r)), "the same bytes with every triangle drawn as tiles")
+  r.small = 4000000000
+  draw_it(context, r, a, 320, 180, 5)
+  check(t, all_tiles > 500 and r.stats.queued == 0, "both triangle paths were really used")
+  zero(t, different_bytes(colour, colours(context, r)) + different_f32(depth, far(context, r)), "and with every triangle drawn by its own thread")
+  r.small = usual
+}
+
+// A sheet of 60 x 60 uneven cells that covers the picture: no point may fall between two triangles, and with
+// every second triangle carrying another colour, no point may change when the order of triangles does.
+fn seams(t: ref<Tally>, context: ref<GpuContext>, r: ref<render.Renderer>) -> unit effects {alloc, gpu, io.write} {
+  var p: array<f32> = []
+  var n: array<f32> = []
+  var order: array<u32> = []
+  var reversed: array<u32> = []
+  var y: u64 = 0
+  loop {
+    if y > 60 { break }
+    var x: u64 = 0
+    loop {
+      if x > 60 { break }
+      let shake: f32 = cast.float((x * 7919 + y * 104729) % 97)
+      let shake2: f32 = cast.float((x * 5417 + y * 7573) % 89)
+      let fx: f32 = cast.float(x)
+      let fy: f32 = cast.float(y)
+      shapes.put3(p, (fx - 30.0 + shake * 0.005) * 0.2, (fy - 30.0 + shake2 * 0.005) * 0.12, 0.0 - 4.0 - shake * 0.01)
+      shapes.put3(n, 0.0, 0.0, 1.0)
+      if x < 60 and y < 60 {
+        let a: u32 = cast.wrap(y * 61 + x)
+        array.push(order, a)
+        array.push(order, a + 1)
+        array.push(order, a + 62)
+        array.push(order, a)
+        array.push(order, a + 62)
+        array.push(order, a + 61)
+      }
+      x = x + 1
+    }
+    y = y + 1
+  }
+  var i: u64 = array.len(order)
+  loop {
+    if i == 0 { break }
+    i = i - 3
+    array.push(reversed, array.get(order, i))
+    array.push(reversed, array.get(order, i + 1))
+    array.push(reversed, array.get(order, i + 2))
+  }
+  var sheet: frame.Mesh = frame.mesh(array.copy(array.view(p)), array.copy(array.view(n)), order)
+  var back: frame.Mesh = frame.mesh(p, n, reversed)
+  var a: frame.Frame = one(sheet, shapes.thing(0, shapes.identity(), 255, 255, 255, 6, false), shapes.straight(0.1, 100.0))
+  a.background_r = 0
+  a.background_g = 0
+  a.background_b = 0
+  draw_it(context, r, a, 320, 180, 5)
+  var colour: array<byte> = colours(context, r)
+  var leaks: u64 = 0
+  i = 0
+  loop {
+    if i >= array.len(colour) { break }
+    if channel(colour, i) != 255 { leaks = leaks + 1 }
+    i = i + 1
+  }
+  zero(t, leaks, "no background shows between the 7200 triangles of a sheet (1.4 million points)")
+  let depth: array<f32> = far(context, r)
+  var b: frame.Frame = one(back, shapes.thing(0, shapes.identity(), 255, 255, 255, 6, false), shapes.straight(0.1, 100.0))
+  draw_it(context, r, b, 320, 180, 5)
+  zero(t, different_f32(depth, far(context, r)), "a point on a shared edge belongs to one triangle, whatever their order")
+}
+
+fn colour_values(t: ref<Tally>, context: ref<GpuContext>, r: ref<render.Renderer>) -> unit effects {alloc, gpu, io.write} {
+  // Every byte value through an unlit panel in front (3 x 3 points) and through the background.
+  var wrong: u64 = 0
+  var v: u64 = 0
+  loop {
+    if v >= 256 { break }
+    let a: u8 = cast.wrap(v)
+    let b: u8 = cast.wrap(255 - v)
+    let c: u8 = cast.wrap((v * 7) % 256)
+    var p: frame.Frame = one(shapes.panel(-10.0, -10.0, 0.0, 10.0), shapes.thing(0, shapes.placed(1.0, 1.0, 1.0, 0.0, 0.0, 0.0, -4.0), a, b, c, 1, false),
+      shapes.straight(0.1, 100.0))
+    p.background_r = b
+    p.background_g = c
+    p.background_b = a
+    draw_it(context, r, p, 4, 1, 3)
+    var got: array<byte> = colours(context, r)
+    if channel(got, 0) != v or channel(got, 1) != 255 - v or channel(got, 2) != (v * 7) % 256 or channel(got, 3) != 255 { wrong = wrong + 1 }
+    if channel(got, 12) != 255 - v or channel(got, 13) != (v * 7) % 256 or channel(got, 14) != v { wrong = wrong + 1 }
+    v = v + 1
+  }
+  zero(t, wrong, "all 256 levels come out as they went in, on objects and background")
+
+  // White over a third of a black pixel: linear 1/3 is byte 156 (a plain byte average would be 85).
+  // At 4 m a pixel is 0.04 m wide; the panel ends a third of a pixel into column 100.
+  var third: frame.Frame = one(shapes.panel(-1.0, -1.0, 0.013333, 1.0), shapes.thing(0, shapes.placed(1.0, 1.0, 1.0, 0.0, 0.0, 0.0, -4.0), 255, 255, 255, 1, false),
+    shapes.straight(0.1, 100.0))
+  third.background_r = 0
+  third.background_g = 0
+  third.background_b = 0
+  draw_it(context, r, third, 200, 100, 3)
+  var edge: array<byte> = colours(context, r)
+  let line: u64 = 50 * 200 * 4
+  check(t, channel(edge, line + 99 * 4) == 255 and channel(edge, line + 100 * 4) == 156 and channel(edge, line + 101 * 4) == 0,
+    "a third of a pixel is averaged in linear light")
+
+  // Light 60 degrees off a white wall's normal, ambient 0.2: 0.2 + 0.8 x 0.5 = 0.6, byte 203. From behind the
+  // wall is lit by what falls on that side: nothing, so 0.2, byte 124.
+  var lit: frame.Frame = one(shapes.panel(-9.0, -9.0, 9.0, 9.0), shapes.thing(0, shapes.placed(1.0, 1.0, 1.0, 0.0, 0.0, 0.0, -4.0), 255, 255, 255, 1, true),
+    shapes.straight(0.1, 100.0))
+  lit.light = frame.Light { x: 0.0, y: 0.8660254, z: 0.5, ambient: 0.2 }
+  draw_it(context, r, lit, 20, 10, 1)
+  check(t, channel(colours(context, r), 400) == 203 and byte_of(0.6) == 203, "a wall lit at 60 degrees")
+  lit.camera.view = shapes.look_at(0.0, 0.0, -8.0, 0.0, 0.0, 0.0)
+  draw_it(context, r, lit, 20, 10, 1)
+  check(t, channel(colours(context, r), 400) == byte_of(0.2), "the same wall from behind gets the ambient light only")
+
+  // A box stretched 1 x 2 x 0.5 and mirrored in X: its front still faces the light at +Z.
+  var mirrored: frame.Frame = one(shapes.box(), shapes.thing(0, shapes.placed(-1.0, 2.0, 0.5, 0.0, 0.0, 0.0, -4.0), 255, 255, 255, 1, true),
+    shapes.straight(0.1, 100.0))
+  draw_it(context, r, mirrored, 200, 100, 1)
+  check(t, channel(colours(context, r), line + 400) == 255, "a mirrored, stretched box is lit on the right side")
+  // Stretched along Z by 4 and turned 45 degrees, light +Z. The +X face's normal stays perpendicular to the
+  // face: cos 45. (The model matrix itself would tilt nothing here, but a wrong inverse would.)
+  var stretched: frame.Frame = one(shapes.box(), shapes.thing(0, shapes.placed(1.0, 1.0, 4.0, 0.0 - math.pi() * 0.25, 0.0, 0.0, -6.0), 255, 255, 255, 1, true),
+    shapes.straight(0.1, 100.0))
+  draw_it(context, r, stretched, 200, 100, 1)
+  let want: u64 = byte_of(0.2 + 0.8 * math.sqrt(0.5))
+  let seen: u64 = channel(colours(context, r), line + 400)
+  check(t, seen == want or seen + 1 == want or seen == want + 1, "a stretched, turned box keeps right-angled normals")
+}
+
+fn refused(t: ref<Tally>, outcome: result<unit, string> own, name: str) -> unit effects {alloc, io.write} {
+  match outcome {
+    ok(_) => check(t, false, name),
+    err(problem) => check(t, str.len(problem) > 0, name),
+  }
+}
+
+fn refusals(t: ref<Tally>, context: ref<GpuContext>, r: ref<render.Renderer>) -> unit effects {alloc, gpu, io.write} {
+  var a: frame.Frame = crowd(0)
+  refused(t, render.draw(context, r, a, 0, 100, 1), "no width is refused")
+  refused(t, render.draw(context, r, a, 100, 100, 2), "an even number of points is refused")
+  var b: frame.Frame = one(shapes.box(), shapes.thing(3, shapes.identity(), 1, 1, 1, 1, true), shapes.straight(0.1, 100.0))
+  refused(t, render.draw(context, r, b, 100, 100, 1), "an instance without its mesh is refused")
+  var c: frame.Frame = one(frame.mesh([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0, 0, 1]),
+    shapes.thing(0, shapes.identity(), 1, 1, 1, 1, true), shapes.straight(0.1, 100.0))
+  refused(t, render.draw(context, r, c, 100, 100, 1), "a vertex number past the end is refused")
+  var e: frame.Frame = one(shapes.box(), shapes.thing(0, shapes.identity(), 1, 1, 1, 1, true), shapes.straight(1.0, 0.5))
+  refused(t, render.draw(context, r, e, 100, 100, 1), "far before near is refused")
+  refused(t, match render.object_ids(context, r) { ok(_) => result.ok(()), err(p) => result.err(p) }, "after a refused frame there is no picture to read")
+  var none: frame.Frame = shapes.picture([], [], shapes.straight(0.1, 100.0))
+  draw_it(context, r, none, 64, 32, 3)
+  zero(t, not_rectangle(ids(context, r), 64, 0, 0, 0, 0, 0), "a frame with nothing in it draws")
+  check(t, channel(colours(context, r), 0) == 40, "as its background")
+}
+
+// uvs say where a mesh lies on a picture. Blocks have no pictures, so they must look the same with and without.
+fn uvs(t: ref<Tally>, context: ref<GpuContext>, r: ref<render.Renderer>) -> unit effects {alloc, gpu, io.write} {
+  var bare: frame.Frame = one(shapes.box(), shapes.thing(0, shapes.identity(), 200, 120, 40, 3, true), shapes.straight(0.1, 100.0))
+  draw_it(context, r, bare, 320, 180, 5)
+  let before: array<byte> = colours(context, r)
+  let far_before: array<f32> = far(context, r)
+  let vertices: u64 = array.len(array.borrow(bare.meshes, 0).positions) / 3
+  var count: u64 = 0
+  loop {
+    // One number too few, right, one too many, and one per coordinate instead of two per vertex.
+    if count == 4 { break }
+    let wanted: u64 = if count == 0 { vertices * 2 - 1 } else if count == 1 { vertices * 2 } else if count == 2 { vertices * 2 + 1 } else { vertices * 3 }
+    var laid: frame.Frame = one(shapes.box(), shapes.thing(0, shapes.identity(), 200, 120, 40, 3, true), shapes.straight(0.1, 100.0))
+    let mesh: ref<frame.Mesh> = array.borrow(laid.meshes, 0)
+    // Its own name, so that it is sent anew and not taken for the box above.
+    mesh.key = 7001 + count
+    var i: u64 = 0
+    loop {
+      if i == wanted { break }
+      array.push(mesh.uvs, 0.25)
+      i = i + 1
+    }
+    if count == 1 {
+      draw_it(context, r, laid, 320, 180, 5)
+      let after: array<byte> = colours(context, r)
+      var other: u64 = 0
+      i = 0
+      loop {
+        if i == array.len(before) { break }
+        if array.get(before, i) != array.get(after, i) { other = other + 1 }
+        i = i + 1
+      }
+      check(t, other == 0 and array.len(before) == array.len(after), "a box with uvs is drawn byte for byte like one without")
+      zero(t, different_f32(array.copy(array.view(far_before)), far(context, r)), "and is as far away")
+    } else {
+      match render.draw(context, r, laid, 320, 180, 5) {
+        ok(_) => check(t, false, "uvs of a wrong length are refused"),
+        err(problem) => check(t, option.is_some(str.find(problem, "uvs")) and option.is_some(str.find(problem, "mesh")), "uvs of a wrong length are refused, naming the mesh"),
+      }
+    }
+    count = count + 1
+  }
+}
+
+fn refused_with(t: ref<Tally>, context: ref<GpuContext>, r: ref<render.Renderer>, laid: ref<frame.Frame>, words: str, name: str) -> unit effects {alloc, gpu, io.write} {
+  match render.draw(context, r, laid, 320, 180, 1) {
+    ok(_) => check(t, false, name),
+    err(problem) => check(t, option.is_some(str.find(problem, words)) and option.is_some(str.find(problem, "mesh")), name),
+  }
+}
+fn with_lists(paint: array<f32> own, inks: array<u32> own) -> frame.Frame effects {alloc} {
+  var out: frame.Frame = blend.scene(false)
+  let mesh: ref<frame.Mesh> = array.borrow(out.meshes, 0)
+  mesh.paint_uvs = paint
+  mesh.inks = inks
+  out
+}
+fn same_pixels(a: ref<array<byte>>, b: ref<array<byte>>) -> bool effects {} {
+  if array.len(a) != array.len(b) { return false }
+  var i: u64 = 0
+  loop {
+    if i == array.len(a) { break }
+    if array.get(a, i) != array.get(b, i) { return false }
+    i = i + 1
+  }
+  true
+}
+// The other optional lists of a mesh, and the scene that every renderer has to blend alike.
+fn more_lists(t: ref<Tally>, context: ref<GpuContext>, r: ref<render.Renderer>) -> unit effects {alloc, gpu, io.write} {
+  var laid: frame.Frame = with_lists([0.0, 0.0, 1.0], [])
+  refused_with(t, context, r, laid, "paint_uvs", "paint_uvs of a wrong length are refused, naming the mesh")
+  laid = with_lists([0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0], [])
+  draw_it(context, r, laid, 320, 180, 1)
+  // The points of the shared scene lie where it says they do.
+  let hit: array<u32> = ids(context, r)
+  var places: array<blend.Point> = blend.points()
+  var missed: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i == array.len(places) { break }
+    let p: blend.Point = array.get(places, i)
+    if array.get(hit, p.y * blend.WIDTH + p.x) != 1 { missed = missed + 1 }
+    i = i + 1
+  }
+  zero(t, missed, "every point of the blended scene lies on its surface")
+  check(t, array.len(places) > 60 and blend.wrong_ways() > 0.05, "there are enough of them, and blending the wrong way would show")
+  laid = with_lists([], [blend.RED])
+  refused_with(t, context, r, laid, "inks", "inks of a wrong length are refused, naming the mesh")
+  laid = with_lists([], [blend.RED, 0, 0, 8388863])
+  refused_with(t, context, r, laid, "0xFFRRGGBB", "an ink with another top byte than FF is refused")
+  // Blended, with one sample to a pixel and with nine.
+  var coloured: frame.Frame = blend.scene(true)
+  var samples: u32 = 1
+  loop {
+    if samples > 3 { break }
+    draw_it(context, r, coloured, 320, 180, samples)
+    var image: array<byte> = colours(context, r)
+    var most: f64 = 0.0
+    i = 0
+    loop {
+      if i == array.len(places) { break }
+      let p: blend.Point = array.get(places, i)
+      let at: u64 = (p.y * blend.WIDTH + p.x) * 4
+      let red: u8 = cast.bits(array.get(image, at))
+      let green: u8 = cast.bits(array.get(image, at + 1))
+      let blue: u8 = cast.bits(array.get(image, at + 2))
+      most = math.max(most, blend.apart(p.light, blend.seen(red, green, blue)))
+      i = i + 1
+    }
+    // Half a step of 8 bits is at most 0.0045 of linear light, near white.
+    check(t, most < 0.0056, "colours at the vertices are blended in linear light across the face")
+    samples = samples + 2
+  }
+  // The same mesh with one ink changed is another mesh, whether it has a name or not; without inks it is the old picture.
+  var plain: frame.Frame = blend.scene(false)
+  draw_it(context, r, plain, 320, 180, 1)
+  var before: array<byte> = colours(context, r)
+  array.set(struct.borrow(array.borrow(struct.borrow(coloured, field=meshes), 0), field=inks), 1, blend.RED)
+  draw_it(context, r, coloured, 320, 180, 1)
+  var changed: array<byte> = colours(context, r)
+  array.set(struct.borrow(array.borrow(struct.borrow(coloured, field=meshes), 0), field=inks), 1, blend.GREEN)
+  draw_it(context, r, coloured, 320, 180, 1)
+  var back: array<byte> = colours(context, r)
+  draw_it(context, r, plain, 320, 180, 1)
+  var after: array<byte> = colours(context, r)
+  check(t, not same_pixels(changed, back) and same_pixels(before, after), "a changed ink is seen, and inks leave no trace in a mesh without them")
+  // All inks 0 is the instance's colour, to the byte.
+  var none: frame.Frame = with_lists([], [0, 0, 0, 0])
+  draw_it(context, r, none, 320, 180, 3)
+  var zeros: array<byte> = colours(context, r)
+  draw_it(context, r, plain, 320, 180, 3)
+  var single: array<byte> = colours(context, r)
+  check(t, same_pixels(zeros, single), "inks that are all 0 give the picture of the instance's colour")
+}
+
+fn allocated(context: ref<GpuContext>) -> u64 effects {alloc, gpu} { agpu.properties(context).allocated_bytes }
+
+fn memory(t: ref<Tally>, context: ref<GpuContext>, before: u64) -> unit effects {alloc, gpu, io.write} {
+  var r: render.Renderer = match render.open(context) { ok(v) => v, err(_) => { panic "cannot open the renderer" } }
+  var a: frame.Frame = crowd(0)
+  draw_it(context, r, a, 864, 480, 3)
+  let settled: u64 = allocated(context)
+  var step: u64 = 0
+  var moved: u64 = 0
+  loop {
+    if step >= 200 { break }
+    var next: frame.Frame = crowd(step)
+    draw_it(context, r, next, 864, 480, 3)
+    if allocated(context) != settled { moved = moved + 1 }
+    step = step + 1
+  }
+  io.write("     GPU bytes held while drawing 864x480: ")
+  io.write(str.view(number(settled - before)))
+  io.write("\n")
+  check(t, settled > before, "the provider counts GPU memory")
+  zero(t, moved, "200 frames never change the GPU memory held")
+  match render.close(r) { ok(_) => {}, err(_) => { check(t, false, "closing") } }
+  check(t, allocated(context) == before, "closing gives all of it back")
+}
+
+fn line(ax: f32, ay: f32, az: f32, bx: f32, by: f32, bz: f32, on_top: bool) -> render.Line effects {} {
+  render.Line { ax: ax, ay: ay, az: az, bx: bx, by: by, bz: bz, width: 2.0, r: 255, g: 255, b: 0, alpha: 255, on_top: on_top }
+}
+
+// The bytes the video encoder is given.
+fn video_bytes(context: ref<GpuContext>, r: ref<render.Renderer>, size: u64) -> array<byte> effects {alloc, gpu} {
+  var host: GpuHostMemory = match agpu.pinned_empty_bytes(context, size) { ok(m) => m, err(_) => { panic "staging" } }
+  match gpu.copy_d2h_async(struct.borrow(r, field=stream), host, 0, struct.borrow(r, field=bgr), 0, size) { ok(_) => {}, err(_) => { panic "copy" } }
+  match agpu.sync_stream(struct.borrow(r, field=stream)) { ok(_) => {}, err(_) => { panic "sync" } }
+  match agpu.read_pinned_bytes(host, 0, size) { ok(b) => array.copy(bytes.view(b)), err(_) => { panic "read" } }
+}
+
+fn lay(t: ref<Tally>, context: ref<GpuContext>, r: ref<render.Renderer>, lines: ref<array<render.Line>>) -> array<byte> effects {alloc, gpu, io.write} {
+  if not result.is_ok(render.overlay(context, r, lines)) { check(t, false, "an overlay draws") }
+  colours(context, r)
+}
+
+fn overlays(t: ref<Tally>, context: ref<GpuContext>, r: ref<render.Renderer>) -> unit effects {alloc, gpu, io.write} {
+  // The panel of the first test at 4 m: columns 75..124, rows 38..61, red 200, green 0. Background green 50.
+  var a: frame.Frame = one(shapes.panel(-1.0, -0.48, 1.0, 0.48),
+    shapes.thing(0, shapes.placed(1.0, 1.0, 1.0, 0.0, 0.0, 0.0, -4.0), 200, 0, 0, 7, false), shapes.straight(0.1, 100.0))
+  draw_it(context, r, a, 200, 100, 3)
+  var clean: array<byte> = colours(context, r)
+  var video: array<byte> = video_bytes(context, r, 60000)
+  var before: array<u32> = ids(context, r)
+  // y = 0.02 at 4 m is pixel height 49.5, the middle of row 49. 2 pixels wide: row 49 full, 48 and 50 half.
+  var lines: array<render.Line> = []
+  array.push(lines, line(-1.0, 0.02, -4.0, 1.0, 0.02, -4.0, false))
+  var got: array<byte> = lay(t, context, r, lines)
+  // Green 0 -> 1 half way in linear light is byte 188 (187.5: one step of rounding allowed).
+  let row: u64 = 49 * 200 * 4
+  check(t, channel(got, row + 401) == 255 and channel(got, row + 80 * 4 + 1) == 255, "a line on a surface lands on its row")
+  let above: u64 = channel(got, row - 800 + 401)
+  let below: u64 = channel(got, row + 800 + 401)
+  check(t, (above == 187 or above == 188) and (below == 187 or below == 188) and channel(got, row + 1600 + 401) == 0, "with soft edges in linear light, 2 pixels wide")
+  check(t, channel(got, row + 70 * 4 + 1) == 50 and channel(got, row + 130 * 4 + 1) == 50, "and ends where it should")
+  zero(t, different_u32(before, ids(context, r)), "ids are untouched by it")
+  zero(t, different_bytes(video, video_bytes(context, r, 60000)), "the bytes for the video encoder are untouched")
+  draw_it(context, r, a, 200, 100, 3)
+  zero(t, different_bytes(clean, colours(context, r)), "the next picture has no trace of it")
+
+  // At 5 m, behind the panel: y = 0.025 is again row 49. x = -2..2 is columns 60..139.
+  lines = []
+  array.push(lines, line(-2.0, 0.025, -5.0, 2.0, 0.025, -5.0, false))
+  got = lay(t, context, r, lines)
+  check(t, channel(got, row + 401) == 0 and channel(got, row + 65 * 4 + 1) == 255 and channel(got, row + 135 * 4 + 1) == 255, "a line behind an object is hidden by it and seen beside it")
+  lines = []
+  array.push(lines, line(-2.0, 0.025, -5.0, 2.0, 0.025, -5.0, true))
+  got = lay(t, context, r, lines)
+  check(t, channel(got, row + 401) == 255, "an on-top line is seen through it")
+
+  // From 10 m ahead to 10 m behind the eye, 1 m down: about the edge between columns 99 and 100, from row 60
+  // to the bottom. Beside the picture and behind the eye: nothing.
+  a.instances = []
+  draw_it(context, r, a, 200, 100, 1)
+  clean = colours(context, r)
+  lines = []
+  array.push(lines, line(0.0, -1.0, -10.0, 0.0, -1.0, 10.0, false))
+  array.push(lines, line(50.0, 0.0, -4.0, 60.0, 0.0, -4.0, false))
+  array.push(lines, line(0.0, 0.0, 4.0, 1.0, 0.0, 9.0, true))
+  got = lay(t, context, r, lines)
+  var wrong: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i >= 20000 { break }
+    let x: u64 = i % 200
+    let y: u64 = i / 200
+    let changed: bool = channel(got, i * 4) != channel(clean, i * 4)
+    let on: bool = (x == 99 or x == 100) and y >= 60
+    let cap: bool = x >= 98 and x <= 101 and (y == 58 or y == 59)
+    if changed != on and not cap { wrong = wrong + 1 }
+    i = i + 1
+  }
+  zero(t, wrong, "a line that passes the eye covers its two columns below the horizon and nothing else")
+
+  // 20000 lines, more than one launch.
+  lines = []
+  i = 0
+  loop {
+    if i >= 20000 { break }
+    var it: render.Line = line(-1.0, 0.02, -4.0, 1.0, 0.02, -4.0, false)
+    it.r = cast.wrap(i % 251)
+    it.g = if i == 19999 { 77 } else { 200 }
+    array.push(lines, it)
+    i = i + 1
+  }
+  got = lay(t, context, r, lines)
+  check(t, channel(got, row + 401) == 77 and channel(got, row + 400) == 19999 % 251, "20000 lines are blended in the order given")
+}
+
+// The same picture into a surface the caller keeps.
+fn reused(t: ref<Tally>, context: ref<GpuContext>, r: ref<render.Renderer>) -> unit effects {alloc, gpu, io.write} {
+  var kept: draw.Surface = draw.Surface { width: 0, height: 0, pixels: [] }
+  let widths: array<u32> = [320, 320, 333, 1, 1920, 320]
+  let heights: array<u32> = [180, 180, 7, 1, 1080, 180]
+  var wrong: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i >= 6 { break }
+    var a: frame.Frame = crowd(i)
+    draw_it(context, r, a, array.get(widths, i), array.get(heights, i), 1)
+    if not result.is_ok(render.surface_into(context, r, kept)) { wrong = wrong + 1 }
+    if kept.width != array.get(widths, i) or kept.height != array.get(heights, i) { wrong = wrong + 1 }
+    wrong = wrong + different_bytes(colours(context, r), struct.borrow(kept, field=pixels))
+    i = i + 1
+  }
+  zero(t, wrong, "a surface used again gets each new picture, whatever its size")
+}
+
+// A window being dragged: many sizes on one renderer, each the same as on a fresh one.
+fn sizes(t: ref<Tally>, context: ref<GpuContext>, r: ref<render.Renderer>) -> unit effects {alloc, gpu, io.write} {
+  var a: frame.Frame = crowd(1)
+  let widths: array<u32> = [1920, 7, 641, 1080, 333]
+  let heights: array<u32> = [1080, 5, 359, 1920, 999]
+  var most: u64 = 0
+  var wrong: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i >= 5 { break }
+    let w: u32 = array.get(widths, i)
+    let h: u32 = array.get(heights, i)
+    draw_it(context, r, a, w, h, 1)
+    var reused: array<byte> = colours(context, r)
+    if array.len(reused) != u(w) * u(h) * 4 { wrong = wrong + 1 }
+    if i == 0 { most = allocated(context) } else if allocated(context) != most { wrong = wrong + 1 }
+    var fresh: render.Renderer = match render.open(context) { ok(v) => v, err(_) => { panic "cannot open the renderer" } }
+    draw_it(context, fresh, a, w, h, 1)
+    wrong = wrong + different_bytes(reused, colours(context, fresh))
+    match render.close(fresh) { ok(_) => {}, err(_) => { wrong = wrong + 1 } }
+    i = i + 1
+  }
+  zero(t, wrong, "a renderer takes any size, allocates nothing for smaller ones and draws what a new one draws")
+}
+
+pub fn main(args: view<str>) -> i32 effects {alloc, gpu, io.write} {
+  var context: GpuContext = match render.open_gpu() {
+    ok(value) => value,
+    err(problem) => {
+      io.write(str.view(problem))
+      io.write("\n")
+      return 77
+    },
+  }
+  io.write(str.view(agpu.properties(context).name))
+  io.write("\n")
+  let before: u64 = allocated(context)
+  var t: Tally = Tally { passed: 0, failed: 0 }
+  memory(t, context, before)
+  var r: render.Renderer = match render.open(context) {
+    ok(v) => v,
+    err(problem) => {
+      io.write(str.view(problem))
+      io.write("\n")
+      return 1
+    },
+  }
+  projection(t, context, r)
+  floors(t, context, r)
+  occlusion(t, context, r)
+  exactness(t, context, r)
+  seams(t, context, r)
+  colour_values(t, context, r)
+  refusals(t, context, r)
+  uvs(t, context, r)
+  more_lists(t, context, r)
+  overlays(t, context, r)
+  sizes(t, context, r)
+  reused(t, context, r)
+  match render.close(r) { ok(_) => {}, err(_) => { check(t, false, "closing") } }
+  io.write(str.view(number(t.passed)))
+  io.write(" passed, ")
+  io.write(str.view(number(t.failed)))
+  io.write(" failed\n")
+  if t.failed == 0 { 0 } else { 1 }
+}

@@ -1,0 +1,433 @@
+// Making the pictures of a plan: films are read in order, pictures are worked out side by side on several cores, and written in order.
+module toolkit.scene3d.compose.make
+import "kinds.ai" as kinds
+import "plan.ai" as plan
+import "plane.ai" as plane
+import "mask.ai" as mask
+import "layers.ai" as layers
+import "title.ai" as title
+import "card.ai" as card
+import "sound.ai" as sound
+import "store.ai" as store
+import std.files as files
+import std.float as fl
+import std.path as path
+
+// A film of the plan at work: the number of its layer counted through all groups, and where in time that layer lies.
+type Running = struct { number: u64, reel: store.Reel }
+// What every core reads at once.
+pub type Shared = struct { room: layers.Room, plan: plan.Plan, table: array<f32> }
+pub type Maker = struct { shared: frozen<Shared>, running: array<Running>, folder: string, scale: f64, wide: u64, high: u64, frames: u64, fps: f64 }
+
+fn full(folder: str, name: str) -> string effects {alloc} { if path.is_absolute(name) or str.len(folder) == 0 { string.copy(name) } else { path.join(folder, name) } }
+fn has_number(name: str) -> bool effects {} { option.is_some(str.find(name, "#")) }
+
+// Every still picture and font a plan names is read once.
+fn gather(r: ref<layers.Room>, list: ref<array<plan.Layer>>, folder: str, table: ref<array<f32>>) -> result<unit, string> effects {alloc, env, fs.meta, fs.read, io.write, process, time} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { return result.ok(()) }
+    let l: ref<plan.Layer> = array.borrow(list, i)
+    i += 1
+    if l.off { continue }
+    let kind: str = str.view(struct.borrow(struct.borrow(l, field=source), field=kind))
+    var n: plan.Now = plan.now(r.kinds, "source", struct.borrow(l, field=source), 0.0)
+    if str.eq(kind, "picture") {
+      let name: string = plan.words(n, "file")
+      if not has_number(str.view(name)) { let _ = try still(r, str.view(name), folder, table) }
+    }
+    if str.eq(kind, "title") {
+      let name: string = plan.words(n, "font")
+      var there: bool = str.eq(str.view(name), "plain")
+      var k: u64 = 0
+      loop {
+        if k == array.len(r.font_names) or there { break }
+        there = str.eq(str.view(array.borrow(r.font_names, k)), str.view(name))
+        k += 1
+      }
+      if not there {
+        let whole: string = full(folder, str.view(name))
+        match files.read_limited(str.view(whole), 100000000) {
+          ok(v) => {
+            array.push(r.fonts, v)
+            array.push(r.font_names, name) },
+          err(_) => {
+            var words: string = string.copy("cannot read the font ")
+            string.append(words, str.view(whole))
+            return result.err(words) },
+        }
+      }
+    }
+    try masks_of(r, struct.borrow(l, field=masks), folder, table)
+    var k: u64 = 0
+    loop {
+      if k == array.len(l.steps) { break }
+      try masks_of(r, struct.borrow(array.borrow(l.steps, k), field=masks), folder, table)
+      k += 1
+    }
+    let _ = try gather(r, struct.borrow(l, field=layers), folder, table)
+  }
+  result.ok(())
+}
+fn masks_of(r: ref<layers.Room>, list: ref<array<plan.Part>>, folder: str, table: ref<array<f32>>) -> result<unit, string> effects {alloc, env, fs.meta, fs.read, io.write, process, time} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { return result.ok(()) }
+    let m: ref<plan.Part> = array.borrow(list, i)
+    i += 1
+    if m.off or not str.eq(str.view(struct.borrow(m, field=kind)), "file") { continue }
+    var n: plan.Now = plan.now(r.kinds, "mask", m, 0.0)
+    let name: string = plan.words(n, "file")
+    let _ = try still(r, str.view(name), folder, table)
+  }
+  result.ok(())
+}
+fn still(r: ref<layers.Room>, name: str, folder: str, table: ref<array<f32>>) -> result<unit, string> effects {alloc, env, fs.meta, fs.read, io.write, process, time} {
+  if option.is_some(mask.find(struct.borrow(r, field=stills), name)) { return result.ok(()) }
+  let whole: string = full(folder, name)
+  let p: plane.Plane = try store.read(str.view(whole), table)
+  array.push(r.stills.names, string.copy(name))
+  array.push(r.stills.planes, p)
+  result.ok(())
+}
+/// Ready to make pictures. folder: where the plan's file lies, for names that are not whole. scale: 2 makes everything twice as large.
+pub fn begin(p: plan.Plan own, folder: str, scale: f64) -> result<Maker, string> effects {alloc, env, fs.meta, fs.read, io.write, process, time} {
+  var s: Shared = try prepared(p, folder, scale)
+  let wide: u64 = layers.wide_of(s.plan, scale)
+  let high: u64 = layers.high_of(s.plan, scale)
+  let frames: u64 = s.plan.frames
+  let fps: f64 = s.plan.fps
+  result.ok(Maker {shared: frozen.new(s), running: array.new(), folder: string.copy(folder), scale: scale, wide: wide, high: high, frames: frames, fps: fps})
+}
+// What the graphics card works from, one picture after another.
+pub type Bench = struct { shared: Shared, running: array<Running>, folder: string, wide: u64, high: u64, fps: f64 }
+pub fn bench(p: plan.Plan own, folder: str, scale: f64) -> result<Bench, string> effects {alloc, env, fs.meta, fs.read, io.write, process, time} {
+  var s: Shared = try prepared(p, folder, scale)
+  let wide: u64 = layers.wide_of(s.plan, scale)
+  let high: u64 = layers.high_of(s.plan, scale)
+  let fps: f64 = s.plan.fps
+  result.ok(Bench {shared: s, running: array.new(), folder: string.copy(folder), wide: wide, high: high, fps: fps})
+}
+fn prepared(p: plan.Plan own, folder: str, scale: f64) -> result<Shared, string> effects {alloc, env, fs.meta, fs.read, io.write, process, time} {
+  var mine: plan.Plan = p
+  var table: array<f32> = plane.table()
+  var room: layers.Room = layers.room(scale)
+  let wide: u64 = layers.wide_of(mine, scale)
+  let high: u64 = layers.high_of(mine, scale)
+  if wide == 0 or high == 0 or wide > 32768 or high > 32768 { return result.err("the pictures would be smaller than one pixel or larger than 32768") }
+  try gather(room, struct.borrow(mine, field=layers), folder, table)
+  result.ok(Shared {room: room, plan: mine, table: table})
+}
+// What one picture needs from films and numbered pictures. A film's bytes are opened by the core that makes the picture.
+type Need = struct { number: u64, raw: bytes, wide: u64, high: u64, name: string }
+type Moment = struct { frame: u64 }
+type Laid = struct { films: layers.Moving, frame: u64 }
+type Ask = struct { number: u64, picture: u64, name: string, film: bool, matrix: string }
+fn asks(s: ref<Shared>, m: ref<Moment>) -> array<Ask> effects {alloc} {
+  var out: array<Ask> = array.new()
+  ask_in(out, s, struct.borrow(s.plan, field=layers), m.frame, 0)
+  out
+}
+fn ask_in(out: ref<array<Ask>>, s: ref<Shared>, list: ref<array<plan.Layer>>, frame: u64, first: u64) -> unit effects {alloc} {
+  var number: u64 = first
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { break }
+    let l: ref<plan.Layer> = array.borrow(list, i)
+    if layers.is_on(l, frame) {
+      let at: u64 = frame - l.from
+      let kind: str = str.view(struct.borrow(struct.borrow(l, field=source), field=kind))
+      if str.eq(kind, "group") { ask_in(out, s, struct.borrow(l, field=layers), at, number + 1) }
+      if str.eq(kind, "film") or str.eq(kind, "picture") {
+        var n: plan.Now = plan.now(s.room.kinds, "source", struct.borrow(l, field=source), plane.count_f(at))
+        let name: string = plan.words(n, "file")
+        if str.eq(kind, "film") {
+          let which: u64 = cast.sat(fl.floor(plan.one(n, "first") + plane.count_f(at) * plan.one(n, "every") + 0.000001))
+          array.push(out, Ask {number: number, picture: which, name: name, film: true, matrix: plan.words(n, "matrix")})
+        } else if has_number(str.view(name)) {
+          let begin: u64 = cast.sat(plan.one(n, "first"))
+          array.push(out, Ask {number: number, picture: begin + at, name: name, film: false, matrix: string.new()})
+        }
+      }
+    }
+    number += 1 + layers.count(struct.borrow(l, field=layers))
+    i += 1
+  }
+}
+fn fetch(m: ref<Maker>, frame: u64) -> result<array<Need>, string> effects {alloc, env, fs.meta, io.write, process, time} {
+  var at: Moment = Moment {frame: frame}
+  var wanted: array<Ask> = frozen.with(m.shared, at, fn=asks)
+  got(struct.borrow(m, field=running), str.view(m.folder), wanted)
+}
+fn got(running: ref<array<Running>>, folder: str, wanted: ref<array<Ask>>) -> result<array<Need>, string> effects {alloc, env, fs.meta, io.write, process, time} {
+  // Films that are over are closed.
+  var i: u64 = 0
+  loop {
+    if i >= array.len(running) { break }
+    var used: bool = false
+    var k: u64 = 0
+    loop {
+      if k == array.len(wanted) or used { break }
+      let w: ref<Ask> = array.borrow(wanted, k)
+      used = w.film and w.number == struct.get(array.borrow(running, i), field=number)
+      k += 1
+    }
+    if not used {
+      let last: u64 = array.len(running) - 1
+      if i != last { array.swap(running, i, last) }
+      match array.pop(running) { some(v) => { var r: Running = v
+          store.close(struct.borrow(r, field=reel)) }, none => {}, }
+    } else { i += 1 }
+  }
+  var out: array<Need> = array.new()
+  i = 0
+  loop {
+    if i == array.len(wanted) { break }
+    let w: ref<Ask> = array.borrow(wanted, i)
+    i += 1
+    let whole: string = full(folder, str.view(struct.borrow(w, field=name)))
+    if not w.film {
+      array.push(out, Need {number: w.number, raw: bytes.copy(b""), wide: 0, high: 0, name: store.numbered(str.view(whole), w.picture)})
+      continue
+    }
+    var slot: u64 = array.len(running)
+    var k: u64 = 0
+    loop {
+      if k == array.len(running) { break }
+      if struct.get(array.borrow(running, k), field=number) == w.number { slot = k }
+      k += 1
+    }
+    if slot == array.len(running) {
+      let reel: store.Reel = try store.open(str.view(whole), w.picture, str.view(struct.borrow(w, field=matrix)))
+      array.push(running, Running {number: w.number, reel: reel})
+    }
+    let reel: ref<store.Reel> = struct.borrow(array.borrow(running, slot), field=reel)
+    let raw: bytes = try store.picture(reel, w.picture)
+    array.push(out, Need {number: w.number, raw: raw, wide: reel.wide, high: reel.high, name: string.new()})
+  }
+  result.ok(out)
+}
+pub fn end(m: ref<Maker>) -> unit effects {alloc, process} { closed(struct.borrow(m, field=running)) }
+pub fn cleared(b: ref<Bench>) -> unit effects {alloc, process} { closed(struct.borrow(b, field=running)) }
+fn closed(running: ref<array<Running>>) -> unit effects {alloc, process} {
+  loop {
+    match array.pop(running) { some(v) => { var r: Running = v
+        store.close(struct.borrow(r, field=reel)) }, none => { break }, }
+  }
+}
+type Job = struct { frame: u64, needs: array<Need>, deep: bool }
+fn planes(s: ref<Shared>, j: ref<Job>) -> result<layers.Moving, string> effects {alloc} {
+  var out: layers.Moving = layers.moving()
+  var i: u64 = 0
+  loop {
+    if i == array.len(j.needs) { return result.ok(out) }
+    let n: ref<Need> = array.borrow(j.needs, i)
+    array.push(out.numbers, n.number)
+    array.push(out.planes, plane.from_deep(bytes.view(struct.borrow(n, field=raw)), n.wide, n.high, struct.borrow(s, field=table)))
+    i += 1
+  }
+  result.ok(out)
+}
+fn worked(s: ref<Shared>, j: ref<Job>) -> result<plane.Plane, string> effects {alloc} {
+  var films: layers.Moving = try planes(s, j)
+  layers.picture(struct.borrow(s, field=room), struct.borrow(s, field=plan), j.frame, films)
+}
+/// One picture, on this core. Pictures of films are to be asked for in rising order.
+pub fn picture(m: ref<Maker>, frame: u64) -> result<plane.Plane, string> effects {alloc, env, fs.meta, fs.read, io.write, process, time} {
+  var j: Job = Job {frame: frame, needs: try fetch(m, frame), deep: true}
+  if has_named(j) {
+    // Pictures in a row, which bring distances and object numbers, are read here.
+    var l: Laid = Laid {films: try with_files(m, j), frame: frame}
+    return frozen.with(m.shared, l, fn=laid)
+  }
+  frozen.with(m.shared, j, fn=worked)
+}
+fn laid(s: ref<Shared>, l: ref<Laid>) -> result<plane.Plane, string> effects {alloc} {
+  layers.picture(struct.borrow(s, field=room), struct.borrow(s, field=plan), l.frame, struct.borrow(l, field=films))
+}
+fn has_named(j: ref<Job>) -> bool effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(j.needs) { return false }
+    if str.len(str.view(struct.borrow(array.borrow(j.needs, i), field=name))) > 0 { return true }
+    i += 1
+  }
+  false
+}
+fn with_files(m: ref<Maker>, j: ref<Job>) -> result<layers.Moving, string> effects {alloc, env, fs.meta, fs.read, io.write, process, time} {
+  var table: array<f32> = plane.table()
+  var out: layers.Moving = layers.moving()
+  var i: u64 = 0
+  loop {
+    if i == array.len(j.needs) { return result.ok(out) }
+    let n: ref<Need> = array.borrow(j.needs, i)
+    let p: plane.Plane = if str.len(str.view(struct.borrow(n, field=name))) > 0 { try store.read(str.view(struct.borrow(n, field=name)), table) } else { plane.from_deep(bytes.view(struct.borrow(n, field=raw)), n.wide, n.high, table) }
+    array.push(out.numbers, n.number)
+    array.push(out.planes, p)
+    i += 1
+  }
+  result.ok(out)
+}
+/// What the card needs of films and numbered pictures for this picture.
+pub fn shots(b: ref<Bench>, frame: u64) -> result<array<card.Shot>, string> effects {alloc, env, fs.meta, fs.read, io.write, process, time} {
+  var at: Moment = Moment {frame: frame}
+  var wanted: array<Ask> = asks(struct.borrow(b, field=shared), at)
+  var needs: array<Need> = try got(struct.borrow(b, field=running), str.view(b.folder), wanted)
+  var out: array<card.Shot> = array.new()
+  var table: array<f32> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(needs) { return result.ok(out) }
+    let n: ref<Need> = array.borrow(needs, i)
+    let name: str = str.view(struct.borrow(n, field=name))
+    if str.len(name) > 0 {
+      if array.len(table) == 0 { table = plane.table() }
+      array.push(out, card.Shot {number: n.number, raw: bytes.copy(b""), plane: try store.read(name, table), wide: 0, high: 0})
+    } else {
+      array.push(out, card.Shot {number: n.number, raw: bytes.copy(bytes.view(struct.borrow(n, field=raw))), plane: plane.clear(0, 0), wide: n.wide, high: n.high})
+    }
+    i += 1
+  }
+  result.ok(out)
+}
+fn on_core(s: frozen<Shared> own, job: Job own) -> result<array<byte>, string> effects {alloc} {
+  var j: Job = job
+  frozen.with(s, j, fn=as_bytes)
+}
+fn as_bytes(s: ref<Shared>, j: ref<Job>) -> result<array<byte>, string> effects {alloc} {
+  var p: plane.Plane = try worked(s, j)
+  result.ok(plane.to_bytes(p, j.deep, false))
+}
+/// The pictures from `first` to before `last` as 16 bits for red, green and blue, handed on in order. At most `cores` at once.
+pub fn run<S>(m: ref<Maker>, first: u64, last: u64, cores: u64, state: ref<S>, take: fn(ref<S>, u64, view<byte>) -> result<unit, string> effects {alloc, fs.write, io.write, process, time})
+    -> result<unit, string> effects {alloc, env, fs.meta, fs.read, fs.write, io.write, process, thread, time} {
+  var frame: u64 = first
+  loop {
+    if frame >= last { break }
+    let many: u64 = if last - frame < cores { last - frame } else { cores }
+    var done: array<array<byte>> = array.new()
+    var wrong: string = string.new()
+    // Pictures in a row of files are read on this core, one after another; everything else side by side.
+    var jobs: array<Job> = array.new()
+    var alone: bool = false
+    var i: u64 = 0
+    loop {
+      if i == many { break }
+      let j: Job = Job {frame: frame + i, needs: try fetch(m, frame + i), deep: true}
+      array.push(jobs, j)
+      if has_named(array.borrow(jobs, i)) { alone = true }
+      i += 1
+    }
+    if alone {
+      i = 0
+      loop {
+        if i == many { break }
+        var l: Laid = Laid {films: try with_files(m, array.borrow(jobs, i)), frame: frame + i}
+        var p: plane.Plane = try frozen.with(m.shared, l, fn=laid)
+        array.push(done, plane.to_bytes(p, true, false))
+        i += 1
+      }
+    } else {
+      task.scope {
+        var handles: array<task<result<array<byte>, string>>> = array.new()
+        loop {
+          // The last one first, so that taking them from the end gives them in order.
+          match array.pop(jobs) { some(j) => { array.push(handles, task.spawn(frozen.share(m.shared), j, fn=on_core)) }, none => { break }, }
+        }
+        loop {
+          match array.pop(handles) {
+            some(h) => { match task.join(h) { ok(v) => { array.push(done, v) }, err(words) => { if str.len(str.view(wrong)) == 0 { wrong = words } }, } },
+            none => { break },
+          }
+        }
+      }
+    }
+    if str.len(str.view(wrong)) > 0 { return result.err(wrong) }
+    i = 0
+    loop {
+      if i == array.len(done) { break }
+      try take(state, frame + i, array.view(array.borrow(done, i)))
+      i += 1
+    }
+    frame += many
+  }
+  result.ok(())
+}
+/// What of a plan's files is missing or too short, in words; empty when all is there.
+pub fn trouble(p: ref<plan.Plan>, folder: str) -> result<string, string> effects {alloc, env, fs.meta, fs.read, io.write, process, time} {
+  var out: string = string.new()
+  var list: array<kinds.Kind> = kinds.all()
+  trouble_in(out, list, struct.borrow(p, field=layers), folder, p.frames)
+  var i: u64 = 0
+  loop {
+    if i == array.len(p.sounds) { break }
+    let s: ref<plan.Sound> = array.borrow(p.sounds, i)
+    i += 1
+    if s.off or not str.eq(str.view(struct.borrow(struct.borrow(s, field=source), field=kind)), "file") { continue }
+    var n: plan.Now = plan.now(list, "sound", struct.borrow(s, field=source), 0.0)
+    let whole: string = full(folder, str.view(plan.words(n, "file")))
+    if not there(str.view(whole)) { missing(out, str.view(struct.borrow(s, field=name)), str.view(whole), "there is no such file") }
+  }
+  result.ok(out)
+}
+fn there(name: str) -> bool effects {fs.meta} { match files.is_file(name) { ok(v) => v, err(_) => false, } }
+fn missing(out: ref<string>, who: str, file: str, what: str) -> unit effects {alloc} {
+  if str.len(str.view(out)) > 0 { string.append(out, "\n") }
+  string.append(out, who)
+  string.append(out, ": ")
+  string.append(out, file)
+  string.append(out, ": ")
+  string.append(out, what)
+}
+fn trouble_in(out: ref<string>, list: ref<array<kinds.Kind>>, layers_of: ref<array<plan.Layer>>, folder: str, all: u64) -> unit effects {alloc, env, fs.meta, fs.read, io.write, process, time} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(layers_of) { break }
+    let l: ref<plan.Layer> = array.borrow(layers_of, i)
+    i += 1
+    if l.off or l.from >= all or l.frames == 0 { continue }
+    let used: u64 = if l.from + l.frames > all { all - l.from } else { l.frames }
+    let kind: str = str.view(struct.borrow(struct.borrow(l, field=source), field=kind))
+    let who: str = str.view(struct.borrow(l, field=name))
+    var n: plan.Now = plan.now(list, "source", struct.borrow(l, field=source), 0.0)
+    if str.eq(kind, "group") { trouble_in(out, list, struct.borrow(l, field=layers), folder, used) }
+    if str.eq(kind, "title") {
+      let font_name: string = plan.words(n, "font")
+      let words: string = plan.words(n, "words")
+      if str.eq(str.view(font_name), "plain") {
+        let why: string = title.trouble(str.view(words), bytes.view(bytes.copy(b"")))
+        if str.len(str.view(why)) > 0 { missing(out, who, str.view(words), str.view(why)) }
+      } else {
+        let whole: string = full(folder, str.view(font_name))
+        match files.read_limited(str.view(whole), 100000000) {
+          ok(data) => {
+            let why: string = title.trouble(str.view(words), bytes.view(data))
+            if str.len(str.view(why)) > 0 { missing(out, who, str.view(whole), str.view(why)) } },
+          err(_) => { missing(out, who, str.view(whole), "there is no such font file") },
+        }
+      }
+    }
+    if str.eq(kind, "film") {
+      let whole: string = full(folder, str.view(plan.words(n, "file")))
+      if not there(str.view(whole)) { missing(out, who, str.view(whole), "there is no such file") } else {
+        match store.about(str.view(whole)) {
+          ok(a) => {
+            let last: f64 = fl.floor(plan.one(n, "first") + plane.count_f(used - 1) * plan.one(n, "every") + 0.000001)
+            if last >= plane.count_f(a.frames) {
+              var words: string = string.copy("it has ")
+              string.append(words, string.from_int(a.frames))
+              string.append(words, " pictures, and number ")
+              string.append(words, string.from_float(last))
+              string.append(words, " is asked for")
+              missing(out, who, str.view(whole), str.view(words))
+            } },
+          err(words) => { missing(out, who, str.view(whole), str.view(words)) },
+        }
+      }
+    }
+    if str.eq(kind, "picture") {
+      let whole: string = store.numbered(str.view(full(folder, str.view(plan.words(n, "file")))), cast.sat(plan.one(n, "first")))
+      if not there(str.view(whole)) { missing(out, who, str.view(whole), "there is no such file") }
+    }
+  }
+}

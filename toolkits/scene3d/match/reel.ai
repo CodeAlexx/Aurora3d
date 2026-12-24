@@ -1,0 +1,523 @@
+// The film of a photo: the scene through its moving camera with the photo's own colours on it. Every place that the photo shows takes its colour straight from the
+// photo; what comes into view beside and behind things takes it from the paintings (coat.ai). The photo's light stays as it is, nothing is lit twice. People of the
+// scene are lit by the painted room around them: bright beside a window, in the colour of the wall they pass. They have a soft shadow at their feet.
+//
+// It runs on the processor, a few pictures at a time and several side by side, so a window can go on and stop it.
+module toolkit.scene3d.match.reel
+import "../frame.ai" as frame
+import "../gltf/library.ai" as library
+import "../model/bodies.ai" as bodies
+import "../motion.ai" as motion
+import "../paint/easel.ai" as easel
+import "../paint/layers.ai" as layers
+import "../paint/out.ai" as out_of
+import "../paint/surface.ai" as surface
+import "../sample.ai" as sample
+import "../scene.ai" as scene
+import "../space.ai" as space
+import "coat.ai" as coat
+import "layer.ai" as layer
+import "lens.ai" as lens
+import "numbers.ai" as numbers
+import "picture.ai" as picture
+import std.draw as draw
+import std.files as files
+import std.float as fl
+import std.media.ffmpeg as ffmpeg
+import std.process as proc
+import std.text as text
+
+// A painted thing that stands still: from the scene into its own space, its triangles on the picture, the picture.
+type Skin = struct { id: u32, back: space.Place, floor: surface.Surface, picture: draw.Surface }
+// What reaches a place from the six sides, red, green and blue each: from +X, -X, +Y, -Y, +Z, -Z; 1 is the middle of the room. mid: all of them together.
+pub type Glow = struct { at: space.Vec, sides: array<f64>, mid: f64 }
+// air: how bright and of what colour the place is for people, 1 as painted. key: where the light comes from. glows: the light along the ways people walk; none: only the key.
+type Stage = struct { slide: layer.Slide, skins: array<Skin>, people: array<u32>, floor: u32, air: space.Vec, key: space.Vec, glows: array<Glow>, level: f64, wide: u64, high: u64 }
+// One picture to draw. feet: x, y, z of every foot, y the height it is lifted.
+type Moment = struct { picture: frame.Frame, eye: space.Place, lens: lens.Lens, feet: array<f64>, file: string }
+pub type Reel = struct { stage: frozen<Stage>, world: scene.Scene, lib: library.Library, shot: u64, frames: u64, fps: f64, wide: u64, high: u64, at: u64, folder: string }
+pub const TOGETHER: u64 = 6
+
+fn even(v: f64) -> u64 effects {} { cast.sat(fl.round(v * 0.5) * 2.0) }
+// long: pixels along the longer side. light: a place the light comes from in the scene, such as the middle of a window. floor: the id of the floor.
+pub fn begin(world: scene.Scene own, lib_given: library.Library own, slide: layer.Slide own, coats: array<coat.Coat> own, shot: u64, long: u64, light: option<space.Vec>, floor: u64, folder: str) -> result<Reel, string> effects {alloc, thread} {
+  var held: scene.Scene = world
+  var lib: library.Library = lib_given
+  var s: layer.Slide = slide
+  var painted: array<coat.Coat> = coats
+  let k: f64 = numbers.whole(long) / lens.long_side(s.lens)
+  let wide: u64 = even(s.lens.width * k)
+  let high: u64 = even(s.lens.height * k)
+  if wide < 16 or high < 16 or long > 3840 { return result.err("the film would be smaller than 16 or larger than 3840 pixels") }
+  var skins: array<Skin> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(painted) { break }
+    let one: ref<coat.Coat> = array.borrow(painted, i)
+    i += 1
+    let slot: u64 = match scene.slot_of(held, scene.OBJECTS, one.id) { some(value) => value, none => { continue }, }
+    let back: space.Place = match space.inverse(bodies.into_scene(held, slot, 0.0)) { some(value) => value, none => { continue }, }
+    let e: ref<easel.Easel> = struct.borrow(one, field=easel)
+    let _ = easel.freshen(e)
+    let made: draw.Surface = out_of.picture(e, layers.COLOUR)
+    array.push(skins, Skin {id: cast.wrap(one.id), back: back, floor: struct.replace(e, surface.nothing(), field=floor), picture: made})
+  }
+  var people: array<u32> = array.new()
+  i = 0
+  loop {
+    if i == array.len(held.actors) { break }
+    array.push(people, cast.wrap(array.borrow(held.actors, i).id))
+    i += 1
+  }
+  let e: ref<scene.Shot> = array.borrow(held.shots, shot)
+  let fps: f64 = e.fps
+  let frames: u64 = cast.sat(fl.round(e.duration * fps))
+  if frames < 1 or frames > 7200 { return result.err("the shot has no pictures, or more than 7200") }
+  let mid: space.Vec = array.borrow(held.cameras, option.unwrap(scene.slot_of(held, scene.CAMERAS, e.camera))).at
+  let key: space.Vec = match light { some(at) => space.unit_or(space.minus(at, space.vec(mid.x * 0.5, 0.9, mid.z - 2.0)), space.vec(-0.4, 0.6, 0.6)), none => space.unit_or(space.vec(-0.4, 0.8, 0.5), space.zero()), }
+  let level: f64 = level_of(s)
+  var stage: Stage = Stage {air: air_of(s), slide: s, skins: skins, people: people, floor: cast.wrap(floor), key: key, glows: array.new(), level: level, wide: wide, high: high}
+  let _ = struct.replace(stage, light_around(stage, held, lib, shot, mid), field=glows)
+  result.ok(Reel {stage: frozen.new(stage), world: held, lib: lib, shot: shot, frames: frames, fps: fps, wide: wide, high: high, at: 0, folder: string.copy(folder)})
+}
+// ---------------------------------------------------------------- the light around people
+const FACE: u64 = 16
+const GLOWS: u64 = 24
+// The light at a place from all sides together.
+fn around_at(glows: ref<array<Glow>>, p: space.Vec) -> f64 effects {} {
+  var sum: f64 = 0.0
+  var all: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == array.len(glows) { break }
+    let g: ref<Glow> = array.borrow(glows, i)
+    i += 1
+    let far: space.Vec = space.minus(p, g.at)
+    let near: f64 = 1.0 / (0.02 + space.dot(far, far))
+    sum = sum + g.mid * near * near
+    all = all + near * near
+  }
+  if all > 0.0 { numbers.most(sum / all, 1.0e-4) } else { 1.0 }
+}
+fn weight(r: f64, g: f64, b: f64) -> f64 effects {} { 0.3 * r + 0.6 * g + 0.1 * b }
+// The light at a place: the room is looked at from there to all six sides, small, without its people.
+fn gathered(s: ref<Stage>, world: ref<scene.Scene>, lib: ref<library.Library>, shot: u64, time: f64, at: space.Vec) -> Glow effects {alloc} {
+  var out: Glow = Glow {at: at, sides: array.repeat(0.0, 18), mid: 1.0}
+  let side: f64 = numbers.whole(FACE)
+  let l: lens.Lens = lens.straight(side, side, 0.5 * side)
+  var todo: array<u32> = array.new()
+  var f: u64 = 0
+  loop {
+    if f == 6 { break }
+    let sign: f64 = if f % 2 == 0 { 1.0 } else { -1.0 }
+    let to: space.Vec = if f < 2 { space.vec(sign, 0.0, 0.0) } else if f < 4 { space.vec(0.0, sign, 0.0) } else { space.vec(0.0, 0.0, sign) }
+    let z: space.Vec = space.times(to, -1.0)
+    let x: space.Vec = space.unit_or(space.cross(if f / 2 == 1 { space.vec(0.0, 0.0, 1.0) } else { space.vec(0.0, 1.0, 0.0) }, z), space.vec(1.0, 0.0, 0.0))
+    let eye: space.Place = space.Place {x: x, y: space.cross(z, x), z: z, at: at}
+    let look: motion.Eye = motion.Eye {place: eye, fov_y: space.radians(90.0), near: 0.02, far: 200.0}
+    let made: frame.Frame = sample.view_frame_with(world, lib, time, look, option.some(shot), true)
+    var c: layer.Layer = layer.work_out(made, l)
+    var m: Moment = Moment {picture: made, eye: eye, lens: l, feet: array.new(), file: string.new()}
+    var i: u64 = 0
+    loop {
+      if i == FACE * FACE { break }
+      let u: f64 = (numbers.whole(i % FACE) + 0.5) / side * 2.0 - 1.0
+      let v: f64 = (numbers.whole(i / FACE) + 0.5) / side * 2.0 - 1.0
+      let ink: picture.Ink = colour_at(s, m, l, c, i % FACE, i / FACE, todo)
+      let d: space.Vec = space.unit_or(space.along(eye, space.vec(u, -v, -1.0)), to)
+      // What is white in a photo was often far brighter than white: a lamp, a window. How much, nobody knows; five times is a cautious guess.
+      let top: f64 = numbers.most(ink.r, numbers.most(ink.g, ink.b))
+      let part: f64 = (1.0 + 4.0 * space.clamp((top - 240.0) / 14.0, 0.0, 1.0)) / fl.pow(1.0 + u * u + v * v, 1.5)
+      add_from(out, d, straight(ink.r) * part, straight(ink.g) * part, straight(ink.b) * part)
+      i += 1
+    }
+    f += 1
+  }
+  // A sphere of light 1 all around gives 1 on every side: the cosine over half a sphere is pi, and a pixel of a face is (2 / FACE) squared.
+  let k: f64 = 4.0 / (side * side) / 3.14159265358979
+  var i: u64 = 0
+  loop {
+    if i == 18 { break }
+    array.set(out.sides, i, array.get(out.sides, i) * k)
+    i += 1
+  }
+  out
+}
+fn add_from(g: ref<Glow>, d: space.Vec, r: f64, gr: f64, b: f64) -> unit effects {} {
+  var i: u64 = 0
+  loop {
+    if i == 6 { break }
+    let along: f64 = (if i < 2 { d.x } else if i < 4 { d.y } else { d.z }) * (if i % 2 == 0 { 1.0 } else { -1.0 })
+    if along > 0.0 {
+      array.set(g.sides, i * 3, array.get(g.sides, i * 3) + r * along)
+      array.set(g.sides, i * 3 + 1, array.get(g.sides, i * 3 + 1) + gr * along)
+      array.set(g.sides, i * 3 + 2, array.get(g.sides, i * 3 + 2) + b * along)
+    }
+    i += 1
+  }
+}
+fn middle(g: ref<Glow>) -> f64 effects {} {
+  var sum: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == 6 { break }
+    sum = sum + weight(array.get(g.sides, i * 3), array.get(g.sides, i * 3 + 1), array.get(g.sides, i * 3 + 2)) / 6.0
+    i += 1
+  }
+  sum
+}
+// Along everybody's way, at the knees and at the head. As a share of what there is at the camera and on the way: how bright people are on the whole is `air`.
+fn light_around(s: ref<Stage>, world: ref<scene.Scene>, lib: ref<library.Library>, shot: u64, eye: space.Vec) -> array<Glow> effects {alloc} {
+  var out: array<Glow> = array.new()
+  let e: ref<scene.Shot> = array.borrow(world.shots, shot)
+  let start: f64 = e.start
+  let long: f64 = e.duration
+  var who: u64 = 0
+  loop {
+    if who == array.len(world.actors) { break }
+    var last: space.Vec = space.vec(1.0e9, 0.0, 0.0)
+    var i: u64 = 0
+    loop {
+      if i == 25 or array.len(out) + 2 > GLOWS { break }
+      let time: f64 = start + long * numbers.whole(i) / 24.0
+      var f: motion.Figure = motion.figure_at(world, who, time)
+      let at: space.Vec = space.times(space.plus(f.left.at, f.right.at), 0.5)
+      if space.distance(space.flat(at), space.flat(last)) > 0.4 {
+        last = at
+        array.push(out, gathered(s, world, lib, shot, time, space.vec(at.x, at.y + 0.5, at.z)))
+        array.push(out, gathered(s, world, lib, shot, time, space.vec(at.x, at.y + 1.55, at.z)))
+      }
+      i += 1
+    }
+    who += 1
+  }
+  if array.len(out) == 0 { return out }
+  var here: Glow = gathered(s, world, lib, shot, start, eye)
+  var mean: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == array.len(out) { break }
+    mean = mean + middle(array.borrow(out, i)) / numbers.whole(array.len(out))
+    i += 1
+  }
+  let whole: f64 = numbers.most(0.5 * (mean + middle(here)), 1.0e-5)
+  i = 0
+  loop {
+    if i == array.len(out) { break }
+    let g: ref<Glow> = array.borrow(out, i)
+    var k: u64 = 0
+    loop {
+      if k == 18 { break }
+      array.set(g.sides, k, array.get(g.sides, k) / whole)
+      k += 1
+    }
+    g.mid = middle(g)
+    i += 1
+  }
+  out
+}
+// The light on a side that faces n, at a place: from the nearest of the places that were looked at. Red, green, blue.
+pub fn light_on(glows: ref<array<Glow>>, p: space.Vec, n: space.Vec) -> space.Vec effects {} {
+  var sum: space.Vec = space.zero()
+  var all: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == array.len(glows) { break }
+    let g: ref<Glow> = array.borrow(glows, i)
+    i += 1
+    let far: space.Vec = space.minus(p, g.at)
+    let near: f64 = 1.0 / (0.02 + space.dot(far, far))
+    let part: f64 = near * near
+    let x: u64 = if n.x > 0.0 { 0 } else { 3 }
+    let y: u64 = if n.y > 0.0 { 6 } else { 9 }
+    let z: u64 = if n.z > 0.0 { 12 } else { 15 }
+    let one: space.Vec = space.plus(space.plus(space.times(three_at(g, x), n.x * n.x), space.times(three_at(g, y), n.y * n.y)), space.times(three_at(g, z), n.z * n.z))
+    sum = space.plus(sum, space.times(one, part))
+    all = all + part
+  }
+  if all > 0.0 { space.times(sum, 1.0 / all) } else { space.vec(1.0, 1.0, 1.0) }
+}
+// The same for a film that was begun, for looking at and for tests.
+type Asked = struct { at: space.Vec, out: space.Vec }
+pub fn light_at(r: ref<Reel>, p: space.Vec, n: space.Vec) -> space.Vec effects {alloc} {
+  var q: Asked = Asked {at: p, out: n}
+  frozen.with(frozen.share(struct.borrow(r, field=stage)), q, fn=answered)
+}
+fn answered(s: ref<Stage>, q: ref<Asked>) -> space.Vec effects {} { light_on(s.glows, q.at, q.out) }
+fn three_at(g: ref<Glow>, i: u64) -> space.Vec effects {} { space.vec(array.get(g.sides, i), array.get(g.sides, i + 1), array.get(g.sides, i + 2)) }
+
+// The middle brightness of the photo alone.
+fn level_of(s: ref<layer.Slide>) -> f64 effects {} {
+  let a: space.Vec = air_of(s)
+  let sum: f64 = 0.3 * a.x * a.x + 0.6 * a.y * a.y + 0.1 * a.z * a.z
+  // air is level times the root of the tint; the weighted squares give the level back.
+  fl.sqrt(sum)
+}
+// The middle brightness of the photo, and half of its tint.
+fn air_of(s: ref<layer.Slide>) -> space.Vec effects {} {
+  var r: f64 = 0.0
+  var g: f64 = 0.0
+  var b: f64 = 0.0
+  let w: u64 = picture.across(s.photo)
+  let h: u64 = picture.down(s.photo)
+  var i: u64 = 0
+  loop {
+    if i == 1600 { break }
+    let c: picture.Ink = picture.ink_at(s.photo, (i % 40 * 2 + 1) * w / 80, h / 5 + (i / 40 * 2 + 1) * (h * 4 / 5) / 80)
+    r = r + straight(c.r) / 1600.0
+    g = g + straight(c.g) / 1600.0
+    b = b + straight(c.b) / 1600.0
+    i += 1
+  }
+  let mean: f64 = numbers.most(0.3 * r + 0.6 * g + 0.1 * b, 0.0001)
+  // A room whose middle grey is 0.25 shows people in the colours they are given.
+  let level: f64 = space.clamp(mean / 0.25, 0.12, 1.3)
+  space.vec(level * fl.sqrt(r / mean), level * fl.sqrt(g / mean), level * fl.sqrt(b / mean))
+}
+// From a byte of a picture to light and back.
+fn straight(v: f64) -> f64 effects {} {
+  let x: f64 = v / 255.0
+  if x <= 0.04045 { x / 12.92 } else { fl.pow((x + 0.055) / 1.055, 2.4) }
+}
+fn byte_of(x: f64) -> f64 effects {} {
+  let v: f64 = if x <= 0.0031308 { x * 12.92 } else { 1.055 * fl.pow(x, 1.0 / 2.4) - 0.055 }
+  space.clamp(v * 255.0, 0.0, 255.0)
+}
+
+fn picture_name(folder: str, number: u64) -> string effects {alloc} {
+  var file: string = string.copy(folder)
+  string.append(file, "/f")
+  string.append(file, text.pad_decimal(number, 5))
+  string.append(file, ".png")
+  file
+}
+fn moment(r: ref<Reel>, number: u64) -> Moment effects {alloc} {
+  let time: f64 = array.borrow(r.world.shots, r.shot).start + numbers.whole(number) / r.fps
+  let slot: u64 = option.unwrap(scene.slot_of(r.world, scene.CAMERAS, array.borrow(r.world.shots, r.shot).camera))
+  let eye: motion.Eye = motion.camera_at(r.world, slot, time, numbers.whole(r.wide), numbers.whole(r.high), true)
+  let made: frame.Frame = sample.view_frame_with(r.world, r.lib, time, eye, option.some(r.shot), false)
+  var feet: array<f64> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(r.world.actors) { break }
+    var f: motion.Figure = motion.figure_at(r.world, i, time)
+    var k: u64 = 0
+    loop {
+      if k == 2 { break }
+      let at: space.Vec = if k == 0 { f.left.at } else { f.right.at }
+      array.push(feet, at.x)
+      array.push(feet, if k == 0 { f.left.lift } else { f.right.lift })
+      array.push(feet, at.z)
+      k += 1
+    }
+    i += 1
+  }
+  let file: string = picture_name(r.folder, number)
+  Moment {picture: made, eye: eye.place, lens: lens.straight(numbers.whole(r.wide), numbers.whole(r.high), 0.5 * numbers.whole(r.high) / fl.tan(0.5 * eye.fov_y)), feet: feet, file: file}
+}
+// The next few pictures into the folder; false when all are there.
+pub fn go_on(r: ref<Reel>, most: u64) -> result<bool, string> effects {alloc, fs.read, fs.write, thread} {
+  if r.at >= r.frames { return result.ok(false) }
+  var moments: array<Moment> = array.new()
+  loop {
+    if array.len(moments) == most or r.at >= r.frames { break }
+    array.push(moments, moment(r, r.at))
+    r.at = r.at + 1
+  }
+  var wrong: string = string.new()
+  task.scope {
+    var handles: array<task<string>> = array.new()
+    loop { match array.pop(moments) { some(one) => { array.push(handles, task.spawn(frozen.share(struct.borrow(r, field=stage)), one, fn=draw_one)) }, none => { break }, } }
+    loop { match array.pop(handles) { some(one) => { let said: string = task.join(one)
+      if str.len(said) > 0 { wrong = said } }, none => { break }, } }
+  }
+  if str.len(wrong) > 0 { return result.err(wrong) }
+  result.ok(r.at < r.frames)
+}
+fn draw_one(stage: frozen<Stage> own, one: Moment own) -> string effects {alloc, fs.read, fs.write} {
+  var held: Moment = one
+  frozen.with(stage, held, fn=draw_in)
+}
+fn draw_in(s: ref<Stage>, m: ref<Moment>) -> string effects {alloc, fs.read, fs.write} {
+  var made: draw.Surface = drawn(s, m)
+  match picture.write(made, m.file) { ok(_) => string.new(), err(why) => why, }
+}
+// The picture a reel shows at one moment, for looking at and for tests.
+pub fn one_picture(r: ref<Reel>, number: u64) -> draw.Surface effects {alloc} {
+  var m: Moment = moment(r, number)
+  frozen.with(frozen.share(struct.borrow(r, field=stage)), m, fn=drawn)
+}
+fn drawn(s: ref<Stage>, m: ref<Moment>) -> draw.Surface effects {alloc} {
+  let big: lens.Lens = lens.straight(m.lens.width * 2.0, m.lens.height * 2.0, m.lens.focal * 2.0)
+  var c: layer.Layer = layer.work_out(m.picture, big)
+  var out: draw.Surface = option.unwrap(draw.surface(cast.wrap(s.wide), cast.wrap(s.high)))
+  var todo: array<u32> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == s.wide * s.high { break }
+    var sum: picture.Ink = picture.Ink {r: 0.0, g: 0.0, b: 0.0, a: 255.0}
+    var k: u64 = 0
+    loop {
+      if k == 4 { break }
+      let x: u64 = i % s.wide * 2 + k % 2
+      let y: u64 = i / s.wide * 2 + k / 2
+      let one: picture.Ink = colour_at(s, m, big, c, x, y, todo)
+      sum = picture.Ink {r: sum.r + 0.25 * one.r, g: sum.g + 0.25 * one.g, b: sum.b + 0.25 * one.b, a: 255.0}
+      k += 1
+    }
+    picture.put_ink(out, i % s.wide, i / s.wide, sum)
+    i += 1
+  }
+  out
+}
+fn colour_at(s: ref<Stage>, m: ref<Moment>, big: lens.Lens, c: ref<layer.Layer>, x: u64, y: u64, todo: ref<array<u32>>) -> picture.Ink effects {alloc} {
+  let at: u64 = y * c.wide + x
+  let over: f64 = array.get(c.over, at)
+  let way: space.Vec = space.along(m.eye, lens.toward(big, lens.spot(numbers.whole(x) + 0.5, numbers.whole(y) + 0.5)))
+  let who: u32 = array.get(c.who, at)
+  let tone: u32 = array.get(c.tone, at)
+  let r8: u32 = (tone >> 16) & 255
+  let g8: u32 = (tone >> 8) & 255
+  let b8: u32 = tone & 255
+  let plain: picture.Ink = picture.Ink {r: cast.float(r8), g: cast.float(g8), b: cast.float(b8), a: 255.0}
+  if over <= 0.0 {
+    // Beyond all blocks: what the photo shows that way, as if it were far away.
+    let v: space.Vec = space.along(s.slide.undo, way)
+    match lens.seen(s.slide.lens, v) { some(q) => { return picture.sample(s.slide.photo, q.x, q.y) }, none => {}, }
+    return plain
+  }
+  if is_one(s.people, who) { return lit(s, plain, space.plus(m.eye.at, space.times(way, 1.0 / over)), layer.facing_at(c, at)) }
+  let p: space.Vec = space.plus(m.eye.at, space.times(way, 1.0 / over))
+  var ink: picture.Ink = plain
+  var found: bool = false
+  match layer.colour_of(s.slide, p) { some(value) => { ink = value
+    found = true }, none => {}, }
+  if not found {
+    var i: u64 = 0
+    loop {
+      if i == array.len(s.skins) { break }
+      let one: ref<Skin> = array.borrow(s.skins, i)
+      i += 1
+      if one.id != who { continue }
+      let ray: space.Ray = space.Ray {from_point: space.point(one.back, m.eye.at), along: space.along(one.back, way)}
+      match surface.meet(struct.borrow(one, field=floor), ray, 0.0, 1.0e6, surface.FIRST, todo) { some(hit) => {
+        let q: surface.Spot = surface.spot(struct.borrow(one, field=floor), hit.tri, hit.share)
+        ink = picture.sample(struct.borrow(one, field=picture), q.x, q.y)
+        found = true }, none => {}, }
+      break
+    }
+  }
+  if not found {
+    // A block the photo hardly shows has no painting: the nearest rim of the photo is closer to the truth than its plain tone.
+    match lens.seen(s.slide.lens, space.point(s.slide.undo, p)) { some(q) => { if not lens.inside(s.slide.lens, q, 0.0) { ink = picture.sample(s.slide.photo, q.x, q.y) } }, none => {}, }
+  }
+  if who != s.floor or array.len(m.feet) == 0 { return ink }
+  let dark: f64 = shadow(s, m, p)
+  if dark < 0.002 { return ink }
+  // Light, not bytes, is what a shadow takes away.
+  let left: f64 = 1.0 - dark
+  picture.Ink {r: byte_of(straight(ink.r) * left), g: byte_of(straight(ink.g) * left), b: byte_of(straight(ink.b) * left), a: 255.0}
+}
+fn is_one(list: ref<array<u32>>, id: u32) -> bool effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { return false }
+    if array.get(list, i) == id { return true }
+    i += 1
+  }
+  false
+}
+fn lit(s: ref<Stage>, ink: picture.Ink, p: space.Vec, n: space.Vec) -> picture.Ink effects {} {
+  if array.len(s.glows) > 0 {
+    // A guess about clipped lamps must not burn a face or put somebody into the dark.
+    let g: space.Vec = light_on(s.glows, p, n)
+    let is: f64 = numbers.most(weight(g.x, g.y, g.z), 1.0e-4)
+    // Around the light that reaches this place on the whole, the sides differ more than the photo tells, for its brightest parts are cut off.
+    let around: f64 = around_at(s.glows, p)
+    let k: f64 = space.clamp(0.85 * around * fl.pow(is / around, 1.7), 0.35, 1.5) * s.level
+    // Half of the tint, as eyes do; the rest they take for the colour of the light and forget.
+    return picture.Ink {r: byte_of(straight(ink.r) * k * fl.sqrt(g.x / is)), g: byte_of(straight(ink.g) * k * fl.sqrt(g.y / is)), b: byte_of(straight(ink.b) * k * fl.sqrt(g.z / is)), a: 255.0}
+  }
+  // The renderer's own light is in the tone; what is left to do is the place's: brightness, tint, and the side toward the light.
+  let side: f64 = 0.72 + 0.5 * numbers.most(0.0, space.dot(n, s.key)) - 0.12 * numbers.most(0.0, -n.y)
+  picture.Ink {r: byte_of(straight(ink.r) * s.air.x * side), g: byte_of(straight(ink.g) * s.air.y * side), b: byte_of(straight(ink.b) * s.air.z * side), a: 255.0}
+}
+// How much light the feet and the body keep from a place of the floor, 0 to 1.
+fn shadow(s: ref<Stage>, m: ref<Moment>, p: space.Vec) -> f64 effects {} {
+  var open: f64 = 1.0
+  let away: space.Vec = space.vec(-s.key.x, 0.0, -s.key.z)
+  var i: u64 = 0
+  loop {
+    if i + 6 > array.len(m.feet) { break }
+    var k: u64 = 0
+    loop {
+      if k == 2 { break }
+      let dx: f64 = p.x - array.get(m.feet, i + k * 3)
+      let dz: f64 = p.z - array.get(m.feet, i + k * 3 + 2)
+      let lift: f64 = numbers.most(0.0, array.get(m.feet, i + k * 3 + 1))
+      let wide: f64 = 0.13 + 0.8 * lift
+      open = open * (1.0 - 0.62 * 0.13 / wide * fl.exp(-(dx * dx + dz * dz) / (wide * wide)))
+      k += 1
+    }
+    // The body's own, softer and longer, on the side away from the light.
+    let mx: f64 = 0.5 * (array.get(m.feet, i) + array.get(m.feet, i + 3))
+    let mz: f64 = 0.5 * (array.get(m.feet, i + 2) + array.get(m.feet, i + 5))
+    let along: f64 = (p.x - mx) * away.x + (p.z - mz) * away.z
+    let flat: f64 = numbers.most(0.05, away.x * away.x + away.z * away.z)
+    let t: f64 = space.clamp(along / flat, 0.0, 0.9)
+    let dx: f64 = p.x - mx - away.x * t
+    let dz: f64 = p.z - mz - away.z * t
+    let wide: f64 = 0.24 + 0.28 * t
+    open = open * (1.0 - 0.34 * (1.0 - 0.75 * t) * fl.exp(-(dx * dx + dz * dz) / (wide * wide)))
+    i += 6
+  }
+  1.0 - open
+}
+// Every picture of it and the folder, also after half of the work.
+pub fn tidy(folder: str) -> unit effects {alloc, fs.meta, fs.read, fs.write} {
+  match files.list_dir(folder) { ok(names) => { var list: array<string> = names
+    loop { match array.pop(list) { some(name) => { if text.ends_with(name, ".png") {
+      var file: string = string.copy(folder)
+      string.append(file, "/")
+      string.append(file, name)
+      let _ = files.remove(file)
+    } }, none => { break }, } } }, err(_) => {}, }
+  let _ = files.remove(folder)
+}
+// Whether somebody wants it to end: a file of that name is there.
+pub fn is_halted(halt: str) -> bool effects {alloc, fs.meta} { if str.len(halt) == 0 { return false }
+  match files.exists(halt) { ok(there) => there, err(_) => false, } }
+// The film, written by FFmpeg as a program of its own on the processor. It is written beside its place and gets its name when all of it is there. halt: a file that may
+// appear meanwhile (empty for none): then the program is ended, nothing is left, and the answer is false.
+pub fn save(r: ref<Reel>, file: str, halt: str) -> result<bool, string> effects {alloc, env, fs.meta, fs.read, fs.write, io.write, process, time} {
+  var pattern: string = string.copy(r.folder)
+  string.append(pattern, "/f%05d.png")
+  let part: string = text.concat(file, ".part.mp4")
+  let rate: u32 = cast.sat(fl.round(r.fps))
+  var command: array<string> = [ffmpeg.ffmpeg_program(), string.copy("-nostdin"), string.copy("-y"), string.copy("-loglevel"), string.copy("error"), string.copy("-framerate"), string.from_int(rate),
+    string.copy("-i"), pattern, string.copy("-c:v"), string.copy("libx264"), string.copy("-pix_fmt"), string.copy("yuv420p")]
+  ffmpeg.add_playback(command, cast.wrap(rate), 1, part)
+  array.push(command, string.copy(part))
+  var child: Child = match proc.spawn_piped(command) { ok(value) => value, err(_) => { return result.err("the film could not be written: FFmpeg is needed for that and was not found") }, }
+  var halted: bool = false
+  var fine: bool = false
+  loop {
+    match proc.poll(child) { some(status) => { fine = proc.success(status)
+      break }, none => {}, }
+    if is_halted(halt) {
+      halted = true
+      let _ = proc.terminate(child, 200)
+      break
+    }
+    // Also a short rest.
+    let _ = proc.wait(child, proc.deadline_in(60))
+  }
+  let _ = proc.close(child)
+  if halted or not fine {
+    let _ = files.remove(part)
+    if halted { return result.ok(false) }
+    return result.err("the film could not be written: FFmpeg stopped with an error")
+  }
+  match files.rename(part, file) { ok(_) => result.ok(true), err(why) => { let _ = files.remove(part)
+    result.err(text.concat("the film could not be given its name: ", files.error_text(why))) }, }
+}

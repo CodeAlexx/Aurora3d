@@ -1,0 +1,686 @@
+// Flat regions bounded by outlines: letters, drawings. Clean ones out of any (crossing each other or themselves, lying on each
+// other, turning either way), regions made smaller or larger by a margin, and one sheet of triangles through several such regions.
+//
+// Everything that decides how things hang together is asked of exact numbers (model/flat.ai, model/points.ai), so no outline,
+// however broken, gives a sheet with holes in it or triangles on top of each other.
+module toolkit.scene3d.text.region
+import "../model/body.ai" as body
+import "../model/flat.ai" as flat
+import "../model/points.ai" as points
+import std.float as fl
+
+pub type Point = struct { x: f64, y: f64 }
+pub fn point(x: f64, y: f64) -> Point effects {} { Point {x: x, y: y} }
+// Closed outlines one after another; `starts` says where each begins. In a clean region outer rims turn counter-clockwise and holes
+// clockwise, so that the inside is always on the left.
+pub type Loops = struct { at: array<Point>, starts: array<u32> }
+pub fn none() -> Loops effects {alloc} { Loops {at: array.new(), starts: array.new()} }
+pub fn count(l: ref<Loops>) -> u64 effects {} { array.len(l.starts) }
+pub fn first(l: ref<Loops>, i: u64) -> u64 effects {} { body.at32(l.starts, i) }
+pub fn end(l: ref<Loops>, i: u64) -> u64 effects {} { if i + 1 < array.len(l.starts) { body.at32(l.starts, i + 1) } else { array.len(l.at) } }
+pub fn begin(l: ref<Loops>) -> unit effects {alloc} { array.push(l.starts, body.slim(array.len(l.at))) }
+pub fn put(l: ref<Loops>, x: f64, y: f64) -> unit effects {alloc} { array.push(l.at, Point {x: x, y: y}) }
+pub fn copy(l: ref<Loops>) -> Loops effects {alloc} { Loops {at: array.copy(array.view(l.at)), starts: array.copy(array.view(l.starts))} }
+// Signed area: outer rims count, holes are taken off.
+pub fn area(l: ref<Loops>) -> f64 effects {} {
+  var sum: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == count(l) { return sum * 0.5 }
+    let a: u64 = first(l, i)
+    let b: u64 = end(l, i)
+    var k: u64 = a
+    loop {
+      if k >= b { break }
+      let p: Point = array.get(l.at, k)
+      let q: Point = array.get(l.at, if k + 1 == b { a } else { k + 1 })
+      sum += p.x * q.y - q.x * p.y
+      k += 1
+    }
+    i += 1
+  }
+  0.0
+}
+pub type Box = struct { low: Point, high: Point, some: bool }
+pub fn box_of(l: ref<Loops>) -> Box effects {} {
+  var b: Box = Box {low: point(1.0e300, 1.0e300), high: point(-1.0e300, -1.0e300), some: array.len(l.at) > 0}
+  var i: u64 = 0
+  loop {
+    if i == array.len(l.at) { return b }
+    let p: Point = array.get(l.at, i)
+    b.low = point(body.lesser(b.low.x, p.x), body.lesser(b.low.y, p.y))
+    b.high = point(body.greater(b.high.x, p.x), body.greater(b.high.y, p.y))
+    i += 1
+  }
+  b
+}
+
+// ---------------------------------------------------------------- several regions laid into one sheet
+// What decides whether a place is inside: outlines go round it at all, an odd number of times, or more often to the left.
+pub const ANY: u64 = 0
+pub const ODD: u64 = 1
+pub const LEFT: u64 = 2
+// At least twice more often to the left: for the outlines of two clean regions together, what lies in both.
+pub const TWICE: u64 = 3
+// So much one region may hold; letters have a few hundred points.
+pub const MOST_POINTS: u64 = 40000
+const MOST_PIECES: u64 = 400000
+
+// The plane cut along the lines of several regions. level: for each triangle, how many of the regions, from the first on, it lies in.
+// held: for each corner of the sheet the first region whose outline it is on, NONE for others.
+type Laid = struct { g: points.Points, f: flat.Flat, level: array<u32>, held: array<u32>, middle: Point, unit: f64 }
+
+fn grid(v: f64, middle: f64, unit: f64) -> i64 effects {} { cast.sat(fl.round((v - middle) / unit)) }
+// cuts: places on the x axis at which every triangle is cut from top to bottom, for sheets that will be bent. marks: lines from place to place
+// that triangles end at, inside and outside alike; what lies further out than a tenth beyond the regions is left away.
+fn lay(all: ref<array<Loops>>, cuts: ref<array<f64>>, marks: ref<array<Point>>, rule: u64) -> result<option<Laid>, string> effects {alloc} {
+  let layers: u64 = array.len(all)
+  var low: Point = point(1.0e300, 1.0e300)
+  var high: Point = point(-1.0e300, -1.0e300)
+  var total: u64 = 0
+  var n: u64 = 0
+  loop {
+    if n == layers { break }
+    let l: ref<Loops> = array.borrow(all, n)
+    var i: u64 = 0
+    loop {
+      if i == array.len(l.at) { break }
+      let p: Point = array.get(l.at, i)
+      if not fl.is_finite(p.x) or not fl.is_finite(p.y) or fl.abs(p.x) > 1.0e12 or fl.abs(p.y) > 1.0e12 { return result.err("an outline has a point that is not a number") }
+      low = point(body.lesser(low.x, p.x), body.lesser(low.y, p.y))
+      high = point(body.greater(high.x, p.x), body.greater(high.y, p.y))
+      i += 1
+    }
+    total += array.len(l.at)
+    n += 1
+  }
+  if total > MOST_POINTS { return result.err("the outline has more points than can be worked with") }
+  let half: f64 = body.greater(high.x - low.x, high.y - low.y) * 0.5
+  if total == 0 or not (half > 0.0) { return result.ok(option.none()) }
+  let unit: f64 = half / 100000000.0
+  let middle: Point = point((low.x + high.x) * 0.5, (low.y + high.y) * 0.5)
+  var g: points.Points = points.points(total)
+  let far: i64 = 268435456
+  let c0: u64 = points.grid_point(g, points.whole(-far, -far, 0))
+  let c1: u64 = points.grid_point(g, points.whole(3 * far, -far, 0))
+  let c2: u64 = points.grid_point(g, points.whole(-far, 3 * far, 0))
+  // The number of every point, layer after layer, before any plane is there: whole numbers are found quicker then.
+  var became: array<u32> = array.new()
+  n = 0
+  loop {
+    if n == layers { break }
+    let l: ref<Loops> = array.borrow(all, n)
+    var i: u64 = 0
+    loop {
+      if i == array.len(l.at) { break }
+      let p: Point = array.get(l.at, i)
+      array.push(became, body.slim(points.grid_point(g, points.whole(grid(p.x, middle.x, unit), grid(p.y, middle.y, unit), 0))))
+      i += 1
+    }
+    n += 1
+  }
+  var lines: array<u32> = array.new()
+  var c: u64 = 0
+  loop {
+    if c == array.len(cuts) { break }
+    let x: f64 = array.get(cuts, c)
+    if x > low.x + 4.0 * unit and x < high.x - 4.0 * unit {
+      array.push(lines, body.slim(points.grid_point(g, points.whole(grid(x, middle.x, unit), -120000000, 0))))
+      array.push(lines, body.slim(points.grid_point(g, points.whole(grid(x, middle.x, unit), 120000000, 0))))
+    }
+    c += 1
+  }
+  c = 0
+  loop {
+    if c + 1 >= array.len(marks) { break }
+    match kept_in(array.get(marks, c), array.get(marks, c + 1), middle, 1.1 * half) { some(m) => {
+      let a: u32 = body.slim(points.grid_point(g, points.whole(grid(m.low.x, middle.x, unit), grid(m.low.y, middle.y, unit), 0)))
+      let b: u32 = body.slim(points.grid_point(g, points.whole(grid(m.high.x, middle.x, unit), grid(m.high.y, middle.y, unit), 0)))
+      if a != b {
+        array.push(lines, a)
+        array.push(lines, b)
+      } }, none => {}, }
+    c += 2
+  }
+  let base: u64 = points.plane_through(g, points.whole(0, 0, 0), points.whole(0, 0, 1))
+  var f: flat.Flat = flat.begin(points.View {axis: 2, back: false}, base, c0, c1, c2)
+  var i: u64 = 0
+  loop {
+    if i == array.len(became) { break }
+    let _ = flat.insert(g, f, body.at32(became, i))
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == array.len(lines) { break }
+    let _ = flat.insert(g, f, body.at32(lines, i))
+    i += 1
+  }
+  // Draw every side, then see which edges it became and how often each region's outline runs along them, one way less the other.
+  var held: array<u32> = array.new()
+  var runs: body.Pairs = body.pairs(total * 2)
+  var sums: array<i32> = array.new()
+  var pass: u64 = 0
+  loop {
+    if pass == 2 { break }
+    if pass == 0 {
+      i = 0
+      loop {
+        if i == array.len(lines) { break }
+        if not draw(g, f, body.at32(lines, i), body.at32(lines, i + 1)) { return result.err("the outlines could not be laid out") }
+        i += 2
+      }
+    }
+    var before: u64 = 0
+    n = 0
+    loop {
+      if n == layers { break }
+      let l: ref<Loops> = array.borrow(all, n)
+      let size: u64 = array.len(l.at)
+      i = 0
+      loop {
+        if i == count(l) { break }
+        let from: u64 = first(l, i)
+        let to: u64 = end(l, i)
+        var k: u64 = from
+        loop {
+          if k >= to { break }
+          let a: u64 = body.at32(became, before + k)
+          let b: u64 = body.at32(became, before + (if k + 1 == to { from } else { k + 1 }))
+          k += 1
+          if a == b { continue }
+          if pass == 0 {
+            if not draw(g, f, a, b) { return result.err("the outlines could not be laid out") }
+            if flat.tri_count(f) > MOST_PIECES { return result.err("the outline crosses itself too often to be worked with") }
+          } else {
+            var way: array<u32> = flat.along(g, f, option.unwrap(flat.insert(g, f, a)), option.unwrap(flat.insert(g, f, b)))
+            var j: u64 = 0
+            loop {
+              if j == array.len(way) { break }
+              let y: u64 = body.at32(way, j)
+              loop {
+                if array.len(held) > y { break }
+                array.push(held, body.NONE)
+              }
+              if array.get(held, y) == body.NONE or body.at32(held, y) > n { array.set(held, y, body.slim(n)) }
+              if j > 0 {
+                let x: u64 = body.at32(way, j - 1)
+                let key: u64 = body.key_of(x, y)
+                let slot: u64 = match body.find_key(runs, key) {
+                  some(found) => found,
+                  none => {
+                    let fresh: u64 = array.len(sums)
+                    var z: u64 = 0
+                    loop {
+                      if z == layers { break }
+                      array.push(sums, 0)
+                      z += 1
+                    }
+                    body.put_key(runs, key, fresh)
+                    fresh },
+                }
+                array.set(sums, slot + n, array.get(sums, slot + n) + (if x < y { 1 } else { -1 }))
+              }
+              j += 1
+            }
+          }
+        }
+        i += 1
+      }
+      before += size
+      n += 1
+    }
+    pass += 1
+  }
+  // From outside inward: crossing an edge to its left adds how often it is run along.
+  let many: u64 = flat.tri_count(f)
+  var wound: array<i32> = array.repeat(0, many * layers)
+  var seen: array<bool> = array.repeat(false, many)
+  var todo: array<u32> = array.new()
+  i = 0
+  loop {
+    if i == many { break }
+    // Corner 0 of the list is a corner of the outermost triangle.
+    if flat.corner(f, i, 0) == 0 or flat.corner(f, i, 1) == 0 or flat.corner(f, i, 2) == 0 {
+      array.set(seen, i, true)
+      array.push(todo, body.slim(i))
+      break
+    }
+    i += 1
+  }
+  loop {
+    let t: u64 = match array.pop(todo) { some(value) => body.wide(value), none => { break }, }
+    var k: u64 = 0
+    loop {
+      if k == 3 { break }
+      let over: u32 = flat.next_to(f, t, k)
+      if (over != body.NONE) {
+        let to: u64 = body.wide(over)
+        if not array.get(seen, to) {
+          let x: u64 = flat.corner(f, t, k)
+          let y: u64 = flat.corner(f, t, k + 1)
+          let slot: option<u64> = body.find_key(runs, body.key_of(x, y))
+          n = 0
+          loop {
+            if n == layers { break }
+            let run: i32 = match slot { some(s) => array.get(sums, s + n), none => 0, }
+            array.set(wound, to * layers + n, array.get(wound, t * layers + n) - (if x < y { run } else { -run }))
+            n += 1
+          }
+          array.set(seen, to, true)
+          array.push(todo, over)
+        }
+      }
+      k += 1
+    }
+  }
+  var level: array<u32> = array.new()
+  i = 0
+  loop {
+    if i == many { break }
+    var deep: u32 = 0
+    n = 0
+    loop {
+      if n == layers { break }
+      let w: i32 = array.get(wound, i * layers + n)
+      let is: bool = if rule == ANY { w != 0 } else if rule == ODD { w & 1 == 1 } else if rule == LEFT { w > 0 } else { w > 1 }
+      if not is { break }
+      deep += 1
+      n += 1
+    }
+    array.push(level, deep)
+    i += 1
+  }
+  loop {
+    if array.len(held) >= array.len(f.vert) { break }
+    array.push(held, body.NONE)
+  }
+  result.ok(option.some(Laid {g: g, f: f, level: level, held: held, middle: middle, unit: unit}))
+}
+// The part of a line within `far` of the middle, across and up; low is its beginning.
+fn kept_in(a: Point, b: Point, middle: Point, far: f64) -> option<Box> effects {} {
+  var from: f64 = 0.0
+  var to: f64 = 1.0
+  var axis: u64 = 0
+  loop {
+    if axis == 2 { break }
+    let p: f64 = if axis == 0 { a.x - middle.x } else { a.y - middle.y }
+    let d: f64 = if axis == 0 { b.x - a.x } else { b.y - a.y }
+    axis += 1
+    if d == 0.0 {
+      if not (fl.abs(p) <= far) { return option.none() }
+      continue
+    }
+    let s: f64 = (-far - p) / d
+    let t: f64 = (far - p) / d
+    from = body.greater(from, body.lesser(s, t))
+    to = body.lesser(to, body.greater(s, t))
+  }
+  if not (from < to) { return option.none() }
+  let low: Point = if from == 0.0 { a } else { point(a.x + (b.x - a.x) * from, a.y + (b.y - a.y) * from) }
+  option.some(Box {low: low, high: if to == 1.0 { b } else { point(a.x + (b.x - a.x) * to, a.y + (b.y - a.y) * to) }, some: true})
+}
+fn draw(g: ref<points.Points>, f: ref<flat.Flat>, a: u64, b: u64) -> bool effects {alloc} {
+  let p: u64 = match flat.insert(g, f, a) { some(v) => v, none => { return false }, }
+  let q: u64 = match flat.insert(g, f, b) { some(v) => v, none => { return false }, }
+  let from_a: points.Whole = array.get(g.grid, a)
+  let d: points.Whole = points.apart(array.get(g.grid, b), from_a)
+  let stand: u64 = points.plane_through(g, from_a, points.whole(d.y, -d.x, 0))
+  flat.draw(g, f, p, q, stand)
+}
+fn place_of(l: ref<Laid>, corner: u64) -> Point effects {} {
+  let at: u64 = body.at32(l.f.vert, corner)
+  let p: f64 = points.u_near(l.g, l.f.view, at)
+  let q: f64 = points.v_near(l.g, l.f.view, at)
+  point(l.middle.x + p * l.unit, l.middle.y + q * l.unit)
+}
+
+// ---------------------------------------------------------------- clean regions
+// The outlines of what is inside: they cross nothing, and the inside is on their left.
+pub fn clean(l: ref<Loops>, rule: u64) -> result<Loops, string> effects {alloc} {
+  var one: array<Loops> = array.new()
+  array.push(one, copy(l))
+  var no_cuts: array<f64> = array.new()
+  var no_marks: array<Point> = array.new()
+  match try lay(one, no_cuts, no_marks, rule) { some(value) => {
+      var laid: Laid = value
+      result.ok(rims(laid)) },
+    none => result.ok(none()), }
+}
+fn is_rim(l: ref<Laid>, t: u64, k: u64) -> bool effects {} {
+  if array.get(l.level, t) == 0 { return false }
+  let over: u32 = flat.next_to(l.f, t, k)
+  if (over == body.NONE) { return true }
+  array.get(l.level, body.wide(over)) == 0
+}
+fn rims(l: ref<Laid>) -> Loops effects {alloc} {
+  var out: Loops = none()
+  let many: u64 = flat.tri_count(l.f)
+  var done: array<bool> = array.repeat(false, many * 3)
+  let near: f64 = 20.0 * l.unit
+  var i: u64 = 0
+  loop {
+    if i == many * 3 { return out }
+    if not array.get(done, i) and is_rim(l, i / 3, i % 3) {
+      var ring: array<Point> = array.new()
+      var t: u64 = i / 3
+      var k: u64 = i % 3
+      loop {
+        if array.get(done, t * 3 + k) { break }
+        array.set(done, t * 3 + k, true)
+        array.push(ring, place_of(l, flat.corner(l.f, t, k)))
+        // Round the end of this side through the inside, to the next side with nothing on its right.
+        let v: u64 = flat.corner(l.f, t, k + 1)
+        k = (k + 1) % 3
+        loop {
+          if is_rim(l, t, k) { break }
+          let u: u64 = body.wide(flat.next_to(l.f, t, k))
+          t = u
+          k = if flat.corner(l.f, u, 0) == v { 0 } else if flat.corner(l.f, u, 1) == v { 1 } else { 2 }
+        }
+      }
+      tidy(ring, near)
+      if array.len(ring) > 2 {
+        begin(out)
+        var j: u64 = 0
+        loop {
+          if j == array.len(ring) { break }
+          array.push(out.at, array.get(ring, j))
+          j += 1
+        }
+      }
+    }
+    i += 1
+  }
+  out
+}
+fn apart(a: Point, b: Point) -> f64 effects {} { fl.hypot(a.x - b.x, a.y - b.y) }
+// Leave out points next to each other and points in the middle of a straight side.
+fn tidy(ring: ref<array<Point>>, near: f64) -> unit effects {alloc} {
+  var rounds: u64 = 0
+  loop {
+    if rounds == 3 { return () }
+    var kept: array<Point> = array.new()
+    let n: u64 = array.len(ring)
+    var i: u64 = 0
+    loop {
+      if i == n { break }
+      let p: Point = array.get(ring, i)
+      let before: Point = if array.len(kept) > 0 { array.get(kept, array.len(kept) - 1) } else { array.get(ring, n - 1) }
+      let after: Point = array.get(ring, (i + 1) % n)
+      i += 1
+      if apart(before, p) <= near { continue }
+      let long: f64 = apart(before, after)
+      let off: f64 = (after.x - before.x) * (p.y - before.y) - (after.y - before.y) * (p.x - before.x)
+      let on: f64 = (after.x - before.x) * (p.x - before.x) + (after.y - before.y) * (p.y - before.y)
+      if fl.abs(off) <= near * 0.25 * long and on >= 0.0 and on <= long * long { continue }
+      array.push(kept, p)
+    }
+    let same: bool = array.len(kept) == n
+    let _ = ref.swap(ring, kept)
+    if same { return () }
+    rounds += 1
+  }
+  ()
+}
+
+// ---------------------------------------------------------------- smaller and larger
+fn left_of(a: Point, b: Point) -> Point effects {} {
+  let d: f64 = apart(a, b)
+  if d > 0.0 { point((a.y - b.y) / d, (b.x - a.x) / d) } else { point(0.0, 0.0) }
+}
+// A clean region with its rim moved inward by `by` everywhere, outward when it is less than 0. Corners stay corners. What is thinner than
+// twice that is gone.
+pub fn inset(l: ref<Loops>, by: f64) -> result<Loops, string> effects {alloc} {
+  if by == 0.0 { return result.ok(copy(l)) }
+  var raw: Loops = none()
+  var i: u64 = 0
+  loop {
+    if i == count(l) { break }
+    let from: u64 = first(l, i)
+    let n: u64 = end(l, i) - from
+    begin(raw)
+    var k: u64 = 0
+    loop {
+      if k == n { break }
+      let a: Point = array.get(l.at, from + (k + n - 1) % n)
+      let p: Point = array.get(l.at, from + k)
+      let b: Point = array.get(l.at, from + (k + 1) % n)
+      k += 1
+      let u: Point = left_of(a, p)
+      let v: Point = left_of(p, b)
+      let same: f64 = u.x * v.x + u.y * v.y
+      let turn: f64 = (u.x * v.y - u.y * v.x) * by
+      // The corner of the two moved sides lies on the line halfway between them.
+      let long: f64 = if same > -0.999999 { by / (1.0 + same) } else { 0.0 }
+      let mitre: Point = point(p.x + (u.x + v.x) * long, p.y + (u.y + v.y) * long)
+      if turn >= 0.0 {
+        // The moved sides cross. Where that uses up little of them their corner will do, else the way goes round by the old corner, and
+        // what is swept twice cancels out.
+        let used: f64 = if same > -0.999999 { fl.abs(by) * fl.sqrt(body.greater(0.0, (1.0 - same) / (1.0 + same))) } else { 1.0e300 }
+        if used < 0.5 * body.lesser(apart(a, p), apart(p, b)) { put(raw, mitre.x, mitre.y) } else {
+          put(raw, p.x + u.x * by, p.y + u.y * by)
+          put(raw, p.x, p.y)
+          put(raw, p.x + v.x * by, p.y + v.y * by)
+        }
+      } else if same > -0.75 { put(raw, mitre.x, mitre.y) } else {
+        // A needle's point is rounded, or it would shoot far out.
+        let whole: f64 = fl.acos(if same < -1.0 { -1.0 } else { same })
+        let steps: u64 = 1 + cast.sat(fl.ceil(whole / 0.3))
+        let side: f64 = if u.x * v.y - u.y * v.x < 0.0 { -1.0 } else { 1.0 }
+        var s: u64 = 0
+        loop {
+          if s > steps { break }
+          let t: f64 = side * whole * body.count_f(s) / body.count_f(steps)
+          put(raw, p.x + (u.x * fl.cos(t) - u.y * fl.sin(t)) * by, p.y + (u.x * fl.sin(t) + u.y * fl.cos(t)) * by)
+          s += 1
+        }
+      }
+    }
+    i += 1
+  }
+  clean(raw, LEFT)
+}
+
+// What is in one clean region and not in another.
+pub fn less(a: ref<Loops>, b: ref<Loops>) -> result<Loops, string> effects {alloc} {
+  var raw: Loops = copy(a)
+  var i: u64 = 0
+  loop {
+    if i == count(b) { break }
+    begin(raw)
+    var k: u64 = end(b, i)
+    loop {
+      if k == first(b, i) { break }
+      k -= 1
+      array.push(raw.at, array.get(b.at, k))
+    }
+    i += 1
+  }
+  clean(raw, LEFT)
+}
+
+// What is in both of two clean regions.
+pub fn both(a: ref<Loops>, b: ref<Loops>) -> result<Loops, string> effects {alloc} {
+  if count(a) == 0 or count(b) == 0 { return result.ok(none()) }
+  var raw: Loops = copy(a)
+  join(raw, b)
+  clean(raw, TWICE)
+}
+// Put the outlines of one behind those of another.
+pub fn join(out: ref<Loops>, l: ref<Loops>) -> unit effects {alloc} {
+  var i: u64 = 0
+  loop {
+    if i == count(l) { return () }
+    begin(out)
+    var k: u64 = first(l, i)
+    loop {
+      if k == end(l, i) { break }
+      array.push(out.at, array.get(l.at, k))
+      k += 1
+    }
+    i += 1
+  }
+}
+// Whether a place lies inside.
+pub fn holds(l: ref<Loops>, x: f64, y: f64) -> bool effects {} {
+  var inside: bool = false
+  var i: u64 = 0
+  loop {
+    if i == count(l) { return inside }
+    let to: u64 = end(l, i)
+    var k: u64 = first(l, i)
+    if k < to {
+      var a: Point = array.get(l.at, to - 1)
+      loop {
+        if k == to { break }
+        let b: Point = array.get(l.at, k)
+        if (a.y <= y) != (b.y <= y) { if x < a.x + (y - a.y) * (b.x - a.x) / (b.y - a.y) { inside = not inside } }
+        a = b
+        k += 1
+      }
+    }
+    i += 1
+  }
+  inside
+}
+
+// How far a place is from the nearest rim.
+pub fn distance(l: ref<Loops>, p: Point) -> f64 effects {} {
+  var best: f64 = 1.0e300
+  var i: u64 = 0
+  loop {
+    if i == count(l) { return fl.sqrt(best) }
+    let from: u64 = first(l, i)
+    let to: u64 = end(l, i)
+    var a: Point = array.get(l.at, to - 1)
+    var k: u64 = from
+    loop {
+      if k == to { break }
+      let b: Point = array.get(l.at, k)
+      let dx: f64 = b.x - a.x
+      let dy: f64 = b.y - a.y
+      let long: f64 = dx * dx + dy * dy
+      var t: f64 = if long > 0.0 { ((p.x - a.x) * dx + (p.y - a.y) * dy) / long } else { 0.0 }
+      if t < 0.0 { t = 0.0 }
+      if t > 1.0 { t = 1.0 }
+      let x: f64 = a.x + t * dx - p.x
+      let y: f64 = a.y + t * dy - p.y
+      let d: f64 = x * x + y * y
+      if d < best { best = d }
+      a = b
+      k += 1
+    }
+    i += 1
+  }
+  fl.sqrt(best)
+}
+// `l` is `outer` made smaller by `into`. Long straight sides get points in between where the region is too thin to be made smaller by `most`:
+// there the two sides of a stroke meet in a ridge, which needs points to run along.
+pub fn with_points(l: ref<Loops>, outer: ref<Loops>, into: f64, most: f64) -> Loops effects {alloc} {
+  var out: Loops = none()
+  var i: u64 = 0
+  loop {
+    if i == count(l) { return out }
+    begin(out)
+    let from: u64 = first(l, i)
+    let to: u64 = end(l, i)
+    var k: u64 = from
+    loop {
+      if k == to { break }
+      let a: Point = array.get(l.at, k)
+      let b: Point = array.get(l.at, if k + 1 == to { from } else { k + 1 })
+      array.push(out.at, a)
+      let long: f64 = apart(a, b)
+      let n: Point = left_of(a, b)
+      let parts: u64 = if long > 1.5 * most { cast.sat(fl.ceil(body.lesser(long / most, 400.0))) } else { 1 }
+      if parts > 1 {
+        var thin: array<bool> = array.new()
+        var j: u64 = 0
+        loop {
+          if j > parts { break }
+          let t: f64 = body.count_f(j) / body.count_f(parts)
+          let q: Point = point(a.x + (b.x - a.x) * t + n.x * (most - into), a.y + (b.y - a.y) * t + n.y * (most - into))
+          array.push(thin, distance(outer, q) < 0.999 * most)
+          j += 1
+        }
+        j = 1
+        loop {
+          if j == parts { break }
+          if array.get(thin, j - 1) or array.get(thin, j) or array.get(thin, j + 1) {
+            let t: f64 = body.count_f(j) / body.count_f(parts)
+            put(out, a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)
+          }
+          j += 1
+        }
+      }
+      k += 1
+    }
+    i += 1
+  }
+  out
+}
+
+// ---------------------------------------------------------------- the sheet
+// Triangles through regions that lie in each other. at: the places. on: which region's rim a place is on (all are on one, or on a cut
+// through one). tris: three places each, counter-clockwise. deep: how many regions each triangle lies in, 1 at least. rim: pairs of
+// places, the sides that end the sheet, the inside on their left, following each other round each outline.
+pub type Sheet = struct { at: array<Point>, on: array<u32>, tris: array<u32>, deep: array<u32>, rim: array<u32> }
+pub fn sheet(all: ref<array<Loops>>, cuts: ref<array<f64>>) -> result<Sheet, string> effects {alloc} {
+  var none: array<Point> = array.new()
+  marked_sheet(all, cuts, none)
+}
+// marks: pairs of places; no triangle lies across the line between two of them.
+pub fn marked_sheet(all: ref<array<Loops>>, cuts: ref<array<f64>>, marks: ref<array<Point>>) -> result<Sheet, string> effects {alloc} {
+  var out: Sheet = Sheet {at: array.new(), on: array.new(), tris: array.new(), deep: array.new(), rim: array.new()}
+  var l: Laid = match try lay(all, cuts, marks, LEFT) { some(value) => value, none => { return result.ok(out) }, }
+  var became: array<u32> = array.repeat(body.NONE, array.len(l.f.vert))
+  let many: u64 = flat.tri_count(l.f)
+  var t: u64 = 0
+  loop {
+    if t == many { break }
+    if array.get(l.level, t) > 0 {
+      var k: u64 = 0
+      loop {
+        if k == 3 { break }
+        array.push(out.tris, number(out, l, became, flat.corner(l.f, t, k)))
+        k += 1
+      }
+      array.push(out.deep, array.get(l.level, t))
+    }
+    t += 1
+  }
+  var done: array<bool> = array.repeat(false, many * 3)
+  var i: u64 = 0
+  loop {
+    if i == many * 3 { break }
+    if not array.get(done, i) and is_rim(l, i / 3, i % 3) {
+      t = i / 3
+      var k: u64 = i % 3
+      loop {
+        if array.get(done, t * 3 + k) { break }
+        array.set(done, t * 3 + k, true)
+        let v: u64 = flat.corner(l.f, t, k + 1)
+        array.push(out.rim, array.get(became, flat.corner(l.f, t, k)))
+        array.push(out.rim, array.get(became, v))
+        k = (k + 1) % 3
+        loop {
+          if is_rim(l, t, k) { break }
+          let u: u64 = body.wide(flat.next_to(l.f, t, k))
+          t = u
+          k = if flat.corner(l.f, u, 0) == v { 0 } else if flat.corner(l.f, u, 1) == v { 1 } else { 2 }
+        }
+      }
+    }
+    i += 1
+  }
+  result.ok(out)
+}
+fn number(out: ref<Sheet>, l: ref<Laid>, became: ref<array<u32>>, corner: u64) -> u32 effects {alloc} {
+  if (array.get(became, corner) == body.NONE) {
+    array.set(became, corner, body.slim(array.len(out.at)))
+    array.push(out.at, place_of(l, corner))
+    array.push(out.on, array.get(l.held, corner))
+  }
+  array.get(became, corner)
+}

@@ -1,0 +1,1528 @@
+// Rooms get the furniture their use asks for, from the ready-made things of the library. Rules, not chance, decide what is allowed:
+// nothing before a door or in its swing, nothing tall before a window, chairs turned to their tables, room to use each thing, and a
+// person 0.6 metres wide still gets from every door to every other and to everything. The seed only picks among what is good.
+//
+// `arrange` is pure: a room in, a list of things out. `apply` puts them into the building's rooms in a scene.
+module toolkit.scene3d.buildings.furnish
+import "../library/catalog.ai" as catalog
+import "../library/draft.ai" as draft
+import "../scene.ai" as scene
+import "../space.ai" as space
+import "area.ai" as area
+import "build.ai" as build
+import "facade.ai" as facade
+import "fittings.ai" as fittings
+import "floor.ai" as floor
+import "parts.ai" as parts
+import "plan.ai" as plan
+import "plainer.ai" as plainer
+import "walls.ai" as walls
+import std.codec as codec
+import std.float as fl
+import std.text as text
+
+// item: its name in the library. title: what it is called here. x, z: its middle in the room; y: what it stands on. host: the place in the
+// list of what it belongs to (a chair's table), or NONE. named: a main piece, which the
+// cameras of a room look at first (views.ai); the others get the note "lesser". Every piece keeps the name and words of the library:
+// what a prompt speaks of is chosen in ../prompt.ai.
+pub const NONE: u64 = 4294967295
+pub type Thing = struct { item: string, title: string, x: f64, y: f64, z: f64, yaw: f64, size: space.Vec, host: u64, named: bool }
+// rugs, plants, pictures, small: how much of these, 0 to 1. fabric, wood: colours for the full form. large: a factor for sofas and tables.
+pub type Style = struct { name: string, rugs: f64, plants: f64, pictures: f64, small: f64, large: f64, fabric: string, wood: string, second: string }
+pub fn style_names() -> str effects {} { "plain|cosy|modern|sparse" }
+pub fn style_with(name: str, rugs: f64, plants: f64, pictures: f64, small: f64, large: f64, fabric: str, wood: str, second: str) -> Style effects {alloc} {
+  Style {name: string.copy(name), rugs: rugs, plants: plants, pictures: pictures, small: small, large: large, fabric: string.copy(fabric), wood: string.copy(wood), second: string.copy(second)}
+}
+pub fn style(name: str) -> option<Style> effects {alloc} {
+  if str.len(name) == 0 or str.eq(name, "plain") { return option.some(style_with("plain", 0.6, 0.5, 0.6, 0.5, 1.0, "#7f8c96", "#a57c52", "#d8d2c4")) }
+  if str.eq(name, "cosy") { return option.some(style_with("cosy", 1.0, 1.0, 1.0, 1.0, 1.0, "#a35d45", "#7a5237", "#c9a76a")) }
+  if str.eq(name, "modern") { return option.some(style_with("modern", 0.8, 0.4, 0.5, 0.2, 1.12, "#4c5257", "#c9b79c", "#e6e2d8")) }
+  if str.eq(name, "sparse") { return option.some(style_with("sparse", 0.0, 0.1, 0.1, 0.1, 0.85, "#8a8478", "#b39a78", "#cfc8ba")) }
+  option.none()
+}
+
+// ---------------------------------------------------------------- chance
+pub type Luck = struct { state: u64 }
+pub fn luck(seed: u64, turn: u64) -> Luck effects {} { Luck {state: add.wrap(mul.wrap(seed, 0x9E3779B97F4A7C15), mul.wrap(turn + 1, 0xBF58476D1CE4E5B9))} }
+pub fn draw(l: ref<Luck>) -> f64 effects {} {
+  l.state = add.wrap(l.state, 0x9E3779B97F4A7C15)
+  var z: u64 = l.state
+  z = mul.wrap(z ^ (z >> 30), 0xBF58476D1CE4E5B9)
+  z = mul.wrap(z ^ (z >> 27), 0x94D049BB133111EB)
+  z = z ^ (z >> 31)
+  let top: f64 = cast.float(z >> 11)
+  top / 9007199254740992.0
+}
+fn happens(l: ref<Luck>, part: f64) -> bool effects {} { draw(l) < part }
+
+// ---------------------------------------------------------------- a room being furnished
+// taken: footprints; keep: floor in front of things that must stay free; reach: spots one must get to.
+type Reach = struct { x: f64, z: f64, far: f64 }
+type Work = struct { room: floor.Room, grid: floor.Grid, items: array<catalog.Item>, things: array<Thing>, taken: array<floor.Box>, tops: array<f64>, keep: array<floor.Box>, reach: array<Reach>, luck: Luck, style: Style }
+
+fn usual(w: ref<Work>, item: str) -> space.Vec effects {alloc} { match catalog.find(w.items, item) { some(i) => array.borrow(w.items, i).size, none => space.vec(1.0, 1.0, 1.0), } }
+// A size the library makes it in.
+fn sized(w: ref<Work>, item: str, x: f64, y: f64, z: f64) -> space.Vec effects {alloc} {
+  match catalog.find(w.items, item) {
+    some(i) => {
+      let e: ref<catalog.Item> = array.borrow(w.items, i)
+      let u: space.Vec = e.size
+      let a: f64 = e.least
+      let b: f64 = e.most
+      let sx: f64 = if x == 0.0 { u.x } else { space.clamp(x, u.x * a, u.x * b) }
+      space.vec(sx, if y == 0.0 { u.y } else { space.clamp(y, u.y * a, u.y * b) }, if e.round { sx } else if z == 0.0 { u.z } else { space.clamp(z, u.z * a, u.z * b) }) },
+    none => space.vec(1.0, 1.0, 1.0),
+  }
+}
+fn foot(x: f64, z: f64, yaw: f64, size: space.Vec) -> floor.Box effects {} { if fl.abs(yaw) == 90.0 { floor.about(x, z, size.z, size.x) } else { floor.about(x, z, size.x, size.z) } }
+// The way its front looks.
+fn front_x(yaw: f64) -> f64 effects {} { if yaw == 90.0 { 1.0 } else if yaw == -90.0 { -1.0 } else { 0.0 } }
+fn front_z(yaw: f64) -> f64 effects {} { if yaw == 0.0 { 1.0 } else if fl.abs(yaw) == 180.0 { -1.0 } else { 0.0 } }
+// The floor before its front, as wide as itself.
+fn before(x: f64, z: f64, yaw: f64, size: space.Vec, deep: f64) -> floor.Box effects {} {
+  let far: f64 = (size.z + deep) * 0.5
+  foot(x + front_x(yaw) * far, z + front_z(yaw) * far, yaw, space.vec(size.x, 1.0, deep))
+}
+fn clear_of(b: floor.Box, list: ref<array<floor.Box>>) -> bool effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { return true }
+    if floor.meets(b, array.get(list, i)) { return false }
+    i += 1
+  }
+  true
+}
+// May something stand here? tall: its top above the floor.
+fn may_stand(w: ref<Work>, b: floor.Box, tall: f64) -> bool effects {alloc} {
+  if not clear_of(b, w.taken) or not clear_of(b, w.keep) or not clear_of(b, w.room.blocked) { return false }
+  var i: u64 = 0
+  loop {
+    if i == array.len(w.room.ways) { break }
+    if floor.meets(b, array.get(w.room.ways, i).zone) { return false }
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == array.len(w.room.glass) { break }
+    let g: floor.Glass = array.get(w.room.glass, i)
+    if tall > g.sill + 0.03 and floor.meets(b, g.strip) { return false }
+    i += 1
+  }
+  floor.on_floor(w.room, b)
+}
+fn is_free(w: ref<Work>, b: floor.Box) -> bool effects {alloc} { clear_of(b, w.taken) and clear_of(b, w.room.blocked) and floor.on_floor(w.room, b) }
+
+// Can everybody still get everywhere, with these boxes added and these spots asked for?
+fn still_walkable(w: ref<Work>, more: ref<array<floor.Box>>, spots: ref<array<Reach>>) -> option<floor.Grid> effects {alloc} {
+  var g: floor.Grid = floor.copy_grid(struct.borrow(w, field=grid))
+  var i: u64 = 0
+  loop {
+    if i == array.len(more) { break }
+    floor.block(g, array.get(more, i), floor.EASY)
+    i += 1
+  }
+  var test: floor.Grid = floor.copy_grid(g)
+  var begun: bool = false
+  i = 0
+  loop {
+    if i == array.len(w.reach) + array.len(spots) { return option.some(g) }
+    let r: Reach = if i < array.len(w.reach) { array.get(w.reach, i) } else { array.get(spots, i - array.len(w.reach)) }
+    let cell: u64 = match floor.near(test, r.x, r.z, r.far) { some(v) => v, none => { return option.none() }, }
+    if not begun {
+      floor.flood(test, cell)
+      begun = true
+    }
+    if array.get(test.cells, cell) != 2 {
+      // The nearest free cell may be an island beside the way: any reached cell close enough will do.
+      if not reached_near(test, r) { return option.none() }
+    }
+    i += 1
+  }
+  option.none()
+}
+fn reached_near(g: ref<floor.Grid>, r: Reach) -> bool effects {} {
+  var j: f64 = -r.far
+  loop {
+    if j > r.far { return false }
+    var i: f64 = -r.far
+    loop {
+      if i > r.far { break }
+      if i * i + j * j <= r.far * r.far { if array.get(g.cells, floor.cell_at(g, r.x + i, r.z + j)) == 2 { return true } }
+      i += 0.05
+    }
+    j += 0.05
+  }
+  false
+}
+
+// ---------------------------------------------------------------- candidates
+// A thing that was given a place: stands in `b`, with free floor `use_box` before it.
+type Spot = struct { x: f64, z: f64, yaw: f64, score: f64 }
+// How a place is judged. use: the depth of floor kept free before it. corner, middle: likes the corner or the middle of a wall.
+// away: likes to be far from doors. glass: likes to be at a window (less than 0: dislikes). face: turned to a place, if has_face.
+type Taste = struct { use: f64, corner: f64, middle: f64, away: f64, glass: f64, face: f64, face_x: f64, face_z: f64, far: f64, open: f64, chance: f64, before_x: f64, before_z: f64 }
+fn taste(use: f64) -> Taste effects {} { Taste {use: use, corner: 0.0, middle: 0.0, away: 0.0, glass: 0.0, face: 0.0, face_x: 0.0, face_z: 0.0, far: 0.0, open: 0.0, chance: 0.5, before_x: 0.0, before_z: 0.0} }
+fn door_far(w: ref<Work>, x: f64, z: f64) -> f64 effects {} {
+  var best: f64 = 6.0
+  var i: u64 = 0
+  loop {
+    if i == array.len(w.room.ways) { return best }
+    let d: floor.Way = array.get(w.room.ways, i)
+    let far: f64 = fl.sqrt((d.x - x) * (d.x - x) + (d.z - z) * (d.z - z))
+    if far < best { best = far }
+    i += 1
+  }
+  best
+}
+fn at_window(w: ref<Work>, b: floor.Box) -> bool effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(w.room.glass) { return false }
+    if floor.meets(b, floor.grown(array.get(w.room.glass, i).strip, 0.3)) { return true }
+    i += 1
+  }
+  false
+}
+// Free floor straight ahead of its front, up to six metres.
+fn ahead(w: ref<Work>, s: Spot, size: space.Vec) -> f64 effects {alloc} {
+  var far: f64 = 0.5
+  loop {
+    if far > 6.0 { return 6.0 }
+    if not floor.on_floor(w.room, before(s.x, s.z, s.yaw, space.vec(0.4, 1.0, size.z), far)) { return far - 0.25 }
+    far += 0.25
+  }
+  far
+}
+fn judged(w: ref<Work>, s: Spot, size: space.Vec, t: Taste, corner: f64, middle: f64) -> f64 effects {alloc} {
+  var score: f64 = t.corner * corner + t.middle * middle + t.away * door_far(w, s.x, s.z) / 6.0
+  let b: floor.Box = foot(s.x, s.z, s.yaw, size)
+  if t.glass != 0.0 { if at_window(w, b) { score += t.glass } }
+  if t.open != 0.0 { score += t.open * ahead(w, s, size) / 6.0 }
+  if t.face != 0.0 {
+    let dx: f64 = t.face_x - s.x
+    let dz: f64 = t.face_z - s.z
+    let long: f64 = fl.sqrt(dx * dx + dz * dz) + 0.001
+    score += t.face * (dx * front_x(s.yaw) + dz * front_z(s.yaw)) / long
+    if t.far > 0.0 { score -= t.face * 0.3 * fl.abs(long - t.far) }
+    // Right before the other's front: a television straight across from the sofa.
+    score -= t.face * (dx * t.before_x + dz * t.before_z) / long
+  }
+  score
+}
+// All places with the back to a wall, the best first.
+fn along_walls(w: ref<Work>, size: space.Vec, t: Taste, tall: f64) -> array<Spot> effects {alloc} {
+  var out: array<Spot> = array.new()
+  var f: u64 = 0
+  loop {
+    if f == array.len(w.room.floor) { break }
+    let r: floor.Box = array.get(w.room.floor, f)
+    f += 1
+    var side: u64 = 0
+    loop {
+      if side == 4 { break }
+      let yaw: f64 = floor.yaw_of(side)
+      let flat: bool = side % 2 == 0
+      let a: f64 = (if flat { r.x0 } else { r.z0 }) + size.x * 0.5 + 0.02
+      let c: f64 = (if flat { r.x1 } else { r.z1 }) - size.x * 0.5 - 0.02
+      let off: f64 = size.z * 0.5 + 0.02
+      let x: f64 = if side == 1 { r.x0 + off } else { r.x1 - off }
+      let z: f64 = if side == 0 { r.z0 + off } else { r.z1 - off }
+      let n: u64 = if c < a { 0 } else { cast.sat(fl.floor((c - a) / 0.1) + 2.0) }
+      var i: u64 = 0
+      loop {
+        if i == n { break }
+        let part: f64 = if n < 2 { 0.0 } else { cast.float(i) / cast.float(n - 1) }
+        let at: f64 = a + (c - a) * part
+        i += 1
+        var s: Spot = Spot {x: if flat { at } else { x }, z: if flat { z } else { at }, yaw: yaw, score: 0.0}
+        let b: floor.Box = foot(s.x, s.z, yaw, size)
+        if not may_stand(w, b, tall) or not floor.backed(w.room, b, side) { continue }
+        if t.use > 0.0 { if not is_free(w, before(s.x, s.z, yaw, size, t.use)) { continue } }
+        let end: f64 = fl.abs(part - 0.5) * 2.0
+        s.score = judged(w, s, size, t, if n < 3 { 1.0 } else if end > 0.999 { 1.0 } else { end * 0.4 }, 1.0 - end) + t.chance * draw(struct.borrow(w, field=luck))
+        array.push(out, s)
+      }
+      side += 1
+    }
+  }
+  sort(out)
+  out
+}
+fn sort(list: ref<array<Spot>>) -> unit effects {} {
+  // Few enough for the plain way, the best at the front.
+  var i: u64 = 1
+  loop {
+    if i >= array.len(list) { return () }
+    var k: u64 = i
+    loop {
+      if k == 0 { break }
+      if array.get(list, k - 1).score >= array.get(list, k).score { break }
+      array.swap(list, k, k - 1)
+      k -= 1
+    }
+    i += 1
+  }
+}
+// Put it into the list and into the way. use: floor to keep free before it.
+fn settle(w: ref<Work>, item: str, title: str, s: Spot, y: f64, size: space.Vec, use: f64, named: bool, g: floor.Grid own) -> u64 effects {alloc} {
+  w.grid = g
+  let b: floor.Box = foot(s.x, s.z, s.yaw, size)
+  array.push(struct.borrow(w, field=taken), b)
+  if use > 0.0 {
+    array.push(struct.borrow(w, field=keep), before(s.x, s.z, s.yaw, size, use))
+  }
+  loose(w, item, title, s.x, y, s.z, s.yaw, size, NONE, named)
+}
+// Something nobody stumbles over: on a table, on a wall, flat on the floor.
+fn loose(w: ref<Work>, item: str, title: str, x: f64, y: f64, z: f64, yaw: f64, size: space.Vec, host: u64, named: bool) -> u64 effects {alloc} {
+  array.push(struct.borrow(w, field=things), Thing {item: string.copy(item), title: string.copy(title), x: x, y: y, z: z, yaw: yaw, size: size, host: host, named: named})
+  array.len(w.things) - 1
+}
+// The best place at a wall that leaves everybody their way. None: it does not go in.
+fn at_wall(w: ref<Work>, item: str, title: str, size: space.Vec, t: Taste, named: bool) -> option<u64> effects {alloc} { at_wall_with(w, item, title, size, t, named, space.zero(), 0.0, 0.0) }
+// The same with something before it, such as the chair of a desk: so large, so far to the right and out from its middle.
+fn at_wall_with(w: ref<Work>, item: str, title: str, size: space.Vec, t: Taste, named: bool, second: space.Vec, right: f64, out: f64) -> option<u64> effects {alloc} {
+  var list: array<Spot> = along_walls(w, size, t, size.y)
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) or i == 40 { return option.none() }
+    let s: Spot = array.get(list, i)
+    i += 1
+    var more: array<floor.Box> = [foot(s.x, s.z, s.yaw, size)]
+    if second.x > 0.0 {
+      let c: Spot = beside(s, right, out)
+      let b: floor.Box = foot(c.x, c.z, s.yaw, second)
+      // Not in the swing of a door either.
+      if not may_stand(w, b, second.y) { continue }
+      array.push(more, b)
+    }
+    var spots: array<Reach> = array.new()
+    if t.use > 0.0 {
+      // Right before it, or behind the chair.
+      let f: f64 = size.z * 0.5 + (if second.x > 0.0 { 0.85 } else { 0.32 })
+      array.push(spots, Reach {x: s.x + front_x(s.yaw) * f, z: s.z + front_z(s.yaw) * f, far: 0.35})
+    }
+    match still_walkable(w, more, spots) { some(g) => {
+      if t.use > 0.0 { array.push(struct.borrow(w, field=reach), array.get(spots, 0)) }
+      return option.some(settle(w, item, title, s, 0.0, size, t.use, named, g)) }, none => {}, }
+  }
+  option.none()
+}
+fn thing_spot(w: ref<Work>, i: u64) -> Spot effects {} {
+  let t: ref<Thing> = array.borrow(w.things, i)
+  Spot {x: t.x, z: t.z, yaw: t.yaw, score: 0.0}
+}
+fn thing_size(w: ref<Work>, i: u64) -> space.Vec effects {} { array.borrow(w.things, i).size }
+// A place seen from a thing: right of it and out from its front.
+fn beside(s: Spot, right: f64, out: f64) -> Spot effects {} {
+  let fx: f64 = front_x(s.yaw)
+  let fz: f64 = front_z(s.yaw)
+  Spot {x: s.x + fz * right + fx * out, z: s.z - fx * right + fz * out, yaw: s.yaw, score: 0.0}
+}
+// Put something at a fixed place if it may stand there and nobody loses their way.
+fn at_spot(w: ref<Work>, item: str, title: str, s: Spot, size: space.Vec, use: f64, named: bool) -> option<u64> effects {alloc} {
+  let b: floor.Box = foot(s.x, s.z, s.yaw, size)
+  if not may_stand(w, b, size.y) { return option.none() }
+  if use > 0.0 { if not is_free(w, before(s.x, s.z, s.yaw, size, use)) { return option.none() } }
+  var more: array<floor.Box> = [b]
+  var none: array<Reach> = array.new()
+  match still_walkable(w, more, none) { some(g) => {
+    if use > 0.0 {
+      let f: Spot = beside(s, 0.0, size.z * 0.5 + 0.32)
+      array.push(struct.borrow(w, field=reach), Reach {x: f.x, z: f.z, far: 0.35})
+    }
+    option.some(settle(w, item, title, s, 0.0, size, use, named, g)) }, none => option.none(), }
+}
+fn turned(yaw: f64, by: f64) -> f64 effects {} {
+  let v: f64 = space.wrap_degrees(yaw + by)
+  if v == -180.0 { 180.0 } else { v }
+}
+
+// 1 for a place in line with one more of its kind, along one axis or the other.
+fn in_row(w: ref<Work>, item: str, s: Spot) -> f64 effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(w.things) { return 0.0 }
+    let t: ref<Thing> = array.borrow(w.things, i)
+    if str.eq(t.item, item) and t.yaw == s.yaw and (fl.abs(t.x - s.x) < 0.01 or fl.abs(t.z - s.z) < 0.01) { return 1.0 }
+    i += 1
+  }
+  0.0
+}
+// A table with chairs round it: long sides first, then the ends. All of it goes in or nothing. Chairs look at the table.
+fn table_group(w: ref<Work>, item: str, chair: str, table: space.Vec, seats: u64, ends: bool, glass: f64, named: bool) -> option<u64> effects {alloc} {
+  let c: space.Vec = usual(w, chair)
+  let tuck: f64 = c.z * 0.5 - 0.12
+  let b: floor.Box = w.room.bounds
+  var spots: array<Spot> = array.new()
+  var turn: u64 = 0
+  loop {
+    if turn == 2 { break }
+    let yaw: f64 = if turn == 0 { 0.0 } else { 90.0 }
+    turn += 1
+    let wide: f64 = (if yaw == 0.0 { table.x } else { table.z }) + (if (yaw == 0.0) == ends { 1.2 } else { if yaw == 0.0 { 0.0 } else { 1.2 } })
+    var z: f64 = b.z0 + 0.6
+    loop {
+      if z > b.z1 - 0.6 { break }
+      var x: f64 = b.x0 + 0.6
+      loop {
+        if x > b.x1 - 0.6 { break }
+        var s: Spot = Spot {x: x, z: z, yaw: yaw, score: 0.0}
+        x += 0.2
+        let own_box: floor.Box = foot(s.x, s.z, yaw, table)
+        if not may_stand(w, own_box, table.y) { continue }
+        // Room to sit down on both long sides.
+        let zone: floor.Box = foot(s.x, s.z, yaw, space.vec(table.x + (if ends { 1.3 } else { 0.1 }), 1.0, table.z + 1.3))
+        if not is_free(w, zone) { continue }
+        if not clear_of(foot(s.x, s.z, yaw, space.vec(table.x + (if ends { 0.7 } else { 0.0 }), 1.0, table.z + 0.7)), w.keep) { continue }
+        let mx: f64 = floor.middle_x(b)
+        let mz: f64 = floor.middle_z(b)
+        s.score = 1.0 - (fl.abs(s.x - mx) + fl.abs(s.z - mz)) / 8.0 + door_far(w, s.x, s.z) / 8.0 + 0.3 * draw(struct.borrow(w, field=luck))
+        if at_window(w, floor.grown(own_box, 0.8)) { s.score += glass }
+        s.score += in_row(w, item, s) * 0.5
+        array.push(spots, s)
+      }
+      z += 0.2
+    }
+    let _ = wide
+  }
+  sort(spots)
+  var i: u64 = 0
+  loop {
+    if i == array.len(spots) or i == 40 { return option.none() }
+    let s: Spot = array.get(spots, i)
+    i += 1
+    var more: array<floor.Box> = [foot(s.x, s.z, s.yaw, table)]
+    var chairs: array<Spot> = array.new()
+    let side: u64 = if ends and seats > 4 { (seats - 1) / 2 } else { (seats + 1) / 2 }
+    var k: u64 = 0
+    loop {
+      if k == seats { break }
+      var at: Spot = s
+      if k < side * 2 {
+        let along: f64 = draft.slot(k / 2, side, table.x - 0.1)
+        let out: f64 = table.z * 0.5 + tuck
+        at = beside(s, along, if k % 2 == 0 { out } else { -out })
+        at.yaw = if k % 2 == 0 { turned(s.yaw, 180.0) } else { s.yaw }
+      } else {
+        let out: f64 = table.x * 0.5 + tuck
+        at = beside(s, if k % 2 == 0 { out } else { -out }, 0.0)
+        at.yaw = turned(s.yaw, if k % 2 == 0 { -90.0 } else { 90.0 })
+      }
+      array.push(chairs, at)
+      array.push(more, foot(at.x, at.z, at.yaw, c))
+      k += 1
+    }
+    var good: bool = true
+    k = 1
+    loop {
+      if k == array.len(more) { break }
+      if not may_stand(w, array.get(more, k), c.y) { good = false }
+      k += 1
+    }
+    if not good { continue }
+    // One gets to each chair from behind or from its side.
+    var reach: array<Reach> = array.new()
+    k = 0
+    loop {
+      if k == array.len(chairs) { break }
+      let at: Spot = beside(array.get(chairs, k), 0.0, -0.55)
+      array.push(reach, Reach {x: at.x, z: at.z, far: 0.5})
+      k += 1
+    }
+    match still_walkable(w, more, reach) {
+      some(g) => {
+        let id: u64 = settle(w, item, if str.eq(item, "desk") { "Desk" } else { "Table" }, s, 0.0, table, 0.0, named, g)
+        k = 0
+        loop {
+          if k == array.len(chairs) { break }
+          let at: Spot = array.get(chairs, k)
+          let _ = loose(w, chair, "Chair", at.x, 0.0, at.z, at.yaw, c, id, false)
+          array.push(struct.borrow(w, field=taken), foot(at.x, at.z, at.yaw, c))
+          array.push(struct.borrow(w, field=reach), array.get(reach, k))
+          k += 1
+        }
+        return option.some(id) },
+      none => {},
+    }
+  }
+  option.none()
+}
+
+// ---------------------------------------------------------------- small things
+fn on_top(w: ref<Work>, host: u64, item: str, title: str, right: f64, out: f64, turn: f64) -> unit effects {alloc} {
+  let s: Spot = beside(thing_spot(w, host), right, out)
+  let size: space.Vec = usual(w, item)
+  let y: f64 = array.borrow(w.things, host).y + thing_size(w, host).y
+  let _ = loose(w, item, title, s.x, y, s.z, turned(s.yaw, turn), size, host, false)
+}
+fn lamp_over(w: ref<Work>, host: u64) -> unit effects {alloc} {
+  let s: Spot = thing_spot(w, host)
+  let size: space.Vec = sized(w, "ceiling-lamp", 0.0, 0.8, 0.0)
+  if w.room.high - size.y > 1.55 { let _ = loose(w, "ceiling-lamp", "Lamp", s.x, w.room.high - size.y, s.z, 0.0, size, host, false) }
+}
+fn ceiling_light(w: ref<Work>) -> unit effects {alloc} {
+  let size: space.Vec = sized(w, "ceiling-lamp", 0.36, 0.54, 0.0)
+  let b: floor.Box = array.get(w.room.floor, largest(w))
+  // Not into a wardrobe or a shower.
+  var i: u64 = 0
+  loop {
+    if i == array.len(w.things) { break }
+    let t: ref<Thing> = array.borrow(w.things, i)
+    if t.y + t.size.y > w.room.high - size.y - 0.02 and floor.meets(foot(t.x, t.z, t.yaw, t.size), floor.about(floor.middle_x(b), floor.middle_z(b), 0.4, 0.4)) { return () }
+    i += 1
+  }
+  let under: floor.Box = floor.about(floor.middle_x(b), floor.middle_z(b), 0.4, 0.4)
+  if w.room.high - size.y >= 2.0 and w.room.area > 3.0 and clear_of(under, w.room.blocked) { let _ = loose(w, "ceiling-lamp", "Lamp", floor.middle_x(b), w.room.high - size.y, floor.middle_z(b), 0.0, size, NONE, false) }
+}
+fn largest(w: ref<Work>) -> u64 effects {} {
+  var best: u64 = 0
+  var much: f64 = 0.0
+  var i: u64 = 0
+  loop {
+    if i == array.len(w.room.floor) { return best }
+    let b: floor.Box = array.get(w.room.floor, i)
+    let a: f64 = (b.x1 - b.x0) * (b.z1 - b.z0)
+    if a > much {
+      much = a
+      best = i
+    }
+    i += 1
+  }
+  best
+}
+// On the wall behind a thing, over it.
+fn over(w: ref<Work>, host: u64, item: str, title: str, size: space.Vec, y: f64) -> bool effects {alloc} {
+  let s: Spot = thing_spot(w, host)
+  let h: space.Vec = thing_size(w, host)
+  let at: Spot = beside(s, 0.0, (size.z - h.z) * 0.5 - 0.005)
+  let b: floor.Box = foot(at.x, at.z, at.yaw, size)
+  if y + size.y > w.room.high - 0.1 or not floor.on_floor(w.room, b) { return false }
+  // Not over a window or a door.
+  var i: u64 = 0
+  loop {
+    if i == array.len(w.room.glass) { break }
+    let g: floor.Glass = array.get(w.room.glass, i)
+    if y + size.y > g.sill and floor.meets(b, g.strip) { return false }
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == array.len(w.room.ways) { break }
+    if floor.meets(b, array.get(w.room.ways, i).zone) { return false }
+    i += 1
+  }
+  let _ = loose(w, item, title, at.x, y, at.z, at.yaw, size, host, false)
+  true
+}
+fn rug(w: ref<Work>, s: Spot, x: f64, z: f64, host: u64) -> unit effects {alloc} {
+  if not happens(struct.borrow(w, field=luck), w.style.rugs) { return () }
+  // As large as the floor allows, down to a mat.
+  var k: f64 = 1.0
+  loop {
+    if k < 0.55 { return () }
+    let size: space.Vec = sized(w, "rug", x * k, 0.0, z * k)
+    if floor.on_floor(w.room, floor.grown(foot(s.x, s.z, s.yaw, size), 0.03)) and clear_of(foot(s.x, s.z, s.yaw, size), w.room.blocked) {
+      let _ = loose(w, "rug", "Rug", s.x, 0.0, s.z, s.yaw, size, host, false)
+      return ()
+    }
+    k -= 0.1
+  }
+}
+fn plant(w: ref<Work>) -> unit effects {alloc} {
+  if not happens(struct.borrow(w, field=luck), w.style.plants) { return () }
+  var t: Taste = taste(0.0)
+  t.corner = 1.0
+  t.glass = 0.4
+  let size: space.Vec = sized(w, "potted-plant", 0.45 + 0.2 * draw(struct.borrow(w, field=luck)), 0.0, 0.0)
+  let _ = at_wall(w, "potted-plant", "Plant", space.vec(size.x, 0.88, size.z), t, false)
+}
+fn picture(w: ref<Work>, host: u64, wide: f64, y: f64) -> unit effects {alloc} {
+  if not happens(struct.borrow(w, field=luck), w.style.pictures) { return () }
+  let _ = over(w, host, "picture", "Picture", sized(w, "picture", wide, wide * 0.7, 0.0), y)
+}
+
+// ---------------------------------------------------------------- rooms
+fn living(w: ref<Work>, eat: bool) -> unit effects {alloc} {
+  let a: f64 = w.room.area
+  var size: space.Vec = sized(w, "sofa", (if a < 14.0 { 1.6 } else if a < 24.0 { 2.0 } else { 2.4 }) * w.style.large, 0.0, 0.0)
+  var t: Taste = taste(0.9)
+  t.middle = 0.5
+  t.away = 0.9
+  t.open = 1.2
+  t.glass = -0.2
+  let sofa_reach: u64 = array.len(w.reach)
+  var sofa: option<u64> = at_wall(w, "sofa", "Sofa", size, t, true)
+  if not option.is_some(sofa) {
+    size = sized(w, "sofa", 1.4, 0.0, 0.0)
+    sofa = at_wall(w, "sofa", "Sofa", size, t, true)
+  }
+  match sofa {
+    some(at) => {
+      let s: Spot = thing_spot(w, at)
+      // What they look at stands across, first of all.
+      var v: Taste = taste(0.0)
+      v.face = 2.0
+      v.face_x = s.x
+      v.face_z = s.z
+      v.far = 3.2
+      v.before_x = front_x(s.yaw)
+      v.before_z = front_z(s.yaw)
+      v.glass = -0.6
+      let bench: option<u64> = at_wall(w, "chest-of-drawers", "Television bench", sized(w, "chest-of-drawers", 1.3, 0.62, 0.4), v, false)
+      match bench { some(low) => {
+        // Only where the sofa looks at it at all.
+        let b: Spot = thing_spot(w, low)
+        let tv: space.Vec = sized(w, "television", if a < 16.0 { 1.0 } else { 1.25 }, 0.0, 0.0)
+        let far: f64 = fl.sqrt((s.x - b.x) * (s.x - b.x) + (s.z - b.z) * (s.z - b.z))
+        if (s.x - b.x) * front_x(b.yaw) + (s.z - b.z) * front_z(b.yaw) > far * 0.5 and (b.x - s.x) * front_x(s.yaw) + (b.z - s.z) * front_z(s.yaw) > far * 0.5 { let _ = loose(w, "television", "Television", b.x, thing_size(w, low).y, b.z, b.yaw, tv, low, false) }
+      }, none => {}, }
+      let table: space.Vec = sized(w, "coffee-table", size.x * 0.5, 0.0, 0.55)
+      let mid: Spot = beside(s, 0.0, size.z * 0.5 + 0.38 + table.z * 0.5)
+      // The floor kept for the sofa is for this very table: lift it for a moment.
+      let kept: floor.Box = array.get(w.keep, 0)
+      array.set(struct.borrow(w, field=keep), 0, floor.box(0.0, 0.0, 0.0, 0.0))
+      // One comes to the sofa past the end of the table.
+      let seat: Reach = array.get(w.reach, sofa_reach)
+      array.set(struct.borrow(w, field=reach), sofa_reach, Reach {x: seat.x, z: seat.z, far: size.x * 0.5 + 0.35})
+      let set: option<u64> = at_spot(w, "coffee-table", "Coffee table", mid, table, 0.0, false)
+      array.set(struct.borrow(w, field=keep), 0, kept)
+      match set { some(low) => {
+        rug(w, mid, size.x + 0.5, 1.9, low)
+        if happens(struct.borrow(w, field=luck), w.style.small) { on_top(w, low, "book-stack", "Books", -table.x * 0.25, 0.0, 15.0) }
+        if happens(struct.borrow(w, field=luck), w.style.small) { on_top(w, low, "mug", "Mug", table.x * 0.2, 0.08, 30.0) }
+        // An armchair at one end of the low table, turned to it.
+        if a > 13.0 {
+          let first: f64 = if happens(struct.borrow(w, field=luck), 0.5) { 1.0 } else { -1.0 }
+          var k: u64 = 0
+          loop {
+            if k == 2 { break }
+            let hand: f64 = if k == 0 { first } else { -first }
+            var c: Spot = beside(mid, hand * (table.x * 0.5 + 0.88), 0.1)
+            c.yaw = turned(s.yaw, -hand * 90.0)
+            k += 1
+            match at_spot(w, "armchair", "Armchair", c, usual(w, "armchair"), 0.0, true) { some(_) => { break }, none => {}, }
+          }
+        } }, none => {}, }
+      picture(w, at, 1.1, 1.35)
+      var l: Taste = taste(0.0)
+      l.corner = 0.6
+      l.face = 0.6
+      l.face_x = s.x
+      l.face_z = s.z
+      l.far = 1.6
+      let _ = at_wall(w, "floor-lamp", "Floor lamp", usual(w, "floor-lamp"), l, false)
+    },
+    none => {},
+  }
+  if eat and a > 17.0 { let _ = eating(w, if a > 30.0 { 6 } else { 4 }) }
+  if a > 12.0 {
+    var b: Taste = taste(0.5)
+    b.corner = 0.5
+    b.glass = -1.0
+    let _ = at_wall(w, "bookshelf", "Bookshelf", sized(w, "bookshelf", if a > 22.0 { 1.4 } else { 0.9 }, 0.0, 0.0), b, false)
+  }
+  plant(w)
+}
+fn eating(w: ref<Work>, seats: u64) -> bool effects {alloc} {
+  var n: u64 = seats
+  loop {
+    if n < 2 { return false }
+    let table: space.Vec = sized(w, "dining-table", if n > 6 { 2.4 } else if n > 4 { 1.8 } else if n > 2 { 1.35 } else { 0.96 }, 0.0, if n > 2 { 0.85 } else { 0.72 })
+    match table_group(w, "dining-table", "dining-chair", table, n, n > 6, 0.3, true) {
+      some(at) => {
+        lamp_over(w, at)
+        if happens(struct.borrow(w, field=luck), w.style.small) { on_top(w, at, "fruit-bowl", "Fruit", 0.0, 0.0, 0.0) }
+        return true },
+      none => {},
+    }
+    n -= 2
+  }
+  false
+}
+// A row of kitchen units along one wall.
+type Run = struct { side: u64, a: f64, b: f64, face: f64 }
+fn runs(w: ref<Work>, deep: f64, front: f64) -> array<Run> effects {alloc} {
+  var out: array<Run> = array.new()
+  var f: u64 = 0
+  loop {
+    if f == array.len(w.room.floor) { break }
+    let r: floor.Box = array.get(w.room.floor, f)
+    f += 1
+    var side: u64 = 0
+    loop {
+      if side == 4 { break }
+      let flat: bool = side % 2 == 0
+      let lo: f64 = if flat { r.x0 } else { r.z0 }
+      let hi: f64 = if flat { r.x1 } else { r.z1 }
+      var from: f64 = lo + 0.02
+      var at: f64 = from
+      let face: f64 = if side == 0 { r.z0 } else if side == 1 { r.x0 } else if side == 2 { r.z1 } else { r.x1 }
+      loop {
+        let to: f64 = at + 0.05
+        let end: bool = to > hi - 0.02
+        var good: bool = not end
+        if good {
+          let s: Spot = run_spot(Run {side: side, a: at, b: to, face: face}, (at + to) * 0.5, deep)
+          let size: space.Vec = space.vec(0.05, 0.9, deep)
+          let b: floor.Box = foot(s.x, s.z, s.yaw, size)
+          good = may_stand(w, b, 0.9) and floor.backed(w.room, b, side) and is_free(w, before(s.x, s.z, s.yaw, size, front))
+        }
+        if not good {
+          if at - from > 1.0 { array.push(out, Run {side: side, a: from, b: at, face: face}) }
+          from = to
+        }
+        if end { break }
+        at = to
+      }
+      side += 1
+    }
+  }
+  out
+}
+fn run_spot(r: Run, along: f64, deep: f64) -> Spot effects {} {
+  let off: f64 = deep * 0.5 + 0.02
+  let yaw: f64 = floor.yaw_of(r.side)
+  if r.side == 0 { return Spot {x: along, z: r.face + off, yaw: yaw, score: 0.0} }
+  if r.side == 2 { return Spot {x: along, z: r.face - off, yaw: yaw, score: 0.0} }
+  if r.side == 1 { return Spot {x: r.face + off, z: along, yaw: yaw, score: 0.0} }
+  Spot {x: r.face - off, z: along, yaw: yaw, score: 0.0}
+}
+fn run_box(r: Run, a: f64, b: f64, deep: f64) -> floor.Box effects {} {
+  let s: Spot = run_spot(r, (a + b) * 0.5, deep)
+  foot(s.x, s.z, s.yaw, space.vec(b - a, 1.0, deep))
+}
+fn unit_in(w: ref<Work>, r: Run, item: str, title: str, from: f64, wide: f64, high: f64, named: bool) -> option<u64> effects {alloc} {
+  let size: space.Vec = sized(w, item, wide - 0.004, high, 0.0)
+  let s: Spot = run_spot(r, from + wide * 0.5, size.z)
+  at_spot(w, item, title, s, size, 0.0, named)
+}
+fn kitchen(w: ref<Work>, eat: bool) -> unit effects {alloc} {
+  var list: array<Run> = runs(w, 0.62, 0.85)
+  if array.len(list) == 0 { list = runs(w, 0.62, 0.65) }
+  var best: Run = Run {side: 0, a: 0.0, b: 0.0, face: 0.0}
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) { break }
+    let r: Run = array.get(list, i)
+    if r.b - r.a + 0.5 * draw(struct.borrow(w, field=luck)) > best.b - best.a { best = r }
+    i += 1
+  }
+  let long: f64 = floor.low(best.b - best.a, 4.6)
+  if long >= 1.5 {
+    // Tall at one end, then worktop, sink, worktop, stove, worktop; what is too long goes first.
+    let fridge: f64 = if long > 2.2 { 0.64 } else { 0.0 }
+    let sink: f64 = if long > 2.8 { 1.0 } else { 0.8 }
+    let stove: f64 = 0.6
+    let rest: f64 = long - fridge - sink - stove
+    let gap: f64 = if rest >= 0.62 { floor.low(rest * 0.5, 1.2) } else { 0.0 }
+    let tail: f64 = if rest - gap >= 0.62 { rest - gap } else { 0.0 }
+    // The fridge stands at the end that is not before a window.
+    let a_high: bool = may_stand(w, run_box(best, best.a, best.a + 0.7, 0.7), 1.85)
+    let b_high: bool = may_stand(w, run_box(best, best.b - 0.7, best.b, 0.7), 1.85)
+    let flip: bool = if a_high == b_high { happens(struct.borrow(w, field=luck), 0.5) } else { b_high }
+    var at: f64 = 0.0
+    var n: u64 = 0
+    loop {
+      if n == 5 { break }
+      let wide: f64 = if n == 0 { fridge } else if n == 1 { sink } else if n == 2 { gap } else if n == 3 { stove } else { tail }
+      let item: str = if n == 0 { "fridge" } else if n == 1 { "sink-counter" } else if n == 3 { "stove" } else { "kitchen-counter" }
+      let title: str = if n == 0 { "Fridge" } else if n == 1 { "Sink" } else if n == 3 { "Stove" } else { "Counter" }
+      if wide > 0.0 {
+        let from: f64 = if flip { best.b - at - wide } else { best.a + at }
+        let made: option<u64> = unit_in(w, best, item, title, from, wide, if n == 0 { 1.85 } else if n == 1 { 1.02 } else { 0.9 }, n == 3)
+        match made { some(id) => { if n > 0 {
+          let size: space.Vec = thing_size(w, id)
+          // Somebody works in front of it.
+          let s: Spot = thing_spot(w, id)
+          array.push(struct.borrow(w, field=keep), before(s.x, s.z, s.yaw, size, 0.65))
+          if n != 1 and wide >= 0.6 { let _ = over(w, id, "wall-cabinet", "Cabinet", sized(w, "wall-cabinet", wide - 0.004, 0.0, 0.0), 1.5) }
+          if n == 3 and happens(struct.borrow(w, field=luck), w.style.small) { on_top(w, id, "cooking-pot", "Pot", 0.12, -0.12, 20.0) }
+          if n == 4 and happens(struct.borrow(w, field=luck), w.style.small) { on_top(w, id, "microwave", "Microwave", 0.0, -0.06, 0.0) }
+        } }, none => {}, }
+        at += wide
+      }
+      n += 1
+    }
+  }
+  if w.room.area > 15.0 {
+    // An island opposite the row, with a passage of a metre.
+    let isle: space.Vec = sized(w, "kitchen-island", 1.7, 0.0, 0.85)
+    var s: Spot = run_spot(best, (best.a + floor.low(best.b, best.a + long)) * 0.5, 0.62)
+    s = beside(s, 0.0, 0.31 + 1.05 + isle.z * 0.5)
+    match at_spot(w, "kitchen-island", "Island", s, isle, 0.75, true) { some(id) => {
+      var k: u64 = 0
+      let stool: space.Vec = usual(w, "bar-stool")
+      loop {
+        if k == 2 { break }
+        var c: Spot = beside(s, if k == 0 { -0.42 } else { 0.42 }, isle.z * 0.5 + 0.12)
+        c.yaw = turned(s.yaw, 180.0)
+        let _ = loose(w, "bar-stool", "Stool", c.x, 0.0, c.z, c.yaw, stool, id, false)
+        array.push(struct.borrow(w, field=taken), foot(c.x, c.z, c.yaw, stool))
+        floor.block(struct.borrow(w, field=grid), foot(c.x, c.z, c.yaw, stool), floor.EASY)
+        k += 1
+      } }, none => {}, }
+  }
+  if eat and w.room.area > 7.0 { let _ = eating(w, if w.room.area > 13.0 { 4 } else { 2 }) }
+}
+fn sleeping(w: ref<Work>, child: bool) -> unit effects {alloc} {
+  let a: f64 = w.room.area
+  let double: bool = not child and a > 8.5
+  let item: str = if double { "double-bed" } else { "bed" }
+  var t: Taste = taste(0.0)
+  t.middle = if double { 0.8 } else { 0.0 }
+  t.corner = if double { 0.0 } else { 0.8 }
+  t.away = 1.0
+  t.glass = -0.5
+  let sizes: u64 = 3
+  var bed: option<u64> = option.none()
+  var k: u64 = 0
+  loop {
+    if k == sizes or option.is_some(bed) { break }
+    let size: space.Vec = if k == 2 { sized(w, "bed", 0.9, 0.0, 0.0) } else { sized(w, item, if k == 1 { if double { 1.45 } else { 0.8 } } else { 0.0 }, 0.0, 0.0) }
+    bed = bed_at(w, if k == 2 { "bed" } else { item }, size, t, double and k < 2)
+    k += 1
+  }
+  var c: Taste = taste(0.65)
+  c.corner = 0.9
+  c.glass = -1.0
+  var closet: option<u64> = at_wall(w, "wardrobe", "Wardrobe", sized(w, "wardrobe", if a > 14.0 { 1.8 } else { 1.2 }, 0.0, 0.0), c, false)
+  if not option.is_some(closet) { closet = at_wall(w, "wardrobe", "Wardrobe", sized(w, "wardrobe", 0.9, 0.0, 0.5), c, false) }
+  match bed { some(id) => {
+    let s: Spot = thing_spot(w, id)
+    let size: space.Vec = thing_size(w, id)
+    var n: u64 = 0
+    loop {
+      if n == 2 { break }
+      let hand: f64 = if n == 0 { 1.0 } else { -1.0 }
+      let small: space.Vec = usual(w, "side-table")
+      let at: Spot = beside(s, hand * ((size.x + small.x) * 0.5 + 0.04), (small.z - size.z) * 0.5)
+      match at_spot(w, "side-table", "Bedside table", at, small, 0.0, false) { some(low) => { on_top(w, low, "table-lamp", "Lamp", 0.0, 0.02, 0.0) }, none => {}, }
+      n += 1
+    }
+    picture(w, id, 0.9, 1.4)
+    rug(w, beside(s, 0.0, size.z * 0.35), size.x + 1.0, 1.5, id) }, none => {}, }
+  if child or a > 17.0 { let _ = desk(w, false) }
+  if child {
+    var b: Taste = taste(0.45)
+    b.glass = -1.0
+    let _ = at_wall(w, "bookshelf", "Bookshelf", sized(w, "bookshelf", 0.8, 1.3, 0.0), b, false)
+  } else if a > 12.0 {
+    var d: Taste = taste(0.6)
+    d.middle = 0.3
+    match at_wall(w, "chest-of-drawers", "Chest of drawers", usual(w, "chest-of-drawers"), d, false) { some(id) => { let _ = over(w, id, "mirror", "Mirror", usual(w, "mirror"), 1.05) }, none => {}, }
+  }
+  plant(w)
+}
+// A bed that one gets into from both sides, or from one when it is narrow.
+fn bed_at(w: ref<Work>, item: str, size: space.Vec, t: Taste, both: bool) -> option<u64> effects {alloc} {
+  var list: array<Spot> = along_walls(w, size, t, size.y)
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) or i == 60 { return option.none() }
+    let s: Spot = array.get(list, i)
+    i += 1
+    let right: Spot = beside(s, size.x * 0.5 + 0.32, size.z * 0.1)
+    let left: Spot = beside(s, -size.x * 0.5 - 0.32, size.z * 0.1)
+    let r: bool = is_free(w, foot(right.x, right.z, s.yaw, space.vec(0.6, 1.0, 1.0)))
+    let l: bool = is_free(w, foot(left.x, left.z, s.yaw, space.vec(0.6, 1.0, 1.0)))
+    if (both and not (r and l)) or not (r or l) { continue }
+    var spots: array<Reach> = array.new()
+    if r { array.push(spots, Reach {x: right.x, z: right.z, far: 0.25}) }
+    if l { array.push(spots, Reach {x: left.x, z: left.z, far: 0.25}) }
+    var more: array<floor.Box> = [foot(s.x, s.z, s.yaw, size)]
+    match still_walkable(w, more, spots) { some(g) => {
+      let id: u64 = settle(w, item, "Bed", s, 0.0, size, 0.0, true, g)
+      var k: u64 = 0
+      loop {
+        if k == array.len(spots) { break }
+        let one: Reach = array.get(spots, k)
+        array.push(struct.borrow(w, field=reach), one)
+        array.push(struct.borrow(w, field=keep), foot(one.x, one.z, s.yaw, space.vec(0.55, 1.0, 0.8)))
+        k += 1
+      }
+      return option.some(id) }, none => {}, }
+  }
+  option.none()
+}
+// A desk at the wall, its chair before it, looking at the desk.
+fn desk(w: ref<Work>, office: bool) -> bool effects {alloc} {
+  let size: space.Vec = sized(w, "desk", if office { 1.4 } else { 1.1 }, 0.0, if office { 0.7 } else { 0.6 })
+  var t: Taste = taste(0.95)
+  t.glass = 0.7
+  t.away = 0.3
+  let chair: space.Vec = usual(w, "office-chair")
+  t.use = 1.0
+  match at_wall_with(w, "desk", "Desk", size, t, true, chair, -0.2, size.z * 0.5 + 0.2) {
+    some(id) => {
+      let s: Spot = thing_spot(w, id)
+      var c: Spot = beside(s, -0.2, size.z * 0.5 + 0.2)
+      c.yaw = turned(s.yaw, 180.0)
+      let _ = loose(w, "office-chair", "Chair", c.x, 0.0, c.z, c.yaw, chair, id, false)
+      array.push(struct.borrow(w, field=taken), foot(c.x, c.z, c.yaw, chair))
+      if office { on_top(w, id, "monitor", "Monitor", -0.2, -0.18, 0.0) } else { on_top(w, id, "laptop", "Laptop", -0.2, -0.02, 0.0) }
+      if happens(struct.borrow(w, field=luck), w.style.small) { on_top(w, id, "table-lamp", "Lamp", size.x * 0.36, -size.z * 0.2, 0.0) }
+      true },
+    none => false,
+  }
+}
+fn wet(w: ref<Work>, bath: bool) -> unit effects {alloc} {
+  if bath {
+    let tub: bool = w.room.area > 5.0 and happens(struct.borrow(w, field=luck), 0.6)
+    var t: Taste = taste(0.0)
+    t.corner = 1.2
+    t.away = 0.8
+    t.glass = -0.3
+    var done: bool = false
+    if tub {
+      // A bath lies along the wall: its long side is at the back.
+      done = option.is_some(at_wall(w, "bathtub", "Bathtub", usual(w, "bathtub"), t, true))
+    }
+    if not done {
+      let first: option<u64> = at_wall(w, "shower", "Shower", sized(w, "shower", 0.9, 0.0, 0.9), t, true)
+      if not option.is_some(first) { let _ = at_wall(w, "shower", "Shower", sized(w, "shower", 0.81, 0.0, 0.81), t, true) }
+    }
+  }
+  var a: Taste = taste(0.5)
+  a.away = 0.6
+  a.glass = -0.1
+  if not option.is_some(at_wall(w, "toilet", "Toilet", usual(w, "toilet"), a, true)) { let _ = at_wall(w, "toilet", "Toilet", sized(w, "toilet", 0.35, 0.0, 0.62), taste(0.42), true) }
+  var b: Taste = taste(0.5)
+  b.middle = 0.4
+  b.glass = -0.6
+  var basin: option<u64> = at_wall(w, "washbasin", "Washbasin", usual(w, "washbasin"), b, true)
+  if not option.is_some(basin) { basin = at_wall(w, "washbasin", "Washbasin", sized(w, "washbasin", 0.5, 0.0, 0.4), taste(0.42), true) }
+  match basin { some(id) => { let _ = over(w, id, "mirror", "Mirror", usual(w, "mirror"), 1.12) }, none => {}, }
+}
+fn passage(w: ref<Work>) -> unit effects {alloc} {
+  if w.room.area < 3.5 { return () }
+  var t: Taste = taste(0.0)
+  t.middle = 0.4
+  match at_wall(w, "chest-of-drawers", "Hall cupboard", sized(w, "chest-of-drawers", 0.8, 0.8, 0.33), t, false) { some(id) => {
+    let _ = over(w, id, "mirror", "Mirror", usual(w, "mirror"), 1.05)
+    if happens(struct.borrow(w, field=luck), w.style.small) { on_top(w, id, "handbag", "Handbag", 0.15, 0.0, 10.0) } }, none => {}, }
+  plant(w)
+}
+fn stores(w: ref<Work>) -> unit effects {alloc} {
+  var t: Taste = taste(0.5)
+  t.corner = 0.5
+  t.glass = -1.0
+  var n: u64 = 0
+  loop {
+    if n == 3 { break }
+    match at_wall(w, "bookshelf", "Shelf", sized(w, "bookshelf", if w.room.area > 5.0 { 1.4 } else { 0.8 }, 0.0, 0.4), t, false) { some(_) => {}, none => { break }, }
+    n += 1
+  }
+  var c: Taste = taste(0.0)
+  c.corner = 1.0
+  if happens(struct.borrow(w, field=luck), 0.7) { let _ = at_wall(w, "cardboard-box", "Box", usual(w, "cardboard-box"), c, false) }
+}
+fn washing(w: ref<Work>) -> unit effects {alloc} {
+  var t: Taste = taste(0.7)
+  t.corner = 0.5
+  let _ = at_wall(w, "sink-counter", "Sink", usual(w, "sink-counter"), t, false)
+  let _ = at_wall(w, "kitchen-counter", "Counter", usual(w, "kitchen-counter"), t, false)
+  stores(w)
+}
+fn working(w: ref<Work>) -> unit effects {alloc} {
+  let most: u64 = cast.sat(fl.floor(w.room.area / 6.0))
+  var n: u64 = 0
+  loop {
+    if n >= (if most < 1 { 1 } else { most }) or n == 24 { break }
+    if not desk(w, true) { break }
+    n += 1
+  }
+  // Islands of two desks face to face, where the walls are full.
+  loop {
+    if n >= most or n >= 40 { break }
+    match table_group(w, "dining-table", "office-chair", sized(w, "dining-table", 1.4, 0.0, 1.4), 2, false, 0.0, false) { some(id) => {
+      on_top(w, id, "monitor", "Monitor", 0.0, 0.2, 0.0)
+      on_top(w, id, "monitor", "Monitor", 0.0, -0.2, 180.0) }, none => { break }, }
+    n += 2
+  }
+  var b: Taste = taste(0.5)
+  b.glass = -1.0
+  let _ = at_wall(w, "bookshelf", "Bookshelf", sized(w, "bookshelf", 1.4, 0.0, 0.0), b, false)
+  plant(w)
+}
+fn meeting(w: ref<Work>) -> unit effects {alloc} {
+  var n: u64 = if w.room.area > 22.0 { 8 } else if w.room.area > 14.0 { 6 } else { 4 }
+  loop {
+    if n < 2 { break }
+    match table_group(w, "dining-table", "dining-chair", sized(w, "dining-table", 0.62 * cast.float((n + 1) / 2) + 0.2, 0.0, 1.1), n, n > 6, 0.0, true) { some(id) => {
+      lamp_over(w, id)
+      break }, none => {}, }
+    n -= 2
+  }
+  var t: Taste = taste(0.0)
+  t.middle = 1.0
+  t.glass = -1.0
+  var list: array<Spot> = along_walls(w, usual(w, "whiteboard"), t, 2.1)
+  if array.len(list) > 0 {
+    let s: Spot = array.get(list, 0)
+    let _ = loose(w, "whiteboard", "Whiteboard", s.x, 0.95, s.z, s.yaw, usual(w, "whiteboard"), NONE, false)
+  }
+  plant(w)
+}
+fn outside(w: ref<Work>) -> unit effects {alloc} {
+  if w.room.area > 4.0 { let _ = table_group(w, "cafe-table", "stool", sized(w, "cafe-table", 0.6, 0.0, 0.0), 2, false, 0.0, false) }
+  var t: Taste = taste(0.0)
+  t.corner = 1.0
+  let _ = at_wall(w, "potted-plant", "Plant", sized(w, "potted-plant", 0.4, 0.6, 0.0), t, false)
+}
+fn garage(w: ref<Work>) -> unit effects {alloc} {
+  // The car stands in the middle, its front to the gate.
+  let size: space.Vec = sized(w, "car", 0.0, 0.0, 4.2)
+  let b: floor.Box = array.get(w.room.floor, largest(w))
+  var k: u64 = 0
+  loop {
+    if k == 4 { break }
+    let s: Spot = Spot {x: floor.middle_x(b), z: floor.middle_z(b), yaw: floor.yaw_of(k), score: 0.0}
+    k += 1
+    var gate: bool = array.len(w.room.ways) == 0
+    var i: u64 = 0
+    loop {
+      if i == array.len(w.room.ways) { break }
+      let d: floor.Way = array.get(w.room.ways, i)
+      let wide: f64 = floor.high(d.zone.x1 - d.zone.x0, d.zone.z1 - d.zone.z0)
+      if wide > 2.2 and (d.side + 2) % 4 == (k - 1) { gate = true }
+      i += 1
+    }
+    let box: floor.Box = foot(s.x, s.z, s.yaw, size)
+    if gate and is_free(w, box) {
+      var more: array<floor.Box> = [box]
+      var none: array<Reach> = array.new()
+      match still_walkable(w, more, none) { some(g) => {
+        let _ = settle(w, "car", "Car", s, 0.0, size, 0.0, true, g)
+        break }, none => {}, }
+    }
+  }
+  stores(w)
+}
+fn selling(w: ref<Work>) -> unit effects {alloc} {
+  let b: floor.Box = w.room.bounds
+  var t: Taste = taste(0.9)
+  t.away = -0.8
+  t.glass = -0.5
+  let _ = at_wall(w, "shop-counter", "Counter", usual(w, "shop-counter"), t, true)
+  var s: Taste = taste(0.75)
+  s.glass = -2.0
+  var n: u64 = 0
+  let most: u64 = cast.sat(fl.floor(w.room.area / 5.0) + 1.0)
+  loop {
+    if n >= most or n == 14 { break }
+    match at_wall(w, "shop-shelf", "Shelf", sized(w, "shop-shelf", 1.6, 0.0, 0.0), s, false) { some(_) => {}, none => { break }, }
+    n += 1
+  }
+  // Straight rows in the middle: shelves back to back, or rails with clothes.
+  let clothes: bool = happens(struct.borrow(w, field=luck), 0.4)
+  let item: str = if clothes { "clothes-rail" } else { "shop-shelf" }
+  let title: str = if clothes { "Clothes rail" } else { "Shelf" }
+  let size: space.Vec = if clothes { usual(w, item) } else { sized(w, item, 1.4, 1.4, 0.4) }
+  let deep: f64 = if clothes { size.z } else { size.z * 2.0 + 0.02 }
+  var z: f64 = b.z0 + 1.6
+  loop {
+    if z > b.z1 - 1.5 { break }
+    var x: f64 = b.x0 + 1.6 + size.x * 0.5
+    loop {
+      if x > b.x1 - 1.5 - size.x * 0.5 { break }
+      if is_free(w, foot(x, z, 0.0, space.vec(size.x + 1.5, 1.0, deep + 1.5))) {
+        if clothes { let _ = at_spot(w, item, title, Spot {x: x, z: z, yaw: 0.0, score: 0.0}, size, 0.0, false) } else {
+          let off: f64 = size.z * 0.5 + 0.01
+          let _ = at_spot(w, item, title, Spot {x: x, z: z + off, yaw: 0.0, score: 0.0}, size, 0.0, false)
+          let _ = at_spot(w, item, title, Spot {x: x, z: z - off, yaw: 180.0, score: 0.0}, size, 0.0, false)
+        }
+      }
+      x += size.x + 1.0
+    }
+    z += deep + 1.1
+  }
+}
+fn coffee(w: ref<Work>) -> unit effects {alloc} {
+  var t: Taste = taste(0.0)
+  t.glass = -1.0
+  t.middle = 0.4
+  t.open = 0.4
+  // Somebody works behind the bar: it stands out from the wall by a passage.
+  let bar: space.Vec = sized(w, "bar-counter", if w.room.area > 30.0 { 3.2 } else { 1.9 }, 1.08, 0.0)
+  var list: array<Spot> = along_walls(w, space.vec(bar.x + 1.5, 1.08, bar.z + 1.0), t, 1.08)
+  var i: u64 = 0
+  loop {
+    if i == array.len(list) or i == 30 { break }
+    let back: Spot = array.get(list, i)
+    i += 1
+    let s: Spot = beside(back, 0.0, 0.48)
+    match at_spot(w, "bar-counter", "Counter", s, bar, 0.8, true) { some(id) => {
+      on_top(w, id, "coffee-machine", "Coffee machine", -bar.x * 0.25, 0.0, 180.0)
+      if happens(struct.borrow(w, field=luck), 0.7) { on_top(w, id, "cake", "Cake", bar.x * 0.25, 0.0, 0.0) }
+      let shelf: Spot = beside(back, 0.0, -(bar.z + 1.0) * 0.5 + 0.12)
+      let _ = loose(w, "wall-shelf", "Shelf", shelf.x, 1.6, shelf.z, shelf.yaw, sized(w, "wall-shelf", bar.x * 0.6, 0.0, 0.0), id, false)
+      break }, none => {}, }
+  }
+  let most: u64 = cast.sat(fl.floor(w.room.area / 5.0))
+  var n: u64 = 0
+  loop {
+    if n >= most or n == 14 { break }
+    match table_group(w, "cafe-table", "dining-chair", usual(w, "cafe-table"), 2, false, 0.6, n == 0) { some(id) => {
+      if happens(struct.borrow(w, field=luck), 0.5) { on_top(w, id, "mug", "Mug", 0.15, 0.1, 40.0) } }, none => { break }, }
+    n += 1
+  }
+  plant(w)
+}
+
+// Everything for one room. eats: the home has its table elsewhere when false.
+pub fn arrange(p: ref<plan.Plan>, shell: ref<walls.Shell>, room: u64, how: ref<Style>, seed: u64) -> array<Thing> effects {alloc} {
+  let r: ref<plan.Room> = array.borrow(p.rooms, room)
+  var place: floor.Room = floor.of(p, shell, room)
+  fittings.keep_clear(place, p, shell, room)
+  let g: floor.Grid = floor.empty_grid(place)
+  var w: Work = Work {room: place, grid: g, items: catalog.items(), things: array.new(), taken: array.new(), tops: array.new(), keep: array.new(), reach: array.new(), luck: luck(seed, room),
+    style: style_with(how.name, how.rugs, how.plants, how.pictures, how.small, how.large, how.fabric, how.wood, how.second)}
+  var i: u64 = 0
+  loop {
+    if i == array.len(w.room.ways) { break }
+    let d: floor.Way = array.get(w.room.ways, i)
+    // A way that is shut even in the empty room is the plan's fault, not the furniture's.
+    // Nor does anybody walk in through the gate behind a parked car.
+    let gate: bool = str.eq(r.use, "garage") and floor.high(d.zone.x1 - d.zone.x0, d.zone.z1 - d.zone.z0) > 2.2
+    if not gate and option.is_some(floor.near(w.grid, d.x, d.z, 0.12)) { array.push(w.reach, Reach {x: d.x, z: d.z, far: 0.12}) }
+    i += 1
+  }
+  let eats: bool = eats_here(p, room)
+  if str.eq(r.use, "living") { living(w, eats) }
+  else if str.eq(r.use, "kitchen") { kitchen(w, eats) }
+  else if str.eq(r.use, "dining") {
+    let _ = eating(w, if w.room.area > 16.0 { 8 } else if w.room.area > 10.0 { 6 } else { 4 })
+    var t: Taste = taste(0.5)
+    t.glass = -0.5
+    let _ = at_wall(w, "chest-of-drawers", "Sideboard", sized(w, "chest-of-drawers", 1.4, 0.0, 0.42), t, false)
+    plant(w)
+  }
+  else if str.eq(r.use, "bedroom") { sleeping(w, false) }
+  else if str.eq(r.use, "kids") { sleeping(w, true) }
+  else if str.eq(r.use, "study") {
+    let _ = desk(w, true)
+    var t: Taste = taste(0.5)
+    t.glass = -1.0
+    let _ = at_wall(w, "bookshelf", "Bookshelf", sized(w, "bookshelf", 1.4, 0.0, 0.0), t, false)
+    let _ = at_wall(w, "armchair", "Armchair", usual(w, "armchair"), taste(0.5), false)
+    plant(w)
+  }
+  else if str.eq(r.use, "bathroom") { wet(w, true) }
+  else if str.eq(r.use, "wc") { wet(w, false) }
+  else if plan.is_way(r.use) { passage(w) }
+  else if str.eq(r.use, "storage") { stores(w) }
+  else if str.eq(r.use, "laundry") { washing(w) }
+  else if str.eq(r.use, "garage") { garage(w) }
+  else if plan.is_open_air(r.use) { outside(w) }
+  else if str.eq(r.use, "shop") { selling(w) }
+  else if str.eq(r.use, "cafe") { coffee(w) }
+  else if str.eq(r.use, "office") { working(w) }
+  else if str.eq(r.use, "meeting") { meeting(w) }
+  if not plan.is_open_air(r.use) { ceiling_light_if_none(w) }
+  lived_in(w, str.view(r.use), luck(seed, room + 4000))
+  struct.replace(w, array.new(), field=things)
+}
+// Somebody lives here: a blanket over the sofa, magazines, a picture more, shoes by the door, a chair not quite straight. Sparing, and with
+// luck of its own, so that the same number gives the same furniture as ever. Nothing of it stands where people walk.
+fn lived_in(w: ref<Work>, use: str, chance: Luck) -> unit effects {alloc} {
+  var l: Luck = chance
+  let much: f64 = w.style.small
+  let home: bool = plan.one_of(use, "living|dining|bedroom|kids|study|hall|corridor|landing|kitchen")
+  if not home { return () }
+  let many: u64 = array.len(w.things)
+  var chairs: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i == many { break }
+    let at: u64 = i
+    i += 1
+    let item: string = string.copy(str.view(struct.borrow(array.borrow(w.things, at), field=item)))
+    let size: space.Vec = thing_size(w, at)
+    if str.eq(item, "sofa") and draw(l) < 0.25 + 0.6 * much {
+      // Folded on one arm; the pieces of home.sofa: arms 0.2 wide, 0.72 of the height.
+      let cover: space.Vec = usual(w, "throw")
+      let hand: f64 = if draw(l) < 0.5 { 1.0 } else { -1.0 }
+      let s: Spot = beside(thing_spot(w, at), hand * (size.x - floor.low(0.2, size.x * 0.2)) * 0.5, size.z * 0.1)
+      let _ = loose(w, "throw", "Blanket", s.x, size.y * 0.72, s.z, turned(s.yaw, 6.0 * (draw(l) - 0.5)), cover, at, false)
+    }
+    if str.eq(item, "coffee-table") and draw(l) < 0.2 + 0.7 * much { on_top(w, at, "magazines", "Magazines", 0.0, size.z * 0.18, 12.0 * (draw(l) - 0.5)) }
+    if str.eq(item, "side-table") and draw(l) < 0.7 * much and size.x >= 0.38 { on_top(w, at, "book", "Book", -size.x * 0.24, size.z * 0.2, 20.0 * (draw(l) - 0.5)) }
+    if str.eq(item, "desk") and draw(l) < 0.6 * much { on_top(w, at, "mug", "Mug", -size.x * 0.4, size.z * 0.22, 60.0) }
+    if (str.eq(item, "bed") or str.eq(item, "double-bed")) and not over_it(w, at) and draw(l) < 0.7 * w.style.pictures { let _ = over(w, at, "picture", "Picture", sized(w, "picture", 0.8, 0.56, 0.0), 1.4) }
+    if str.eq(item, "chest-of-drawers") and not over_it(w, at) and draw(l) < 0.8 * w.style.pictures { let _ = over(w, at, "picture", "Picture", sized(w, "picture", 0.6, 0.45, 0.0), 1.3) }
+    // One chair of a table was not pushed back quite straight.
+    if str.eq(item, "dining-chair") {
+      chairs += 1
+      if chairs == 2 and draw(l) < 0.3 + 0.4 * much {
+        let t: ref<Thing> = array.borrow(struct.borrow(w, field=things), at)
+        t.yaw = turned(t.yaw, if draw(l) < 0.5 { 7.0 } else { -7.0 })
+      }
+    }
+  }
+  if draw(l) < 0.75 * w.style.pictures { wall_picture(w, l) }
+  // Shoes by the front door, beside the way in; a school bag at the wall of a child's room.
+  i = 0
+  loop {
+    if i == array.len(w.room.ways) { break }
+    let d: floor.Way = array.get(w.room.ways, i)
+    i += 1
+    if not d.front or draw(l) > 0.35 + 0.6 * much { continue }
+    let _ = near_wall(w, "shoes", "Shoes", usual(w, "shoes"), d.x, d.z, 1.8)
+  }
+  if str.eq(use, "kids") and draw(l) < 0.7 * much { let _ = near_wall(w, "backpack", "Backpack", usual(w, "backpack"), w.room.bounds.x0, w.room.bounds.z0, 9.0) }
+}
+fn over_it(w: ref<Work>, host: u64) -> bool effects {alloc} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(w.things) { return false }
+    let t: ref<Thing> = array.borrow(w.things, i)
+    if t.host == host and (str.eq(str.view(t.item), "picture") or str.eq(str.view(t.item), "mirror")) { return true }
+    i += 1
+  }
+  false
+}
+// The free place at a wall nearest to a point, if there is one so near; everybody still gets everywhere.
+fn near_wall(w: ref<Work>, item: str, title: str, size: space.Vec, x: f64, z: f64, far: f64) -> bool effects {alloc} {
+  var t: Taste = taste(0.0)
+  t.chance = 0.0
+  var list: array<Spot> = along_walls(w, size, t, size.y)
+  var tries: u64 = 0
+  loop {
+    if tries == 6 { return false }
+    tries += 1
+    var best: option<u64> = option.none()
+    var least: f64 = far
+    var i: u64 = 0
+    loop {
+      if i == array.len(list) { break }
+      let s: Spot = array.get(list, i)
+      let away: f64 = fl.sqrt((s.x - x) * (s.x - x) + (s.z - z) * (s.z - z))
+      if s.score > -1.0e8 and away < least {
+        least = away
+        best = option.some(i)
+      }
+      i += 1
+    }
+    let at: u64 = match best { some(v) => v, none => { return false }, }
+    var s: Spot = array.get(list, at)
+    if option.is_some(at_spot(w, item, title, s, size, 0.0, false)) { return true }
+    s.score = -1.0e9
+    array.set(list, at, s)
+  }
+  false
+}
+// A picture on a piece of wall where nothing stands, at the height of the eyes.
+fn wall_picture(w: ref<Work>, l: ref<Luck>) -> unit effects {alloc} {
+  let wide: f64 = 0.5 + 0.3 * draw(l)
+  let size: space.Vec = sized(w, "picture", wide, wide * 0.72, 0.0)
+  if w.room.high < 2.2 { return () }
+  var t: Taste = taste(0.0)
+  t.glass = -1.0
+  // As if it stood on the floor and reached up to its top: no window, no door, no wardrobe there.
+  var list: array<Spot> = along_walls(w, space.vec(size.x + 0.2, 1.9, size.z), t, 1.9)
+  if array.len(list) == 0 { return () }
+  let pick: u64 = cast.sat(fl.floor(draw(l) * cast.float(if array.len(list) < 6 { array.len(list) } else { 6 }) * 0.999))
+  let s: Spot = array.get(list, pick)
+  let _ = loose(w, "picture", "Picture", s.x, 1.62 - size.y * 0.5, s.z, s.yaw, size, NONE, false)
+}
+fn ceiling_light_if_none(w: ref<Work>) -> unit effects {alloc} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(w.things) { break }
+    if str.eq(str.view(struct.borrow(array.borrow(w.things, i), field=item)), "ceiling-lamp") { return () }
+    i += 1
+  }
+  ceiling_light(w)
+}
+// Only one room of a home has the table: the dining room, else a large kitchen of its own, else the living room.
+fn eats_here(p: ref<plan.Plan>, room: u64) -> bool effects {alloc} {
+  let me: ref<plan.Room> = array.borrow(p.rooms, room)
+  let kitchen: bool = str.eq(me.use, "kitchen")
+  var i: u64 = 0
+  loop {
+    if i == array.len(p.rooms) { return true }
+    let r: ref<plan.Room> = array.borrow(p.rooms, i)
+    if str.eq(r.use, "dining") { return false }
+    if i != room and ((kitchen and str.eq(r.use, "living")) or (str.eq(me.use, "living") and str.eq(r.use, "kitchen"))) {
+      let mine: f64 = area.total(me.rects)
+      let other: f64 = area.total(r.rects)
+      let large: bool = (if kitchen { mine } else { other }) > 11.5 and (if kitchen { other } else { mine }) < 26.0
+      return large == kitchen
+    }
+    i += 1
+  }
+  true
+}
+
+// ---------------------------------------------------------------- what things are made of
+// A word of looks.ai for a block of a library thing: wood, fabric, white, metal, green, ceramic, glass, dark, cloth, paper or leather.
+pub fn made_of(item: str, tail: str) -> str effects {alloc} {
+  if str.eq(item, "tree") or str.eq(item, "fir-tree") or str.eq(item, "bush") { return if str.starts_with(tail, "trunk") or str.starts_with(tail, "branch") { "wood" } else { "green" } }
+  if str.eq(item, "car") or str.eq(item, "van") { return if one_word(tail, "bonnet|boot|roof|wing|door leaf|sill|body|cab|cab roof|post|door line") { "car" } else if one_word(tail, "headlight|number plate") { "white" } else { "dark" } }
+  if str.eq(item, "street-lamp") or str.eq(item, "traffic-light") { return if str.eq(tail, "light") { "white" } else { "dark" } }
+  if str.eq(item, "trash-bin") { return "metal" }
+  if text.contains(tail, "pane") or text.contains(tail, "window") or str.starts_with(tail, "glass") { return "window glass" }
+  if str.starts_with(tail, "books") or str.starts_with(tail, "packet") or str.starts_with(tail, "can") { return "paper" }
+  if text.contains(tail, "handle") or text.contains(tail, "knob") or str.starts_with(tail, "tap") or str.starts_with(tail, "spout") or str.starts_with(tail, "rail") { return "metal" }
+  if str.eq(item, "sofa") or str.eq(item, "armchair") or str.eq(item, "office-chair") { return if str.starts_with(tail, "foot") or str.starts_with(tail, "post") or str.starts_with(tail, "castor") or str.starts_with(tail, "arm post") { "dark" } else { "fabric" } }
+  if str.eq(item, "rug") or str.eq(item, "curtain") { return "fabric" }
+  if str.eq(item, "potted-plant") { return if str.starts_with(tail, "pot") or str.starts_with(tail, "soil") or str.starts_with(tail, "rim") { "ceramic" } else { "green" } }
+  if str.eq(item, "bed") or str.eq(item, "double-bed") { return if str.starts_with(tail, "headboard") or str.starts_with(tail, "frame") or str.starts_with(tail, "foot") { "wood" } else if str.starts_with(tail, "blanket") { "fabric" } else { "white" } }
+  if str.eq(item, "toilet") or str.eq(item, "washbasin") or str.eq(item, "bathtub") or str.eq(item, "shower") or str.eq(item, "mug") or str.eq(item, "plate") { return "ceramic" }
+  if str.eq(item, "mirror") { return if str.starts_with(tail, "frame") { "wood" } else { "mirror" } }
+  if str.eq(item, "fridge") or str.eq(item, "stove") or str.eq(item, "microwave") or str.eq(item, "coffee-machine") or str.eq(item, "cooking-pot") { return "metal" }
+  if str.eq(item, "kitchen-counter") or str.eq(item, "sink-counter") or str.eq(item, "kitchen-island") or str.eq(item, "wall-cabinet") { return if str.starts_with(tail, "worktop") { "stone" } else if str.starts_with(tail, "basin") { "metal" } else { "white" } }
+  if str.eq(item, "television") or str.eq(item, "monitor") or str.eq(item, "laptop") { return "dark" }
+  if text.contains(item, "lamp") { return if str.starts_with(tail, "bulb") { "lamp" } else if str.starts_with(tail, "shade") { "cloth" } else { "dark" } }
+  if str.eq(item, "whiteboard") { return "white" }
+  "wood"
+}
+fn one_word(tail: str, list: str) -> bool effects {alloc} {
+  var words: array<string> = text.split(list, "|")
+  var i: u64 = 0
+  loop {
+    if i == array.len(words) { return false }
+    let w: str = str.view(array.borrow(words, i))
+    // The word itself, or numbered: "wing 2".
+    if str.eq(tail, w) or (str.starts_with(tail, plan.two(w, " ")) and option.is_some(text.parse_u64(str.slice(tail, str.len(w) + 1, str.len(tail))))) { return true }
+    i += 1
+  }
+  false
+}
+// Its colour in the full form; empty keeps the grey of the library.
+pub fn paint_of(finish: str, how: ref<Style>) -> string effects {alloc} {
+  if str.eq(finish, "fabric") { return string.copy(str.view(how.fabric)) }
+  if str.eq(finish, "wood") { return string.copy(str.view(how.wood)) }
+  if str.eq(finish, "car") { return string.copy(str.view(how.second)) }
+  if str.eq(finish, "green") { return string.copy("#4d7238") }
+  if str.eq(finish, "white") { return string.copy("#eeebe3") }
+  if str.eq(finish, "ceramic") { return string.copy("#f1f0ec") }
+  if str.eq(finish, "cloth") { return string.copy("#ead9b8") }
+  if str.eq(finish, "dark") { return string.copy("#2a2c2e") }
+  if str.eq(finish, "metal") { return string.copy("#a9acae") }
+  if str.eq(finish, "stone") { return string.copy("#c9c5bc") }
+  if str.eq(finish, "mirror") { return string.copy("#b9c4c9") }
+  string.new()
+}
+
+// ---------------------------------------------------------------- into the scene
+fn told(failure: codec.Error own) -> string effects {alloc} { codec.describe(failure) }
+// A checksum of where a thing stands, to know later whether somebody moved it.
+fn stand_words(e: ref<scene.Object>) -> string effects {alloc} { plan.four(parts.number(e.at.x), ",", parts.number(e.at.y), plan.two(",", parts.number(e.at.z))) }
+pub fn is_ours(world: ref<scene.Scene>, id: u64) -> bool effects {alloc} { str.len(str.view(scene.note(world, id, "furnished"))) > 0 }
+pub fn is_untouched(world: ref<scene.Scene>, slot: u64) -> bool effects {alloc} {
+  let e: ref<scene.Object> = array.borrow(world.objects, slot)
+  str.eq(str.view(scene.note(world, e.id, "furnished")), stand_words(e))
+}
+// After the program itself moved a thing: it counts as untouched where it stands now.
+pub fn stands_now(world: ref<scene.Scene>, id: u64) -> result<unit, string> effects {alloc} {
+  let words: string = stand_words(array.borrow(world.objects, option.unwrap(scene.slot_of(world, scene.OBJECTS, id))))
+  match scene.set_note(world, id, "furnished", words) { ok(_) => result.ok(()), err(failure) => result.err(told(failure)), }
+}
+pub type Wish = struct { style: string, seed: u64, room: string, again: bool }
+// Furnish the rooms of a building, or one of them (room: its key). A room in which something stands already is left alone, unless
+// `again`: then what an earlier call put there goes first, except for what somebody moved. Gives how many things came. Refused, the
+// scene is as it was.
+pub fn apply(world: ref<scene.Scene>, building: u64, wish: ref<Wish>) -> result<u64, string> effects {alloc} {
+  let before: scene.Scene = scene.copy(world)
+  match apply_in(world, building, wish) { ok(n) => result.ok(n), err(why) => {
+    let _ = ref.swap(world, before)
+    result.err(why) }, }
+}
+fn apply_in(world: ref<scene.Scene>, building: u64, wish: ref<Wish>) -> result<u64, string> effects {alloc} {
+  var p: plan.Plan = try build.plan_of(world, building)
+  let form: u64 = build.setting_of(world, building).form
+  if (form == parts.MASS) { return result.err("only the outside of this building is there; give it the form plain or full first") }
+  var how: Style = match style(wish.style) { some(v) => v, none => { return result.err(plan.four("a style is one of ", style_names(), ", not ", wish.style)) }, }
+  var shell: walls.Shell = try walls.make(p)
+  if str.len(wish.room) > 0 and not option.is_some(plan.room_slot(p, wish.room)) { return result.err(plan.three("there is no room \"", wish.room, "\"")) }
+  var list: array<build.Record> = build.records(world, building)
+  var made: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i == array.len(p.rooms) { break }
+    let r: ref<plan.Room> = array.borrow(p.rooms, i)
+    let at: u64 = i
+    i += 1
+    if str.len(wish.room) > 0 and not str.eq(r.key, wish.room) { continue }
+    let group: u64 = match build.record_of(list, parts.room_key(r.key)) { some(k) => array.borrow(list, k).id, none => { continue }, }
+    if not option.is_some(scene.slot_of(world, scene.OBJECTS, group)) { continue }
+    var there: array<u64> = array.new()
+    var k: u64 = 0
+    loop {
+      if k == array.len(world.objects) { break }
+      let e: ref<scene.Object> = array.borrow(world.objects, k)
+      if e.parent == group and str.eq(str.view(struct.borrow(e, field=kind)), "group") { array.push(there, e.id) }
+      k += 1
+    }
+    if array.len(there) > 0 and not wish.again { continue }
+    k = 0
+    var left: bool = false
+    loop {
+      if k == array.len(there) { break }
+      let id: u64 = array.get(there, k)
+      match scene.slot_of(world, scene.OBJECTS, id) { some(slot) => {
+        if is_ours(world, id) and is_untouched(world, slot) { match scene.remove(world, id) { ok(_) => {}, err(failure) => { return result.err(told(failure)) }, } } else { left = true } }, none => {}, }
+      k += 1
+    }
+    // What somebody put or moved there is worked round only by leaving the room as it is.
+    if left { continue }
+    var things: array<Thing> = arrange(p, shell, at, how, wish.seed)
+    made += try put_in(world, group, things, form, how)
+    let _ = try mark_spots(world, group, p, shell, at, things)
+  }
+  // Which colours it has in the fast and the realistic view (palette.ai). Rooms furnished later take those of the home.
+  let colours: string = plan.three(str.view(how.name), "|", string.from_int(wish.seed))
+  if made > 0 {
+    if str.len(wish.room) > 0 { match build.record_of(list, parts.room_key(wish.room)) { some(k) => { match scene.set_note(world, array.borrow(list, k).id, "palette", colours) { ok(_) => {}, err(failure) => { return result.err(told(failure)) }, } }, none => {}, } }
+    else if wish.again or str.len(str.view(scene.note(world, building, "palette"))) == 0 {
+      match scene.set_note(world, building, "palette", colours) { ok(_) => {}, err(failure) => { return result.err(told(failure)) }, }
+      i = 0
+      loop {
+        if i == array.len(p.rooms) { break }
+        match build.record_of(list, parts.room_key(array.borrow(p.rooms, i).key)) { some(k) => { let _ = scene.set_note(world, array.borrow(list, k).id, "palette", "") }, none => {}, }
+        i += 1
+      }
+    }
+  }
+  if str.len(wish.room) == 0 { match scene.set_note(world, building, "style", str.view(how.name)) { ok(_) => {}, err(failure) => { return result.err(told(failure)) }, } }
+  match scene.problem(world) { ok(_) => result.ok(made), err(failure) => result.err(told(failure)), }
+}
+// Two free spots to stand on, a talk's distance apart and looking at each other, as places of the library have them: "Kitchen.mark 1".
+fn mark_spots(world: ref<scene.Scene>, group: u64, p: ref<plan.Plan>, shell: ref<walls.Shell>, room: u64, things: ref<array<Thing>>) -> result<unit, string> effects {alloc} {
+  var place: floor.Room = floor.of(p, shell, room)
+  fittings.keep_clear(place, p, shell, room)
+  var g: floor.Grid = floor.empty_grid(place)
+  var i: u64 = 0
+  loop {
+    if i == array.len(things) { break }
+    let t: ref<Thing> = array.borrow(things, i)
+    if t.y < 0.05 and t.size.y > 0.1 { floor.block(g, foot(t.x, t.z, t.yaw, t.size), floor.EASY) }
+    i += 1
+  }
+  var free: array<Reach> = array.new()
+  i = 0
+  loop {
+    if i == array.len(g.cells) { break }
+    // Every fourth cell each way is near enough.
+    if array.get(g.cells, i) == 0 and i % g.wide % 4 == 0 and i / g.wide % 4 == 0 { array.push(free, Reach {x: floor.cell_x(g, i), z: floor.cell_z(g, i), far: 0.0}) }
+    i += 1
+  }
+  var best: f64 = -1.0e9
+  var one: Reach = Reach {x: 0.0, z: 0.0, far: 0.0}
+  var two: Reach = one
+  i = 0
+  loop {
+    if i == array.len(free) { break }
+    let a: Reach = array.get(free, i)
+    var k: u64 = i + 1
+    loop {
+      if k == array.len(free) { break }
+      let b: Reach = array.get(free, k)
+      let far: f64 = fl.sqrt((a.x - b.x) * (a.x - b.x) + (a.z - b.z) * (a.z - b.z))
+      if far > 0.75 and far < 1.8 {
+        let mx: f64 = (a.x + b.x) * 0.5
+        let mz: f64 = (a.z + b.z) * 0.5
+        let score: f64 = door_free(place, a) + door_free(place, b) - fl.abs(far - 1.3) - 0.25 * fl.sqrt(mx * mx + mz * mz)
+        if score > best {
+          best = score
+          one = a
+          two = b
+        }
+      }
+      k += 1
+    }
+    i += 1
+  }
+  if best < -1.0e8 { return result.ok(()) }
+  let yaw: f64 = space.degrees(fl.atan2(two.x - one.x, two.z - one.z))
+  try mark(world, group, "anchor.mark 1", one, yaw)
+  mark(world, group, "anchor.mark 2", two, yaw + 180.0)
+}
+fn door_free(place: ref<floor.Room>, a: Reach) -> f64 effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(place.ways) { return 0.0 }
+    let z: floor.Box = array.get(place.ways, i).zone
+    if a.x > z.x0 and a.x < z.x1 and a.z > z.z0 and a.z < z.z1 { return -0.7 }
+    i += 1
+  }
+  0.0
+}
+fn mark(world: ref<scene.Scene>, group: u64, name: str, a: Reach, facing: f64) -> result<unit, string> effects {alloc} {
+  let words: string = plan.four(plan.two(parts.number(a.x), ",0,"), parts.number(a.z), ",", plan.two(parts.number(space.wrap_degrees(facing + 180.0)), ",0"))
+  match scene.set_note(world, group, name, words) { ok(_) => result.ok(()), err(failure) => result.err(told(failure)), }
+}
+fn put_in(world: ref<scene.Scene>, group: u64, things: ref<array<Thing>>, form: u64, how: ref<Style>) -> result<u64, string> effects {alloc} {
+  var items: array<catalog.Item> = catalog.items()
+  var ids: array<u64> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(things) { return result.ok(i) }
+    let t: ref<Thing> = array.borrow(things, i)
+    let item: ref<catalog.Item> = array.borrow(items, option.unwrap(catalog.find(items, t.item)))
+    let name: string = build.free_name(world, t.title)
+    let id: u64 = match plainer.add(world, item, name, group, t.size, space.vec(t.x, t.y, t.z), t.yaw, form != parts.FULL) { ok(v) => v, err(failure) => { return result.err(plan.four(t.item, ": ", told(failure), "")) }, }
+    array.push(ids, id)
+    let slot: u64 = option.unwrap(scene.slot_of(world, scene.OBJECTS, id))
+    if not t.named { match scene.set_note(world, id, "lesser", "yes") { ok(_) => {}, err(failure) => { return result.err(told(failure)) }, } }
+    if (form == parts.FULL) { colour_in(world, id, name, t.item, how) }
+    let words: string = stand_words(array.borrow(world.objects, slot))
+    match scene.set_note(world, id, "furnished", words) { ok(_) => {}, err(failure) => { return result.err(told(failure)) }, }
+    if (t.host != NONE) { match scene.set_note(world, id, "with", string.from_int(array.get(ids, t.host))) { ok(_) => {}, err(failure) => { return result.err(told(failure)) }, } }
+    i += 1
+  }
+  result.ok(i)
+}
+// The colours of a style on the blocks of one thing.
+pub fn colour_in(world: ref<scene.Scene>, id: u64, name: str, item: str, how: ref<Style>) -> unit effects {alloc} {
+  let first: u64 = option.unwrap(scene.slot_of(world, scene.OBJECTS, id))
+  var i: u64 = first + 1
+  loop {
+    if i >= array.len(world.objects) { return () }
+    let e: ref<scene.Object> = array.borrow(struct.borrow(world, field=objects), i)
+    let title: string = string.copy(str.view(struct.borrow(e, field=name)))
+    i += 1
+    if not str.starts_with(title, plan.two(name, "-")) { continue }
+    let tail: str = str.slice(str.view(title), str.len(name) + 1, str.len(title))
+    let paint: string = paint_of(made_of(item, tail), how)
+    if str.len(paint) == 7 {
+      // Darker and lighter parts stay so: the grey of the library tells how much.
+      let t: scene.Tone = facade.tone(paint)
+      let k: f64 = 0.72 + 0.4 * cast.float(e.r) / 255.0
+      e.r = cast.sat(fl.round(cast.float(t.r) * k))
+      e.g = cast.sat(fl.round(cast.float(t.g) * k))
+      e.b = cast.sat(fl.round(cast.float(t.b) * k))
+      e.colored = true
+    }
+  }
+}
+// The same things in the other form: few plain blocks, or all their parts and colours. For after a change of the building's form.
+pub fn reform(world: ref<scene.Scene>, building: u64, style_name: str) -> result<u64, string> effects {alloc} {
+  let form: u64 = build.setting_of(world, building).form
+  let kept_style: string = if str.len(style_name) > 0 { string.copy(style_name) } else { scene.note(world, building, "style") }
+  var how: Style = match style(kept_style) { some(v) => v, none => { return result.err(plan.two("a style is one of ", style_names())) }, }
+  var items: array<catalog.Item> = catalog.items()
+  var ids: array<u64> = array.new()
+  let root: u64 = option.unwrap(scene.slot_of(world, scene.OBJECTS, building))
+  var i: u64 = 0
+  loop {
+    if i == array.len(world.objects) { break }
+    let e: ref<scene.Object> = array.borrow(world.objects, i)
+    if i != root and is_ours(world, e.id) and scene.is_within(world, i, building) { array.push(ids, e.id) }
+    i += 1
+  }
+  i = 0
+  loop {
+    if i == array.len(ids) { return result.ok(i) }
+    let id: u64 = array.get(ids, i)
+    i += 1
+    let made: catalog.Made = match catalog.made_from(world, id) { some(v) => v, none => { continue }, }
+    let item: ref<catalog.Item> = array.borrow(items, match catalog.find(items, made.item) { some(v) => v, none => { continue }, })
+    match plainer.again(world, item, id, made.size, form != parts.FULL) { ok(_) => {}, err(failure) => { return result.err(told(failure)) }, }
+    let name: string = scene.name_at(world, scene.OBJECTS, option.unwrap(scene.slot_of(world, scene.OBJECTS, id)))
+    if (form == parts.FULL) { colour_in(world, id, name, made.item, how) }
+  }
+  result.ok(i)
+}

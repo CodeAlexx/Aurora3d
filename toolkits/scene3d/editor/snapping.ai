@@ -1,0 +1,223 @@
+// Snapping while something is moved: what is ticked, what the pointer means just now, and where the moved thing has to go so that its
+// corner, middle or foot lands there. No window and no scene is changed here; snap_ready.ai gathers what there is to snap to when a drag
+// begins, gestures.ai and shape/snapped.ai ask `take` and `along` for every step, snap_page.ai has the ticks and the mark in the view.
+module toolkit.scene3d.editor.snapping
+import "../model/snap.ai" as snap
+import "../scene.ai" as scene
+import "../space.ai" as space
+import "handles.ai" as handles
+import std.float as fl
+import std.text as text
+
+// Which point of the moved thing lands there.
+pub const CORNER: u64 = 0
+pub const MIDDLE: u64 = 1
+pub const FOOT: u64 = 2
+
+// What is moved, as it was when the drag began. points: all its corners. ways: its directions. turns: it may be laid on a face; people,
+// cameras and parts of a shape may not. slot, locals: for one plain thing alone, where its corners are in its own space, to land exactly.
+pub type Moved = struct { points: array<space.Vec>, ways: handles.Basis, middle: space.Vec, foot: space.Vec, turns: bool, slot: option<u64>, locals: array<space.Vec> }
+pub fn nothing_moved() -> Moved effects {alloc} {
+  Moved {points: array.new(), ways: handles.room_basis(), middle: space.zero(), foot: space.zero(), turns: false, slot: option.none(), locals: array.new()}
+}
+// on: the switch in the bar; Alt turns it over while it is held. reach: how near the pointer has to be, in points of the interface. flat:
+// turn the thing so that it lies on the face. field: all there is to snap to, from the beginning of a drag to its end. target: what it
+// snaps to now. corner: the place in `points` of the corner that lands, when it is one. known: the ticks of the last run have been read.
+pub type State = struct { on: bool, points: bool, edges: bool, edge_middles: bool, faces: bool, face_middles: bool, flat: bool, which: u64, reach: f64, known: bool,
+  held: bool, field: option<snap.Field>, moved: Moved, target: option<snap.Found>, corner: option<u64> }
+pub fn create() -> State effects {alloc} {
+  State {on: false, points: true, edges: true, edge_middles: true, faces: true, face_middles: true, flat: false, which: CORNER, reach: 12.0, known: false,
+    held: false, field: option.none(), moved: nothing_moved(), target: option.none(), corner: option.none()}
+}
+pub fn is_wanted(n: ref<State>, alt: bool) -> bool effects {} { n.on != alt }
+pub fn is_ready(n: ref<State>) -> bool effects {} { match struct.borrow(n, field=field) { some(_) => true, none => false, } }
+pub fn is_on_target(n: ref<State>) -> bool effects {} { match struct.borrow(n, field=target) { some(_) => true, none => false, } }
+pub fn begin(n: ref<State>, field: snap.Field own, moved: Moved own) -> unit effects {} {
+  n.field = option.some(field)
+  n.moved = moved
+  n.target = option.none()
+}
+// A number was typed: it counts, not the pointer.
+pub fn miss(n: ref<State>) -> unit effects {} {
+  n.target = option.none()
+  n.corner = option.none()
+}
+// The drag is over: nothing is kept.
+pub fn over(n: ref<State>) -> unit effects {alloc} {
+  n.field = option.none()
+  n.moved = nothing_moved()
+  n.target = option.none()
+  n.corner = option.none()
+}
+fn wish(n: ref<State>, scale: f64) -> snap.Wish effects {} {
+  snap.Wish {points: n.points, edges: n.edges, edge_middles: n.edge_middles, faces: n.faces, face_middles: n.face_middles, reach: n.reach * scale}
+}
+pub fn sight(v: handles.View, x: f64, y: f64) -> snap.Sight effects {} { snap.sight(v.place, v.fov_y, v.width, v.height, v.flat, x, y) }
+// What is at a pixel of the view now; it is remembered for the mark.
+pub fn look(n: ref<State>, v: handles.View, scale: f64, x: f64, y: f64) -> bool effects {alloc} {
+  let wanted: snap.Wish = wish(n, scale)
+  let got: option<snap.Found> = match struct.borrow(n, field=field) { some(f) => snap.find(f, sight(v, x, y), wanted), none => option.none(), }
+  let there: bool = option.is_some(got)
+  n.target = got
+  n.corner = option.none()
+  there
+}
+
+// ---------------------------------------------------------------- where it goes
+fn turned_about(r: space.Quat, about: space.Vec, p: space.Vec) -> space.Vec effects {} { space.plus(about, space.turned(r, space.minus(p, about))) }
+// The corner that is nearest to a place once everything is turned and moved; only those not higher than `most` over a face looking along `up`.
+// seen: count by how near to the pointer it is seen, so that a corner one has taken hold of is the one that lands; else by metres.
+fn nearest_corner(m: ref<Moved>, seen: option<snap.Sight>, r: space.Quat, about: space.Vec, by: space.Vec, to: space.Vec, up: space.Vec, most: f64) -> option<u64> effects {} {
+  var best: option<u64> = option.none()
+  var least: f64 = 1.0e300
+  let still: bool = r.w == 1.0
+  // Two corners may lie behind each other: one farther from the eye has to be seen that much nearer to the pointer.
+  let behind: f64 = match seen { some(g) => 0.15 * snap.pixels_a_metre(g, to), none => 0.0, }
+  var i: u64 = 0
+  loop {
+    if i == array.len(m.points) { break }
+    let p: space.Vec = if still { array.get(m.points, i) } else { turned_about(r, about, array.get(m.points, i)) }
+    let off: space.Vec = space.minus(space.plus(p, by), to)
+    let far: f64 = match seen { some(g) => snap.pixels_off(g, space.plus(p, by)) + snap.depth(g, space.plus(p, by)) * behind, none => space.dot(off, off), }
+    if far < least and (most >= 1.0e300 or space.dot(p, up) <= most) {
+      least = far
+      best = option.some(i)
+    }
+    i = i + 1
+  }
+  best
+}
+// The turn that takes one direction to another the short way.
+type Turn = struct { about: space.Vec, angle: f64 }
+fn from_to(a: space.Vec, b: space.Vec, spare: space.Vec) -> Turn effects {} {
+  let axis: space.Vec = space.cross(a, b)
+  let much: f64 = space.length(axis)
+  let same: f64 = space.dot(a, b)
+  if much < 1.0e-9 { return if same > 0.0 { Turn {about: space.vec(0.0, 1.0, 0.0), angle: 0.0} } else { Turn {about: spare, angle: 180.0} } }
+  Turn {about: space.times(axis, 1.0 / much), angle: space.degrees(fl.atan2(much, same))}
+}
+// Which side goes onto the face: the underside for the foot, else the one that looks at it most already.
+fn lying(m: ref<Moved>, which: u64, up: space.Vec) -> Turn effects {} {
+  let onto: space.Vec = space.times(up, -1.0)
+  if (which == FOOT) { return from_to(space.times(m.ways.y, -1.0), onto, m.ways.x) }
+  var best: space.Vec = m.ways.x
+  var spare: space.Vec = m.ways.y
+  var most: f64 = -2.0
+  var i: u64 = 0
+  loop {
+    if i == 6 { break }
+    let axis: space.Vec = if i / 2 == 0 { m.ways.y } else if i / 2 == 1 { m.ways.x } else { m.ways.z }
+    let way: space.Vec = if i % 2 == 0 { space.times(axis, -1.0) } else { axis }
+    if space.dot(way, onto) > most + 1.0e-9 {
+      most = space.dot(way, onto)
+      best = way
+      spare = if i / 2 == 0 { m.ways.x } else { m.ways.y }
+    }
+    i = i + 1
+  }
+  from_to(best, onto, spare)
+}
+// Only what a handle allows: along its axis, or in its plane.
+pub fn allowed(g: handles.Grab, loose: bool, by: space.Vec) -> space.Vec effects {} {
+  if loose or g.part < 1 or g.part > 6 { return by }
+  if g.part <= 3 {
+    let way: space.Vec = handles.axis(g.basis, g.part)
+    return space.times(way, space.dot(by, way))
+  }
+  let out: space.Vec = handles.axis(g.basis, g.part - 3)
+  space.minus(by, space.times(out, space.dot(by, out)))
+}
+// The change that lands on a target. raw: how far the pointer alone would have moved it, which says what is near.
+pub fn onto(n: ref<State>, to: space.Vec, face: option<space.Vec>, raw: space.Vec, about: space.Vec, may_turn: bool, seen: option<snap.Sight>) -> handles.Change effects {} {
+  var out: handles.Change = handles.no_change()
+  let which: u64 = n.which
+  let m: ref<Moved> = struct.borrow(n, field=moved)
+  let up: space.Vec = match face { some(way) => way, none => space.zero(), }
+  let lays: bool = n.flat and may_turn and m.turns and option.is_some(face)
+  if not lays {
+    let from_here: space.Vec = if (which == MIDDLE) { m.middle } else if (which == FOOT) { m.foot } else {
+      let i: option<u64> = nearest_corner(m, seen, space.still(), about, raw, to, up, 1.0e300)
+      n.corner = i
+      match i { some(k) => array.get(m.points, k), none => m.middle, } }
+    out.move = space.minus(to, from_here)
+    return out
+  }
+  let turn: Turn = lying(m, which, up)
+  out.angle = turn.angle
+  out.about = turn.about
+  let r: space.Quat = if turn.angle == 0.0 { space.still() } else { space.about(turn.about, space.radians(turn.angle)) }
+  // How low it reaches over the face now, and what counts as touching it.
+  var low: f64 = 1.0e300
+  var high: f64 = -1.0e300
+  var i: u64 = 0
+  loop {
+    if i == array.len(m.points) { break }
+    let h: f64 = space.dot(turned_about(r, about, array.get(m.points, i)), up)
+    if h < low { low = h }
+    if h > high { high = h }
+    i = i + 1
+  }
+  if (which == CORNER) {
+    match nearest_corner(m, seen, r, about, raw, to, up, low + (high - low) * 1.0e-6 + 1.0e-9) {
+      some(k) => {
+        n.corner = option.some(k)
+        out.move = space.minus(to, turned_about(r, about, array.get(m.points, k))) },
+      none => {},
+    }
+    return out
+  }
+  let q: space.Vec = turned_about(r, about, if (which == MIDDLE) { m.middle } else { m.foot })
+  out.move = space.plus(space.minus(to, q), space.times(up, space.dot(q, up) - low))
+  out
+}
+fn face_way(f: ref<snap.Found>) -> option<space.Vec> effects {} { if f.kind == snap.FACE or (f.kind == snap.FACE_MIDDLE) { option.some(f.way) } else { option.none() } }
+// One step of a drag in the view. raw: where the pointer alone takes it; usual: the same, in steps when those are on. loose: it is not held by an
+// arrow or square of the handles, so it may go anywhere. Without anything to snap to the answer is `usual`.
+pub fn take(n: ref<State>, g: handles.Grab, raw: handles.Change, usual: handles.Change, about: space.Vec, x: f64, y: f64, scale: f64, loose: bool, alt: bool) -> handles.Change effects {alloc} {
+  n.target = option.none()
+  n.held = alt
+  if g.mode != handles.MOVE or not is_wanted(n, alt) or not is_ready(n) { return usual }
+  if not look(n, g.view, scale, x, y) { return usual }
+  let free: bool = loose or (g.part == handles.FREE)
+  var to: space.Vec = space.zero()
+  var face: option<space.Vec> = option.none()
+  match struct.borrow(n, field=target) {
+    some(f) => {
+      to = f.at
+      face = face_way(f) },
+    none => {},
+  }
+  var out: handles.Change = onto(n, to, face, raw.move, about, free, if free { option.some(sight(g.view, x, y)) } else { option.none() })
+  out.move = allowed(g, free, out.move)
+  out
+}
+
+// ---------------------------------------------------------------- in words
+pub fn kind_words(kind: u64) -> str effects {} {
+  if (kind == snap.POINT) { return "a point" }
+  if (kind == snap.EDGE_MIDDLE) { return "the middle of an edge" }
+  if (kind == snap.EDGE) { return "an edge" }
+  if (kind == snap.FACE_MIDDLE) { return "the middle of a face" }
+  "a face"
+}
+// "a point of Table", or nothing.
+pub fn told(n: ref<State>, world: ref<scene.Scene>) -> string effects {alloc} {
+  match struct.borrow(n, field=target) {
+    some(f) => {
+      let id: u64 = f.id
+      var out: string = string.copy(kind_words(f.kind))
+      match scene.find(world, id) {
+        some(there) => {
+          string.append(out, " of ")
+          string.append(out, scene.name_at(world, there.list, there.slot)) },
+        none => {},
+      }
+      out },
+    none => string.new(),
+  }
+}
+// The end of the line that says how far it has gone.
+pub fn told_after(n: ref<State>, world: ref<scene.Scene>) -> string effects {alloc} {
+  let words: string = told(n, world)
+  if str.len(str.view(words)) == 0 { words } else { text.concat("   onto ", str.view(words)) }
+}

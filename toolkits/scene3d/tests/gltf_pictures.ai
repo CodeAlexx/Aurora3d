@@ -1,0 +1,170 @@
+// Pictures of imported and exported models through the renderer. Needs a GPU.
+//   gltf_pictures sheet SCENE.json SHOT OUT.png COLUMNS ROWS STEP    every STEP-th frame of a shot on one sheet
+//   gltf_pictures again SCENE.json SHOT FOLDER [STEP] [skin]         export a shot, import it into a new scene in FOLDER,
+//                                                                    and compare every STEP-th picture of both
+// SHOT counts from 1. Exit 0: done, and the pictures agree. 1: they do not, or refused. 2: not understood. 77: no GPU.
+module toolkit.scene3d.gltf_pictures
+import "../frame.ai" as frame
+import "../render.ai" as render
+import "../scene.ai" as scene
+import "../sample.ai" as sample
+import "../file.ai" as file
+import "../gltf/library.ai" as library
+import "../gltf/store.ai" as store
+import "../gltf/commands.ai" as commands
+import "../gltf/export.ai" as export
+import std.codec as codec
+import std.draw as draw
+import std.files as files
+import std.float as fl
+import std.image as image
+import std.path as path
+import std.text as text
+
+type Stage = struct { world: scene.Scene, lib: library.Library, shot: u64 }
+type Desk = struct { context: GpuContext, renderer: render.Renderer }
+
+fn open_stage(file_name: str, shot: u64) -> result<Stage, string> effects {alloc, fs.meta, fs.read} {
+  var world: scene.Scene = match file.load(file_name) { ok(value) => value, err(failure) => { return result.err(codec.describe(failure)) }, }
+  var lib: library.Library = library.empty()
+  var unread: array<string> = store.fill(lib, world, file_name)
+  if array.len(unread) > 0 { return result.err(text.join(unread, "\n")) }
+  if shot == 0 or shot > array.len(struct.borrow(world, field=shots)) { return result.err(string.copy("no shot with that number")) }
+  result.ok(Stage {world: world, lib: lib, shot: shot - 1})
+}
+fn drawn(d: ref<Desk>, s: ref<Stage>, number: u64) -> result<draw.Surface, string> effects {alloc, gpu} {
+  let width: u32 = cast.wrap(array.borrow(struct.borrow(struct.borrow(s, field=world), field=shots), s.shot).width)
+  let height: u32 = cast.wrap(array.borrow(struct.borrow(struct.borrow(s, field=world), field=shots), s.shot).height)
+  var picture: frame.Frame = match sample.build_with(struct.borrow(s, field=world), struct.borrow(s, field=lib), s.shot, number, true) { ok(value) => value, err(failure) => { return result.err(codec.describe(failure)) }, }
+  match render.draw(struct.borrow(d, field=context), struct.borrow(d, field=renderer), picture, width, height, 3) { ok(_) => {}, err(words) => { return result.err(words) }, }
+  render.surface(struct.borrow(d, field=context), struct.borrow(d, field=renderer))
+}
+fn sheet(d: ref<Desk>, s: ref<Stage>, out: str, columns: u64, rows: u64, step: u64) -> result<unit, string> effects {alloc, fs.read, fs.write, gpu} {
+  let total: u64 = sample.frame_count(struct.borrow(s, field=world), s.shot)
+  var whole: draw.Surface = draw.empty_surface()
+  var i: u64 = 0
+  loop {
+    if i == columns * rows or i * step >= total { break }
+    var one: draw.Surface = try drawn(d, s, i * step)
+    let wide: u64 = cast.wrap(one.width)
+    let high: u64 = cast.wrap(one.height)
+    if i == 0 { whole = match draw.surface(cast.wrap(wide * columns), cast.wrap(high * rows)) { some(value) => value, none => { return result.err(string.copy("the sheet is too large")) }, } }
+    let left: u64 = i % columns * wide
+    let top: u64 = i / columns * high
+    var y: u64 = 0
+    loop {
+      if y == high { break }
+      array.copy_from(struct.borrow(whole, field=pixels), ((top + y) * wide * columns + left) * 4, view.slice(array.view(struct.borrow(one, field=pixels)), y * wide * 4, (y + 1) * wide * 4))
+      y = y + 1
+    }
+    i = i + 1
+  }
+  match image.write_file(out, bytes.view(image.encode_png(whole))) { ok(_) => result.ok(()), err(failure) => result.err(files.error_text(failure)), }
+}
+type Apart = struct { most: u64, sum: u64, off: u64, count: u64 }
+fn compare(a: ref<draw.Surface>, b: ref<draw.Surface>, sums: ref<Apart>) -> unit effects {} {
+  let p: ref<array<byte>> = struct.borrow(a, field=pixels)
+  let q: ref<array<byte>> = struct.borrow(b, field=pixels)
+  var i: u64 = 0
+  loop {
+    if i == array.len(p) { break }
+    let x: u8 = cast.bits(array.get(p, i))
+    let y: u8 = cast.bits(array.get(q, i))
+    let gap: u64 = cast.wrap(if x > y { x - y } else { y - x })
+    if gap > sums.most { sums.most = gap }
+    sums.sum = sums.sum + gap
+    if gap > 8 { sums.off = sums.off + 1 }
+    sums.count = sums.count + 1
+    i = i + 1
+  }
+  ()
+}
+// The scene that comes back from an export of the shot, with a shot of the same size and length.
+fn brought_back(s: ref<Stage>, folder: str, skinned: bool) -> result<Stage, string> effects {alloc, fs.meta, fs.read, fs.write, io.write} {
+  match files.mkdirs(folder) { ok(_) => {}, err(failure) => { return result.err(files.error_text(failure)) }, }
+  let model_file: string = path.join(folder, "shot.glb")
+  let scene_file: string = path.join(folder, "again.json")
+  var wanted: export.Settings = export.settings(struct.borrow(s, field=world), struct.borrow(s, field=lib), option.some(s.shot))
+  wanted.skinned = skinned
+  io.write(try commands.send_out(struct.borrow(s, field=world), struct.borrow(s, field=lib), wanted, model_file, true, true))
+  var world: scene.Scene = scene.create("again")
+  var lib: library.Library = library.empty()
+  var wishes: commands.Wishes = commands.wishes()
+  wishes.cameras = true
+  wishes.light = true
+  let done: commands.Brought = try commands.bring_in(world, lib, model_file, scene_file, "Shot", wishes)
+  io.write(done.words)
+  if done.cameras != 1 { return result.err(string.copy("the shot's camera did not come back")) }
+  let old: ref<scene.Shot> = array.borrow(struct.borrow(struct.borrow(s, field=world), field=shots), s.shot)
+  var shot: scene.Shot = scene.shot("Shot 1", scene.id_at(world, scene.CAMERAS, 0), 0.0)
+  shot.duration = old.duration
+  shot.fps = old.fps
+  shot.width = old.width
+  shot.height = old.height
+  match scene.add_shot(world, shot) { ok(_) => {}, err(failure) => { return result.err(codec.describe(failure)) }, }
+  match file.save(world, scene_file) { ok(_) => {}, err(failure) => { return result.err(codec.describe(failure)) }, }
+  // From disk again, so that the whole way is taken.
+  open_stage(scene_file, 1)
+}
+fn again(d: ref<Desk>, s: ref<Stage>, folder: str, step: u64, skinned: bool) -> result<bool, string> effects {alloc, fs.meta, fs.read, fs.write, gpu, io.write} {
+  var back: Stage = try brought_back(s, folder, skinned)
+  var sums: Apart = Apart {most: 0, sum: 0, off: 0, count: 0}
+  let total: u64 = sample.frame_count(struct.borrow(s, field=world), s.shot)
+  var number: u64 = 0
+  var pictures: u64 = 0
+  loop {
+    if number >= total { break }
+    var before: draw.Surface = try drawn(d, s, number)
+    var after: draw.Surface = try drawn(d, back, number)
+    if array.len(struct.borrow(before, field=pixels)) != array.len(struct.borrow(after, field=pixels)) { return result.err(string.copy("the pictures have other sizes")) }
+    compare(before, after, sums)
+    number = number + step
+    pictures = pictures + 1
+  }
+  let count: f64 = cast.float(sums.count)
+  let sum: f64 = cast.float(sums.sum)
+  let off: f64 = cast.float(sums.off)
+  var line: string = string.from_int(pictures)
+  string.append(line, " pictures: largest difference ")
+  string.append(line, string.from_int(sums.most))
+  string.append(line, " of 255, mean ")
+  string.append(line, string.from_float(sum / count))
+  string.append(line, ", values more than 8 apart: ")
+  string.append(line, string.from_float(100.0 * off / count))
+  string.append(line, " percent\n")
+  io.write(line)
+  // The tolerance: hardly a value in a thousand, along edges, may be off.
+  result.ok(sum / count < 0.05 and off / count < 0.001)
+}
+fn number_at(args: view<str>, i: u64, otherwise: u64) -> u64 effects {} {
+  if i >= view.len(args) { return otherwise }
+  match text.parse_u64(view.get(args, i)) { some(value) => value, none => otherwise, }
+}
+fn refuse(words: str) -> i32 effects {io.write} {
+  io.write(words)
+  io.write("\n")
+  1
+}
+pub fn main(args: view<str>) -> i32 effects {alloc, fs.meta, fs.read, fs.write, gpu, io.write} {
+  let count: u64 = view.len(args)
+  if count < 5 {
+    io.write("gltf_pictures sheet SCENE.json SHOT OUT.png COLUMNS ROWS STEP | again SCENE.json SHOT FOLDER [STEP] [skin]\n")
+    return 2
+  }
+  var context: GpuContext = match render.open_gpu() { ok(value) => value, err(words) => {
+    let _ = refuse(words)
+    return 77 }, }
+  let renderer: render.Renderer = match render.open(context) { ok(value) => value, err(words) => { return refuse(words) }, }
+  var d: Desk = Desk {context: context, renderer: renderer}
+  // Compares the numbers behind every mesh name too: a stale or doubled name is an error, not a wrong picture.
+  render.check_named_meshes(struct.borrow(d, field=renderer), true)
+  var s: Stage = match open_stage(view.get(args, 2), number_at(args, 3, 1)) { ok(value) => value, err(words) => { return refuse(words) }, }
+  if str.eq(view.get(args, 1), "sheet") {
+    return match sheet(d, s, view.get(args, 4), number_at(args, 5, 4), number_at(args, 6, 2), number_at(args, 7, 6)) { ok(_) => 0, err(words) => refuse(words), }
+  }
+  let skinned: bool = count > 6 and str.eq(view.get(args, count - 1), "skin")
+  match again(d, s, view.get(args, 4), number_at(args, 5, 10), skinned) {
+    ok(good) => if good { 0 } else { refuse("The pictures are not the same.") },
+    err(words) => refuse(words),
+  }
+}

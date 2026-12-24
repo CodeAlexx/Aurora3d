@@ -1,0 +1,791 @@
+// Smoke worked out once and kept in a file beside the scene ("camp.json" -> "camp.fluid"), so that every picture taken from it is the same on every
+// computer. The file names what it was made from by a hash (setup.fingerprint); one made from anything else is out of date and is never
+// shown. A bake that is stopped keeps its frames and the state after the last, and ends as the same file when it goes on.
+//
+// Layout, all numbers little-endian: "AIRFLU03", the length of a JSON head (u64), the head, its SHA-256; then chunks of six u64 (mark, kind,
+// number, count of u32, two unused), the SHA-256 of those and the data, and the data. Kind 1 is a frame: for each box of
+// air how many u32 follow for it, and those: how many blocks of 8 x 8 x 8 cells hold
+// anything, then for each its number, the greatest density and the greatest heat in it (f32); then how many bytes follow and 1 when they are
+// packed (deflate, RFC 1951), 0 when they stand as they are, as on a computer without that library. The bytes are 512 densities and 512 heats
+// for each block, as shares of its greatest in 255 parts, heat only from MILD up, each less the one before. Kind 2 is the state after the last frame, for each box: time and length of the last step (f64), steps,
+// a spare, then the numbers of gas.state.
+module toolkit.scene3d.fluids.bake
+import "../gltf/library.ai" as library
+import "../scene.ai" as scene
+import "../sim/shared.ai" as shared
+import "gas.ai" as gas
+import "setup.ai" as setup
+import "stage.ai" as stage
+import std.codec as codec
+import std.files as files
+import std.gzip as gzip
+import std.float as fl
+import std.system as system
+import std.text as text
+
+const MAGIC: str = "AIRFLU03"
+const MARK: u64 = 4991468572170928449
+pub const FRAME: u64 = 1
+pub const STATE: u64 = 2
+pub const MOST_FRAMES: u64 = 100000
+pub const MOST_WORDS: u64 = 1073741824
+pub const MOST_BYTES: u64 = 68719476736
+// What is left free on the disk, over and above what the state of a stopped bake takes.
+pub const SPARE_BYTES: u64 = 5368709120
+const CHUNK_HEAD: u64 = 80
+const BLOCK: u64 = 512
+// Less than this is not kept: smoke one would have to look through half a kilometre of, and heat far from glowing, which begins at 505 kelvin.
+const THIN: f32 = 0.002
+const MILD: f32 = 250.0
+
+type Boxed = struct { nx: u64, ny: u64, nz: u64, cell: f64, x: f64, y: f64, z: f64 } derive codec(strict)
+type Head = struct { engine: u64, scene: string, rate: u64, start: f64, frames: u64, boxes: array<Boxed>, sends: f64 } derive codec(strict)
+pub type Chunk = struct { at: u64, kind: u64, number: u64, words: u64 }
+pub type Bake = struct { file: File, chunks: array<Chunk>, scene: string, rate: u64, start: f64, frames: u64, wanted: u64, boxes: array<stage.Box>, sends: f64, can_go_on: bool, broken: bool }
+// full: it stopped because the disk was nearly full; what there was by then is kept.
+pub type Outcome = struct { frames: u64, wanted: u64, cancelled: bool, kept: u64, bytes: u64, full: bool }
+// Partial: has that many frames of the scene as it is. Damaged: says what is wrong.
+// Old: made by an earlier version in a form that is no longer read.
+pub type State = enum { Missing, Ready, Partial(u64), Stale, Old, Damaged(string) }
+
+fn bad(path: str, expected: str, actual: str) -> codec.Error effects {alloc} { codec.error(codec.Code.Invalid, path, expected, actual) }
+pub fn disk<T>(path: str, what: str, outcome: result<T, fs.error> own) -> result<T, codec.Error> effects {alloc} { match outcome { ok(value) => result.ok(value), err(failure) => result.err(bad(path, what, fs.error.message(failure))), } }
+fn solved<T>(outcome: result<T, string> own) -> result<T, codec.Error> effects {alloc} { match outcome { ok(value) => result.ok(value), err(why) => result.err(bad("the graphics card", "smoke that can be worked out", str.view(why))), } }
+pub fn beside(scene_path: str) -> string effects {alloc} {
+  let size: u64 = str.len(scene_path)
+  if size > 5 and text.ends_with(scene_path, ".json") { return text.concat(str.slice(scene_path, 0, size - 5), ".fluid") }
+  text.concat(scene_path, ".fluid")
+}
+fn raw_u32(values: view<u32>) -> option<view<byte>> from values effects {} { view.cast(values) }
+fn raw_u64(values: view<u64>) -> option<view<byte>> from values effects {} { view.cast(values) }
+fn long(x: u32) -> u64 effects {} { cast.wrap(x) }
+// When all the air of a scene moves: from the first beginning to the last end, in the scene's own frames a second.
+pub type Clock = struct { start: f64, rate: u64, frames: u64 }
+pub fn clock_of(world: ref<scene.Scene>) -> result<Clock, codec.Error> effects {alloc} {
+  let all: array<u64> = try stage.owners(world)
+  let whole: setup.Air = try setup.air_of(world)
+  var start: f64 = 1.0e300
+  var end: f64 = -1.0e300
+  var i: u64 = 0
+  loop {
+    if i == array.len(all) { break }
+    let a: setup.Air = try setup.air_for(world, array.get(all, i))
+    if a.start < start { start = a.start }
+    if a.start + a.length > end { end = a.start + a.length }
+    i = i + 1
+  }
+  if i == 0 { return result.err(bad("/notes/fluid.source", "a thing that smoke or fire comes out of", "none; say it with: scene3d-fluid source")) }
+  let n: u64 = cast.sat(fl.round((end - start) * cast.float(whole.rate)))
+  result.ok(Clock {start: start, rate: whole.rate, frames: n + 1})
+}
+
+// ---------------------------------------------------------------- a frame as numbers
+fn share(value: f32, most: f32) -> u32 effects {} {
+  if not (value > 0.0) or not (most > 0.0) { return 0 }
+  let v: f64 = cast.float(value)
+  let m: f64 = cast.float(most)
+  let n: u32 = cast.sat(fl.round(v / m * 255.0))
+  if n > 255 { 255 } else { n }
+}
+pub fn packed(v: ref<shared.Volume>) -> array<u32> effects {alloc} {
+  let nx: u64 = long(v.nx)
+  let ny: u64 = long(v.ny)
+  let nz: u64 = long(v.nz)
+  let bx: u64 = (nx + 7) / 8
+  let by: u64 = (ny + 7) / 8
+  let bz: u64 = (nz + 7) / 8
+  let burns: bool = array.len(struct.borrow(v, field=heat)) > 0
+  var dense: array<f32> = array.repeat(0.0, bx * by * bz)
+  var warm: array<f32> = array.repeat(0.0, bx * by * bz)
+  var i: u64 = 0
+  loop {
+    if i == nx * ny * nz { break }
+    let b: u64 = i % nx / 8 + bx * (i / nx % ny / 8 + by * (i / nx / ny / 8))
+    let d: f32 = array.get(struct.borrow(v, field=density), i)
+    if d > array.get(dense, b) { array.set(dense, b, d) }
+    if burns {
+      let h: f32 = array.get(struct.borrow(v, field=heat), i)
+      if h > array.get(warm, b) { array.set(warm, b, h) }
+    }
+    i = i + 1
+  }
+  var list: array<u32> = array.new()
+  i = 0
+  loop {
+    if i == bx * by * bz { break }
+    if array.get(dense, i) > THIN or array.get(warm, i) > MILD { array.push(list, cast.wrap(i)) }
+    i = i + 1
+  }
+  var out: array<u32> = array.new()
+  array.reserve(out, 1 + array.len(list) * (3 + BLOCK))
+  array.push(out, cast.wrap(array.len(list)))
+  i = 0
+  loop {
+    if i == array.len(list) { break }
+    let b: u64 = long(array.get(list, i))
+    array.push(out, array.get(list, i))
+    array.push(out, cast.bits(array.get(dense, b)))
+    array.push(out, cast.bits(array.get(warm, b)))
+    i = i + 1
+  }
+  var plain: array<byte> = array.new()
+  array.reserve(plain, array.len(list) * BLOCK * 2)
+  i = 0
+  loop {
+    if i == array.len(list) { break }
+    let b: u64 = long(array.get(list, i))
+    var which: u64 = 0
+    loop {
+      if which == 2 { break }
+      var before: u32 = 0
+      var k: u64 = 0
+      loop {
+        if k == BLOCK { break }
+        let x: u64 = b % bx * 8 + k % 8
+        let y: u64 = b / bx % by * 8 + k / 8 % 8
+        let z: u64 = b / bx / by * 8 + k / 64
+        var here: u32 = 0
+        if x < nx and y < ny and z < nz {
+          let n: u64 = x + nx * (y + ny * z)
+          if which == 0 { here = share(array.get(struct.borrow(v, field=density), n), array.get(dense, b)) }
+          if which == 1 and burns { here = share(array.get(struct.borrow(v, field=heat), n) - MILD, array.get(warm, b) - MILD) }
+        }
+        let step: u8 = cast.wrap(here + 256 - before)
+        array.push(plain, cast.bits(step))
+        before = here
+        k = k + 1
+      }
+      which = which + 1
+    }
+    i = i + 1
+  }
+  match gzip.deflate_all(gzip.Framing.Raw, 6, array.view(plain)) {
+    ok(small) => {
+      array.push(out, cast.wrap(view.len(bytes.view(small))))
+      array.push(out, 1)
+      push_bytes(out, bytes.view(small))
+    },
+    err(_) => {
+      array.push(out, cast.wrap(array.len(plain)))
+      array.push(out, 0)
+      push_bytes(out, array.view(plain))
+    },
+  }
+  out
+}
+pub fn push_bytes(out: ref<array<u32>>, data: view<byte>) -> unit effects {alloc} {
+  array.reserve(out, view.len(data) / 4 + 1)
+  var i: u64 = 0
+  loop {
+    if i >= view.len(data) { break }
+    var word: u32 = 0
+    var k: u64 = 0
+    loop {
+      if k == 4 or i + k >= view.len(data) { break }
+      let one: u8 = cast.bits(view.get(data, i + k))
+      let wide: u32 = cast.wrap(one)
+      word = word | (wide << cast.wrap(k * 8))
+      k = k + 1
+    }
+    array.push(out, word)
+    i = i + 4
+  }
+  ()
+}
+// None: numbers that do not fit together.
+pub fn unpacked(words: view<u32>, b: stage.Box) -> option<shared.Volume> effects {alloc} {
+  if view.len(words) == 0 { return option.none() }
+  let bx: u64 = (b.nx + 7) / 8
+  let by: u64 = (b.ny + 7) / 8
+  let bz: u64 = (b.nz + 7) / 8
+  let count: u64 = long(view.get(words, 0))
+  if count > bx * by * bz or view.len(words) < 3 + count * 3 { return option.none() }
+  let size: u64 = long(view.get(words, 1 + count * 3))
+  let is_packed: u32 = view.get(words, 2 + count * 3)
+  if is_packed > 1 or view.len(words) != 3 + count * 3 + (size + 3) / 4 { return option.none() }
+  let raw: view<byte> = match raw_u32(view.slice(words, 3 + count * 3, view.len(words))) { some(data) => view.slice(data, 0, size), none => { return option.none() }, }
+  var plain: array<byte> = array.new()
+  if is_packed == 1 {
+    match gzip.inflate_all(gzip.Framing.Raw, raw, count * BLOCK * 2 + 1) { ok(data) => { plain = array.copy(bytes.view(data)) }, err(_) => { return option.none() }, }
+  } else { plain = array.copy(raw) }
+  if array.len(plain) != count * BLOCK * 2 { return option.none() }
+  var density: array<f32> = array.repeat(0.0, b.nx * b.ny * b.nz)
+  var heat: array<f32> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == count { break }
+    let warm: f32 = cast.bits(view.get(words, 1 + i * 3 + 2))
+    if warm > 505.0 { heat = array.repeat(0.0, b.nx * b.ny * b.nz) }
+    if array.len(heat) > 0 { break }
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == count { break }
+    let at: u64 = long(view.get(words, 1 + i * 3))
+    let dense: f32 = cast.bits(view.get(words, 1 + i * 3 + 1))
+    let warm: f32 = cast.bits(view.get(words, 1 + i * 3 + 2))
+    if at >= bx * by * bz or not (dense >= 0.0 and dense <= 1000000.0) or not (warm >= 0.0 and warm <= 20000.0) { return option.none() }
+    var d: u32 = 0
+    var h: u32 = 0
+    var k: u64 = 0
+    loop {
+      if k == BLOCK { break }
+      let step_d: u8 = cast.bits(array.get(plain, i * BLOCK * 2 + k))
+      let step_h: u8 = cast.bits(array.get(plain, i * BLOCK * 2 + BLOCK + k))
+      let more_d: u32 = cast.wrap(step_d)
+      let more_h: u32 = cast.wrap(step_h)
+      d = (d + more_d) & 255
+      h = (h + more_h) & 255
+      let x: u64 = at % bx * 8 + k % 8
+      let y: u64 = at / bx % by * 8 + k / 8 % 8
+      let z: u64 = at / bx / by * 8 + k / 64
+      if x < b.nx and y < b.ny and z < b.nz {
+        let n: u64 = x + b.nx * (y + b.ny * z)
+        let part: f32 = cast.float(d)
+        array.set(density, n, dense * (part / 255.0))
+        if array.len(heat) > 0 and h > 0 {
+          let hot: f32 = cast.float(h)
+          array.set(heat, n, MILD + (warm - MILD) * (hot / 255.0))
+        }
+      }
+      k = k + 1
+    }
+    i = i + 1
+  }
+  option.some(shared.Volume {nx: cast.sat(b.nx), ny: cast.sat(b.ny), nz: cast.sat(b.nz), cell: cast.float(b.cell), x: cast.float(b.x), y: cast.float(b.y), z: cast.float(b.z), density: density, heat: heat, key: 0, version: 0})
+}
+
+// ---------------------------------------------------------------- writing
+pub fn send(path: str, sink: ref<files.Sink>, data: view<byte>) -> result<unit, codec.Error> effects {alloc, fs.write} { disk(path, "room for the bake", files.sink_write(sink, data)) }
+fn sum_of(head: view<byte>, data: view<byte>) -> bytes effects {alloc} {
+  var all: array<byte> = array.new()
+  add_sum(all, head)
+  add_sum(all, data)
+  hash.sha256(array.view(all))
+}
+fn add_sum(all: ref<array<byte>>, data: view<byte>) -> unit effects {alloc} {
+  let one: bytes = hash.sha256(data)
+  var i: u64 = 0
+  loop {
+    if i == 32 { break }
+    array.push(all, view.get(bytes.view(one), i))
+    i = i + 1
+  }
+  ()
+}
+pub fn write_chunk(path: str, sink: ref<files.Sink>, kind: u64, number: u64, words: view<u32>) -> result<unit, codec.Error> effects {alloc, fs.write} {
+  if view.len(words) > MOST_WORDS { return result.err(bad(path, "at most 4 GB in a frame; larger cells or a smaller box", "more")) }
+  let head: array<u64> = [MARK, kind, number, view.len(words), 0, 0]
+  match raw_u64(array.view(head)) {
+    some(top) => match raw_u32(words) {
+      some(data) => {
+        let sum: bytes = sum_of(top, data)
+        try send(path, sink, top)
+        try send(path, sink, bytes.view(sum))
+        send(path, sink, data)
+      },
+      none => result.err(bad(path, "numbers", "misplaced ones")),
+    },
+    none => result.err(bad(path, "numbers", "misplaced ones")),
+  }
+}
+/// The beginning of a bake: eight letters that say which kind, and its JSON head. water_bake.ai writes and reads files of the same build.
+pub fn send_head(path: str, sink: ref<files.Sink>, magic: str, words: str) -> result<unit, codec.Error> effects {alloc, fs.write} {
+  try send(path, sink, str.bytes(magic))
+  let size: array<u64> = [str.len(words)]
+  match raw_u64(array.view(size)) { some(data) => { let _ = try send(path, sink, data) }, none => {}, }
+  try send(path, sink, str.bytes(words))
+  let sum: bytes = hash.sha256(str.bytes(words))
+  send(path, sink, bytes.view(sum))
+}
+// A half-written file nobody has touched for ten minutes was left by a process that was ended; a frame never takes that long.
+const TEN_MINUTES: i64 = 600000000000
+fn is_left(file: str) -> bool effects {fs.meta, time} {
+  let now: i64 = cast.wrap(time.now_ms() * 1000000)
+  match files.metadata(file) { ok(info) => info.is_file and info.mtime_ns + TEN_MINUTES < now, err(_) => false, }
+}
+pub fn make_sink(path: str) -> result<files.Sink, codec.Error> effects {alloc, fs.meta, fs.write, time} {
+  var attempt: u64 = 0
+  loop {
+    var temporary: string = string.copy(path)
+    string.append(temporary, ".new")
+    string.append(temporary, string.from_int(attempt))
+    if is_left(str.view(temporary)) { let _ = files.remove(str.view(temporary)) }
+    match files.sink_create(path, temporary) {
+      ok(sink) => { return result.ok(sink) },
+      err(failure) => {
+        attempt = attempt + 1
+        if attempt == 10 { return result.err(bad(path, "a folder the bake can be written in", fs.error.message(failure))) }
+      },
+    }
+  }
+  result.err(bad(path, "a folder the bake can be written in", "none"))
+}
+// A bake of this or an earlier form, which may be replaced.
+fn is_ours(first: view<byte>) -> bool effects {} { if view.len(first) != 8 { false } else { same(view.slice(first, 0, 6), str.bytes("AIRFLU")) } }
+fn is_magic(first: view<byte>) -> bool effects {} { same(first, str.bytes(MAGIC)) }
+pub fn same(a: view<byte>, b: view<byte>) -> bool effects {} {
+  if view.len(a) != view.len(b) { return false }
+  var i: u64 = 0
+  loop {
+    if i == view.len(a) { break }
+    let x: u8 = cast.bits(view.get(a, i))
+    let y: u8 = cast.bits(view.get(b, i))
+    if x != y { return false }
+    i = i + 1
+  }
+  true
+}
+// One box of air while it is worked out. there: which walls the solver has.
+type Island = struct { owner: u64, box: stage.Box, air: gas.Air, there: array<u64>, start: f64, end: f64 }
+/// The most a bake can take, in bytes, if smoke filled every cell of every frame; mostly it is a small part of that.
+pub fn at_most(world: ref<scene.Scene>) -> result<u64, codec.Error> effects {alloc} {
+  let clock: Clock = try clock_of(world)
+  let all: array<u64> = try stage.owners(world)
+  var sum: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i == array.len(all) { break }
+    let b: stage.Box = try stage.box_of(world, array.get(all, i))
+    sum = sum + ((b.nx + 7) / 8) * ((b.ny + 7) / 8) * ((b.nz + 7) / 8) * (BLOCK * 2 + 12) + 16
+    i = i + 1
+  }
+  result.ok(sum * clock.frames)
+}
+pub fn free_at(path: str) -> option<u64> effects {alloc, fs.meta, fs.read} { match system.disk_space(str.view(folder(path))) { ok(left) => option.some(left.available_bytes), err(_) => option.none(), } }
+/// Work the smoke of a scene out into `path`. lib: its models, shaped bodies and people, filled as for pictures. again: go on with a bake of this
+/// very scene that was stopped. keep_going gets the frames done and wanted after each frame and stops the work by returning false. On an
+/// error the file that was there before is left as it was. When the disk is nearly full it stops as if it had been told to (Outcome.full).
+pub fn make<S>(context: ref<GpuContext>, world: ref<scene.Scene>, lib: ref<library.Library>, path: str, again: bool, state: ref<S>, keep_going: fn(ref<S>, u64, u64) -> bool effects {alloc, fs.meta, fs.read, fs.write, io.write, sync, thread, time})
+    -> result<Outcome, codec.Error> effects {alloc, fs.meta, fs.read, fs.write, gpu, io.write, sync, thread, time} {
+  make_sparing(context, world, lib, path, again, SPARE_BYTES, state, keep_going)
+}
+/// The same, leaving `spare` bytes free on the disk.
+pub fn make_sparing<S>(context: ref<GpuContext>, world: ref<scene.Scene>, lib: ref<library.Library>, path: str, again: bool, spare: u64, state: ref<S>, keep_going: fn(ref<S>, u64, u64) -> bool effects {alloc, fs.meta, fs.read, fs.write, io.write, sync, thread, time})
+    -> result<Outcome, codec.Error> effects {alloc, fs.meta, fs.read, fs.write, gpu, io.write, sync, thread, time} {
+  try scene.problem(world)
+  let print: string = try setup.fingerprint(world)
+  let clock: Clock = try clock_of(world)
+  if clock.frames > MOST_FRAMES { return result.err(bad("/notes/fluid/length", "at most 100000 frames in a bake", string.from_int(clock.frames))) }
+  // Something else may be standing there under this name.
+  match files.exists(path) {
+    ok(there) => { if there {
+      match files.read_prefix(path, 8) {
+        ok(first) => { if view.len(bytes.view(first)) > 0 and not is_ours(bytes.view(first)) { return result.err(bad(path, "no other file under this name", "a file that is no bake; it was left as it is")) } },
+        err(failure) => { return result.err(bad(path, "a file that can be read", fs.error.message(failure))) },
+      } } },
+    err(_) => {},
+  }
+  var islands: array<Island> = array.new()
+  let all: array<u64> = try stage.owners(world)
+  var i: u64 = 0
+  loop {
+    if i == array.len(all) { break }
+    let set: setup.Air = try setup.air_for(world, array.get(all, i))
+    let b: stage.Box = try stage.box_of(world, array.get(all, i))
+    let air: gas.Air = try solved(gas.open(context, stage.settings(set, b)))
+    array.push(islands, Island {owner: array.get(all, i), box: b, air: air, there: array.new(), start: set.start, end: set.start + set.length})
+    i = i + 1
+  }
+  var sink: files.Sink = try make_sink(path)
+  match fill(context, world, lib, path, again, spare, state, keep_going, islands, sink, str.view(print), clock) {
+    ok(done) => match files.sink_publish(sink, false) { ok(_) => result.ok(done), err(failure) => result.err(bad(path, "a place the bake can be kept", fs.error.message(failure))), },
+    err(why) => {
+      let _ = files.sink_discard(sink)
+      result.err(why)
+    },
+  }
+}
+// The walls as they stand at a time, sent only when they are not those that are there already.
+fn put_walls(context: ref<GpuContext>, world: ref<scene.Scene>, lib: ref<library.Library>, air: ref<gas.Air>, b: stage.Box, time: f64, dt: f64, print: ref<array<u64>>) -> result<unit, codec.Error> effects {alloc, gpu} {
+  var walls: stage.Walls = try stage.walls_at(world, lib, b, time, dt)
+  let moves: bool = array.len(struct.borrow(walls, field=moving)) > 0
+  // Moving once means sending the stillness after it too.
+  if not moves and array.len(print) == 1 { if array.get(print, 0) == walls.print { return result.ok(()) } }
+  let _ = ref.swap(print, array.new())
+  if not moves { array.push(print, walls.print) }
+  solved(gas.set_walls(context, air, array.view(struct.borrow(walls, field=full)), array.view(struct.borrow(walls, field=moving))))
+}
+fn state_words(context: ref<GpuContext>, air: ref<gas.Air>) -> result<array<u32>, codec.Error> effects {alloc, gpu} {
+  let values: array<f32> = try solved(gas.state(context, air))
+  var out: array<u32> = array.new()
+  array.reserve(out, array.len(values) + 8)
+  push_wide(out, cast.bits(air.time))
+  push_wide(out, cast.bits(air.last))
+  push_wide(out, air.steps)
+  push_wide(out, 0)
+  var i: u64 = 0
+  loop {
+    if i == array.len(values) { break }
+    array.push(out, cast.bits(array.get(values, i)))
+    i = i + 1
+  }
+  result.ok(out)
+}
+pub fn push_wide(out: ref<array<u32>>, v: u64) -> unit effects {alloc} {
+  array.push(out, cast.wrap(v))
+  array.push(out, cast.wrap(v >> 32))
+}
+pub fn wide_at(words: ref<array<u32>>, i: u64) -> u64 effects {} { long(array.get(words, i)) | (long(array.get(words, i + 1)) << 32) }
+fn append(out: ref<array<u32>>, more: view<u32>) -> unit effects {alloc} {
+  array.reserve(out, view.len(more))
+  var i: u64 = 0
+  loop {
+    if i == view.len(more) { break }
+    array.push(out, view.get(more, i))
+    i = i + 1
+  }
+  ()
+}
+fn state_bytes(islands: ref<array<Island>>) -> u64 effects {} {
+  var sum: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i == array.len(islands) { break }
+    sum = sum + gas.places(struct.borrow(array.borrow(islands, i), field=air)) * 40
+    i = i + 1
+  }
+  sum
+}
+fn states_words(context: ref<GpuContext>, islands: ref<array<Island>>) -> result<array<u32>, codec.Error> effects {alloc, gpu} {
+  var out: array<u32> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(islands) { break }
+    let one: array<u32> = try state_words(context, struct.borrow(array.borrow(islands, i), field=air))
+    append(out, array.view(one))
+    i = i + 1
+  }
+  result.ok(out)
+}
+// All of them, or false when they belong to other boxes.
+fn put_states(context: ref<GpuContext>, islands: ref<array<Island>>, words: ref<array<u32>>) -> result<bool, codec.Error> effects {alloc, gpu} {
+  var at: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i == array.len(islands) { break }
+    at = at + 8 + gas.places(struct.borrow(array.borrow(islands, i), field=air)) * 9
+    i = i + 1
+  }
+  if at != array.len(words) { return result.ok(false) }
+  at = 0
+  i = 0
+  loop {
+    if i == array.len(islands) { break }
+    let size: u64 = 8 + gas.places(struct.borrow(array.borrow(islands, i), field=air)) * 9
+    var mine: array<u32> = array.copy(view.slice(array.view(words), at, at + size))
+    if not try put_state(context, struct.borrow(array.borrow(islands, i), field=air), mine) { return result.ok(false) }
+    at = at + size
+    i = i + 1
+  }
+  result.ok(true)
+}
+fn put_state(context: ref<GpuContext>, air: ref<gas.Air>, words: ref<array<u32>>) -> result<bool, codec.Error> effects {alloc, gpu} {
+  if array.len(words) != 8 + gas.places(air) * 9 { return result.ok(false) }
+  var values: array<f32> = array.new()
+  array.reserve(values, array.len(words))
+  var i: u64 = 8
+  loop {
+    if i == array.len(words) { break }
+    array.push(values, cast.bits(array.get(words, i)))
+    i = i + 1
+  }
+  try solved(gas.set_state(context, air, array.view(values), cast.bits(wide_at(words, 0)), cast.bits(wide_at(words, 2)), wide_at(words, 4)))
+  result.ok(true)
+}
+fn fill<S>(context: ref<GpuContext>, world: ref<scene.Scene>, lib: ref<library.Library>, path: str, again: bool, spare: u64, state: ref<S>, keep_going: fn(ref<S>, u64, u64) -> bool effects {alloc, fs.meta, fs.read, fs.write, io.write, sync, thread, time},
+    islands: ref<array<Island>>, sink: ref<files.Sink>, print: str, clock: Clock) -> result<Outcome, codec.Error> effects {alloc, fs.meta, fs.read, fs.write, gpu, io.write, sync, thread, time} {
+  let wanted: u64 = clock.frames
+  var boxes: array<Boxed> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(islands) { break }
+    let b: stage.Box = array.borrow(islands, i).box
+    array.push(boxes, Boxed {nx: b.nx, ny: b.ny, nz: b.nz, cell: b.cell, x: b.x, y: b.y, z: b.z})
+    i = i + 1
+  }
+  let whole: setup.Air = try setup.air_of(world)
+  var head: Head = Head {engine: setup.ENGINE, scene: string.copy(print), rate: clock.rate, start: clock.start, frames: wanted, boxes: boxes, sends: whole.sends}
+  let words: string = try Head_encode(head)
+  try send_head(path, sink, MAGIC, str.view(words))
+  var number: u64 = 0
+  var kept: u64 = 0
+  if again {
+    match open_file(path) {
+      ok(found) => {
+        var old: Bake = found
+        if old.can_go_on and old.frames > 0 and str.eq(str.view(struct.borrow(old, field=scene)), print) {
+          var held: array<u32> = try read_chunk(old, array.len(struct.borrow(old, field=chunks)) - 1)
+          if try put_states(context, islands, held) {
+            loop {
+              if number == old.frames { break }
+              let one: array<u32> = try read_chunk(old, number)
+              try write_chunk(path, sink, FRAME, number, array.view(one))
+              number = number + 1
+            }
+            kept = number
+          }
+        }
+      },
+      err(_) => {},
+    }
+  }
+  let dt: f64 = 1.0 / cast.float(clock.rate)
+  var cancelled: bool = false
+  var full: bool = false
+  if number > 0 { cancelled = not keep_going(state, number, wanted) }
+  loop {
+    if number == wanted or cancelled { break }
+    if number > 0 {
+      // From the kept frame before to this one, with walls and sources as they stand half way.
+      let done: f64 = cast.float(number)
+      let middle: f64 = clock.start + (done - 0.5) * dt
+      i = 0
+      loop {
+        if i == array.len(islands) { break }
+        let one: ref<Island> = array.borrow(islands, i)
+        i = i + 1
+        if middle < one.start or middle > one.end { continue }
+        try put_walls(context, world, lib, struct.borrow(one, field=air), one.box, middle - 0.5 * dt, dt, struct.borrow(one, field=there))
+        gas.no_sources(struct.borrow(one, field=air))
+        var from: array<gas.Source> = try stage.sources_at(world, one.owner, middle)
+        loop { match array.pop(from) { some(source) => { let _ = try solved(gas.from(struct.borrow(one, field=air), source)) }, none => { break }, } }
+        let _ = try solved(gas.go(context, struct.borrow(one, field=air), dt))
+      }
+    }
+    var frame_words: array<u32> = array.new()
+    i = 0
+    loop {
+      if i == array.len(islands) { break }
+      var v: shared.Volume = try solved(gas.cloud(context, struct.borrow(array.borrow(islands, i), field=air)))
+      let mine: array<u32> = packed(v)
+      array.push(frame_words, cast.wrap(array.len(mine)))
+      append(frame_words, array.view(mine))
+      i = i + 1
+    }
+    try write_chunk(path, sink, FRAME, number, array.view(frame_words))
+    number = number + 1
+    if files.sink_written(sink) > MOST_BYTES { return result.err(bad(path, "a bake of at most 64 GB; ask for fewer frames or larger cells", "more")) }
+    cancelled = not keep_going(state, number, wanted)
+    // The state of the grid must still fit when it stops here.
+    match free_at(path) { some(left) => { if left < spare + state_bytes(islands) and number < wanted {
+      full = true
+      cancelled = true
+    } }, none => {}, }
+  }
+  if number < wanted {
+    let after: array<u32> = try states_words(context, islands)
+    let _ = try write_chunk(path, sink, STATE, number, array.view(after))
+  }
+  result.ok(Outcome {frames: number, wanted: wanted, cancelled: cancelled and number < wanted, kept: kept, bytes: files.sink_written(sink), full: full})
+}
+pub fn folder(path: str) -> string effects {alloc} {
+  var end: u64 = str.len(path)
+  loop {
+    if end == 0 { return string.copy(".") }
+    let c: u8 = cast.bits(view.get(str.bytes(path), end - 1))
+    if c == 47 or c == 92 { break }
+    end = end - 1
+  }
+  string.copy(str.slice(path, 0, end))
+}
+
+// ---------------------------------------------------------------- reading
+fn seek(path: str, file: ref<File>, at: u64) -> result<unit, codec.Error> effects {alloc, fs.read} {
+  let _ = try disk(path, "a bake that can be read", fs.seek(file, cast.wrap(at), whence=start))
+  result.ok(())
+}
+fn take(path: str, file: ref<File>, size: u64) -> result<array<byte>, codec.Error> effects {alloc, fs.read} {
+  var out: array<byte> = array.new()
+  array.reserve(out, size)
+  loop {
+    if array.len(out) == size { break }
+    let some_bytes: bytes = try disk(path, "a bake that can be read", fs.read(file, size - array.len(out)))
+    let data: view<byte> = bytes.view(some_bytes)
+    if view.len(data) == 0 { break }
+    var i: u64 = 0
+    loop {
+      if i == view.len(data) { break }
+      array.push(out, view.get(data, i))
+      i = i + 1
+    }
+  }
+  result.ok(out)
+}
+fn fits(h: ref<Head>) -> bool effects {} {
+  if not (h.frames > 0 and h.frames <= MOST_FRAMES and h.rate > 0 and h.rate <= 240 and fl.is_finite(h.start) and h.sends >= 0.0 and h.sends <= 1.0) { return false }
+  let many: u64 = array.len(struct.borrow(h, field=boxes))
+  if many == 0 or many > 1000 { return false }
+  var i: u64 = 0
+  loop {
+    if i == many { break }
+    let b: ref<Boxed> = array.borrow(struct.borrow(h, field=boxes), i)
+    if not (b.nx >= 4 and b.ny >= 4 and b.nz >= 4 and b.nx <= 1024 and b.ny <= 1024 and b.nz <= 1024 and b.nx * b.ny * b.nz <= 100000000 and b.cell > 0.0 and b.cell <= 1000.0 and
+        fl.is_finite(b.x) and fl.is_finite(b.y) and fl.is_finite(b.z)) { return false }
+    i = i + 1
+  }
+  true
+}
+/// The JSON head of a file that begins with `magic`; `file` stands at its beginning.
+pub fn head_of(path: str, file: ref<File>, size: u64, magic: str) -> result<string, codec.Error> effects {alloc, fs.read} {
+  let first: array<byte> = try take(path, file, 16)
+  if array.len(first) != 16 { return result.err(bad(path, "a bake", "a file of another kind")) }
+  if not same(view.slice(array.view(first), 0, 8), str.bytes(magic)) { return result.err(bad(path, "a bake", "a file of another kind")) }
+  let long_: u64 = view.read_u64_le(array.view(first), 8)
+  if long_ > 65536 or 16 + long_ + 32 > size { return result.err(bad(path, "a whole bake", "a damaged head")) }
+  let words: array<byte> = try take(path, file, long_)
+  let sum: array<byte> = try take(path, file, 32)
+  let right: bytes = hash.sha256(array.view(words))
+  if not same(array.view(sum), bytes.view(right)) { return result.err(bad(path, "a whole bake", "a damaged head")) }
+  match str.from_bytes(array.view(words)) { some(value) => result.ok(string.copy(value)), none => result.err(bad(path, "a whole bake", "a damaged head")), }
+}
+/// What follows the head. stopped: the state it can go on from is the last chunk. broken: something else than whole chunks in their order.
+pub type Listed = struct { chunks: array<Chunk>, frames: u64, stopped: bool, broken: bool }
+pub fn list_chunks(path: str, file: ref<File>, from: u64, size: u64, wanted: u64) -> result<Listed, codec.Error> effects {alloc, fs.read} {
+  var chunks: array<Chunk> = array.new()
+  var at: u64 = from
+  var broken: bool = false
+  var frames: u64 = 0
+  var stopped: bool = false
+  loop {
+    if at == size { break }
+    if stopped or at + CHUNK_HEAD > size {
+      broken = true
+      break
+    }
+    try seek(path, file, at)
+    let top: array<byte> = try take(path, file, 48)
+    if array.len(top) != 48 {
+      broken = true
+      break
+    }
+    let t: view<byte> = array.view(top)
+    let kind: u64 = view.read_u64_le(t, 8)
+    let number: u64 = view.read_u64_le(t, 16)
+    let count: u64 = view.read_u64_le(t, 24)
+    if view.read_u64_le(t, 0) != MARK or (kind != FRAME and kind != STATE) or number != frames or count > MOST_WORDS or (kind == FRAME and frames == wanted) {
+      broken = true
+      break
+    }
+    let next: u64 = at + CHUNK_HEAD + count * 4
+    if next > size {
+      broken = true
+      break
+    }
+    array.push(chunks, Chunk {at: at, kind: kind, number: number, words: count})
+    if kind == FRAME { frames = frames + 1 } else { stopped = true }
+    at = next
+  }
+  if stopped and frames == 0 { broken = true }
+  result.ok(Listed {chunks: chunks, frames: frames, stopped: stopped, broken: broken})
+}
+// Open a bake and list its frames. Their numbers are checked when they are read.
+pub fn open_file(path: str) -> result<Bake, codec.Error> effects {alloc, fs.meta, fs.read} {
+  let size: u64 = try disk(path, "a bake that can be read", files.file_size(path))
+  var file: File = try disk(path, "a bake that can be read", fs.open(path, mode=read))
+  let source: string = try head_of(path, file, size, MAGIC)
+  var head: Head = try Head_decode(source)
+  if (head.engine > setup.ENGINE) { return result.err(bad(path, "a bake this version can read", "one made by a newer version")) }
+  if not fits(head) { return result.err(bad(path, "a whole bake", "a head out of range")) }
+  var l: Listed = try list_chunks(path, file, 48 + str.len(str.view(source)), size, head.frames)
+  let frames: u64 = l.frames
+  var boxes: array<stage.Box> = array.new()
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(head, field=boxes)) { break }
+    let b: ref<Boxed> = array.borrow(struct.borrow(head, field=boxes), i)
+    array.push(boxes, stage.Box {nx: b.nx, ny: b.ny, nz: b.nz, cell: b.cell, x: b.x, y: b.y, z: b.z})
+    i = i + 1
+  }
+  result.ok(Bake {file: file, chunks: struct.replace(l, array.new(), field=chunks), scene: string.copy(str.view(struct.borrow(head, field=scene))), rate: head.rate, start: head.start, frames: frames, wanted: head.frames,
+      boxes: boxes, sends: head.sends, can_go_on: l.stopped and not l.broken, broken: l.broken or (not l.stopped and frames < head.frames)})
+}
+fn read_chunk(b: ref<Bake>, which: u64) -> result<array<u32>, codec.Error> effects {alloc, fs.read} { chunk_of(struct.borrow(b, field=file), array.get(struct.borrow(b, field=chunks), which)) }
+pub fn chunk_of(file: ref<File>, c: Chunk) -> result<array<u32>, codec.Error> effects {alloc, fs.read} {
+  var name: string = string.copy("frame ")
+  string.append(name, string.from_int(c.number))
+  if c.kind == STATE { name = string.copy("the state it was stopped in") }
+  try seek(name, file, c.at)
+  let top: array<byte> = try take(name, file, CHUNK_HEAD)
+  let raw: array<byte> = try take(name, file, c.words * 4)
+  if array.len(top) != CHUNK_HEAD or array.len(raw) != c.words * 4 { return result.err(bad(name, "a whole bake", "an end too soon")) }
+  let sum: bytes = sum_of(view.slice(array.view(top), 0, 48), array.view(raw))
+  if not same(view.slice(array.view(top), 48, 80), bytes.view(sum)) { return result.err(bad(name, "the numbers that were written", "damaged ones; bake again")) }
+  var out: array<u32> = array.new()
+  array.reserve(out, c.words)
+  let data: view<byte> = array.view(raw)
+  var i: u64 = 0
+  loop {
+    if i == c.words { break }
+    array.push(out, view.read_u32_le(data, i * 4))
+    i = i + 1
+  }
+  result.ok(out)
+}
+/// One frame of an open bake, as the renderers take it: a volume for every box of air.
+pub fn read(b: ref<Bake>, number: u64) -> result<array<shared.Volume>, codec.Error> effects {alloc, fs.read} {
+  if number >= b.frames { return result.err(bad("frame", "a frame the bake has", string.from_int(number))) }
+  let words: array<u32> = try read_chunk(b, number)
+  var out: array<shared.Volume> = array.new()
+  var at: u64 = 0
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(b, field=boxes)) { break }
+    if at >= array.len(words) { return result.err(bad("frame", "a frame of this program's making", "numbers that do not fit together")) }
+    let size: u64 = long(array.get(words, at))
+    if at + 1 + size > array.len(words) { return result.err(bad("frame", "a frame of this program's making", "numbers that do not fit together")) }
+    match unpacked(view.slice(array.view(words), at + 1, at + 1 + size), array.get(struct.borrow(b, field=boxes), i)) {
+      some(v) => { array.push(out, v) },
+      none => { return result.err(bad("frame", "a frame of this program's making", "numbers that do not fit together")) },
+    }
+    at = at + 1 + size
+    i = i + 1
+  }
+  if at != array.len(words) { return result.err(bad("frame", "a frame of this program's making", "numbers that do not fit together")) }
+  result.ok(out)
+}
+/// The kept frame nearest to a second of the time line; before the first there is nothing yet, after the last the last stays.
+pub fn frame_at(b: ref<Bake>, time: f64) -> option<u64> effects {} {
+  let n: f64 = fl.round((time - b.start) * cast.float(b.rate))
+  if n < 0.0 or b.frames == 0 { return option.none() }
+  let k: u64 = cast.sat(n)
+  option.some(if k >= b.frames { b.frames - 1 } else { k })
+}
+/// How the bake at `path` stands to the scene as it is now.
+pub fn look(world: ref<scene.Scene>, path: str) -> result<State, codec.Error> effects {alloc, fs.meta, fs.read} {
+  let there: bool = match files.exists(path) { ok(value) => value, err(_) => false, }
+  if not there { return result.ok(State.Missing) }
+  match files.read_prefix(path, 8) { ok(first) => { if is_ours(bytes.view(first)) and not is_magic(bytes.view(first)) { return result.ok(State.Old) } }, err(_) => {}, }
+  var b: Bake = match open_file(path) { ok(found) => found, err(why) => { return result.ok(State.Damaged(codec.describe(why))) }, }
+  let print: string = try setup.fingerprint(world)
+  if not str.eq(str.view(struct.borrow(b, field=scene)), str.view(print)) { return result.ok(State.Stale) }
+  if b.broken { return result.ok(State.Damaged(string.copy("the end of the bake is missing or damaged; bake again"))) }
+  if b.frames < b.wanted { return result.ok(State.Partial(b.frames)) }
+  result.ok(State.Ready)
+}
+pub fn can_show(state: ref<State>) -> bool effects {} { match state { Ready => true, Partial(_) => true, Missing => false, Stale => false, Old => false, Damaged(_) => false, } }
+pub fn told(state: ref<State>) -> string effects {alloc} {
+  match state {
+    Missing => string.copy("not baked"),
+    Ready => string.copy("ready"),
+    Partial(frames) => {
+      var out: string = string.copy("stopped after ")
+      string.append(out, string.from_int(frames))
+      string.append(out, " frames")
+      out
+    },
+    Stale => string.copy("out of date: the scene has changed since"),
+    Old => string.copy("made with an older version; work it out again"),
+    Damaged(why) => text.concat("damaged: ", str.view(why)),
+  }
+}
+/// The bake of a scene, ready to be shown; one that is missing, out of date or damaged is refused.
+pub fn open(world: ref<scene.Scene>, path: str) -> result<Bake, codec.Error> effects {alloc, fs.meta, fs.read} {
+  var held: State = try look(world, path)
+  if not can_show(held) {
+    let words: string = told(held)
+    return result.err(bad(path, "a bake of the scene as it is now; make it with: scene3d-fluid bake", str.view(words)))
+  }
+  open_file(path)
+}

@@ -1,0 +1,677 @@
+// OBJ and the MTL files beside it: vertices, faces of any number of corners, texture places, normals or smoothing groups, objects and
+// groups, materials with colour, roughness, metal, glow, see-through and pictures. Its up is Y in most programs. Curves and free surfaces
+// are left out with a note.
+//
+// Nothing here opens a file: `mentions` says which MTL files an OBJ wants, `pictures_of` which pictures an MTL wants, and the caller
+// (load.ai) brings those that lie beside it.
+module toolkit.scene3d.formats.obj
+import "../space.ai" as space
+import "../gltf/geometry.ai" as geometry
+import "../gltf/model.ai" as model
+import "../gltf/paint.ai" as paint
+import "../gltf/read.ai" as read_gltf
+import "soup.ai" as soup
+import std.float as fl
+import std.text as text
+
+// A file that lies beside the OBJ, under the name it is asked for.
+pub type Side = struct { name: string, data: bytes }
+
+// ---------------------------------------------------------------- lines
+type Cursor = struct { at: u64, words: array<soup.Span> }
+// The words of the next line that says something; a line that ends in \ goes on in the next. False at the end.
+fn next_line(data: view<byte>, c: ref<Cursor>) -> bool effects {alloc} {
+  loop {
+    if c.at >= view.len(data) { return false }
+    var end: u64 = soup.line_end(data, c.at)
+    soup.words_in(data, c.at, end, struct.borrow(c, field=words))
+    c.at = end + 1
+    loop {
+      let many: u64 = array.len(struct.borrow(c, field=words))
+      if many == 0 or many > 1000000 { break }
+      let last: soup.Span = array.get(struct.borrow(c, field=words), many - 1)
+      if soup.letter(data, last.to - 1) != 92 or c.at >= view.len(data) { break }
+      let _ = array.pop(struct.borrow(c, field=words))
+      if last.to - last.from > 1 { array.push(struct.borrow(c, field=words), soup.Span {from: last.from, to: last.to - 1}) }
+      var more: array<soup.Span> = array.new()
+      end = soup.line_end(data, c.at)
+      soup.words_in(data, c.at, end, more)
+      c.at = end + 1
+      var i: u64 = 0
+      loop {
+        if i == array.len(more) { break }
+        array.push(struct.borrow(c, field=words), array.get(more, i))
+        i = i + 1
+      }
+      if array.len(more) == 0 { break }
+    }
+    if array.len(struct.borrow(c, field=words)) == 0 { continue }
+    // A remark.
+    if soup.letter(data, array.get(struct.borrow(c, field=words), 0).from) == 35 { continue }
+    return true
+  }
+  false
+}
+fn word(c: ref<Cursor>, i: u64) -> soup.Span effects {} { array.get(struct.borrow(c, field=words), i) }
+// Everything after the first word, with its spaces: names may have them.
+fn rest_of(data: view<byte>, c: ref<Cursor>, from: u64) -> string effects {alloc} {
+  let many: u64 = array.len(struct.borrow(c, field=words))
+  if many <= from { return string.new() }
+  let whole: soup.Span = soup.Span {from: word(c, from).from, to: word(c, many - 1).to}
+  // On one line as it is written; over several, its words with one space between.
+  if soup.line_end(data, whole.from) >= whole.to { return soup.text_of(data, whole) }
+  var parts: array<string> = array.new()
+  var i: u64 = from
+  loop {
+    if i == many { break }
+    array.push(parts, soup.text_of(data, word(c, i)))
+    i = i + 1
+  }
+  text.join(parts, " ")
+}
+pub fn mentions(data: view<byte>) -> array<string> effects {alloc} {
+  var out: array<string> = array.new()
+  var c: Cursor = Cursor {at: 0, words: array.new()}
+  loop {
+    if not next_line(data, c) or array.len(out) >= 100 { return out }
+    if soup.is_word(data, word(c, 0), "mtllib") { array.push(out, rest_of(data, c, 1)) }
+  }
+  out
+}
+
+// ---------------------------------------------------------------- materials
+// The last word of a map line that is no option: the file's name, spaces and all.
+fn picture_name(data: view<byte>, c: ref<Cursor>) -> string effects {alloc} {
+  var i: u64 = 1
+  loop {
+    if i >= array.len(struct.borrow(c, field=words)) { return string.new() }
+    let w: soup.Span = word(c, i)
+    if soup.letter(data, w.from) != 45 { return rest_of(data, c, i) }
+    // An option and its numbers, or its one word.
+    let one: bool = soup.is_word(data, w, "-blendu") or soup.is_word(data, w, "-blendv") or soup.is_word(data, w, "-cc") or soup.is_word(data, w, "-clamp") or soup.is_word(data, w, "-imfchan") or soup.is_word(data, w, "-type")
+    i = i + 1
+    if one {
+      i = i + 1
+      continue
+    }
+    loop {
+      if i >= array.len(struct.borrow(c, field=words)) or not option.is_some(soup.number(data, word(c, i))) { break }
+      i = i + 1
+    }
+  }
+  string.new()
+}
+fn is_map(data: view<byte>, w: soup.Span) -> bool effects {} {
+  soup.is_word(data, w, "map_Kd") or soup.is_word(data, w, "map_Ke") or soup.is_word(data, w, "norm") or soup.is_word(data, w, "map_Kn")
+}
+pub fn pictures_of(data: view<byte>) -> array<string> effects {alloc} {
+  var out: array<string> = array.new()
+  var c: Cursor = Cursor {at: 0, words: array.new()}
+  loop {
+    if not next_line(data, c) or array.len(out) >= 1000 { return out }
+    if not is_map(data, word(c, 0)) { continue }
+    let name: string = picture_name(data, c)
+    var known: bool = str.len(str.view(name)) == 0
+    var i: u64 = 0
+    loop {
+      if i == array.len(out) { break }
+      if str.eq(str.view(array.borrow(out, i)), str.view(name)) { known = true }
+      i = i + 1
+    }
+    if not known { array.push(out, name) }
+  }
+  out
+}
+fn numbers(data: view<byte>, c: ref<Cursor>, most: u64) -> array<f64> effects {alloc} {
+  var out: array<f64> = array.new()
+  var i: u64 = 1
+  loop {
+    if i >= array.len(struct.borrow(c, field=words)) or array.len(out) == most { return out }
+    match soup.number(data, word(c, i)) { some(v) => { if not soup.good(v) { return out }
+      array.push(out, v) }, none => { return out }, }
+    i = i + 1
+  }
+  out
+}
+// The texture of a picture's name, made when it is new; NONE when the picture is not there or no picture.
+pub fn texture(m: ref<model.Model>, known: ref<array<string>>, sides: ref<array<Side>>, name: str) -> u64 effects {alloc} {
+  if str.len(name) == 0 { return model.NONE }
+  var i: u64 = 0
+  loop {
+    if i == array.len(known) { break }
+    if str.eq(str.view(array.borrow(known, i)), name) { return i }
+    i = i + 1
+  }
+  i = 0
+  loop {
+    if i == array.len(sides) { break }
+    let s: ref<Side> = array.borrow(sides, i)
+    i = i + 1
+    if not str.eq(str.view(struct.borrow(s, field=name)), name) { continue }
+    let kind: str = read_gltf.picture_kind(bytes.view(struct.borrow(s, field=data)))
+    if str.len(kind) == 0 {
+      model.noted(m, "A picture is neither PNG nor JPEG and was left out: ", str.view(text.truncate(name, 120)), "")
+      return model.NONE
+    }
+    array.push(struct.borrow(m, field=images), model.Image {name: string.copy(name), kind: string.copy(kind), data: bytes.copy(bytes.view(struct.borrow(s, field=data)))})
+    array.push(struct.borrow(m, field=textures), model.Texture {name: string.copy(name), image: array.len(struct.borrow(m, field=images)) - 1, wrap_x: 10497, wrap_y: 10497, large: 0, small: 0})
+    array.push(known, string.copy(name))
+    return array.len(struct.borrow(m, field=textures)) - 1
+  }
+  model.noted(m, "A picture is not beside the file and was left out: ", str.view(text.truncate(name, 120)), "")
+  model.NONE
+}
+fn materials(m: ref<model.Model>, data: view<byte>, known: ref<array<string>>, sides: ref<array<Side>>) -> unit effects {alloc} {
+  var c: Cursor = Cursor {at: 0, words: array.new()}
+  var open: bool = false
+  loop {
+    if not next_line(data, c) { return () }
+    let first: soup.Span = word(c, 0)
+    if soup.is_word(data, first, "newmtl") {
+      if (array.len(struct.borrow(m, field=materials)) >= model.MOST_ENTRIES) { return () }
+      array.push(struct.borrow(m, field=materials), soup.material(str.view(rest_of(data, c, 1)), 0.8, 0.8, 0.8))
+      open = true
+      continue
+    }
+    if not open { continue }
+    let at: u64 = array.len(struct.borrow(m, field=materials)) - 1
+    if is_map(data, first) {
+      let which: u64 = texture(m, known, sides, str.view(picture_name(data, c)))
+      if (which == model.NONE) { continue }
+      let k: ref<model.Material> = array.borrow(struct.borrow(m, field=materials), at)
+      if soup.is_word(data, first, "map_Kd") {
+        k.colour_map.texture = which
+        // The picture has the colour; a black Kd beside it is a habit of some programs, not a wish.
+        if k.r + k.g + k.b < 0.001 {
+          k.r = 1.0
+          k.g = 1.0
+          k.b = 1.0
+        }
+      } else if soup.is_word(data, first, "map_Ke") {
+        k.glow_map.texture = which
+        if k.glow_r + k.glow_g + k.glow_b < 0.001 {
+          k.glow_r = 1.0
+          k.glow_g = 1.0
+          k.glow_b = 1.0
+        }
+      } else { k.normal_map.texture = which }
+      continue
+    }
+    var v: array<f64> = numbers(data, c, 3)
+    if array.len(v) == 0 { continue }
+    let a: f64 = array.get(v, 0)
+    let k: ref<model.Material> = array.borrow(struct.borrow(m, field=materials), at)
+    // One number stands for all three.
+    let b: f64 = if array.len(v) == 3 { array.get(v, 1) } else { a }
+    let d: f64 = if array.len(v) == 3 { array.get(v, 2) } else { a }
+    if soup.is_word(data, first, "Kd") {
+      k.r = paint.to_light(space.clamp(a, 0.0, 1.0))
+      k.g = paint.to_light(space.clamp(b, 0.0, 1.0))
+      k.b = paint.to_light(space.clamp(d, 0.0, 1.0))
+    }
+    if soup.is_word(data, first, "Ke") {
+      k.glow_r = paint.to_light(space.clamp(a, 0.0, 1.0))
+      k.glow_g = paint.to_light(space.clamp(b, 0.0, 1.0))
+      k.glow_b = paint.to_light(space.clamp(d, 0.0, 1.0))
+    }
+    // How sharp a highlight is, 0 to 1000, as roughness.
+    if soup.is_word(data, first, "Ns") { k.rough = space.clamp(fl.sqrt(2.0 / (space.clamp(a, 0.0, 100000.0) + 2.0)), 0.03, 1.0) }
+    if soup.is_word(data, first, "Pr") { k.rough = space.clamp(a, 0.0, 1.0) }
+    if soup.is_word(data, first, "Pm") { k.metal = space.clamp(a, 0.0, 1.0) }
+    if soup.is_word(data, first, "Ni") and a >= 1.0 { k.index = space.clamp(a, 1.0, 3.0) }
+    if soup.is_word(data, first, "d") or soup.is_word(data, first, "Tr") {
+      let solid: f64 = space.clamp(if soup.is_word(data, first, "d") { a } else { 1.0 - a }, 0.0, 1.0)
+      k.a = solid
+      let _ = struct.replace(k, string.copy(if solid < 0.999 { "BLEND" } else { "OPAQUE" }), field=see_through)
+    }
+  }
+  ()
+}
+fn material_named(m: ref<model.Model>, name: str) -> option<u64> effects {} {
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(m, field=materials)) { return option.none() }
+    if str.eq(str.view(struct.borrow(array.borrow(struct.borrow(m, field=materials), i), field=name)), name) { return option.some(i) }
+    i = i + 1
+  }
+  option.none()
+}
+
+// ---------------------------------------------------------------- reading
+// The numbers of the file as they come: three, two, three. tones: a colour of the vertex, when it has one.
+type Lists = struct { places: array<space.Vec>, tones: array<space.Vec>, coords: array<f64>, normals: array<space.Vec> }
+// The surfaces of one object, one for each material. smooth: the places each vertex shares a smoothing group with, summed up later.
+type Body = struct { name: string, parts: array<soup.Weld> }
+type Corner = struct { place: u64, coord: u64, normal: u64 }
+// "12", "-1": which entry is meant, counted from 1, or from the end.
+fn entry(data: view<byte>, s: soup.Span, many: u64) -> option<u64> effects {} {
+  var i: u64 = s.from
+  if i >= s.to { return option.none() }
+  let back: bool = soup.letter(data, i) == 45
+  if back { i = i + 1 }
+  if i == s.to or s.to - i > 12 { return option.none() }
+  var n: u64 = 0
+  loop {
+    if i == s.to { break }
+    let c: u8 = soup.letter(data, i)
+    if c < 48 or c > 57 { return option.none() }
+    let d: u64 = cast.wrap(c)
+    n = n * 10 + (d - 48)
+    i = i + 1
+  }
+  if n == 0 or n > many { return option.none() }
+  option.some(if back { many - n } else { n - 1 })
+}
+// 1, 1/2, 1//3 or 1/2/3. A coord or normal that is not there is as if none was said.
+fn corner(data: view<byte>, s: soup.Span, l: ref<Lists>) -> option<Corner> effects {alloc} {
+  var cut: array<u64> = [s.to, s.to]
+  var found: u64 = 0
+  var i: u64 = s.from
+  loop {
+    if i == s.to { break }
+    if soup.letter(data, i) == 47 {
+      if found == 2 { return option.none() }
+      array.set(cut, found, i)
+      found = found + 1
+    }
+    i = i + 1
+  }
+  let a: u64 = array.get(cut, 0)
+  let b: u64 = array.get(cut, 1)
+  let place: u64 = match entry(data, soup.Span {from: s.from, to: a}, array.len(struct.borrow(l, field=places))) { some(v) => v, none => { return option.none() }, }
+  let coord: u64 = if found >= 1 { match entry(data, soup.Span {from: a + 1, to: b}, array.len(struct.borrow(l, field=coords)) / 2) { some(v) => v, none => model.NONE, } } else { model.NONE }
+  let normal: u64 = if found == 2 { match entry(data, soup.Span {from: b + 1, to: s.to}, array.len(struct.borrow(l, field=normals))) { some(v) => v, none => model.NONE, } } else { model.NONE }
+  option.some(Corner {place: place, coord: coord, normal: normal})
+}
+fn put_corner(w: ref<soup.Weld>, l: ref<Lists>, c: Corner, group: u64) -> unit effects {alloc} {
+  // Corners that would get normals of different smoothing groups stay apart.
+  let normal: u64 = if (c.normal != model.NONE) { c.normal * 2 } else { group * 2 + 1 }
+  let f: soup.Found = soup.corner(w, c.place, c.coord, normal)
+  let p: ref<model.Part> = struct.borrow(w, field=part)
+  if f.fresh {
+    geometry.push_vec(struct.borrow(p, field=positions), array.get(struct.borrow(l, field=places), c.place))
+    geometry.push_vec(struct.borrow(p, field=normals), if (c.normal != model.NONE) { array.get(struct.borrow(l, field=normals), c.normal) } else { space.zero() })
+    if array.len(struct.borrow(p, field=coords)) == 0 { array.push(struct.borrow(p, field=coords), model.Coords {values: array.new()}) }
+    let uv: ref<array<f32>> = struct.borrow(array.borrow(struct.borrow(p, field=coords), 0), field=values)
+    if (c.coord != model.NONE) {
+      array.push(uv, cast.float(array.get(struct.borrow(l, field=coords), c.coord * 2)))
+      array.push(uv, cast.float(1.0 - array.get(struct.borrow(l, field=coords), c.coord * 2 + 1)))
+    } else {
+      array.push(uv, 0.0)
+      array.push(uv, 0.0)
+    }
+    if array.len(struct.borrow(l, field=tones)) > 0 {
+      let t: space.Vec = if c.place < array.len(struct.borrow(l, field=tones)) { array.get(struct.borrow(l, field=tones), c.place) } else { space.vec(1.0, 1.0, 1.0) }
+      array.push(struct.borrow(p, field=colours), cast.float(paint.to_light(t.x)))
+      array.push(struct.borrow(p, field=colours), cast.float(paint.to_light(t.y)))
+      array.push(struct.borrow(p, field=colours), cast.float(paint.to_light(t.z)))
+      array.push(struct.borrow(p, field=colours), 1.0)
+    }
+  }
+  array.push(struct.borrow(p, field=indices), cast.wrap(f.at))
+}
+// Normals of a smoothing group: the sum of its triangles at each vertex, larger ones counting more. The file gave none for these.
+pub fn smooth(w: ref<soup.Weld>) -> unit effects {alloc} {
+  let many: u64 = model.vertices(struct.borrow(w, field=part))
+  var sums: array<space.Vec> = array.repeat(space.zero(), many)
+  let p: ref<model.Part> = struct.borrow(w, field=part)
+  var t: u64 = 0
+  loop {
+    if t == model.triangles(p) { break }
+    let a: u64 = geometry.corner(p, t * 3)
+    let b: u64 = geometry.corner(p, t * 3 + 1)
+    let c: u64 = geometry.corner(p, t * 3 + 2)
+    let pa: space.Vec = geometry.vec_at(struct.borrow(p, field=positions), a)
+    let n: space.Vec = space.cross(space.minus(geometry.vec_at(struct.borrow(p, field=positions), b), pa), space.minus(geometry.vec_at(struct.borrow(p, field=positions), c), pa))
+    array.set(sums, a, space.plus(array.get(sums, a), n))
+    array.set(sums, b, space.plus(array.get(sums, b), n))
+    array.set(sums, c, space.plus(array.get(sums, c), n))
+    t = t + 1
+  }
+  var i: u64 = 0
+  loop {
+    if i == many { return () }
+    if soup.is_smoothed(w, i) {
+      let n: space.Vec = space.unit_or(array.get(sums, i), space.zero())
+      let p2: ref<model.Part> = struct.borrow(w, field=part)
+      array.set(struct.borrow(p2, field=normals), i * 3, cast.float(n.x))
+      array.set(struct.borrow(p2, field=normals), i * 3 + 1, cast.float(n.y))
+      array.set(struct.borrow(p2, field=normals), i * 3 + 2, cast.float(n.z))
+    }
+    i = i + 1
+  }
+  ()
+}
+pub fn read(data: view<byte>, name: str, sides: ref<array<Side>>, z_up: bool) -> result<model.Model, string> effects {alloc} {
+  var m: model.Model = model.create(name)
+  var known: array<string> = array.new()
+  var wanted: array<string> = mentions(data)
+  var i: u64 = 0
+  loop {
+    if i == array.len(wanted) { break }
+    var there: bool = false
+    var k: u64 = 0
+    loop {
+      if k == array.len(sides) { break }
+      if str.eq(str.view(struct.borrow(array.borrow(sides, k), field=name)), str.view(array.borrow(wanted, i))) {
+        let words: bytes = bytes.copy(bytes.view(struct.borrow(array.borrow(sides, k), field=data)))
+        materials(m, bytes.view(words), known, sides)
+        there = true
+        break
+      }
+      k = k + 1
+    }
+    if not there { model.noted(m, "Its file of materials is not beside it, so it is grey: ", str.view(text.truncate(str.view(array.borrow(wanted, i)), 120)), "") }
+    i = i + 1
+  }
+  var l: Lists = Lists {places: array.new(), tones: array.new(), coords: array.new(), normals: array.new()}
+  var bodies: array<Body> = array.new()
+  var now: u64 = model.NONE
+  var look: u64 = model.NONE
+  var group: u64 = 0
+  var flat: u64 = 1000000
+  var bad: u64 = 0
+  var lines: bool = false
+  var curves: bool = false
+  var triangles: u64 = 0
+  var vertices: u64 = 0
+  var points: array<space.Vec> = array.new()
+  var ring: array<Corner> = array.new()
+  var c: Cursor = Cursor {at: 0, words: array.new()}
+  loop {
+    if not next_line(data, c) { break }
+    let first: soup.Span = word(c, 0)
+    if soup.is_word(data, first, "v") {
+      var v: array<f64> = numbers(data, c, 7)
+      if array.len(v) < 3 { return result.err(string.copy("The file is damaged: it holds a place that is no place.")) }
+      if (array.len(l.places) >= model.MOST_VERTICES) { return result.err(string.copy("The model has more than 10 million vertices.")) }
+      // Six or seven numbers: a colour after the place.
+      let tone: u64 = if array.len(v) >= 6 { array.len(v) - 3 } else { 0 }
+      if tone > 0 {
+        loop {
+          if array.len(l.tones) >= array.len(l.places) { break }
+          array.push(l.tones, space.vec(1.0, 1.0, 1.0))
+        }
+        array.push(l.tones, space.vec(space.clamp(array.get(v, tone), 0.0, 1.0), space.clamp(array.get(v, tone + 1), 0.0, 1.0), space.clamp(array.get(v, tone + 2), 0.0, 1.0)))
+      }
+      array.push(l.places, space.vec(array.get(v, 0), array.get(v, 1), array.get(v, 2)))
+      continue
+    }
+    if soup.is_word(data, first, "vt") {
+      var v: array<f64> = numbers(data, c, 2)
+      array.push(l.coords, if array.len(v) > 0 { array.get(v, 0) } else { 0.0 })
+      array.push(l.coords, if array.len(v) > 1 { array.get(v, 1) } else { 0.0 })
+      if (array.len(l.coords) > model.MOST_NUMBERS) { return result.err(string.copy("The model is too large for this program.")) }
+      continue
+    }
+    if soup.is_word(data, first, "vn") {
+      var v: array<f64> = numbers(data, c, 3)
+      array.push(l.normals, if array.len(v) == 3 { space.unit_or(space.vec(array.get(v, 0), array.get(v, 1), array.get(v, 2)), space.zero()) } else { space.zero() })
+      if (array.len(l.normals) > model.MOST_NUMBERS) { return result.err(string.copy("The model is too large for this program.")) }
+      continue
+    }
+    if soup.is_word(data, first, "o") or soup.is_word(data, first, "g") {
+      let called: string = rest_of(data, c, 1)
+      if (array.len(bodies) >= model.MOST_ENTRIES) { return result.err(string.copy("The model has more than 100000 objects.")) }
+      // `o` and then `g` for the same thing, or a name before any face, is one object.
+      let empty: bool = if (now == model.NONE) { false } else { array.len(struct.borrow(array.borrow(bodies, now), field=parts)) == 0 }
+      if empty { let _ = struct.replace(array.borrow(bodies, now), called, field=name) } else {
+        array.push(bodies, Body {name: called, parts: array.new()})
+        now = array.len(bodies) - 1
+      }
+      continue
+    }
+    if soup.is_word(data, first, "usemtl") {
+      let called: string = rest_of(data, c, 1)
+      look = match material_named(m, str.view(called)) { some(which) => which, none => {
+        if (array.len(struct.borrow(m, field=materials)) >= model.MOST_ENTRIES) { return result.err(string.copy("The model has more than 100000 materials.")) }
+        array.push(struct.borrow(m, field=materials), soup.material(str.view(called), 0.72, 0.72, 0.72))
+        array.len(struct.borrow(m, field=materials)) - 1 }, }
+      continue
+    }
+    if soup.is_word(data, first, "s") {
+      group = if array.len(struct.borrow(c, field=words)) < 2 { 0 } else { match soup.number(data, word(c, 1)) { some(v) => if v > 0.0 and v < 900000.0 { cast.sat(v) } else { 0 }, none => 0, } }
+      continue
+    }
+    if soup.is_word(data, first, "l") or soup.is_word(data, first, "p") { lines = true }
+    if soup.is_word(data, first, "curv") or soup.is_word(data, first, "surf") or soup.is_word(data, first, "cstype") { curves = true }
+    if not soup.is_word(data, first, "f") { continue }
+    // A face.
+    loop { match array.pop(ring) { some(_) => {}, none => { break }, } }
+    loop { match array.pop(points) { some(_) => {}, none => { break }, } }
+    var fine: bool = array.len(struct.borrow(c, field=words)) >= 4
+    i = 1
+    loop {
+      if not fine or i == array.len(struct.borrow(c, field=words)) { break }
+      match corner(data, word(c, i), l) { some(one) => {
+        array.push(ring, one)
+        array.push(points, array.get(l.places, one.place)) }, none => { fine = false }, }
+      i = i + 1
+    }
+    if not fine {
+      bad = bad + 1
+      continue
+    }
+    if (now == model.NONE) {
+      array.push(bodies, Body {name: string.copy(name), parts: array.new()})
+      now = array.len(bodies) - 1
+    }
+    if (look == model.NONE) {
+      // Faces before any material.
+      array.push(struct.borrow(m, field=materials), soup.material("", 0.72, 0.72, 0.72))
+      look = array.len(struct.borrow(m, field=materials)) - 1
+    }
+    let parts: ref<array<soup.Weld>> = struct.borrow(array.borrow(bodies, now), field=parts)
+    var which: u64 = array.len(parts)
+    i = array.len(parts)
+    loop {
+      if i == 0 { break }
+      i = i - 1
+      if struct.borrow(array.borrow(parts, i), field=part).material == look {
+        which = i
+        break
+      }
+    }
+    if which == array.len(parts) { array.push(parts, soup.weld(look)) }
+    // Without a smoothing group every face stands by itself.
+    flat = flat + 1
+    let by: u64 = if group > 0 { group } else { flat }
+    var cut_up: array<u64> = soup.triangles(points)
+    triangles = triangles + array.len(cut_up) / 3
+    if (triangles > model.MOST_TRIANGLES) { return result.err(string.copy("The model has more than 10 million triangles.")) }
+    i = 0
+    loop {
+      if i == array.len(cut_up) { break }
+      put_corner(array.borrow(struct.borrow(array.borrow(bodies, now), field=parts), which), l, array.get(ring, array.get(cut_up, i)), by)
+      i = i + 1
+    }
+  }
+  i = 0
+  loop {
+    if i == array.len(bodies) { break }
+    var mesh: model.Mesh = model.mesh(str.view(struct.borrow(array.borrow(bodies, i), field=name)))
+    var parts: array<soup.Weld> = struct.replace(array.borrow(bodies, i), array.new(), field=parts)
+    var k: u64 = 0
+    loop {
+      if k == array.len(parts) { break }
+      let w: ref<soup.Weld> = array.borrow(parts, k)
+      k = k + 1
+      if model.triangles(struct.borrow(w, field=part)) == 0 { continue }
+      smooth(w)
+      vertices = vertices + model.vertices(struct.borrow(w, field=part))
+      var made: model.Part = struct.replace(w, model.part(0), field=part)
+      if array.len(l.coords) == 0 { made.coords = array.new() }
+      array.push(struct.borrow(mesh, field=parts), made)
+    }
+    if array.len(struct.borrow(mesh, field=parts)) > 0 {
+      let called: string = string.copy(str.view(struct.borrow(mesh, field=name)))
+      array.push(struct.borrow(m, field=meshes), mesh)
+      soup.stand(m, str.view(called), array.len(struct.borrow(m, field=meshes)) - 1, z_up)
+    }
+    i = i + 1
+  }
+  if (vertices > model.MOST_VERTICES) { return result.err(string.copy("The model has more than 10 million vertices.")) }
+  if array.len(struct.borrow(m, field=meshes)) == 0 { return result.err(string.copy(if curves { "The file holds only curves or free surfaces, which cannot be read." } else if array.len(l.places) > 0 { "The file holds only points and no surface." } else { "This is no OBJ file, or it is empty." })) }
+  if bad > 0 { model.note(m, string.copy("Faces with corners that are not there were left out.")) }
+  if lines { model.note(m, string.copy("Lines and points were left out; only surfaces are taken.")) }
+  if curves { model.note(m, string.copy("Curves and free surfaces were left out.")) }
+  result.ok(m)
+}
+
+// ---------------------------------------------------------------- writing
+// words and looks: the two texts. pictures: files to lie beside them.
+pub type Written = struct { words: string, looks: string, pictures: array<Side> }
+fn short(v: f64) -> string effects {alloc} {
+  let near: f64 = fl.round(v * 1000000.0) / 1000000.0
+  string.from_float(near)
+}
+fn put3(out: ref<string>, head: str, x: f64, y: f64, z: f64) -> unit effects {alloc} {
+  string.append(out, head)
+  string.append(out, str.view(short(x)))
+  string.append(out, " ")
+  string.append(out, str.view(short(y)))
+  string.append(out, " ")
+  string.append(out, str.view(short(z)))
+  string.append(out, "\n")
+}
+// A name on one line, without what would end it.
+fn plain(name: str, otherwise: str, number: u64) -> string effects {alloc} {
+  let one: string = text.trim(str.view(text.replace(str.view(text.replace(str.view(text.replace(name, "\r", " ")), "\n", " ")), "\\", "/")))
+  if str.len(str.view(one)) > 0 and not str.starts_with(str.view(one), "#") { return one }
+  text.concat(otherwise, str.view(string.from_int(number + 1)))
+}
+// stem: the name of the files without their endings.
+pub fn write(m: ref<model.Model>, stem: str) -> result<Written, string> effects {alloc} {
+  var list: array<soup.Sheet> = soup.sheets(m)
+  if array.len(list) == 0 { return result.err(string.copy("There is nothing with a surface to write.")) }
+  var out: Written = Written {words: string.new(), looks: string.new(), pictures: array.new()}
+  string.append(out.words, "# 1 is a metre, Y is up\nmtllib ")
+  string.append(out.words, stem)
+  string.append(out.words, ".mtl\n")
+  var i: u64 = 0
+  loop {
+    if i == array.len(struct.borrow(m, field=images)) { break }
+    let e: ref<model.Image> = array.borrow(struct.borrow(m, field=images), i)
+    var name: string = string.copy(stem)
+    string.append(name, "-")
+    string.append(name, string.from_int(i + 1))
+    string.append(name, if text.contains(str.view(struct.borrow(e, field=kind)), "png") { ".png" } else { ".jpg" })
+    array.push(out.pictures, Side {name: name, data: bytes.copy(bytes.view(struct.borrow(e, field=data)))})
+    i = i + 1
+  }
+  var looks: array<string> = array.new()
+  i = 0
+  loop {
+    if i == array.len(struct.borrow(m, field=materials)) { break }
+    let k: ref<model.Material> = array.borrow(struct.borrow(m, field=materials), i)
+    var name: string = plain(str.view(struct.borrow(k, field=name)), "look ", i)
+    // Two of one name would be one.
+    var j: u64 = 0
+    loop {
+      if j == array.len(looks) { break }
+      if str.eq(str.view(array.borrow(looks, j)), str.view(name)) {
+        string.append(name, " ")
+        string.append(name, string.from_int(i + 1))
+        break
+      }
+      j = j + 1
+    }
+    string.append(out.looks, "newmtl ")
+    string.append(out.looks, str.view(name))
+    string.append(out.looks, "\n")
+    put3(out.looks, "Kd ", seen(k.r), seen(k.g), seen(k.b))
+    if k.glow_r + k.glow_g + k.glow_b > 0.0 { put3(out.looks, "Ke ", seen(k.glow_r), seen(k.glow_g), seen(k.glow_b)) }
+    string.append(out.looks, "Pr ")
+    string.append(out.looks, str.view(short(k.rough)))
+    string.append(out.looks, "\nPm ")
+    string.append(out.looks, str.view(short(k.metal)))
+    string.append(out.looks, "\nNs ")
+    let r: f64 = space.clamp(k.rough, 0.045, 1.0)
+    string.append(out.looks, str.view(short(space.clamp(2.0 / (r * r) - 2.0, 0.0, 1000.0))))
+    string.append(out.looks, "\nd ")
+    string.append(out.looks, str.view(short(if str.eq(str.view(struct.borrow(k, field=see_through)), "BLEND") { k.a } else { 1.0 })))
+    string.append(out.looks, "\n")
+    map_out(out, m, "map_Kd ", k.colour_map.texture)
+    map_out(out, m, "map_Ke ", k.glow_map.texture)
+    map_out(out, m, "norm ", k.normal_map.texture)
+    array.push(looks, name)
+    i = i + 1
+  }
+  var places: u64 = 0
+  var coords: u64 = 0
+  var last: string = string.new()
+  i = 0
+  loop {
+    if i == array.len(list) { return result.ok(out) }
+    let s: ref<soup.Sheet> = array.borrow(list, i)
+    let name: string = plain(str.view(struct.borrow(s, field=name)), "thing ", i)
+    if i == 0 or not str.eq(str.view(name), str.view(last)) {
+      string.append(out.words, "o ")
+      string.append(out.words, str.view(name))
+      string.append(out.words, "\n")
+    }
+    last = name
+    let many: u64 = array.len(struct.borrow(s, field=positions))
+    let toned: bool = array.len(struct.borrow(s, field=colours)) > 0
+    let placed: bool = array.len(struct.borrow(s, field=coords)) > 0
+    var k: u64 = 0
+    loop {
+      if k == many { break }
+      let v: space.Vec = array.get(struct.borrow(s, field=positions), k)
+      if toned {
+        string.append(out.words, "v ")
+        string.append(out.words, str.view(short(v.x)))
+        string.append(out.words, " ")
+        string.append(out.words, str.view(short(v.y)))
+        string.append(out.words, " ")
+        string.append(out.words, str.view(short(v.z)))
+        put3(out.words, " ", seen(array.get(struct.borrow(s, field=colours), k * 3)), seen(array.get(struct.borrow(s, field=colours), k * 3 + 1)), seen(array.get(struct.borrow(s, field=colours), k * 3 + 2)))
+      } else { put3(out.words, "v ", v.x, v.y, v.z) }
+      let n: space.Vec = array.get(struct.borrow(s, field=normals), k)
+      put3(out.words, "vn ", n.x, n.y, n.z)
+      if placed {
+        string.append(out.words, "vt ")
+        string.append(out.words, str.view(short(array.get(struct.borrow(s, field=coords), k * 2))))
+        string.append(out.words, " ")
+        string.append(out.words, str.view(short(array.get(struct.borrow(s, field=coords), k * 2 + 1))))
+        string.append(out.words, "\n")
+      }
+      k = k + 1
+    }
+    if (s.look != model.NONE) {
+      string.append(out.words, "usemtl ")
+      string.append(out.words, str.view(array.borrow(looks, s.look)))
+      string.append(out.words, "\n")
+    }
+    k = 0
+    loop {
+      if k == many { break }
+      if k % 3 == 0 { string.append(out.words, "f") }
+      string.append(out.words, " ")
+      string.append(out.words, string.from_int(places + k + 1))
+      string.append(out.words, "/")
+      if placed { string.append(out.words, string.from_int(coords + k + 1)) }
+      string.append(out.words, "/")
+      string.append(out.words, string.from_int(places + k + 1))
+      if k % 3 == 2 { string.append(out.words, "\n") }
+      k = k + 1
+    }
+    places = places + many
+    if placed { coords = coords + many }
+    i = i + 1
+  }
+  result.ok(out)
+}
+fn seen(light: f64) -> f64 effects {} {
+  let v: f64 = space.clamp(light, 0.0, 1.0)
+  if v <= 0.0031308 { v * 12.92 } else { 1.055 * fl.pow(v, 1.0 / 2.4) - 0.055 }
+}
+fn map_out(out: ref<Written>, m: ref<model.Model>, head: str, which: u64) -> unit effects {alloc} {
+  if (which == model.NONE) { return () }
+  let image: u64 = struct.get(array.borrow(struct.borrow(m, field=textures), which), field=image)
+  if (image == model.NONE) { return () }
+  string.append(struct.borrow(out, field=looks), head)
+  let name: string = string.copy(str.view(struct.borrow(array.borrow(struct.borrow(out, field=pictures), image), field=name)))
+  string.append(struct.borrow(out, field=looks), str.view(name))
+  string.append(struct.borrow(out, field=looks), "\n")
+}

@@ -1,0 +1,324 @@
+// Rays against the scene. A scene is a tree over placed copies, and every copy points at the tree of its mesh
+// (nodes: bvh.ai). Rays are carried into the copy's own space, so a mesh is stored once and may move.
+//
+// The triangle test is watertight (Woop, Benthin and Wald, "Watertight ray/triangle intersection", JCGT 2013):
+// the ray is sheared onto an axis, and two triangles that share an edge compute exactly opposite values for it,
+// so no ray passes between them. These kernels must therefore not be contracted. Box tests allow for rounding as
+// in Ize, "Robust BVH ray traversal", JCGT 2013.
+module toolkit.scene3d.studio.trace_air_kernels
+import "vector_air_kernels.ai" as v
+
+// A placed copy, 16 f32x4:
+//   0-2 model rows when the shutter opens, 3-5 when it closes, 6-8 the inverse of 0-2,
+//   9: root code, material number, object id, flags      10: linear colour, its first light or ~0
+//   11: lower corner of the mesh, first triangle         12: size of the mesh, unused
+//   13: thin glass: tint and index; with flag 64 how fast each colour is taken inside, and index                       14-15 unused, for later
+pub const COPY: u32 = 16
+pub const MOVES: u32 = 1
+pub const MIRRORED: u32 = 2
+pub const THIN: u32 = 4
+// The sun and lamps shine straight through it (look.ai, shines_through).
+pub const SHINES: u32 = 64
+// Codes no node has: back out of a copy, and nothing left.
+device fn leave() -> u32 effects {gpu} { 2147483646 }
+device fn done() -> u32 effects {gpu} { 2147483647 }
+
+// Fresnel reflectance of unpolarized light from a clear surface; eta is the index beyond over the index on this side.
+pub device fn fresnel(cosine: f32, eta: f32) -> f32 effects {gpu} {
+  let c: f32 = v.unit_range(cosine)
+  let beyond: f32 = 1.0 - (1.0 - c * c) / (eta * eta)
+  if beyond <= 0.0 { return 1.0 }
+  let t: f32 = sqrt(beyond)
+  let s: f32 = (c - eta * t) / (c + eta * t)
+  let p: f32 = (eta * c - t) / (eta * c + t)
+  0.5 * (s * s + p * p)
+}
+// A thin clear sheet with both its faces and all the reflections between them.
+pub device fn sheet(cosine: f32, eta: f32) -> f32 effects {gpu} {
+  let r: f32 = fresnel(cosine, eta)
+  2.0 * r / (1.0 + r)
+}
+
+device fn part(a: f32x4, axis: u32) -> f32 effects {gpu} { select(axis == 0, a.x, select(axis == 1, a.y, a.z)) }
+
+// 1 / x that is never infinite, so that a box edge exactly at the ray's start does not give 0 * infinity.
+device fn over(x: f32) -> f32 effects {gpu} {
+  select(fabs(x) < 0.00000000000000000001, copysign(100000000000000000000.0, x), 1.0 / x)
+}
+
+// Rays of `rays` (origin and largest t; direction and time) named by the queue. Closest hit: hits = t, the weights of
+// corners 1 and 2, and the triangle; owners = the copy, or ~0. With SHADOW: `rays` holds three f32x4 per entry of
+// its own, the third being the light that arrives if nothing is in the way and the path it belongs to (its light is `hits`, 3 per path;
+// bit 31: it is added to the second as well; bit 30: it goes straight through things with flag 64, less what their surfaces mirror and their inside takes); thin glass
+// lets its share through. SHADOW = 2: the closest hit of ray `me` itself, thin glass and things with flag 64 passed as if they were not there.
+pub kernel fn trace<SHADOW: u32>(count: u32, root: u32, queue: cptr<u32>, rays: cptr<f32x4>, scene: cptr<f32x4>,
+    nodes: cptr<f32x4>, tris: cptr<f32x4>, copies: cptr<f32x4>, hits: ptr<f32x4>,
+    owners: ptr<u32>) effects {gpu} {
+  let me: u32 = block_idx.x * block_dim.x + thread_idx.x
+  if me >= count { return }
+  let slot: u32 = select(SHADOW != 0, me, queue[me])
+  let stride: u64 = select(SHADOW == 1, u64(3), u64(2))
+  let start: f32x4 = rays[u64(slot) * stride]
+  let dir: f32x4 = rays[u64(slot) * stride + 1]
+  let time: f32 = dir.w
+  // A length below 0 marks the camera's own ray, which passes copies that are unseen (flag 16) as if they were not there.
+  let by_camera: bool = SHADOW == 0 and start.w < 0.0
+  var limit: f32 = fabs(start.w)
+  var pass: f32x4 = v.v3(1.0, 1.0, 1.0)
+  // What the inside of clear things takes: each colour's rate times the way, less when the ray goes in, more when it comes out.
+  let goes_through: bool = SHADOW == 1 and (f32_bits(rays[u64(slot) * stride + 2 * u64(SHADOW & 1)].w) & 1073741824) != 0
+  var taken: f32x4 = v.v3(0.0, 0.0, 0.0)
+  var open: f32x4 = v.v3(0.0, 0.0, 0.0)
+  var hit_u: f32 = 0.0
+  var hit_v: f32 = 0.0
+  var hit_tri: u32 = 0
+  var hit_copy: u32 = 4294967295
+  var o: f32x4 = start
+  var d: f32x4 = dir
+  var ix: f32 = over(d.x)
+  var iy: f32 = over(d.y)
+  var iz: f32 = over(d.z)
+  // The axis the direction is longest along, and the shear onto it.
+  var kz: u32 = 0
+  var kx: u32 = 0
+  var ky: u32 = 0
+  var sx: f32 = 0.0
+  var sy: f32 = 0.0
+  var sz: f32 = 0.0
+  var inside: u32 = 4294967295
+  local stack: [128]u32
+  var top: u32 = 0
+  var code: u32 = root
+  // The tree being walked: the scene's, or a mesh's.
+  var tree: cptr<f32x4> = scene
+  loop {
+    // Down through nodes.
+    loop {
+      if code >= leave() { break }
+      let n: u64 = u64(code) * 4
+      let a: f32x4 = tree[n]
+      let b: f32x4 = tree[n + 1]
+      let c: f32x4 = tree[n + 2]
+      let e: f32x4 = tree[n + 3]
+      let ax: f32 = (a.x - o.x) * ix
+      let bx: f32 = (b.x - o.x) * ix
+      let ay: f32 = (a.y - o.y) * iy
+      let by: f32 = (b.y - o.y) * iy
+      let az: f32 = (a.z - o.z) * iz
+      let bz: f32 = (b.z - o.z) * iz
+      let near0: f32 = fmax(fmax(fmin(ax, bx), fmin(ay, by)), fmax(fmin(az, bz), 0.0))
+      let far0: f32 = fmin(fmin(fmax(ax, bx), fmax(ay, by)), fmax(az, bz)) * 1.0000004
+      let cx: f32 = (c.x - o.x) * ix
+      let ex: f32 = (e.x - o.x) * ix
+      let cy: f32 = (c.y - o.y) * iy
+      let ey: f32 = (e.y - o.y) * iy
+      let cz: f32 = (c.z - o.z) * iz
+      let ez: f32 = (e.z - o.z) * iz
+      let near1: f32 = fmax(fmax(fmin(cx, ex), fmin(cy, ey)), fmax(fmin(cz, ez), 0.0))
+      let far1: f32 = fmin(fmin(fmax(cx, ex), fmax(cy, ey)), fmax(cz, ez)) * 1.0000004
+      let first: bool = near0 <= far0 and near0 <= limit
+      let second: bool = near1 <= far1 and near1 <= limit
+      let code0: u32 = f32_bits(a.w)
+      let code1: u32 = f32_bits(b.w)
+      if first and second {
+        let swap: bool = near1 < near0
+        stack[top] = select(swap, code0, code1)
+        top += 1
+        code = select(swap, code1, code0)
+      } else {
+        if first { code = code0 } else {
+          if second { code = code1 } else {
+            if top == 0 { code = done() } else {
+              top -= 1
+              code = stack[top]
+            }
+          }
+        }
+      }
+    }
+    if code == done() { break }
+    var over_now: bool = false
+    if code == leave() {
+      o = start
+      d = dir
+      ix = over(d.x)
+      iy = over(d.y)
+      iz = over(d.z)
+      inside = 4294967295
+      tree = scene
+    } else {
+      let first: u32 = code & 268435455
+      let more: u32 = (code >> 28) & 7
+      if inside == 4294967295 {
+        // Into a copy: the ray in the mesh's own space; t stays the same because the direction is not made unit.
+        let m: cptr<f32x4> = copies + u64(first) * 16
+        let about: f32x4 = m[9]
+        if by_camera and (f32_bits(about.w) & 16) != 0 {
+          if top == 0 { break }
+          top -= 1
+          code = stack[top]
+          continue
+        }
+        inside = first
+        tree = nodes
+        if (f32_bits(about.w) & 1) != 0 {
+          let ra: f32x4 = v.row_at(m, 0, time)
+          let rb: f32x4 = v.row_at(m, 1, time)
+          let rc: f32x4 = v.row_at(m, 2, time)
+          let p: f32x4 = f32x4(start.x - ra.w, start.y - rb.w, start.z - rc.w, 0.0)
+          let ca: f32x4 = v.v3(rb.y * rc.z - rb.z * rc.y, ra.z * rc.y - ra.y * rc.z, ra.y * rb.z - ra.z * rb.y)
+          let cb: f32x4 = v.v3(rb.z * rc.x - rb.x * rc.z, ra.x * rc.z - ra.z * rc.x, ra.z * rb.x - ra.x * rb.z)
+          let cc: f32x4 = v.v3(rb.x * rc.y - rb.y * rc.x, ra.y * rc.x - ra.x * rc.y, ra.x * rb.y - ra.y * rb.x)
+          let det: f32 = ra.x * ca.x + ra.y * cb.x + ra.z * cc.x
+          let turn: f32 = select(det == 0.0, 0.0, 1.0 / det)
+          o = v.vtimes(v.along_by(ca, cb, cc, p), turn)
+          d = v.vtimes(v.along_by(ca, cb, cc, dir), turn)
+        } else {
+          o = v.point_by(m[6], m[7], m[8], start)
+          d = v.along_by(m[6], m[7], m[8], dir)
+        }
+        ix = over(d.x)
+        iy = over(d.y)
+        iz = over(d.z)
+        let x: f32 = fabs(d.x)
+        let y: f32 = fabs(d.y)
+        let z: f32 = fabs(d.z)
+        kz = select(x > y and x > z, u32(0), select(y > z, u32(1), u32(2)))
+        let one: u32 = select(kz == 2, u32(0), kz + 1)
+        let two: u32 = select(one == 2, u32(0), one + 1)
+        let along: f32 = part(d, kz)
+        kx = select(along < 0.0, two, one)
+        ky = select(along < 0.0, one, two)
+        sx = part(d, kx) / along
+        sy = part(d, ky) / along
+        sz = 1.0 / along
+        stack[top] = leave()
+        top += 1
+        code = f32_bits(about.x)
+        // A flattened copy has no inside to be in.
+        if along == 0.0 { code = leave() }
+        if along == 0.0 { top -= 1 }
+        continue
+      }
+      var i: u32 = first
+      loop {
+        if i > first + more { break }
+        let t0: f32x4 = tris[u64(i) * 3]
+        let t1: f32x4 = tris[u64(i) * 3 + 1]
+        let t2: f32x4 = tris[u64(i) * 3 + 2]
+        let a: f32x4 = v.vsub(t0, o)
+        let b: f32x4 = v.vsub(t1, o)
+        let c: f32x4 = v.vsub(t2, o)
+        let az: f32 = part(a, kz)
+        let bz: f32 = part(b, kz)
+        let cz: f32 = part(c, kz)
+        let ax: f32 = part(a, kx) - sx * az
+        let ay: f32 = part(a, ky) - sy * az
+        let bx: f32 = part(b, kx) - sx * bz
+        let by: f32 = part(b, ky) - sy * bz
+        let cx: f32 = part(c, kx) - sx * cz
+        let cy: f32 = part(c, ky) - sy * cz
+        var wa: f32 = cx * by - cy * bx
+        var wb: f32 = ax * cy - ay * cx
+        var wc: f32 = bx * ay - by * ax
+        if wa == 0.0 or wb == 0.0 or wc == 0.0 {
+          wa = f32(f64(cx) * f64(by) - f64(cy) * f64(bx))
+          wb = f32(f64(ax) * f64(cy) - f64(ay) * f64(cx))
+          wc = f32(f64(bx) * f64(ay) - f64(by) * f64(ax))
+        }
+        let out: bool = (wa < 0.0 or wb < 0.0 or wc < 0.0) and (wa > 0.0 or wb > 0.0 or wc > 0.0)
+        let det: f32 = wa + wb + wc
+        if not out and det != 0.0 {
+          var t: f32 = (wa * az + wb * bz + wc * cz) * sz / det
+          // On a long thin triangle met at a slant t may be wrong by far more than its last digits, and next to where the
+          // ray starts that decides between a wall and a hole. When t is within its own error (the bound of Pharr, Jakob and
+          // Humphreys, "Physically based rendering", 3.9.6) it is worked out again from the triangle's plane in f64.
+          let far_z: f32 = fmax(fabs(az), fmax(fabs(bz), fabs(cz)))
+          let far_x: f32 = fmax(fabs(ax), fmax(fabs(bx), fabs(cx))) + far_z
+          let far_y: f32 = fmax(fabs(ay), fmax(fabs(by), fabs(cy))) + far_z
+          let far_w: f32 = fmax(fabs(wa), fmax(fabs(wb), fabs(wc)))
+          let doubt: f32 = 0.000003 * (far_w + far_x * far_y) * far_z * fabs(sz / det)
+          if fabs(t) <= doubt {
+            let e1x: f64 = f64(t1.x) - f64(t0.x)
+            let e1y: f64 = f64(t1.y) - f64(t0.y)
+            let e1z: f64 = f64(t1.z) - f64(t0.z)
+            let e2x: f64 = f64(t2.x) - f64(t0.x)
+            let e2y: f64 = f64(t2.y) - f64(t0.y)
+            let e2z: f64 = f64(t2.z) - f64(t0.z)
+            let nx: f64 = e1y * e2z - e1z * e2y
+            let ny: f64 = e1z * e2x - e1x * e2z
+            let nz: f64 = e1x * e2y - e1y * e2x
+            let slant: f64 = nx * f64(d.x) + ny * f64(d.y) + nz * f64(d.z)
+            let high: f64 = nx * (f64(t0.x) - f64(o.x)) + ny * (f64(t0.y) - f64(o.y)) + nz * (f64(t0.z) - f64(o.z))
+            t = select(slant == 0.0, -1.0, f32(high / slant))
+          }
+          if t > 0.0 and t < limit {
+            if SHADOW == 1 {
+              let m: cptr<f32x4> = copies + u64(inside) * 16
+              if (f32_bits(m[9].w) & 4) != 0 {
+                let n: f32x4 = v.vcross(v.vsub(t1, t0), v.vsub(t2, t0))
+                let flat: f32 = v.vdot(n, d) / sqrt(fmax(v.vdot(n, n) * v.vdot(d, d), 0.000000000000000000000000000001))
+                let glass: f32x4 = m[13]
+                pass = v.vmul(pass, v.vtimes(glass, 1.0 - sheet(fabs(flat), glass.w)))
+              } else {
+                if goes_through and (f32_bits(m[9].w) & 64) != 0 {
+                  let n: f32x4 = v.vcross(v.vsub(t1, t0), v.vsub(t2, t0))
+                  let slant: f32 = v.vdot(n, d)
+                  let flat: f32 = slant / sqrt(fmax(v.vdot(n, n) * v.vdot(d, d), 0.000000000000000000000000000001))
+                  let glass: f32x4 = m[13]
+                  let way: f32 = select(slant > 0.0, 1.0, -1.0)
+                  // The angle is the one outside, on the way in and on the way out: the ray is not bent.
+                  pass = v.vtimes(pass, 1.0 - fresnel(fabs(flat), glass.w))
+                  taken = v.vadd(taken, v.vtimes(glass, way * t))
+                  open = v.vadd(open, v.vtimes(glass, -way))
+                } else {
+                  hit_copy = inside
+                  over_now = true
+                }
+              }
+            } else {
+              if SHADOW == 2 {
+                if (f32_bits(copies[u64(inside) * 16 + 9].w) & 68) != 0 {
+                  i += 1
+                  continue
+                }
+              }
+              limit = t
+              hit_u = wb / det
+              hit_v = wc / det
+              hit_tri = i
+              hit_copy = inside
+            }
+          }
+        }
+        i += 1
+      }
+    }
+    if over_now { break }
+    if top == 0 { break }
+    top -= 1
+    code = stack[top]
+  }
+  if SHADOW == 1 {
+    if hit_copy == 4294967295 {
+      if goes_through {
+        // A lamp that stands inside: the rest of the way to it.
+        if limit < 1.0e29 { taken = v.vadd(taken, v.vtimes(v.v3(fmax(open.x, 0.0), fmax(open.y, 0.0), fmax(open.z, 0.0)), limit)) }
+        pass = v.vmul(pass, v.v3(exp(-fmax(taken.x, 0.0)), exp(-fmax(taken.y, 0.0)), exp(-fmax(taken.z, 0.0))))
+      }
+      let light: f32x4 = rays[u64(slot) * 3 + 2]
+      let word: u32 = f32_bits(light.w)
+      let path: u64 = u64(word & 1073741823) * 3
+      // One shadow ray per path and step, so nothing else writes here.
+      let had: f32x4 = hits[path]
+      hits[path] = f32x4(had.x + light.x * pass.x, had.y + light.y * pass.y, had.z + light.z * pass.z, had.w)
+      if (word >> 31) != 0 {
+        let part: f32x4 = hits[path + 1]
+        hits[path + 1] = f32x4(part.x + light.x * pass.x, part.y + light.y * pass.y, part.z + light.z * pass.z, 0.0)
+      }
+    }
+  } else {
+    hits[slot] = f32x4(limit, hit_u, hit_v, f32_from_bits(hit_tri))
+    owners[slot] = hit_copy
+  }
+}
